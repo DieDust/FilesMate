@@ -224,10 +224,10 @@ impl Browser {
             at_ms: Some(deletion.at_ms),
             restored: deletion.restored,
             can_undo: tags_are_idle && !deletion.restored,
-        }).chain(self.closed_tabs.iter().rev().filter(|tab| tab.at_ms.is_some()).map(|tab| WorkspaceRecord {
+        }).chain(self.closed_tabs.iter().rev().filter(|tab| tab.session_action).map(|tab| WorkspaceRecord {
             key: WorkspaceKey::ClosedTab(tab.id),
             title: "history.workspace.closed_tab",
-            subject: tab.title.clone(),
+            subject: tab.display_title(),
             at_ms: tab.at_ms,
             restored: tab.restored,
             can_undo: tabs_can_reopen && !tab.restored,
@@ -244,7 +244,7 @@ impl Browser {
                 .find(|entry| entry.report.operation == id)).and_then(|entry| entry.recorded_at_ms)));
         let deleted = self.tag_deletions().iter().find(|tag| !tag.restored)
             .map(|tag| (WorkspaceKey::DeletedTag(tag.id), Some(tag.at_ms), self.tag_history_idle()));
-        let closed = self.closed_tabs.iter().rev().find(|tab| !tab.restored && tab.at_ms.is_some())
+        let closed = self.closed_tabs.iter().rev().find(|tab| tab.session_action && !tab.restored)
             .map(|tab| (WorkspaceKey::ClosedTab(tab.id), tab.at_ms, self.tabs.len() < fm_settings::TAB_LIMIT));
         let settings = self.preferences.read(cx).settings_history_step(false)
             .filter(|step| step.appearance || self.tabs[self.active].kind == TabKind::Settings)
@@ -331,8 +331,8 @@ impl Browser {
                     self.transfer_ui.snapshot = service.snapshot();
                     self.sync_transfer_history(cx);
                 }
-                if self.closed_tabs.iter().any(|tab| tab.at_ms.is_some()) {
-                    self.closed_tabs.retain(|tab| tab.at_ms.is_none());
+                if self.closed_tabs.iter().any(|tab| tab.session_action) {
+                    self.closed_tabs.retain(|tab| !tab.session_action);
                     self.persist_closed_history_removal(cx);
                 }
                 self.preferences.update(cx, |prefs, cx| prefs.hide_appearance_history(None, cx));

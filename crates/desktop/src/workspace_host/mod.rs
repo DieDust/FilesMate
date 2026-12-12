@@ -58,7 +58,7 @@ mod pane_content_geometry;
 pub(crate) use tab_panes::{State as PaneState,request_layout,sidebar_motion,layout as pane_layout,
     prepare as prepare_panes,viewport_width as pane_viewport_width,page_body_width,mount as mount_panes,
     shell as pane_shell,page_shell,panel_mode,chrome_width as pane_chrome_width,activate_focused as activate_focused_pane,restore_focus as restore_active_pane_focus,
-    fit_content_geometry,pane_breadcrumb_width,cycle_pane_key,remote_pane_header_insets,remote_drawer_owner,
+    fit_content_geometry,pane_breadcrumb_width,cycle_pane_key,remote_pane_header_insets,remote_drawer_owner,take_remote_focus,release_pane_popups,
     native_bridge as pane_native_bridge,idle as panes_idle,can_close_tab as can_close_panes,
     cancel as cancel_panes,route_operation_details,close_owner_operation_details,route_outer_page,session_memory_enabled,persist_owner as persist_pane_owner,
     snapshot_panes,can_move_layout_to_page,move_layout_to_page,memory_ready as pane_memory_ready,close_idle as panes_close_idle};

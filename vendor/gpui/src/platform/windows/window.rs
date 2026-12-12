@@ -1014,9 +1014,15 @@ impl PlatformWindow for WindowsWindow {
             .log_err()
             .unwrap_or(true);
         if submitted && self.0.startup_cloaked.replace(false) {
+            // The DirectComposition visual is bound and committed before Present.
+            // Reveal it after successful submission without a second compositor wait.
+            // Retain the flush for the HWND path used by native child windows.
+            let composition = self.0.state.borrow().renderer.uses_direct_composition();
             let cloaked = 0u32;
             unsafe {
-                DwmFlush().log_err();
+                if !composition {
+                    DwmFlush().log_err();
+                }
                 DwmSetWindowAttribute(self.0.hwnd, DWMWA_CLOAK,
                     std::ptr::from_ref(&cloaked).cast(), std::mem::size_of_val(&cloaked) as u32).log_err();
             }

@@ -28,6 +28,7 @@ mod tab_admission;
 mod columns;
 mod file_compression;
 mod file_dialog;
+mod profile_backup_ui;
 mod dialog_companion;
 mod file_hash;
 mod archive_extract;
@@ -199,6 +200,14 @@ pub(crate) fn record(value: serde_json::Value) {
     }
 }
 
+#[inline]
+pub(crate) fn record_enabled() -> bool {
+    #[cfg(any(test, feature = "internal-diagnostics"))]
+    { TRACE.get().is_some() }
+    #[cfg(not(any(test, feature = "internal-diagnostics")))]
+    { debug_console::is_debug_mode() }
+}
+
 fn next() -> u64 {
     IDS.fetch_add(1, Ordering::Relaxed)
 }
@@ -368,7 +377,9 @@ impl OperationHub {
             Some(next_id) if next_id < i64::MAX as u64 => { IDS.fetch_max(next_id, Ordering::Relaxed); },
             _ => self.operation_ids_exhausted = true,
         }
-        record(serde_json::json!({"event":"file_operation_terminal","report":report}));
+        if record_enabled() {
+            record(serde_json::json!({"event":"file_operation_terminal","report":report}));
+        }
         self.finish_native_move(&report,&history);
         self.operation_completions.push_back(clipboard_paste::Completion::from_report(&report));
         while self.operation_completions.len()>16 {self.operation_completions.pop_front();}
@@ -794,7 +805,9 @@ impl OperationHub {
             cx.notify();
             return false;
         }
-        record(serde_json::json!({"event":"file_operation_captured","request":request}));
+        if record_enabled() {
+            record(serde_json::json!({"event":"file_operation_captured","request":request}));
+        }
         self.request_with_preferences(request, content, cx)
     }
     fn decide(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
@@ -1206,6 +1219,7 @@ struct Browser {
     is_primary: bool,
     session_io: Option<session_io::Client>,
     session_leases: Vec<(u64, Option<u64>)>,
+    tab_checkpoint: Option<navigation::TabCheckpoint>,
     session_closing: Option<Instant>,
     session_close_ready: bool,
     session_close_failed: bool,
@@ -1411,6 +1425,12 @@ impl Browser {
         cx.observe(&preferences, |s, entity, cx| {
             let state = entity.read(cx);
             let revision = state.revision;
+            // The view policy below reads defaults, never restored tabs or cursors.
+            if state.workspace_only_update_since(s.settings_revision) {
+                s.settings_revision = revision;
+                cx.notify();
+                return;
+            }
             if state.sidebar_only_update_since(s.settings_revision) {
                 let sidebar = state.prefs.sidebar.clone();
                 let cloud_changed = s.applied_preferences.sidebar.cloud_folders != sidebar.cloud_folders;
@@ -1423,7 +1443,7 @@ impl Browser {
             if s.settings_revision != revision {
                 s.settings_revision = revision;
                 let prefs = entity.read(cx).prefs.clone();
-                let previous = s.applied_preferences.clone();
+                let previous = std::mem::replace(&mut s.applied_preferences, prefs.clone());
                 if previous.search.global_hotkey != prefs.search.global_hotkey {s.sync_hotkey_setting(cx);}
                 if previous.use_system_file_icons != prefs.use_system_file_icons {
                     ui_icons::system::configure(prefs.use_system_file_icons, cx);
@@ -1435,7 +1455,6 @@ impl Browser {
                     s.close_active_settings_picker(cx);
                     s.close_font_picker(cx);
                 }
-                s.applied_preferences = prefs.clone();
                 if previous.sidebar.cloud_folders != prefs.sidebar.cloud_folders { s.sync_cloud_locations(cx); }
                 let sort_changed = previous.sort != prefs.sort;
                 let order_changed = previous.descending != prefs.descending;
@@ -1863,6 +1882,7 @@ impl Browser {
             is_primary: primary,
             session_io: None,
             session_leases: vec![],
+            tab_checkpoint: None,
             session_closing: None,
             session_close_ready: false,
             session_close_failed: false,
@@ -2026,7 +2046,7 @@ impl Browser {
             pending_directory_startup: None,
             pending_tab_admission: None,
             top_pinned: saved.is_some_and(|tab| tab.pinned),
-            custom_title: None,
+            custom_title: saved.and_then(|tab| tab.custom_title.clone()),
             last_top_activity: Instant::now(),
             panes: Default::default(),
             home_pane_return_session: None,
@@ -2393,6 +2413,9 @@ impl Browser {
             t.search_scope = SearchScope::Global;
             t.directory_ticket = None;
         }
+        // The local query actor derives this flag from the submitted scope. Keep
+        // the tab's capture/restore options identical, including after clearing.
+        t.options.query_subtree = t.options.query.is_some() && t.search_scope == SearchScope::Subtree;
         let was_open = t.directory_ticket.is_some() && t.pending_directory_startup.is_none();
         t.pending_directory_startup=None;
         let (ticket, _session_cancel) = t.session.begin(Lane::Directory);
@@ -2790,8 +2813,12 @@ impl Browser {
                 pending_view: None,
             });
             let session = self.tabs[index].session.id;
+            // Advanced tab selection can repaint while the previous list is retained.
             #[cfg(windows)]
-            if index == self.active && let Some(handle) = self.session_window {
+            if index == self.active
+                && !self.preferences.read(cx).prefs.workspace.advanced_tabs
+                && let Some(handle) = self.session_window
+            {
                 let browser = cx.entity().downgrade();
                 cx.defer(move |cx| {
                     let _ = handle.update(cx, |_, window, _| {
@@ -2800,10 +2827,11 @@ impl Browser {
                         window.coalesce_paints_while(started + DIRECTORY_LOADING_DELAY, move |cx| {
                             browser.upgrade().is_some_and(|browser| {
                                 let browser = browser.read(cx);
-                                browser.tabs.get(browser.active).is_some_and(|tab| {
-                                    tab.session.id == session
-                                        && tab.navigation_frame.as_ref().is_some_and(|frame| frame.started == started)
-                                })
+                                !browser.preferences.read(cx).prefs.workspace.advanced_tabs
+                                    && browser.tabs.get(browser.active).is_some_and(|tab| {
+                                        tab.session.id == session
+                                            && tab.navigation_frame.as_ref().is_some_and(|frame| frame.started == started)
+                                    })
                             })
                         });
                     });
@@ -3255,37 +3283,34 @@ impl Browser {
                 Event::RootBinding { ticket, result } => {
                     if let Some((surface, id, original)) = self.pending_pin_bindings.remove(&ticket.session)
                     {
-                        self.preferences.update(cx, |s, cx| {
-                            s.change(
-                                |p| {
-                                    let pins=match surface {
-                                        fm_settings::bookmarks::Surface::Sidebar=>&mut p.navigation.pins,
-                                        fm_settings::bookmarks::Surface::Bar=>{
-                                            // Binding is observational, not a migration/edit.
-                                            // Legacy shared pins are updated by their Sidebar reply.
-                                            let Some(bar)=&mut p.navigation.bookmarks else{return;};bar
-                                        },
-                                    };
-                                    if let Some(pin) = pins
-                                        .iter_mut()
-                                        .find(|p| p.id == id && p.location() == Some(&original))
-                                    {
-                                        match result {
-                                            Ok(file) => {
-                                                pin.rebind_local(file);
-                                            }
-                                            Err(e) => {
-                                                pin.unavailable =
-                                                    Some(e.chars().take(512).collect())
-                                            }
+                        // Refresh may return hundreds of unchanged bookmark bindings.
+                        // Compare one pin before scheduling a validated preferences edit.
+                        let nav = &self.preferences.read(cx).prefs.navigation;
+                        let pins = match surface {
+                            fm_settings::bookmarks::Surface::Sidebar => Some(&nav.pins),
+                            // Legacy shared pins already get the Sidebar reply.
+                            fm_settings::bookmarks::Surface::Bar => nav.bookmarks.as_ref(),
+                        };
+                        if let Some((index, pin)) = pins.and_then(|pins| pins.iter().enumerate()
+                            .find(|(_, pin)| pin.id == id && pin.location() == Some(&original))) {
+                            let mut rebound = pin.clone();
+                            match result {
+                                Ok(file) => rebound.rebind_local(file),
+                                Err(e) => rebound.unavailable = Some(e.chars().take(512).collect()),
+                            }
+                            if rebound != *pin {
+                                self.preferences.update(cx, |s, cx| s.change(|p| {
+                                    match surface {
+                                        fm_settings::bookmarks::Surface::Sidebar => p.navigation.pins[index] = rebound,
+                                        fm_settings::bookmarks::Surface::Bar => {
+                                            if let Some(bar) = &mut p.navigation.bookmarks { bar[index] = rebound; }
                                         }
                                     }
-                                },
-                                cx,
-                            )
-                        });
+                                }, cx));
+                                dirty = true;
+                            }
+                        }
                         record(serde_json::json!({"event":"pin_binding_terminal","id":id}));
-                        dirty = true;
                         continue;
                     }
 
@@ -3491,7 +3516,7 @@ impl Browser {
         // Keep the previous workspace snapshot until the destination has a
         // usable view. The following maintenance turn can persist that view.
         if !opening_directory {
-            self.persist_workspace(cx);
+            self.checkpoint_workspace(cx);
         }
     }
     // Shared original UI handler. Legacy still receives one event at a time;
@@ -3720,14 +3745,13 @@ impl Browser {
                         ||view.root_file.as_ref()!=Some(&root){continue;}
                     t.provisional_epoch=(provisional_epoch!=0).then_some(provisional_epoch);
                     t.cache.clear();
-                    let cached=rows.into_iter().enumerate().collect::<Vec<_>>();
-                    for (index,row) in &cached{t.cache.insert(*index,row.clone());}
-                    view.rows=total_seen;view.total=total_seen;view.cached_rows=cached;
+                    t.cache.extend(rows.into_iter().enumerate());
+                    view.rows=total_seen;view.total=total_seen;
                     view.state=LoadState::Loading;
                     t.total=total_seen;t.pending_pages.clear();t.session.state=LoadState::Loading;
                     self.accessibility_epoch=self.accessibility_epoch.wrapping_add(1);dirty=true;
                 }
-                DirectoryUpdate::View(v) => {
+                DirectoryUpdate::View(mut v) => {
                     let mut ui_perf=diagnostic_trace::UiApplySpan::new("view",self.native_handle,t.session.id,ticket,v.revision,v.query_generation,Some(v.selection_revision),Some(v.cache_epoch),v.cached_rows.len(),t.cache.len());
                     if v.query_generation != t.query_generation {
                         continue;
@@ -3793,13 +3817,14 @@ impl Browser {
                     t.initial_navigation=None;
                     let selection_epoch_changed=t.view.as_ref().is_none_or(|old|old.ticket!=v.ticket||old.revision!=v.revision||old.query_generation!=v.query_generation||old.selection_revision!=v.selection_revision||old.cache_epoch!=v.cache_epoch);
                     let preserve_unsent_anchor = t.preserve_unsent_refresh_anchor(&v);
+                    let provisional_rows = t.cache.values().any(|row| row.id.0 < 0);
                     #[cfg(windows)]
                     let completed_first_page = v.state == LoadState::Complete
                         && t.provisional_epoch.is_some()
                         && t.view.as_ref().is_some_and(|shown| {
                             shown.ticket == v.ticket && shown.query_generation == v.query_generation
                                 && shown.root_file == v.root_file && shown.state == LoadState::Loading
-                                && shown.cached_rows.iter().any(|(_, row)| row.id.0 < 0)
+                                && provisional_rows
                         });
                     let frame = directory_startup::commit_navigation_frame(&mut t.navigation_frame,
                         &mut t.top_row, &mut t.top, &mut t.fractional_offset, &mut t.horizontal, &mut t.scroll);
@@ -3854,8 +3879,9 @@ impl Browser {
                     let next_revision = v.revision;
                     let next_state_str = format!("{:?}", v.state);
                     let dir_display = t.session.directory.display().to_string();
-                    if t.cache.values().any(|row|row.id.0<0){t.cache.clear();t.pending_pages.clear();t.pending_pages_since=None;}
-                    if v.update_cached_rows(t.view.as_ref(), &mut t.cache) {
+                    if provisional_rows { t.cache.clear(); }
+                    let (replaced, incoming) = v.take_cached_rows(t.view.as_ref(), &mut t.cache);
+                    if provisional_rows || replaced {
                         t.pending_pages.clear();
                         t.pending_pages_since = None;
                     }
@@ -3889,7 +3915,7 @@ impl Browser {
                         );
                     }
                     if !self.is_primary {
-                        self.quick_folder.content.names_applied(v.query_generation, v.cached_rows.len());
+                        self.quick_folder.content.names_applied(v.query_generation, next_incoming_cached);
                     }
                     if t.restored_viewport.as_ref().is_some_and(|restore|
                         !restore.matches(&v,t.cache.get(&restore.index).map(|row|row.id))) {t.restored_viewport=None;}
@@ -3979,8 +4005,7 @@ impl Browser {
                     }
                     directory_marquee::feedback::commit_fresh_rows(&mut t.selection_fresh,selection_epoch_changed,
                         directory_marquee::feedback::fresh_window(t.top,DIRECTORY_PAGE,DIRECTORY_UI_PAGES),
-                        v.cached_rows.iter().map(|(index,_)|*index),|index|t.cache.contains_key(&index));
-                    let applied_rows=v.cached_rows.len();
+                        incoming,|index|t.cache.contains_key(&index));
                     t.scan_progress.view(&v);
                     let prepare_menu = active_session == Some(t.session.id) && selection_epoch_changed;
                     t.view = Some(v);
@@ -3991,7 +4016,7 @@ impl Browser {
                         self.prepare_file_context_for_selection(cx);
                     }
                     dirty = true;
-                    ui_perf.complete(cached_after,applied_rows);
+                    ui_perf.complete(cached_after,next_incoming_cached);
                 }
                 DirectoryUpdate::Page {
                     revision,
@@ -4042,6 +4067,14 @@ impl Browser {
                             serde_json::json!({"event":"directory_action_rejected","ticket":ticket,"revision":revision,"message":message}),
                         );
                         self.directory_marquee.reject_selection(ticket,revision,query_generation);
+                        // A rejected clear cannot leave an invisible editor
+                        // intercepting the next create/rename indefinitely.
+                        if !self.workspace_policy.inline_create_ready
+                            && self.workspace_policy.inline_create.as_ref().is_some_and(|(owner, path)|
+                                *owner == ticket.session && *path == t.session.directory)
+                        {
+                            self.cancel_inline_rename("selection-rejected", false, cx);
+                        }
                         let notice = match message.as_str() {
                             "selection projection changed; retry with current rows"
                             | "rectangle selection changed before release" => {
@@ -4885,10 +4918,13 @@ impl Browser {
         let recycle = matches!(&action,CapturedAction::Execute(r) if matches!(r.command, FileCommand::Recycle));
         if !self.directory_projection_current() {
             if recycle { self.operation_error(fm_settings::localization::tr("列表尚未就绪，未移到回收站").into(),cx); }
+            else if matches!(&action, CapturedAction::Execute(_)) {
+                self.operation_error(fm_settings::localization::tr("当前目录尚未就绪").into(), cx);
+            }
             return;
         }
         if self.selection_intent_pending() {
-            self.operation_error("Selection is still being confirmed; retry this action when it finishes".into(),cx);
+            self.operation_error(fm_settings::localization::tr("operation.selection_pending").into(),cx);
             return;
         }
         if self.pending_operations.len() >= 4 {
@@ -5061,7 +5097,7 @@ impl Browser {
     }
     fn paste_files(&mut self, cx: &mut Context<Self>) {
         self.waiting_file_paste = None;
-        self.paste_files_sequence(None, cx);
+        self.paste_files_sequence(None, 0, cx);
     }
     fn ready_paste_target(&self, cx: &App) -> Option<(LocatedFile, Ticket)> {
         // Open is asynchronous: its capture and native validation can still be
@@ -5084,16 +5120,18 @@ impl Browser {
             Some((root.clone(), view.ticket))
         })
     }
-    fn paste_files_sequence(&mut self, expected_sequence: Option<u32>, cx: &mut Context<Self>) {
+    fn paste_files_sequence(&mut self, expected_sequence: Option<u32>, attempt: usize, cx: &mut Context<Self>) {
         let target = self.ready_paste_target(cx);
         let Some((target, ticket)) = target else {
-            self.operation_error("文件夹尚未就绪，粘贴未执行。请等待目录加载完成后重试。".into(), cx);
+            self.operation_error(fm_settings::localization::tr("当前目录尚未就绪").into(), cx);
             return;
         };
-        if expected_sequence.is_none() && self.paste_remote_selection(&target, cx) { return; }
-        if expected_sequence.is_none() && self.wait_for_file_clipboard(&target, ticket, cx) {
-            return;
+        use clipboard_transfer::PasteTarget;
+        if expected_sequence.is_none() && attempt == 0 {
+            if self.wait_for_file_clipboard(PasteTarget::Local(target.clone(), ticket), cx) { return; }
+            if self.paste_remote_selection(&target, cx) { return; }
         }
+        let sequence = fm_platform_windows::file_clipboard::sequence();
         use fm_platform_windows::file_clipboard::DirectoryPaste;
         let clipboard = match fm_platform_windows::file_clipboard::read_for_paste(self.native_handle) {
             Ok(Some(DirectoryPaste::Files(files))) if expected_sequence.is_none_or(|expected| expected == files.sequence) => files,
@@ -5106,7 +5144,7 @@ impl Browser {
                 return;
             }
             Err(e) => {
-                self.operation_error(e.to_string(), cx);
+                self.retry_clipboard_read(PasteTarget::Local(target, ticket), expected_sequence, sequence, attempt, e, cx);
                 return;
             }
         };
@@ -5250,7 +5288,7 @@ impl Browser {
         if !self.directory_projection_current(){
             self.operation_error("Directory view is still being confirmed; no operation was started".into(),cx);return;
         }
-        if self.selection_intent_pending() {self.operation_error("Selection is still being confirmed; retry this action when it finishes".into(),cx);return;}
+        if self.selection_intent_pending() {self.operation_error(fm_settings::localization::tr("operation.selection_pending").into(),cx);return;}
         let t = &self.tabs[self.active];
         let Some(v) = &t.view else {
             return;
@@ -5808,6 +5846,14 @@ impl Browser {
             semantic::ROW_NODE_BASE | sequence
         })
     }
+    fn attach_accessibility(&mut self, mut bridge: fm_platform_windows::accessibility::Bridge) {
+        // Wake the same drain as directory completions. Keep all epoch, focus
+        // and dialog checks on the UI thread, without an extra polling timer.
+        let wake = self.directories.wake_handle();
+        bridge.set_wake_callback(std::sync::Arc::new(move || wake.notify()));
+        self.accessibility = Some(std::rc::Rc::new(std::cell::RefCell::new(bridge)));
+    }
+
     fn accessibility_actions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         use fm_platform_windows::accessibility::{Action, ActionData};
         for mut item in std::mem::take(&mut self.accessibility_pending) {
@@ -6281,12 +6327,9 @@ impl Render for Browser {
         }
         let transfer_overlays = self.render_transfer_overlays(w, cx);
         if self.is_primary && !self.is_picker() {
-            let dirs: Vec<PathBuf> = self
-                .tabs
-                .iter()
+            let dirs = self.tabs.iter()
                 .filter(|t| t.kind == TabKind::Directory && !t.session.directory.as_os_str().is_empty())
-                .map(|t| t.session.directory.clone())
-                .collect();
+                .map(|t| t.session.directory.as_path());
             file_dialog::sync_open_tab_directories(dirs, cx);
         }
         if self.is_picker() {
@@ -6392,10 +6435,11 @@ impl Render for Browser {
                 format!("{source} \u{2192} {target}{}", fm_settings::localization::tr(" \u{00b7} 正在加载"))
             }
         } else { format!("{state}{}", self.selection_size_label()) };
-        let state=if tab.navigation_frame.is_none(){
-            tab.view.as_ref().and_then(|v|tab.scan_progress.completed(v)).map_or(state.clone(),|n|
-                format!("{state} · 已处理 {n} 个目录"))
-        }else{state};
+        let state = if tab.navigation_frame.is_none()
+            && let Some(n) = tab.view.as_ref().and_then(|v| tab.scan_progress.completed(v))
+        {
+            format!("{state} · {} {n}", fm_settings::localization::tr("已扫描文件夹条目"))
+        } else { state };
         let state = match tab.search_page.as_ref().and_then(|page| page.editor.read(cx).body_result_counts(cx)) {
             Some((results, selected)) => fm_settings::localization::format(
                 "{} 项 · 已选择 {}{}",
@@ -6432,7 +6476,7 @@ impl Render for Browser {
             Some((index, position, field.clone(), field_width))
         });
         let mut presentations = self.tabs.iter().enumerate().map(|(index, tab)| {
-            let pane_labels = workspace_host::group_labels(tab, self.preferences.read(cx).prefs.workspace.advanced_tabs, cx);
+            let pane_labels = workspace_host::group_labels(tab, cx);
             let mut label = tab.page_label(cx);
             if tab.pending_tab_admission.is_some() {
                 label = format!("{} · {}", label, fm_settings::localization::tr("正在确认（可关闭取消）"));
@@ -6559,7 +6603,7 @@ impl Render for Browser {
                             label.clone()
                         };
                         let decorate = |index, segment| {
-                            workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, pinned, self.preferences.read(cx).prefs.workspace.advanced_tabs, t.clone(), &frame, cx)
+                            workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, pinned, t.clone(), &frame, cx)
                         };
                         let title_hint = if tab.custom_title.is_some() {
                             let default_label = tab.default_page_label(cx);
@@ -6979,19 +7023,18 @@ impl Render for Browser {
         let drop_root_hint = drop_root_external.clone();
         let drop_root_remote_hint = drop_root_remote.clone();
         let drop_root_owner = cx.weak_entity();
-        let (view_epoch, view_dir) = {
-            let tab = &self.tabs[self.active];
-            let session = tab.session.id;
-            let directory = tab.session.directory.clone();
-            self.approved_chrome.view_transition.observe(session, &directory)
-        };
-        let list = if view_epoch > 0 && (view_dir == 0 || self.preferences.read(cx).prefs.folder_transition_animation) {
+        let tab = &self.tabs[self.active];
+        // Navigation can retain the old list until the destination is ready.
+        // Keep its identity until the real first page commits.
+        let displayed = tab.navigation_frame.as_ref()
+            .map_or(tab.session.directory.as_path(), |frame| frame.source.as_path());
+        let transition = self.approved_chrome.view_transition.observe(
+            tab.session.id, displayed, tab_motion_at, ui_style::content_duration(&t),
+            self.preferences.read(cx).prefs.folder_transition_animation);
+        let list = if let Some(sample) = transition {
             ui_style::appear_content_switch(
-                ("dir-view-transition", view_epoch),
-                view_dir,
-                div().relative().flex_1().min_h_0().w_full().flex().flex_col().child(list),
-                &t,
-            )
+                div().flex_1().min_h_0().w_full().flex().flex_col().child(list), sample, w,
+            ).into_any_element()
         } else {
             list
         };
@@ -8080,7 +8123,7 @@ fn open_browser(
                             if !search {app_lifecycle::register(w.window_handle(),browser.native_handle,cx);}
                             let bridge=if search {fm_platform_windows::accessibility::Bridge::new(h.hwnd.get())}
                                 else {fm_platform_windows::accessibility::Bridge::workspace(h.hwnd.get())};
-                            browser.accessibility = Some(std::rc::Rc::new(std::cell::RefCell::new(bridge)));
+                            browser.attach_accessibility(bridge);
                             if TRACE.get().is_some() {
                                 match fm_platform_windows::window_observer::attach(h.hwnd.get()) {
                                     Ok(observer) => browser.native_observer = Some(observer),
@@ -8200,7 +8243,7 @@ pub(crate) fn open_picker_browser(
                     if let raw_window_handle::RawWindowHandle::Win32(h) = h.as_raw() {
                         s.native_handle = h.hwnd.get();
                         let bridge = fm_platform_windows::accessibility::Bridge::workspace(h.hwnd.get());
-                        s.accessibility = Some(std::rc::Rc::new(std::cell::RefCell::new(bridge)));
+                        s.attach_accessibility(bridge);
                     }
                 }
             });
@@ -8535,15 +8578,6 @@ fn main() {
                 }
             });
     }
-    // Additional admission applies only to an explicitly prepared compatibility reference.
-    if let Ok(bytes)=std::fs::read(profile.settings_directory.join("settings.json")) {
-        if let Ok(value)=serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if value.pointer("/preferences/migration_compat_v1").is_some() {
-                let admission=(||->Result<(),String>{let snapshot:fm_settings::Snapshot=serde_json::from_value(value).map_err(|e|e.to_string())?;fm_application::profile_compat::admit(&data_dir,&snapshot.preferences)?;Ok(())})();
-                if let Err(error)=admission {startup_error::exit("兼容配置检查", &error, &exe);}
-            }
-        }
-    }
     // The existing exclusive Store lock is still authoritative, including an
     // older host or unknown writer with no activation endpoint. Fail before data
     // configuration/lifecycle can write anything on its behalf.
@@ -8559,17 +8593,46 @@ fn main() {
         }
     }
     let (mut store, mut loaded) =
-        match fm_settings::Store::open_with_initial_preferences(profile.settings_directory.clone(), None, |prefs| {
+        match fm_settings::Store::open_with_admission(profile.settings_directory.clone(), None, |prefs| {
             #[cfg(windows)]
             if normal_read_scope && compact_launch.is_none() && !cfg!(filesmate_private61)
                 && value(&args, "--sample-root").is_none() && value(&args, "--sample-peer").is_none()
             {
                 navigation::seed_default_pins(prefs);
             }
+        }, |document| {
+            if document["preferences"].get(fm_application::profile_compat::PREFERENCE_KEY).is_some() {
+                let admission = (|| -> Result<(), String> {
+                    let snapshot: fm_settings::Snapshot =
+                        serde::Deserialize::deserialize(document).map_err(|e| e.to_string())?;
+                    fm_application::profile_compat::admit(&data_dir, &snapshot.preferences)?;
+                    Ok(())
+                })();
+                if let Err(error) = admission { startup_error::exit("兼容配置检查", &error, &exe); }
+            }
+            Ok(())
         }) {
             Ok((store, loaded)) => (store, loaded),
             Err(error) => startup_error::exit("FilesMate settings", &error.to_string(), &exe),
         };
+    let backup_paths = fm_application::profile_backup::Paths {
+        settings: profile.settings_directory.clone(),
+        data: data_dir.clone(),
+    };
+    let backup_available = normal_read_scope && compact_launch.is_none() && !cfg!(filesmate_private61);
+    let backup_result = if backup_available || fm_application::profile_backup::recovery_required(&backup_paths) {
+        fm_settings::localization::apply_preference(loaded.snapshot.preferences.language);
+        let result = fm_application::profile_backup::apply_pending(&backup_paths, &mut store, &mut loaded);
+        if let Err(error) = &result {
+            record(serde_json::json!({"event":"configuration_import_failed","error":error}));
+            if fm_application::profile_backup::recovery_required(&backup_paths) {
+                startup_error::exit(fm_settings::localization::tr("profile.backup.recovery_failed"), error, &exe);
+            }
+        }
+        result
+    } else {
+        Ok(None)
+    };
     if loaded.writable && normal_read_scope && compact_launch.is_none()
         && loaded.snapshot.preferences.navigation.pins.iter().any(|pin| pin.default_folder.is_some())
         && let Some(revision) = loaded.snapshot.revision.checked_add(1)
@@ -8738,6 +8801,9 @@ fn main() {
         ))
     };
     application.run(move |cx| {
+        if backup_available {
+            profile_backup_ui::install(backup_paths, backup_result, cx);
+        }
         preview_window::pdf_navigation::configure_positions(settings_directory.join("pdf-reading-positions.json"), loaded.writable, cx);
         if TRACE.get().is_some() {
             record(serde_json::json!({"event":"profile_routed","mode":format!("{:?}",profile.mode),"data_dir":profile.data_directory,"settings_dir":profile.settings_directory}));

@@ -22,6 +22,7 @@ const TRACK_MAX_ROW: f32 = 23.;
 const SCOPE_ROW: f32 = 29.;
 const SCOPE_HEIGHT: f32 = SCOPE_ROW * 2. + 14.;
 const LETTER_NODE: u64 = 7_101_111;
+pub(crate) const TOOLBAR_NODE: u64 = LETTER_NODE - 2;
 
 #[derive(Clone, Copy)]
 struct RailColors {
@@ -518,7 +519,7 @@ impl Browser {
         let rail = tab.alphabet.clone();
         let t = self.theme.read(cx).clone();
         let active = rail.grid_open.get();
-        let node = LETTER_NODE - 2;
+        let node = button_ids::node(TOOLBAR_KEY);
         let focus = self.semantic_focus(node, cx).tab_stop(true);
         let key_focus = focus.clone();
         let measure = rail.clone();

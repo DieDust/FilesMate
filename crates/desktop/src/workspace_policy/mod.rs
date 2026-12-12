@@ -249,7 +249,8 @@ impl Browser {
         let saved = fm_settings::SavedTab {
             page_kind: fm_settings::SavedPageKind::Directory,
             pinned: false,
-        panes: None,
+            custom_title: None,
+            panes: None,
             directory: SavedRoot {
                 id: Some(file.id),
                 path: file.path.clone(),

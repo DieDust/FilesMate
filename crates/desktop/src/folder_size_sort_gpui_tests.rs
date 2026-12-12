@@ -5,7 +5,7 @@ use ::core::prelude::v1::test;
 use fm_application::folder_sizes::{Binding,Status};
 fn value(s:&Browser,b:Binding,f:&LocatedFile,bytes:u64)->Result<(),String>{
  let (m,stale)=s.functionality.sizes.display_measurement(b,f).ok_or("measured value disappeared")?;
- eprintln!("SORT_MEASUREMENT name={:?} status={:?} stale={} fresh={} issues={} problems={:?}",f.path.file_name(),m.status,stale,s.functionality.sizes.measurement(b,f).is_some(),m.issues,m.problems);
+ eprintln!("SORT_MEASUREMENT binding={b:?} invalidations={} name={:?} status={:?} stale={} fresh={} issues={} problems={:?}",fm_application::folder_sizes::invalidation_revision(),f.path.file_name(),m.status,stale,s.functionality.sizes.measurement(b,f).is_some(),m.issues,m.problems);
  if m.bytes!=bytes||!matches!(m.status,Status::Complete|Status::Partial){return Err(format!("unexpected measurement bytes={} status={:?}",m.bytes,m.status))}
  let row=s.tabs[s.active].cache.values().find(|r|&r.entry.file==f).ok_or("visible row missing")?;
  if s.folder_size_label(&row.entry).is_none(){return Err("visible size label missing".into())}Ok(())
@@ -23,7 +23,14 @@ fn normal_three_manual_sizes_actor_order_ascending_descending(){
  let sample=base.join("sample");let mut files=Vec::new();
  for (name,data,attrs) in [("Hidden",vec![7u8;4096],0x12u32),("Large",vec![8u8;65536],0x10u32),("Small",vec![9u8;17],0x10u32)]{
   let p=sample.join(name);std::fs::create_dir(&p).unwrap();std::fs::create_dir(p.join("child")).unwrap();
-  std::fs::write(p.join("child/owned.txt"),data).unwrap();
+  let child=p.join("child");
+  std::fs::write(child.join("owned.txt"),&data).unwrap();
+  // Finish fixture creation before testing exact order on a settled tree.
+  // The first enumeration of a newly written NTFS child can itself deliver
+  // a late Modify notification. That must still retire its watch proof.
+  let entries=std::fs::read_dir(&child).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+  assert_eq!(entries.len(),1);
+  assert_eq!(entries[0].metadata().unwrap().len(),data.len() as u64);
   use std::os::windows::ffi::OsStrExt;
   #[link(name="kernel32")]unsafe extern "system"{fn SetFileAttributesW(p:*const u16,a:u32)->i32;}
   let wide:Vec<u16>=p.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -32,8 +39,7 @@ fn normal_three_manual_sizes_actor_order_ascending_descending(){
  }
  fm_application::configure_index_read_scope(fm_application::ReadScope::ordinary()).unwrap();
  fm_application::configure_data_directory(&base.join("data")).unwrap();
- let owner=fm_application::compact_product_owner::Client::start_external_search_only().unwrap();
- fm_application::configure_product_index(owner.clone()).unwrap();
+ let owner=crate::compact_product_startup::start_external().unwrap();
  let directories=DirectoryRuntime::new().unwrap();let initial=fm_platform_windows::locate(&sample).unwrap();
  let(store,mut loaded)=fm_settings::Store::open(base.join("settings"),None).unwrap();
  loaded.snapshot.preferences.navigation.initialized=true;loaded.snapshot.preferences.navigation.restore=false;
@@ -83,8 +89,19 @@ fn normal_three_manual_sizes_actor_order_ascending_descending(){
         let expected=if phase==4{vec!["Small","Hidden","Large"]}else{vec!["Large","Hidden","Small"]};
         if names!=expected{return Ok(false)} // Receipt may precede its View message; wait for full current ordered projection.
         eprintln!("SORT_COMMITTED query={requested_query} exact_values=3 names={names:?}");
-        if phase==5{return Ok(true)}
+        if phase==5{
+         // A genuine later change must remove only its own sorting authority.
+         std::fs::write(files[2].path.join("child/owned.txt"),[1u8;99]).unwrap();
+         phase=6;at=Instant::now();return Ok(false)
+        }
         s.tabs[s.active].capture_sort_viewport();s.tabs[s.active].options.descending=true;s.apply_options(cx);requested_query=s.tabs[s.active].query_generation;phase=5;at=Instant::now();
+       },
+       6=>{
+        let root=s.tabs[s.active].view.as_ref().unwrap().root_file.as_ref().unwrap();
+        let values=s.functionality.sizes.ordering_values(b,root);
+        if values.len()==2 && files[..2].iter().all(|f|values.iter().any(|v|v.file()==f)) {
+         eprintln!("SORT_INVALIDATED only the changed sibling retired");return Ok(true)
+        }
        },_=>{}
       }Ok(false)
      }).map_err(|e|e.to_string())?

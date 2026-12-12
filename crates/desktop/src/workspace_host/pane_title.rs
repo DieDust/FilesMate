@@ -61,7 +61,7 @@ pub(super) fn title_handle(
         None => (cx.weak_entity(), session),
     };
     let pane = Pane { actor: cx.entity_id(), session };
-    let target = TabNameTarget { group, pane: Some(pane), folder: None };
+    let target = TabNameTarget { group, pane: Some(pane) };
     let menu_owner = owner.clone();
     let title = title.on_mouse_down(MouseButton::Right, cx.listener(move |_, event: &MouseDownEvent, w, cx| {
         let owner = menu_owner.clone();
@@ -192,27 +192,22 @@ fn reorder(s: &mut Browser, drag: &PaneTitleDrag, position: Point<Pixels>, cx: &
     cx.notify();
 }
 
-/// Identifies the grouped caption and, when present, the particular pane and folder tab that was clicked.
+/// Identifies a top-level tab or a pane within a grouped top-level tab.
 #[derive(Clone, Copy)]
 pub(crate) struct TabNameTarget {
     pub(crate) group: u64,
     pane: Option<Pane>,
-    folder: Option<(usize, u64)>,
 }
 
-fn current_folder_title(tabs: &Tab, slot: usize, page: &Tab, advanced: bool)
-    -> Option<(usize, u64, Option<String>)>
-{
-    if !advanced || page.kind != TabKind::Directory { return None; }
-    let folders = tabs.panes.folder_tabs.borrow();
-    let logical = folders.physical_slots[slot];
-    let folder = folders.slots[logical].active_tab()?;
-    (folder.point.directory.path == page.session.directory)
-        .then(|| (logical, folder.id, folder.custom_title.clone()))
+fn default_caption(page: &Tab, peer: Option<&Browser>, cx: &App) -> String {
+    if let Some(peer) = peer.filter(|peer| peer.tag_result_scope().is_some()) {
+        return peer.tag_page_title();
+    }
+    page.default_page_label(cx)
 }
 
 impl TabNameTarget {
-    pub(crate) fn single(group: u64) -> Self { Self { group, pane: None, folder: None } }
+    pub(crate) fn single(group: u64) -> Self { Self { group, pane: None } }
 
     fn locate(self, host: &Browser, cx: &Context<Browser>) -> Option<(usize, usize)> {
         match self.pane {
@@ -232,65 +227,39 @@ impl TabNameTarget {
         let group = &host.tabs[index];
         let peer = physical.checked_sub(1).map(|slot| group.panes.model.peers[slot].read(cx));
         let page = peer.map_or(group, |peer| &peer.tabs[peer.active]);
-        if let Some((logical, id)) = self.folder {
-            let (current_slot, current_id, title) = current_folder_title(group, physical, page,
-                host.preferences.read(cx).prefs.workspace.advanced_tabs)?;
-            return ((current_slot, current_id) == (logical, id))
-                .then(|| (page.default_page_label(cx), title.or_else(|| page.custom_title.clone())));
-        }
-        Some((page.default_page_label(cx), page.custom_title.clone()))
+        Some((default_caption(page, peer, cx), page.custom_title.clone()))
     }
 
     pub(crate) fn set(self, host: &mut Browser, title: Option<String>, cx: &mut Context<Browser>) {
         let Some((index, physical)) = self.locate(host, cx) else { return };
-        if let Some((logical, id)) = self.folder {
-            if self.names(host, cx).is_none() { return; }
-            let sharing = host.tabs[index].panes.folder_tabs.clone();
-            let changed = folder_tabs::rename_folder_tab(host, &mut sharing.borrow_mut().slots[logical], logical, id, title.clone(), cx);
-            if let Err(error) = changed {
-                host.operation_error(error, cx);
-                return;
-            }
-        }
-        // A named folder tab owns its caption. Clear any older page alias on this pane.
-        let page_title = if self.folder.is_some() { None } else { title };
         if let Some(slot) = physical.checked_sub(1) {
             let peer = host.tabs[index].panes.model.peers[slot].clone();
             peer.update(cx, |peer, cx| {
-                let active = peer.active;
-                peer.tabs[active].custom_title = page_title;
+                peer.tabs[peer.active].custom_title = title;
                 cx.notify();
             });
         } else {
-            host.tabs[index].custom_title = page_title;
+            host.tabs[index].custom_title = title;
         }
-        if self.folder.is_some() {
-            host.persist_workspace(cx);
-        }
+        host.persist_workspace(cx);
         cx.notify();
     }
 }
 
-pub(crate) fn group_labels(tab: &Tab, advanced: bool, cx: &App) -> Vec<(String, bool)> {
+pub(crate) fn group_labels(tab: &Tab, cx: &App) -> Vec<(String, bool)> {
     let model = &tab.panes.model;
     let count = model.geometry.layout.count();
     if count == 1 || model.peers.len() + 1 < count { return Vec::new(); }
     model.geometry.order[..count].iter().map(|&slot| {
         let peer = slot.checked_sub(1).map(|index| model.peers[index].read(cx));
         let page = peer.map_or(tab, |peer| &peer.tabs[peer.active]);
-        let label = if let Some(peer) = peer.filter(|peer| peer.tag_result_scope().is_some()) {
-            peer.tag_page_title()
-        } else if let Some((_, _, custom)) = current_folder_title(tab, slot, page, advanced) {
-            custom.unwrap_or_else(|| page.page_label(cx))
-        } else {
-            page.page_label(cx)
-        };
+        let label = page.custom_title.clone().unwrap_or_else(|| default_caption(page, peer, cx));
         (label, model.active_index() == slot)
     }).collect()
 }
 
 pub(crate) fn segment_handle(tab: &Tab, position: usize, label: String, segment: Stateful<Div>,
-    pinned: bool, advanced: bool, theme: ThemeSnapshot, frame: &semantic::Frame, cx: &Context<Browser>) -> Stateful<Div>
+    pinned: bool, theme: ThemeSnapshot, frame: &semantic::Frame, cx: &Context<Browser>) -> Stateful<Div>
 {
     let model = &tab.panes.model;
     let slot = model.geometry.order[position];
@@ -304,8 +273,7 @@ pub(crate) fn segment_handle(tab: &Tab, position: usize, label: String, segment:
         (Pane { actor: entity.entity_id(), session: active.session.id }, active)
     };
     let kind = page.kind;
-    let target = TabNameTarget { group, pane: Some(pane),
-        folder: current_folder_title(tab, slot, page, advanced).map(|(logical, id, _)| (logical, id)) };
+    let target = TabNameTarget { group, pane: Some(pane) };
     // Click selects the pane on release. Activating it on press would rebuild the drag handle.
     let hint = label.clone();
     let hint_theme = theme.clone();

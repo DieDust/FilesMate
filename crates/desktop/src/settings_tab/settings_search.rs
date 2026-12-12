@@ -74,6 +74,8 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("排序", "升序 降序 名称 大小 修改 类型 sort order", Category::Files, "settings-file-order", None),
     ("悬停时显示文件完整路径", "文件 文件夹 悬浮 提示 全路径 hover tooltip full path", Category::Files, "settings-full-path-hover", Some(52155)),
     ("配置备份", "备份 保存 backup config save", Category::Files, "settings-config-backup", None),
+    ("profile.backup.export", "配置 备份 匯出 設定 バックアップ エクスポート migration export", Category::Files, "settings-config-backup", Some(913_220)),
+    ("profile.backup.import", "恢复 还原 匯入 設定 復元 インポート restore import migration", Category::Files, "settings-config-backup", Some(913_221)),
     ("搜索默认范围", "搜索 默认 范围 当前 子树 全局 search scope", Category::SearchIndex, SEARCH_SCOPE, None),
     ("正文命中行数", "正文 内容 索引 摘要 文本 snippets content body", Category::SearchIndex, BODY_SNIPPETS, Some(56871)),
     ("递归默认层数", "深度 层数 展开 recursive depth", Category::ViewPreview, RECURSIVE_DEPTH, Some(533)),
@@ -440,6 +442,16 @@ impl Browser {
 mod tests {
     use super::*;
     use std::prelude::v1::test;
+
+    #[test]
+    fn result_buttons_have_distinct_ids_from_the_search_input_and_clear_button() {
+        for query in ["home", "folder", "sort", "animation", "bookmarks", "font", "search"] {
+            let mut ids = std::collections::BTreeSet::from([920, 61160]);
+            for item in results(query) {
+                assert!(ids.insert(item.id), "duplicate search action for {query}");
+            }
+        }
+    }
 
     #[test]
     fn bookmark_management_ranks_ahead_of_the_home_visibility_switch() {

@@ -103,7 +103,7 @@ impl crate::Browser {
   let file=&input.directory;
   let p=&self.preferences.read(cx).prefs;
   let options=crate::folder_view_memory::options(p,Some(file.path.as_path()));
-  let saved=fm_settings::SavedTab{page_kind:fm_settings::SavedPageKind::Directory,pinned:false,panes:None,
+  let saved=fm_settings::SavedTab{page_kind:fm_settings::SavedPageKind::Directory,pinned:false,custom_title:None,panes:None,
    directory:fm_contracts::SavedRoot{id:Some(file.id),path:file.path.clone()},
    options,
    scope:p.search_scope,depth:p.recursive_depth,recursive:Some(p.view.default_recursive),sleeping:false,view:None,unavailable:None,back:vec![],forward:vec![]};

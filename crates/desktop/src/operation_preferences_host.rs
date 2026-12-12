@@ -11,6 +11,12 @@ pub(super) fn snapshot(cx: &App) -> Preferences {
 }
 impl OperationHub {
     pub(super) fn sync_operation_preferences(&mut self, cx: &mut Context<Self>) {
+        let shared = shared_preferences::entity(cx);
+        let prefs = &shared.read(cx).prefs;
+        let applied = self.operation_policy.preferences();
+        if applied.operations == prefs.operations && applied.file_backup == prefs.file_backup {
+            return;
+        }
         if let Err(e) = self.operation_policy.apply(snapshot(cx)) {
             self.message = e;
         }

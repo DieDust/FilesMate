@@ -192,9 +192,11 @@ impl DirectWriteTextSystem {
         let components = DirectWriteComponent::new(directx_devices)?;
         let system_font_collection = unsafe {
             let mut result = std::mem::zeroed();
+            // Use DirectWrite's shared collection at startup. A missing family
+            // still forces a fresh lookup in find_font_id before any fallback.
             components
                 .factory
-                .GetSystemFontCollection(false, &mut result, true)?;
+                .GetSystemFontCollection(false, &mut result, false)?;
             result.unwrap()
         };
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };

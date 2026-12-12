@@ -47,6 +47,22 @@ impl Browser {
         (field, actions.into_any_element())
     }
 
+    pub(crate) fn jump_to_top_tab(&mut self, number: u8, cx: &mut Context<Self>) {
+        if crate::workspace_host::route_outer_page(self, cx, move |owner, cx| {
+            owner.jump_to_top_tab(number, cx);
+        }) { return; }
+        if !self.is_primary || self.is_picker() { return; }
+        let mut available = self.tabs.iter().filter(|tab| tab.pending_tab_admission.is_none());
+        let target = match number {
+            1..=8 => available.nth(usize::from(number - 1)),
+            9 => available.next_back(),
+            _ => None,
+        };
+        if let Some(tab) = target && tab.session.id != self.tabs[self.active].session.id {
+            self.activate_page_host(tab.session.id, cx);
+        }
+    }
+
     pub(crate) fn cycle_top_tab(&mut self, backward: bool, cx: &mut Context<Self>) {
         if crate::workspace_host::route_outer_page(self, cx, move |owner, cx| {
             owner.cycle_top_tab(backward, cx);

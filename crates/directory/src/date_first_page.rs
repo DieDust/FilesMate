@@ -15,7 +15,11 @@ pub(crate) struct Order {
 
 impl Order {
     pub(crate) fn for_options(options: &ViewOptions) -> Option<Self> {
-        if !matches!(options.sort, SortKey::Modified | SortKey::Created)
+        // The original all-items name view already streams its first batch.
+        // For a filtered name view, rank only visible entries before publishing.
+        let visible_names = options.sort == SortKey::Name && !options.show_hidden;
+        if !(visible_names || matches!(options.sort, SortKey::Modified | SortKey::Created))
+            || !options.allowed_file_patterns.is_empty()
             || options.query.is_some()
             || options.query_subtree
             || options.search.is_some()
@@ -37,14 +41,21 @@ impl Order {
     }
 
     pub(crate) fn compare(self, a: &Entry, a_key: &str, b: &Entry, b_key: &str) -> Ordering {
+        let group = match self.grouping {
+            EntryGrouping::FoldersFirst => b.is_dir.cmp(&a.is_dir),
+            EntryGrouping::FilesFirst => a.is_dir.cmp(&b.is_dir),
+            EntryGrouping::Mixed => Ordering::Equal,
+        };
+        if self.field == SortKey::Name {
+            return group.then_with(|| {
+                let order = crate::catalog::natural(a_key, b_key);
+                if self.descending { order.reverse() } else { order }
+            });
+        }
         let first = self.date(a);
         let second = self.date(b);
         first.is_none().cmp(&second.is_none())
-            .then_with(|| match self.grouping {
-                EntryGrouping::FoldersFirst => b.is_dir.cmp(&a.is_dir),
-                EntryGrouping::FilesFirst => a.is_dir.cmp(&b.is_dir),
-                EntryGrouping::Mixed => Ordering::Equal,
-            })
+            .then(group)
             .then_with(|| if self.descending { second.cmp(&first) } else { first.cmp(&second) })
             .then_with(|| crate::catalog::natural(a_key, b_key))
             .then_with(|| {
@@ -55,6 +66,8 @@ impl Order {
 }
 
 struct Ranked {
+    // A pristine catalog assigns row IDs in native enumeration order.
+    ordinal: u64,
     order: Order,
     entry: Entry,
     key: String,
@@ -71,17 +84,19 @@ impl Ord for Ranked {
     fn cmp(&self, other: &Self) -> Ordering {
         debug_assert_eq!(self.order, other.order);
         self.order.compare(&self.entry, &self.key, &other.entry, &other.key)
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
     }
 }
 
 pub(crate) struct Window {
     order: Order,
     rows: BinaryHeap<Ranked>,
+    next: u64,
 }
 
 impl Window {
     pub(crate) fn new(order: Order) -> Self {
-        Self { order, rows: BinaryHeap::with_capacity(ROWS) }
+        Self { order, rows: BinaryHeap::with_capacity(ROWS), next: 0 }
     }
 
     pub(crate) fn observe(&mut self, entry: &Entry, key: &str) {
@@ -95,7 +110,8 @@ impl Window {
             }
             self.rows.pop();
         }
-        self.rows.push(Ranked { order: self.order, entry: entry.clone(), key: key.to_owned() });
+        self.rows.push(Ranked { ordinal: self.next, order: self.order, entry: entry.clone(), key: key.to_owned() });
+        self.next += 1;
     }
 
     pub(crate) fn take_rows(&mut self) -> Vec<Entry> {
@@ -110,7 +126,7 @@ mod tests {
     use fm_contracts::EntryVerification;
 
     #[test]
-    fn date_first_page_matches_catalog_in_both_directions_with_ties_and_hidden_files() {
+    fn first_page_matches_catalog_in_both_directions_with_ties_and_hidden_files() {
         let fixture = Fixture::new("date-prefix");
         let mut catalog = Catalog::open(Path::new(":memory:")).unwrap();
         catalog.native_date_display = true;
@@ -125,7 +141,7 @@ mod tests {
             item
         }).collect();
         seed(&catalog, &fixture.0, &entries);
-        for sort in [SortKey::Modified, SortKey::Created] {
+        for sort in [SortKey::Name, SortKey::Modified, SortKey::Created] {
             for grouping in [EntryGrouping::FoldersFirst, EntryGrouping::Mixed, EntryGrouping::FilesFirst] {
                 for descending in [false, true] {
                     let options = ViewOptions { sort, descending, grouping, show_hidden: false, ..Default::default() };
@@ -142,9 +158,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn first_page_respects_filters_and_native_order_for_equal_name_keys() {
+        let mut options = ViewOptions { show_hidden: false, ..Default::default() };
+        let mut window = Window::new(Order::for_options(&options).unwrap());
+        for name in ["a", "A", "x10", "x2", "hidden"] {
+            let mut item = entry(2, Path::new("root").join(name), false);
+            item.details.attributes = Some(if name == "hidden" { 2 } else { 32 });
+            item.name = name.into();
+            window.observe(&item, &name.to_lowercase());
+        }
+        assert_eq!(window.take_rows().iter().map(|item|item.name.as_str()).collect::<Vec<_>>(),
+            ["a", "A", "x2", "x10"]);
+        options.allowed_file_patterns.push("*.pdf".into());
+        assert!(Order::for_options(&options).is_none());
+        options.allowed_file_patterns.clear();
+        options.filter = "only".into();
+        assert!(Order::for_options(&options).is_none());
+        options.filter.clear();
+        options.query = Some("find".into());
+        assert!(Order::for_options(&options).is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn date_first_page_reaches_browsing_before_authoritative_rows_without_marking_metadata_verified() {
+        check_native_prefix(ViewOptions { sort: SortKey::Modified, descending: true, ..Default::default() }, "item-159.txt");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visible_names_reach_browsing_before_catalog_commit() {
+        check_native_prefix(ViewOptions { show_hidden: false, ..Default::default() }, "item-000.txt");
+    }
+
+    #[cfg(windows)]
+    fn check_native_prefix(options: ViewOptions, first_name: &str) {
         use crate::service::{Client, Command};
         use fm_contracts::{Cancel, DirectoryUpdate, Lane, Ticket, LoadState};
         use std::{fs, sync::mpsc, time::{Duration, Instant, UNIX_EPOCH}};
@@ -163,7 +212,6 @@ mod tests {
         let (reply, updates) = mpsc::sync_channel(32);
         let ticket = Ticket { session: 41, lane: Lane::Directory, generation: 1 };
         let expected = fm_platform_windows::locate(&root).unwrap().id;
-        let options = ViewOptions { sort: SortKey::Modified, descending: true, ..Default::default() };
         assert!(client.open_configured(ticket, root, Some(expected), Cancel::default(), reply, 3, options).unwrap());
         let until = Instant::now() + Duration::from_secs(8);
         let mut prefix = None;
@@ -178,7 +226,7 @@ mod tests {
                 DirectoryUpdate::View(view) if view.total == 160 && matches!(view.state, LoadState::Complete) => {
                     let expected: Vec<_> = view.cached_rows.iter().take(ROWS).map(|(_, row)| row.entry.file.clone()).collect();
                     assert_eq!(prefix.expect("native screen before complete view"), expected);
-                    assert_eq!(expected[0].path.file_name().unwrap(), "item-159.txt");
+                    assert_eq!(expected[0].path.file_name().unwrap(), first_name);
                     assert!(view.cached_rows.iter().all(|(_, row)|row.entry.details.verification.pending()));
                     assert!(first_page.try_recv().is_err());
                     break;

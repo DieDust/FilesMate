@@ -429,14 +429,29 @@ pub(crate) fn picker_canvas(t: &ThemeSnapshot) -> Hsla {
     rgb(blend(t.sidebar, t.canvas, tint)).into()
 }
 
+fn floating_alpha(alpha: f32) -> f32 {
+    0.90 + 0.10 * alpha.clamp(0., 1.)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn floating_cards_track_opacity_without_fading_their_foreground() {
+    let values = [0., 0.15, 0.4, 0.7, 0.9, 1.].map(floating_alpha);
+    assert!(values.windows(2).all(|a| a[0] < a[1]));
+    assert_eq!(values[0], 0.90);
+    assert_eq!(values[5], 1.);
+}
+
 pub(crate) fn floating_material(t: &ThemeSnapshot) -> Background {
     let top = blend(t.sidebar, t.raised, 0.16);
     let bottom = blend(t.panel, t.raised, 0.46);
     let mut top_c: Hsla = rgb(top).into();
     let mut bot_c: Hsla = rgb(bottom).into();
-    let floor = t.background_alpha.clamp(0., 1.).max(0.90);
-    top_c.a = floor;
-    bot_c.a = floor;
+    // Keep text readable over file rows without collapsing every opacity
+    // below 90% into one identical setting. Only the backdrop is translucent.
+    let alpha = floating_alpha(t.background_alpha);
+    top_c.a = alpha;
+    bot_c.a = alpha;
     linear_gradient(160., linear_color_stop(top_c, 0.), linear_color_stop(bot_c, 1.))
 }
 /// Direction-aware menu paint only; the owner keeps its opening ID across native
@@ -467,42 +482,39 @@ pub(crate) fn appear_submenu(id: impl Into<ElementId>, body: AnyElement, t: &The
 pub fn appear_page<E: IntoElement + Styled + 'static>(
     id: impl Into<ElementId>, body: E, t: &ThemeSnapshot,
 ) -> AnyElement {
-    let duration = motion_duration(t, MotionRole::Selection).min(std::time::Duration::from_millis(140));
-    if duration.is_zero() { return body.into_any_element(); }
-    body.with_animation(id, Animation::new(duration), |element, progress| {
-        let remaining = (1. - progress).powi(3);
-        element.opacity(1. - 0.28 * remaining).top(px(8. * remaining))
-    }).into_any_element()
+    appear_destination(id, body, t, false)
 }
 
-/// Crisp header caption transition paired with settings category switches.
+/// The heading and page use the same timing, even with a custom skin.
 pub fn appear_header<E: IntoElement + Styled + 'static>(
     id: impl Into<ElementId>, body: E, t: &ThemeSnapshot,
 ) -> AnyElement {
-    let duration = motion_duration(t, MotionRole::Selection).min(std::time::Duration::from_millis(125));
+    appear_destination(id, body, t, true)
+}
+
+fn appear_destination<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>, body: E, t: &ThemeSnapshot, header: bool,
+) -> AnyElement {
+    let duration = motion_duration(t, MotionRole::Popup).min(std::time::Duration::from_millis(120));
     if duration.is_zero() { return body.into_any_element(); }
-    body.with_animation(id, Animation::new(duration), |element, progress| {
-        let remaining = (1. - progress).powi(3);
-        element.opacity(1. - 0.26 * remaining).left(px(6. * remaining))
+    body.with_animation(id, Animation::new(duration), move |element, progress| {
+        let (alpha, offset) = popup_animation::entry_sample(progress, true);
+        let element = element.opacity(alpha);
+        if header { element.left(px(offset)) } else { element.top(px(offset)) }
     }).into_any_element()
 }
 
-/// Efficiency-first directional entrance for folder navigation and tab switching.
-/// `direction > 0`: forward/deeper; `direction < 0`: back/parent; `direction == 0`: tab switch.
-pub fn appear_content_switch<E: IntoElement + Styled + 'static>(
-    id: impl Into<ElementId>, direction: i8, body: E, t: &ThemeSnapshot,
-) -> AnyElement {
-    let cap_ms = if direction == 0 { 95 } else { 82 };
-    let duration = motion_duration(t, MotionRole::Popup).min(std::time::Duration::from_millis(cap_ms));
-    if duration.is_zero() { return body.into_any_element(); }
-    body.with_animation(id, Animation::new(duration), move |element, progress| {
-        let remaining = (1. - progress).powi(3);
-        match direction.cmp(&0) {
-            std::cmp::Ordering::Greater => element.opacity(1. - 0.07 * remaining).left(px(3. * remaining)),
-            std::cmp::Ordering::Less => element.opacity(1. - 0.07 * remaining).left(px(-3. * remaining)),
-            std::cmp::Ordering::Equal => element.opacity(1. - 0.15 * remaining).top(px(5. * remaining)),
-        }
-    }).into_any_element()
+/// Called only while the content is moving. The settled tree has no animation
+/// wrapper or timer. Keep rows at their final vertical hit positions.
+pub(crate) fn appear_content_switch<E: Styled>(
+    body: E, (alpha, offset): (f32, f32), window: &Window,
+) -> E {
+    window.request_animation_frame();
+    body.relative().opacity(alpha).left(px(offset))
+}
+
+pub(crate) fn content_duration(t: &ThemeSnapshot) -> std::time::Duration {
+    motion_duration(t, MotionRole::Popup).min(std::time::Duration::from_millis(100))
 }
 
 pub fn appear<E: IntoElement + Styled + 'static>(
@@ -510,15 +522,11 @@ pub fn appear<E: IntoElement + Styled + 'static>(
     body: E,
     t: &ThemeSnapshot,
 ) -> AnyElement {
-    if t.reduce_motion || t.animation_ms == 0 {
-        return body.into_any_element();
-    }
-    body.with_animation(
-        id,
-        Animation::new(motion_duration(t, MotionRole::Popup)).with_easing(motion::ease_out),
-        |element, progress| element.opacity(progress),
-    )
-    .into_any_element()
+    let duration = motion_duration(t, MotionRole::Popup).min(std::time::Duration::from_millis(120));
+    if duration.is_zero() { return body.into_any_element(); }
+    body.with_animation(id, Animation::new(duration), |element, progress| {
+        element.opacity(popup_animation::entry_sample(progress, false).0)
+    }).into_any_element()
 }
 
 /// Shared card selection visuals. The caller retains radio/checkbox semantics and routes.

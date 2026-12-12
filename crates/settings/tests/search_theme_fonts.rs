@@ -2,6 +2,9 @@
 #[path = "../../desktop/src/ui_style/content_metrics.rs"]
 mod content_metrics;
 #[allow(dead_code)]
+#[path = "../../desktop/src/search_ui/result_layout.rs"]
+mod result_layout;
+#[allow(dead_code)]
 #[path = "../../desktop/src/views/geometry.rs"]
 mod geometry;
 
@@ -54,10 +57,14 @@ fn search_theme_two_line_rows_fit_text_icon_and_existing_padding_across_supporte
                 let mut theme = prefs.theme(2);
                 theme.gap = gap;
                 let content = ContentMetrics::new(&theme);
-                let padding = gap.max(4.) * 1.25; // Quick row has 0.625 * gap on each edge.
+                let padding = gap.max(4.) / 4.;
                 let text_height = (name * 1.5).ceil() + (details * 1.5).ceil();
                 assert!(content.quick_result_height >= text_height + padding);
-                assert!(content.quick_result_height >= 30. + padding); // Existing icon.
+                let row = result_layout::measure(480., name, details, content.input_height,
+                    content.quick_result_height, 32., gap);
+                let lines = (name * 1.25).ceil() + (details * 1.25).ceil().max(18.) + 4.;
+                assert!(row.height >= lines + padding);
+                assert!(row.height >= 32. + 4. && row.height >= content.input_height);
             }
         }
     }

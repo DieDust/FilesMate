@@ -258,6 +258,10 @@ impl Input {
                 cx.stop_propagation();
                 return;
             }
+            "insert" if k.modifiers.control && !k.modifiers.shift && !k.modifiers.alt =>
+                self.edit(context_menu::Edit::Copy, cx),
+            "insert" if k.modifiers.shift && !command && !k.modifiers.alt =>
+                self.edit(context_menu::Edit::Paste, cx),
             "a" if command => self.edit(context_menu::Edit::SelectAll, cx),
             "v" if command => self.edit(context_menu::Edit::Paste, cx),
             "c" if command => self.edit(context_menu::Edit::Copy, cx),

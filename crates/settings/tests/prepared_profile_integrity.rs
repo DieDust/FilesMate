@@ -10,10 +10,12 @@ use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, process::Command};
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         let root = std::env::temp_dir().join(format!(
             // Keep hashed session filenames below legacy Win32 MAX_PATH even
             // when the test runner supplies a nested evidence TEMP directory.
-            "fmpi-{}-{}", std::process::id(),
+            "fmpi-{}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         fs::create_dir(&root).unwrap();
@@ -46,6 +48,7 @@ impl Fixture {
         loaded.snapshot.preferences.navigation.tabs = vec![SavedTab {
             page_kind: SavedPageKind::Directory, panes: None,
             pinned: false,
+            custom_title: None,
             directory: memory.root.clone().into(), options: memory.options.clone(),
             scope: SearchScope::Directory, depth: 1, recursive: Some(false), sleeping: false,
             view: Some(reference.clone()), unavailable: None, back: vec![], forward: vec![],

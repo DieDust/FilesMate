@@ -410,7 +410,7 @@ impl HistoryPanel {
                 if let Some(path) = &task.destination_dir {
                     details = details.child(div().min_w_0().flex().items_center().gap(px(8.))
                         .child(l10n("接收目录", "接收目錄", "Receive folder", "受信フォルダー"))
-                        .child(div().min_w_0().flex_1().h(px(22.)).overflow_hidden()
+                        .child(div().min_w_0().flex_1().h(px((t.details_font_size * 1.5).ceil().max(22.))).overflow_hidden()
                             .child(super::middle_ellipsis::render(path.display().to_string(), t))));
                     if task.status == TransferStatus::Completed {
                         actions = actions.child(self.row_action(9_761_000 + index as u64,
@@ -441,6 +441,7 @@ impl HistoryPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
 
     fn task(id: &str, status: TransferStatus, transferred_bytes: u64) -> TransferTaskSnapshot {
         TransferTaskSnapshot {

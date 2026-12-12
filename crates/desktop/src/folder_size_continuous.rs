@@ -175,6 +175,18 @@ mod retirement_tests {
         // these Controller terminals must not become internally resumable.
         s.auto_sizes=false;s.size_pumps.clear();s.size_scanned.clear();s.sizes.cancel(353);
         assert!(!s.finish_folder_size_pump(b,1,None,1,None));
+        // Follow the production ownership gate. A retired pump must never
+        // pause the pending request while explicit cancellation is in flight.
+        let root=fm_platform_windows::locate(&base).unwrap();
+        let mut retries=0;
+        let mut published=false;
+        for paused in [true,false] {
+            assert!(s.folder_size_candidate_step(b,1,Some(b),Some(id),&a,&root,paused,1,
+                &mut retries,&mut published).is_none());
+            assert!(s.sizes.cancellation_requested(b));
+        }
+        wait(&mut s.sizes,b);
+        assert_eq!(retries,0);assert!(!published);
         for _ in 0..100 {
             assert!(s.folder_size_operations_paused(b,Some(id),true));
             assert!(!s.folder_size_operations_paused(b,Some(id),false));

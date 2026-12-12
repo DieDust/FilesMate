@@ -174,6 +174,11 @@ impl Positions {
     }
 }
 
+pub(crate) fn export_positions(cx: &App) -> Option<serde_json::Value> {
+    let entries = cx.try_global::<Positions>()?.entries.get()?.clone();
+    serde_json::to_value(Snapshot { schema: 1, entries }).ok()
+}
+
 pub(crate) fn configure_positions(path: PathBuf, writable: bool, cx: &mut App) {
     let writer = writable.then(|| Writer { path: path.clone(), written: Arc::new(Mutex::new(0)) });
     cx.set_global(Positions { path, writer, ..Default::default() });

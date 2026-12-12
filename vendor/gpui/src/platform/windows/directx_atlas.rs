@@ -294,9 +294,16 @@ impl DirectXAtlasState {
         kind: AtlasTextureKind,
         dedicated_large: bool,
     ) -> Option<&mut DirectXAtlasTexture> {
-        const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(1024),
-            height: DevicePixels(1024),
+        // Small icon and glyph sets rarely fill a 1024² page. Grow to the usual
+        // page size on overflow, without resizing tiles or changing sampling.
+        let first = match kind {
+            AtlasTextureKind::Monochrome => self.monochrome_textures.textures.is_empty(),
+            AtlasTextureKind::Polychrome => self.polychrome_textures.textures.is_empty(),
+        };
+        let edge = if first && min_size.width.0 <= 128 && min_size.height.0 <= 128 {
+            DevicePixels(512)
+        } else {
+            DevicePixels(1024)
         };
         // Max texture size for DirectX. See:
         // https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits
@@ -307,7 +314,7 @@ impl DirectXAtlasState {
         let size = if dedicated_large {
             min_size.min(&MAX_ATLAS_SIZE)
         } else {
-            min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE)
+            min_size.min(&MAX_ATLAS_SIZE).max(&Size { width: edge, height: edge })
         };
         let pixel_format;
         let bind_flag;

@@ -42,7 +42,13 @@ impl Browser {
 
     pub(crate) fn main_sidebar_expanded_width(&self,width:f32,density:chrome::Density,cx:&App)->f32 {
         let sidebar=&self.preferences.read(cx).prefs.sidebar;
-        let normal=sidebar.width.map(f32::from).unwrap_or_else(||chrome::sidebar_width(width,density));
+        let normal=sidebar.width.map(f32::from).unwrap_or_else(|| {
+            let base = chrome::sidebar_width(width, density);
+            if !density.sidebar_labels() { return base; }
+            // Only grow the automatic rail. A dragged width remains the user's choice.
+            let extra = (self.theme.read(cx).details_font_size - 14.).max(0.) * 15.;
+            base.max((f32::from(fm_settings::sidebar::MIN_WIDTH) + extra).min(260.))
+        });
         workspace_host::sidebar_width(self,normal,width)
     }
     pub(crate) fn main_sidebar_width(&self,width:f32,density:chrome::Density,cx:&App)->f32 {
@@ -61,7 +67,7 @@ impl Browser {
         let duration = if immediate { Duration::ZERO }
             else { Duration::from_millis((u64::from(theme.animation_ms) + 40).clamp(100, 240)) };
         let active=workspace_host::sidebar_motion(self).borrow_mut().advance(expanded,retracted,duration,Instant::now());
-        if active {w.request_animation_frame();cx.notify();}
+        if active { w.request_animation_frame(); }
     }
     pub(crate) fn sidebar_drag_cancel(&mut self,cx:&mut Context<Self>)->bool {
         let changed=self.sidebar_state.reorder.take().is_some();if changed{cx.notify();}changed

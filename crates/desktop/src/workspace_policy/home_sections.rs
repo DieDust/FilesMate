@@ -3,7 +3,8 @@ use super::*;
 #[path = "home_layout.rs"]
 pub(super) mod layout;
 pub(super) use layout::tile_columns;
-use layout::LowerLayout;
+use layout::{LowerLayout, RecentView};
+use fm_settings::localization::tr;
 use interactions::HOME_ACTION_BASE;
 
 const LOCATION_NODE: u64 = (1 << 43) + 64000;
@@ -125,7 +126,12 @@ impl Browser {
     pub(super) fn render_home_sections(&self, available: f32, columns: u16, owner: u64, generation: u64,
         frame: &semantic::Frame, window: &Window, cx: &mut Context<Self>) -> (Option<AnyElement>, Option<AnyElement>) {
         let t = self.theme.read(cx).clone();
-        let prefs = self.preferences.read(cx).prefs.workspace.home.clone();
+        let prefs = &self.preferences.read(cx).prefs.workspace.home;
+        let view = layout::recent_view(self.workspace_policy.home.recent_closed,
+            prefs.show_recent_used, prefs.show_recent_closed);
+        let switchable = prefs.show_recent_used && prefs.show_recent_closed;
+        let slots = LowerLayout::new(available, t.font_size.max(t.details_font_size), t.gap * 2.,
+            view.is_some(), prefs.show_bookmarks);
         let quick = if prefs.show_quick_access {
             let mut items = Vec::new();
             for (index, pin) in self.preferences.read(cx).prefs.navigation.pins.clone().into_iter().enumerate() {
@@ -145,33 +151,70 @@ impl Browser {
             Some(section("快速访问", ui_catalog::Glyph::Folder.into(), columns, items,
                 "尚未固定位置，可从已有侧栏添加。", None, &t).into_any_element())
         } else {None};
-        let slots = LowerLayout::new(available, t.font_size.max(t.details_font_size), t.gap * 2., prefs.show_recent_used, prefs.show_bookmarks);
         let mut panels = Vec::new();
-        if let Some(width) = slots.recent {
+        if let (Some(width), Some(view)) = (slots.recent, view) {
             let mut items = Vec::new();
-            for (index, recent) in prefs.recent_used.iter().take(fm_settings::workspace_policy::home::RECENT_LIMIT).cloned().enumerate() {
-                let name = recent.file.path.file_name().unwrap_or(recent.file.path.as_os_str()).to_string_lossy().into_owned();
-                let detail = recent.file.path.parent().unwrap_or(&recent.file.path).display().to_string();
-                let mut item = Location::card(LOCATION_NODE + 1000 + index as u64, (width - layout::RECENT_RAIL_WIDTH).max(1.), name, detail, recent.directory);
-                item.card = false; item.date = Some(columns::format_local_timestamp(recent.opened_at_ms));
-                item.folder_press = recent.directory;
-                item.recent = Some(recent.clone());
-                let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
-                    if !s.home_current(owner, generation) || !s.preferences.read(cx).prefs.workspace.home.recent_used.contains(&recent) {return;}
-                    let request = SystemRequest {schema: SYSTEM_COMMAND_SCHEMA, id: next(), origin: CommandOrigin::Sidebar,
-                        session: owner, command: SystemCommand::Open, files: vec![recent.file.clone()]};
-                    s.operations.update(cx, |hub, cx| hub.system(request, s.native_handle, cx));
-                });
-                items.push(self.home_location(item, run, frame, window, cx));
+            let closed = view == RecentView::Closed;
+            if closed {
+                for (index, entry) in self.closed_tabs.iter().rev().filter(|entry| !entry.restored).enumerate() {
+                    let id = entry.id;
+                    let detail = entry.saved.as_ref().map(|tab| tab.directory.path.display().to_string())
+                        .unwrap_or_else(|| tr("最近关闭").into());
+                    let mut item = Location::card(LOCATION_NODE + 1500 + index as u64,
+                        (width - layout::RECENT_RAIL_WIDTH).max(1.), entry.display_title(), detail, true);
+                    item.card = false;
+                    item.date = entry.at_ms.map(columns::format_local_timestamp);
+                    item.mouse_activate_once = true;
+                    item.icon = Some(ui_style::glyph(ui_catalog::Glyph::History, 17., t.muted).into_any_element());
+                    let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
+                        if s.home_current(owner, generation) { s.reopen_history_tab(id, cx); }
+                    });
+                    items.push(self.home_location(item, run, frame, window, cx));
+                }
+            } else {
+                let count = self.preferences.read(cx).prefs.workspace.home.recent_used.len();
+                for index in 0..count.min(fm_settings::workspace_policy::home::RECENT_LIMIT) {
+                    let recent = self.preferences.read(cx).prefs.workspace.home.recent_used[index].clone();
+                    let name = recent.file.path.file_name().unwrap_or(recent.file.path.as_os_str()).to_string_lossy().into_owned();
+                    let detail = recent.file.path.parent().unwrap_or(&recent.file.path).display().to_string();
+                    let mut item = Location::card(LOCATION_NODE + 1000 + index as u64, (width - layout::RECENT_RAIL_WIDTH).max(1.), name, detail, recent.directory);
+                    item.card = false; item.date = Some(columns::format_local_timestamp(recent.opened_at_ms));
+                    item.folder_press = recent.directory;
+                    item.recent = Some(recent.clone());
+                    let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
+                        if !s.home_current(owner, generation) || !s.preferences.read(cx).prefs.workspace.home.recent_used.contains(&recent) {return;}
+                        let request = SystemRequest {schema: SYSTEM_COMMAND_SCHEMA, id: next(), origin: CommandOrigin::Sidebar,
+                            session: owner, command: SystemCommand::Open, files: vec![recent.file.clone()]};
+                        s.operations.update(cx, |hub, cx| hub.system(request, s.native_handle, cx));
+                    });
+                    items.push(self.home_location(item, run, frame, window, cx));
+                }
             }
-            let history = self.home_text_action(HOME_ACTION_BASE + 10, "查看历史记录", true, false,
+            let heading = if switchable {
+                let mut choices = div().min_w_0().flex().flex_wrap().items_center().gap(px(2.));
+                for (offset, label, use_closed) in [(10, "home.recent.used", false), (11, "最近关闭", true)] {
+                    let choice = self.home_text_action(HOME_ACTION_BASE + offset, label, true, closed == use_closed,
+                        std::rc::Rc::new(move |s, cx| {
+                            if s.home_current(owner, generation) && s.workspace_policy.home.recent_closed != use_closed {
+                                s.workspace_policy.home.recent_closed = use_closed;
+                                s.workspace_policy.home.recent_scroll.grab.set(None);
+                                s.recent_actions_hover = None;
+                                cx.notify();
+                            }
+                        }), frame, cx);
+                    choices = choices.child(choice);
+                }
+                Some(choices.into_any_element())
+            } else { None };
+            let history = self.home_text_action(HOME_ACTION_BASE + 13, "查看历史记录", true, false,
                 std::rc::Rc::new(move |host, cx| {
                     if host.home_current(owner, generation) {
                         host.open_settings_category(crate::settings_tab::category::Category::History.index(), cx);
                     }
                 }), frame, cx);
             panels.push(div().w(px(width)).min_w_0().flex_shrink_0()
-                .child(recent::section(self, width, "最近使用", "暂无记录", items, Some(history), 0, &t, cx))
+                .child(recent::section(self, width, if closed { "最近关闭" } else { "home.recent.used" },
+                    heading, "暂无记录", items, Some(history), usize::from(closed), &t, cx))
                 .into_any_element());
         }
         if let Some(width) = slots.bookmarks {
@@ -183,8 +226,8 @@ impl Browser {
                 let mut roots = state.bookmarks.iter().filter(|b| b.parent.is_none()).collect::<Vec<_>>();
                 roots.sort_by_key(|b| b.ordinal);
                 for (index, bookmark) in roots.into_iter().take(3).cloned().enumerate() {
-                    let detail = if bookmark.is_group() {"书签分组".into()}
-                        else if bookmark.needs_confirmation() {"位置未确认".into()}
+                    let detail = if bookmark.is_group() {tr("书签分组").into()}
+                        else if bookmark.needs_confirmation() {tr("位置未确认").into()}
                         else {bookmark.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()};
                     let mut item = Location::card(LOCATION_NODE + 2000 + index as u64, (width - inset - layout::RECENT_RAIL_WIDTH).max(1.), bookmark.label.clone(), detail,
                         bookmark.is_group() || bookmark.is_directory);
@@ -202,10 +245,12 @@ impl Browser {
                 }
             }
             // Only the independent Bar projection belongs to Home's bookmarks.
-            let legacy_paths=self.profile_compat.state.as_ref().map(|state|state.bookmarks.iter()
-                .filter_map(|b|b.path.clone()).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
-            for (index,pin) in self.preferences.read(cx).prefs.navigation.references(fm_settings::bookmarks::Surface::Bar).to_vec().into_iter()
-                .filter(|pin|pin.location().is_none_or(|file| !legacy_paths.contains(&file.path))).take(3usize.saturating_sub(items.len())).enumerate() {
+            let legacy = self.profile_compat.state.as_ref();
+            let pins = self.preferences.read(cx).prefs.navigation.references(fm_settings::bookmarks::Surface::Bar).iter()
+                .filter(|pin| pin.location().is_none_or(|file| !legacy.is_some_and(|state|
+                    state.bookmarks.iter().any(|b| b.path.as_ref() == Some(&file.path)))))
+                .take(3usize.saturating_sub(items.len())).cloned().collect::<Vec<_>>();
+            for (index, pin) in pins.into_iter().enumerate() {
                 let detail=pin.unavailable.clone().unwrap_or_else(||pin.address().to_string());
                 let mut item=Location::card(LOCATION_NODE+2100+index as u64,(width-inset-layout::RECENT_RAIL_WIDTH).max(1.),crate::known_folder_labels::pin_caption(&pin).to_owned(),detail,true);
                 item.card=false; item.row_layout_width=row_layout_width; item.icon=Some(self.reference_icon(&pin,cx));
@@ -225,7 +270,7 @@ impl Browser {
             let empty = "暂无书签，可在文件或文件夹菜单中添加。";
             panels.push(div().w(px(width)).min_w_0().flex_shrink_0()
                 .when(slots.side_by_side, |d| d.border_l_1().border_color(rgb(t.border)).pl(px(t.gap * 2.)))
-                .child(recent::section(self, (width-inset).max(1.), "书签", empty, items, Some(tools), 2, &t, cx)).into_any_element());
+                .child(recent::section(self, (width-inset).max(1.), "书签", None, empty, items, Some(tools), 2, &t, cx)).into_any_element());
         }
         let lower = (!panels.is_empty()).then(|| div().w_full().min_w_0().flex_none().flex().items_start()
             .when(!slots.side_by_side, |row|row.flex_col())

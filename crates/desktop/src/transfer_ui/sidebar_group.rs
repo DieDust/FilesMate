@@ -16,6 +16,11 @@ impl Browser {
     ) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let compact = !density.sidebar_labels();
+        let target_name = |name: &str, ink: u32| {
+            div().flex_1().min_w_0().overflow_hidden().text_color(rgb(ink))
+                .child(crate::ui_elided_label::label(name.to_owned(), t.font_size - 0.5,
+                    crate::ui_elided_label::Elide::Middle).with_clipped_tooltip(Some(&t)))
+        };
         let collapsed = self.sidebar_collapsed(Group::Devices, cx);
         let scanning = self.transfer_ui.snapshot.scanning;
         let accent = t.accent;
@@ -120,7 +125,7 @@ impl Browser {
                             peer_id: peer.id.clone(),
                         });
                 let dot_color = if peer.protocol == ProtocolKind::FilesMateLan {
-                    0x10b981
+                    accent
                 } else {
                     0xf59e0b
                 };
@@ -181,13 +186,7 @@ impl Browser {
                     .child(icon)
                     .when(!compact, |d| {
                         d.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(t.font_size - 0.5))
-                                .text_color(rgb(if peer.online { t.text } else { t.muted }))
-                                .child(peer.alias.clone()),
+                            target_name(&peer.alias, if peer.online { t.text } else { t.muted }),
                         )
                         .child(
                             div()
@@ -195,7 +194,7 @@ impl Browser {
                                 .py(px(1.))
                                 .rounded(px(4.))
                                 .bg(rgba(((if peer.protocol == ProtocolKind::FilesMateLan {
-                                    0x10b981
+                                    accent
                                 } else {
                                     0xf59e0b
                                 }) << 8)
@@ -281,13 +280,13 @@ impl Browser {
                         .cursor_pointer()
                         .when(selected, |d| d.bg(ui_style::surface(&t, t.selected)))
                         .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                        .drag_over::<FileDrag>(|s, _, _, _| {
-                            s.bg(rgba((0x3b82f6 << 8) | 0x22))
-                                .border_color(rgba((0x3b82f6 << 8) | 0x88))
+                        .drag_over::<FileDrag>(move |s, _, _, _| {
+                            s.bg(rgba((accent << 8) | 0x22))
+                                .border_color(rgba((accent << 8) | 0x88))
                         })
-                        .drag_over::<ExternalPaths>(|s, _, _, _| {
-                            s.bg(rgba((0x3b82f6 << 8) | 0x22))
-                                .border_color(rgba((0x3b82f6 << 8) | 0x88))
+                        .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                            s.bg(rgba((accent << 8) | 0x22))
+                                .border_color(rgba((accent << 8) | 0x88))
                         })
                         .on_drag_move(move |ev: &DragMoveEvent<FileDrag>, w, cx| {
                             drag_destination::offer_transfer(ev, w, cx, drag_hint.clone(), 5, ev.bounds);
@@ -295,27 +294,21 @@ impl Browser {
                         .child(ui_style::glyph(
                             Glyph::Files,
                             13.,
-                            if selected { t.accent } else { 0x3b82f6 },
+                            accent,
                         ))
                         .when(!compact, |d| {
                             d.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(t.font_size - 0.5))
-                                    .text_color(rgb(t.text))
-                                    .child(srv.label.clone()),
+                                target_name(&srv.label, t.text),
                             )
                             .child(
                                 div()
                                     .px(px(5.))
                                     .py(px(1.))
                                     .rounded(px(4.))
-                                    .bg(rgba((0x3b82f6 << 8) | 0x20))
+                                    .bg(rgba((accent << 8) | 0x20))
                                     .text_size(px(9.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x3b82f6))
+                                    .text_color(rgb(accent))
                                     .child("DAV"),
                             )
                         })
@@ -374,13 +367,13 @@ impl Browser {
                         .cursor_pointer()
                         .when(selected, |d| d.bg(ui_style::surface(&t, t.selected)))
                         .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                        .drag_over::<FileDrag>(|s, _, _, _| {
-                            s.bg(rgba((0x8b5cf6 << 8) | 0x22))
-                                .border_color(rgba((0x8b5cf6 << 8) | 0x88))
+                        .drag_over::<FileDrag>(move |s, _, _, _| {
+                            s.bg(rgba((accent << 8) | 0x22))
+                                .border_color(rgba((accent << 8) | 0x88))
                         })
-                        .drag_over::<ExternalPaths>(|s, _, _, _| {
-                            s.bg(rgba((0x8b5cf6 << 8) | 0x22))
-                                .border_color(rgba((0x8b5cf6 << 8) | 0x88))
+                        .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                            s.bg(rgba((accent << 8) | 0x22))
+                                .border_color(rgba((accent << 8) | 0x88))
                         })
                         .on_drag_move(move |ev: &DragMoveEvent<FileDrag>, w, cx| {
                             drag_destination::offer_transfer(ev, w, cx, drag_hint.clone(), 5, ev.bounds);
@@ -388,27 +381,21 @@ impl Browser {
                         .child(ui_style::glyph(
                             Glyph::Files,
                             13.,
-                            if selected { t.accent } else { 0x8b5cf6 },
+                            accent,
                         ))
                         .when(!compact, |d| {
                             d.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(t.font_size - 0.5))
-                                    .text_color(rgb(t.text))
-                                    .child(srv.label.clone()),
+                                target_name(&srv.label, t.text),
                             )
                             .child(
                                 div()
                                     .px(px(5.))
                                     .py(px(1.))
                                     .rounded(px(4.))
-                                    .bg(rgba((0x8b5cf6 << 8) | 0x20))
+                                    .bg(rgba((accent << 8) | 0x20))
                                     .text_size(px(9.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x8b5cf6))
+                                    .text_color(rgb(accent))
                                     .child("SFTP"),
                             )
                         })

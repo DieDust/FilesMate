@@ -30,6 +30,7 @@ pub mod tag_workflow;
 pub mod tag_commands;
 pub mod tag_metadata;
 pub mod profile_compat;
+pub mod profile_backup;
 #[cfg(windows)]
 pub mod cloud_locations;
 pub mod context_menu;

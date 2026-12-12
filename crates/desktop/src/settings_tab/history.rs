@@ -213,7 +213,8 @@ impl Browser {
                 self.settings_note(&count_label, cx).into_any_element()),
             (self.settings_management_button_width(delete_label, Action::Destructive, window, cx), delete),
         ];
-        let mut rows = div().w_full().min_w_0().flex_none().flex().flex_col();
+        let mut rows = div().w_full().min_w_0().flex_none().flex().flex_col()
+            .children(self.imported_activity_controls(cx));
         let mut last = None;
         for (index, (record, day, _)) in visits.into_iter().enumerate() {
             if last != Some(day) {

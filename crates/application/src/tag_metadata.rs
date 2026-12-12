@@ -14,6 +14,7 @@ use std::{
 };
 
 mod deletion_history;
+pub(crate) mod profile_backup;
 pub use deletion_history::TagDeletion;
 
 const APPLICATION_ID: i64 = 0x464d5447;
@@ -24,14 +25,14 @@ pub const FILE_TAG_LIMIT: usize = 64;
 pub const PAGE_LIMIT: usize = 256;
 const FILE_LIMIT: i64 = 100_000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Tag {
     pub id: i64,
     pub name: String,
     pub color: u32,
     pub position: u32,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TagType {
     pub id: i64,
     pub name: String,

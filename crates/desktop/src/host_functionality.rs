@@ -419,7 +419,7 @@ impl Browser {
             - chrome_controls - gap - end_drop_width).max(0.);
         let slot = crate::reference_surfaces::BOOKMARK_SLOT_WIDTH;
         let prefs = &self.preferences.read(cx).prefs;
-        let pins: std::rc::Rc<[fm_settings::Pin]> = prefs.navigation.references(bookmarks::Surface::Bar).into();
+        let pins = self.preferences.read(cx).bookmark_drag_source();
         let folders = crate::settings_tab::bookmarks::Folders::read(prefs);
         let mut has_bar_items = !pins.is_empty() || !folders.names.is_empty();
         let mut clipped = false;

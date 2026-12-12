@@ -825,6 +825,27 @@ fn native_catalog_admits_waiting_queries_and_merges_complete_source_windows() {
     publish_native_snapshots(&stores, 2).unwrap();
     assert_eq!(endpoint_set().authority, authority);
     assert!(matches!(view(&search(2, "absent", "name", false, false)).state, LoadState::Empty));
+    // Submit to an isolated panel without running the periodic revision
+    // sweep. Its initial full results must still arrive from the worker.
+    {
+        let mut panels = HashMap::new();
+        let (sender, _receiver) = mpsc::sync_channel(16);
+        let ticket = Ticket { session: 742, lane: Lane::Query, generation: 1 };
+        let options = ViewOptions { query: Some("native-match".into()), full_filename_results: true,
+            search: Some(SearchSnapshot::default()), ..Default::default() };
+        handle(&native_dispatch_config(), &fm_index::read_scope::ReadScope::ordinary(), None,
+            &mut panels, Command::Search { ticket, path: a.clone(), expected: None,
+                scope: fm_index::Scope::Global, options, query_generation: 1,
+                cancel: Cancel::default(), reply: sender });
+        let panel = panels.get_mut(&ticket.session).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(6);
+        while panel.host_revision == 0 && !panel.failed && std::time::Instant::now() < until {
+            full_search::poll(panel);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(panel.load_state(), LoadState::Complete);
+        assert_eq!(panel.rows.len(), 4);
+    }
     let full = search(3, "历史", "name", false, true);
     let all = loop {
         let update = view(&full);

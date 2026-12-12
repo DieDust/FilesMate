@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 enum Target { Host(u64),Panel{panel:PanelId,local:NodeId,epoch:u64} }
 pub(super) struct Accessibility {
  bridge:semantic::NativeBridge,
+ wake_panel:Option<gpui::EntityId>,
  routes:BTreeMap<NodeId,Target>,
  ids:BTreeMap<(PanelId,NodeId),NodeId>,next:u64,
  epoch:u64,previous:Option<TreeUpdate>,panels:Vec<(PanelId,u64)>,active:Option<PanelId>,
  pending:Vec<Request>,
 }
 impl Accessibility {
- pub fn new(hwnd:isize)->Self {Self{bridge:std::rc::Rc::new(std::cell::RefCell::new(fm_platform_windows::accessibility::Bridge::workspace(hwnd))),routes:Default::default(),ids:Default::default(),next:1<<56,epoch:0,previous:None,panels:vec![],active:None,pending:vec![]}}
+ pub fn new(hwnd:isize)->Self {Self{wake_panel:None,bridge:std::rc::Rc::new(std::cell::RefCell::new(fm_platform_windows::accessibility::Bridge::workspace(hwnd))),routes:Default::default(),ids:Default::default(),next:1<<56,epoch:0,previous:None,panels:vec![],active:None,pending:vec![]}}
  fn id(&mut self,panel:PanelId,local:NodeId)->NodeId {*self.ids.entry((panel,local)).or_insert_with(||{self.next+=1;NodeId(self.next)})}
  pub fn poll(&mut self)->bool {
   let bridge=self.bridge.borrow();
@@ -73,14 +74,25 @@ impl Host {
     peer.read(cx).workspace.as_ref().map(|binding|(binding.panel,peer.clone()))
    }));panes
   }).collect();
+  // Any live panel can drain the host bridge. Rebind after a pane move.
+  if let Some((_, content)) = panels.first()
+      && a.wake_panel != Some(content.entity_id()) {
+   let wake = content.read(cx).directories.wake_handle();
+   a.bridge.borrow_mut().set_wake_callback(std::sync::Arc::new(move || wake.notify()));
+   a.wake_panel = Some(content.entity_id());
+  }
   for (index,(panel,content)) in panels.iter().enumerate() {
    let Some(frame)=content.read(cx).accessibility_frame.clone() else{continue};let panel_frame=frame.borrow();
    epochs.push((*panel,panel_frame.epoch));
+   // Preserve frame order and resolve each parent edge once.
+   let mut children = BTreeMap::<NodeId, Vec<NodeId>>::new();
+   for (child, (_, parent)) in &panel_frame.nodes {
+    if child != parent { children.entry(*parent).or_default().push(a.id(*panel, *child)); }
+   }
    for (local,(node,_)) in &panel_frame.nodes {
     keep.insert((*panel,*local));let id=a.id(*panel,*local);
     let mut n=if *local==NodeId(1) {let mut group=Node::new(Role::Group);group.set_label(fm_settings::localization::format("第 {} 栏", &[("0", format!("{}", index+1))]));if let Some(bounds)=node.bounds(){group.set_bounds(bounds)}group} else {node.clone()};
-    n.set_children(panel_frame.nodes.iter().filter(|(child,(_,parent))|**child!=*local && *parent==*local)
-     .map(|(child,_)|a.id(*panel,*child)).collect::<Vec<_>>());
+    n.set_children(children.remove(local).unwrap_or_default());
     let author=crate::preview_window::markdown_view::outline_a11y::scoped_author(&format!("fm-panel-{}",panel.0),n.author_id(),local.0);
     n.set_author_id(author);
     if *local==NodeId(1){panel_roots.push(id);}

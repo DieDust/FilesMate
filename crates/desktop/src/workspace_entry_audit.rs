@@ -3,14 +3,14 @@
 pub(super) struct Sources<'a> {
     pub main: &'a str, pub toolbar: &'a str, pub configured: &'a str, pub plan: &'a str,
     pub menu: &'a str, pub chrome: &'a str, pub host: &'a str, pub accessibility: &'a str, pub panes: &'a str,
-    pub search: &'a str, pub navigation: &'a str, pub parts: &'a str, pub icons: &'a str,
+    pub filter: &'a str, pub search: &'a str, pub navigation: &'a str, pub parts: &'a str, pub icons: &'a str,
 }
 pub(super) fn actual_sources() -> Sources<'static> {
     Sources { main: include_str!("main.rs"), toolbar: include_str!("toolbar.rs"),
         configured: include_str!("toolbar_functionality.rs"), plan: include_str!("chrome_ui/toolbar_plan.rs"), menu: include_str!("main_menu.rs"),
         chrome: include_str!("chrome_host.rs"), host: include_str!("workspace_host/host.rs"),
         accessibility: include_str!("workspace_host/accessibility.rs"), panes: include_str!("workspace_host/tab_panes.rs"),
-        search: include_str!("search_bridge.rs"), navigation: include_str!("main_chrome.rs"),
+        filter: include_str!("instant_filter_host.rs"), search: include_str!("search_bridge.rs"), navigation: include_str!("main_chrome.rs"),
         parts: include_str!("chrome_ui/parts.rs"), icons: include_str!("chrome_ui/controls.rs") }
 }
 fn compact(source: &str) -> String { source.chars().filter(|c| !c.is_whitespace()).collect() }
@@ -87,7 +87,8 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
         "ordinary view must fold recursive Tools after a successful transition")?;
     require(body(s.search,"fn clear_search_at(" )?,"self.advanced_search = false; self.tree_tools = false;",
         "returning to the directory must fold search and recursive Tools")?;
-    require(body(s.menu,"fn main_scope_items(" )?,"s.advanced_search=!s.advanced_search; s.tree_tools=false;",
+    require(body(s.menu,"fn main_scope_items(" )?,"s.scope(scope,cx);","search scope choice lost its owner")?;
+    require(body(s.filter,"fn toggle_instant_folder_filter(" )?,"self.advanced_search=false;self.tree_tools=false;",
         "advanced disclosure must not retain legacy Tools")?;
     require(browser_render,"} else if local_search { self.render_main_location_navigation(viewport_width, &frame, w, cx)",
         "local advanced editing lost its current directory navigation")?;
@@ -104,7 +105,7 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
     let scope=body(s.navigation,"fn render_main_search_scope(" )?;
     require(scope,"let filtered = self.tabs[self.active].options.query.is_some() || self.tabs[self.active].options.search.is_some();",
         "folded local editors must still indicate accepted query conditions")?;
-    require(scope,"if filtered { ui_catalog::Glyph::Filter }",
+    require(scope,"else if filtered { format!(\"{scope_label}",
         "folded local editors lost their visible active query indicator")?;
     require(more,"b.item(68664,","new-window menu command is missing")?;
     require(more,"|s,cx|workspace_host::open_from_browser(s,false,cx)","new-window command lost its actual callback")?;
@@ -143,15 +144,22 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
     let requested=body(s.panes,"fn request_layout(")?;
     require(requested,"cx.defer(","embedded pane layout lost borrow-safe owner dispatch")?;
     require(requested,"set_layout(s,s.active,layout,cx)","primary layout no longer reaches the current tab")?;
-    let implementation=body(s.panes,"fn set_layout(")?;
-    require(implementation,"let panes=&mut s.tabs[index].panes;","pane commit lost its current tab owner")?;
-    for (needle,reason) in [("!s.is_primary || s.session_closing.is_some()","layout lost primary/closing admission"),
+    require(body(s.panes,"fn set_layout(")?,"apply_layout(s,index,layout,None,cx)","layout entry lost real dispatch")?;
+    let apply=body(s.panes,"fn apply_layout(")?;
+    require(apply,"!s.is_primary || s.session_closing.is_some()","layout lost primary/closing admission")?;
+    require(apply,"make_peer(s,index,initial_path,initial_bound,initial_home,cx)","layout lost peer construction")?;
+    require(apply,"commit_layout(s,index,layout,prepared,","layout bypasses commit")?;
+    let implementation=body(s.panes,"fn make_peer(")?;
+    let commit=body(s.panes,"fn commit_layout(")?;
+    require(commit,"panes.model.commit(layout,prepared)","prepared peers are not committed to the tab")?;
+    require(commit,"prepare(s,cx)","layout no longer publishes to peers")?;
+    require(body(s.panes,"fn prepare(")?,"tab.panes.shared_layout.set(tab.panes.model.geometry.layout)","shared current layout is not published")?;
+    require(commit,"let panes=&mut s.tabs[index].panes;","pane commit lost its current tab owner")?;
+    for (needle,reason) in [
         ("PanelLease::acquire()","pane capacity lease is missing"),("DirectoryRuntime::new()","peer has no real directory runtime"),
         ("Browser::new(","peer has no full Browser"),("s.operations.clone()","peers no longer share the operation coordinator"),
         ("sidebar_width:s.tabs[index].panes.sidebar_width.clone()","peer sidebar width is no longer shared"),
-        ("shared_layout:s.tabs[index].panes.shared_layout.clone()","peer layout state is no longer shared"),
-        ("panes.model.commit(layout,prepared)","prepared peers are not committed to the tab"),
-        ("s.tabs[index].panes.shared_layout.set(layout)","shared current layout is not published")] {require(implementation,needle,reason)?;}
+        ("shared_layout:s.tabs[index].panes.shared_layout.clone()","peer layout state is no longer shared")] {require(implementation,needle,reason)?;}
     require(body(s.panes,"fn page_shell(")?,"slots.sidebar=super::pane_controls::sidebar(","active page lost its shared resizable sidebar")?;
     let window=body(s.host,"fn open_inner(")?;
     require(window,"DirectoryRuntime::new()","new window has no real directory runtime")?;
@@ -229,11 +237,14 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
     #[test] fn frontend_disclosures_and_native_pane_diagrams_are_required() {
         for (signature,from,to,reason) in [
             ("fn main_pane_items(","Icon::PaneLayout(2)","Icon::PaneLayout(1)","pane layout menu lost its matching native diagram"),
-            ("fn main_scope_items(","s.tree_tools=false;","s.tree_tools=true;","advanced disclosure must not retain legacy Tools"),
+            ("fn main_scope_items(","s.scope(scope,cx);","cx.notify();","search scope choice lost its owner"),
         ] {
             let mut s=baseline();let replacement=changed(s.menu,signature,from,to);
             s.menu=&replacement;rejected(s,reason);
         }
+        let mut s=baseline();let replacement=changed(s.filter,"fn toggle_instant_folder_filter(",
+            "self.tree_tools=false;","self.tree_tools=true;");
+        s.filter=&replacement;rejected(s,"advanced disclosure must not retain legacy Tools");
         let mut s=baseline();let replacement=changed(s.main,"impl Render for Browser {",
             "kind == TabKind::Directory && self.advanced_search;",
             "kind == TabKind::Directory && (self.advanced_search || self.tabs[self.active].options.query.is_some());");
@@ -257,7 +268,7 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
             "path, None, sidebar_width","path, Some(duplicate_query), sidebar_width");
         s.parts=&replacement;rejected(s,"location-only navigation lost the shared chrome row");
         let mut s=baseline();let replacement=changed(s.navigation,"fn render_main_search_scope(",
-            "if filtered { ui_catalog::Glyph::Filter }","if false { ui_catalog::Glyph::Filter }");
+            "else if filtered {","else if false {");
         s.navigation=&replacement;rejected(s,"folded local editors lost their visible active query indicator");
     }
     #[test] fn detached_sidebar_or_uncommitted_peer_is_rejected() {
@@ -267,7 +278,9 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
             ("s.operations.clone()","independent_operation_hub()","peers no longer share the operation coordinator"),
             ("PanelLease::acquire()","unbounded_panel()","pane capacity lease is missing"),
         ] {
-            let mut s=baseline();let replacement=changed(s.panes,"fn set_layout(",from,to);
+            let mut s=baseline();
+            let owner = if from.starts_with("panes.model.commit") { "fn commit_layout(" } else { "fn make_peer(" };
+            let replacement=changed(s.panes,owner,from,to);
             s.panes=&replacement;rejected(s,reason);
         }
     }
@@ -285,7 +298,7 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
     #[test] fn unmounted_toolbar_wrong_shortcut_or_noop_backend_is_rejected() {
         let mut s=baseline();let replacement=changed(s.main,"impl Render for Browser {","let top = self.render_toolbar(","let top = unused_toolbar(");
         s.main=&replacement;rejected(s,"first directory window lost its live toolbar");
-        let mut s=baseline();let replacement=changed(s.main,"fn fixed_keys(","\"ctrl-alt-2\",SplitWorkspace","\"ctrl-alt-2\",NewTab");
+        let mut s=baseline();let replacement=changed(s.main,"fn fixed_keys(","\"ctrl-alt-2\", SplitWorkspace","\"ctrl-alt-2\", NewTab");
         s.main=&replacement;rejected(s,"split shortcut or text-input gate changed");
         let mut s=baseline();let replacement=changed(s.host,"fn open_inner(","DirectoryRuntime::new()","no_runtime()");
         s.host=&replacement;rejected(s,"new window has no real directory runtime");

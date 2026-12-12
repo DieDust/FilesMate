@@ -7,13 +7,13 @@ impl Browser {
         {
             match key {
                 "toolbar-new-folder" => {
-                    return ui_catalog::CommandState::enabled(perm.can_write());
+                    return ui_catalog::CommandState::enabled(can_upload);
                 }
                 "toolbar-rename" => {
                     return ui_catalog::CommandState::enabled(has_sel && perm.can_write());
                 }
                 "toolbar-recycle" => {
-                    return ui_catalog::CommandState::enabled(has_sel && perm.can_recycle());
+                    return ui_catalog::CommandState::enabled(has_entries && perm.can_recycle());
                 }
                 "back" => {
                     return ui_catalog::CommandState::enabled(can_back);

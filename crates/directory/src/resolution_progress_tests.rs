@@ -189,7 +189,21 @@ fn p0_native_metadata_finishes_during_membership_scan_and_selection() {
     let p=panels.get_mut(&1).unwrap();p.scan_epoch+=1;p.revision+=1;p.selection_revision+=1;p.recent_pages.push_back(0);
     let snapshot=super::super::snapshot_pages(&c,p,None,&mut reads);
     assert_eq!(snapshot.len(),2);
-    assert!(reads.resolution.queued.iter().any(|task|task.entries.iter().any(|(_,e)|e.name=="b.txt")),"new cached members must request metadata without another UI Page request");
+    // A native parent record can already supply listing attributes. This is
+    // not verification for file operations, and needs no passive child read.
+    let (_, member) = snapshot.iter().find(|(_, row)| row.entry.name == "b.txt").unwrap();
+    assert!(member.entry.details.verification.pending());
+    let queued = |reads: &Reads| reads.resolution.queued.iter()
+        .flat_map(|task| &task.entries).filter(|(id, _)| *id == member.id).count();
+    assert_eq!(queued(&reads), usize::from(member.entry.details.attributes.is_none()));
+    // Exercise the missing-attribute path even on NTFS. A second observation
+    // of the same pending row must not schedule a duplicate read.
+    let mut incomplete = member.clone();
+    incomplete.entry.details.attributes = None;
+    for _ in 0..2 {
+        assert!(page(&mut reads, p, 0, std::slice::from_ref(&incomplete)));
+        assert_eq!(queued(&reads), 1);
+    }
     drop(release);
     let until=Instant::now()+Duration::from_secs(3);
     while Instant::now()<until && !c.entry(row.id).unwrap().details.verification.verified() {

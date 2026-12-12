@@ -813,7 +813,7 @@ pub fn drive_with_letter(
     id: impl Into<ElementId>, label: impl Into<SharedString>, capacity_label: impl Into<SharedString>,
     used: u64, total: u64, density: Density, t: &ThemeSnapshot, letter: Option<char>,
 ) -> Stateful<Div> {
-    crate::sidebar::presentation::drive(id,label,capacity_label,used,total,density,t,letter,false)
+    crate::sidebar::presentation::drive(id,label,capacity_label,used,total,density,t,letter,None)
 }
 
 /// Home shares the approved drive icon, capacity bar, theme and interaction style.
@@ -826,7 +826,7 @@ pub fn drive_card(
 }
 
 pub fn status_height(t: &ThemeSnapshot) -> f32 {
-    (super::metrics(t).gap * 3.5).max(25.)
+    (super::metrics(t).gap * 3.5).max(25.).max((t.details_font_size * 1.5).ceil() + 8.)
 }
 
 pub fn status(count: impl Into<SharedString>, recent: AnyElement, t: &ThemeSnapshot) -> Div {
@@ -842,7 +842,7 @@ pub fn status_with_content(count: AnyElement, recent: AnyElement, t: &ThemeSnaps
         .px(px(t.gap * 2.))
         .border_t_1()
         .border_color(rgb(t.border))
-        .text_size(px(super::ChromeRoles::STATUS))
+        .text_size(px(t.details_font_size))
         .child(div().flex_1().min_w_0().child(count))
         .child(recent)
 }

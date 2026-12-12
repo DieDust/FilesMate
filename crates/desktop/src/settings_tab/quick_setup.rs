@@ -103,7 +103,7 @@ impl Browser {
                 .bg(rgba((t.accent << 8) | 0x16))
                 .flex().items_center().justify_center().child(crate::ui_icons::brand(20.)))
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.))
-                .child(self.settings_subtitle(tr("新版功能介绍"), cx).whitespace_nowrap())
+                .child(self.settings_subtitle(tr("新版功能介绍"), cx).whitespace_normal())
                 .child(
                     div()
                         .flex()
@@ -134,8 +134,7 @@ impl Browser {
             .border_color(rgba((t.border << 8) | 0x58))
             .bg(ui_style::surface(&t, t.canvas))
             .child(crate::updates::structured_notes_view(&notes, &t));
-        let card = crate::notification_card::surface(&t, id, width)
-            .p(px(14.)).gap(px(10.))
+        let card = crate::notification_card::floating(&t, id, width)
             .child(heading).child(notes);
         crate::notification_card::place(window, crate::notification_card::Position::ReleaseNotes,
             ui_style::appear_menu((id, 2_u64), card, &t, true), 92)

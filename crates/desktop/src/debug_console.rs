@@ -429,6 +429,13 @@ pub(crate) fn emit(
     REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
+fn operation_failure(value: &serde_json::Value) -> Option<&str> {
+    value.pointer("/report/items")?.as_array()?.iter().find_map(|item| {
+        let state = item.get("state")?;
+        state.get("Failed").or_else(|| state.get("OutcomeUnknown"))?.as_str()
+    })
+}
+
 /// Bridge low-level JSON trace payloads into the flight recorder when Detailed Debug Mode is ON.
 pub(crate) fn ingest_verbose_json(value: &serde_json::Value) {
     if !is_debug_mode() {
@@ -443,6 +450,13 @@ pub(crate) fn ingest_verbose_json(value: &serde_json::Value) {
         event_name,
         "window_theme" | "input_drag_start" | "sort_viewport_frame"
     ) {
+        return;
+    }
+    if event_name == "file_operation_terminal" && let Some(error) = operation_failure(value) {
+        // Error may be on a late item, beyond the bounded trace preview.
+        let operation = value.pointer("/report/operation").and_then(|v| v.as_u64()).unwrap_or_default();
+        let detail = format!("operation={operation} · {}", error.chars().take(512).collect::<String>());
+        emit(Category::Anomaly, event_name, fm_settings::localization::tr("文件操作失败"), detail, None);
         return;
     }
     let category = if event_name.contains("error")
@@ -465,10 +479,13 @@ pub(crate) fn ingest_verbose_json(value: &serde_json::Value) {
         Category::Window
     };
     let mut detail = serde_json::to_string(value).unwrap_or_default();
-    if detail.len() > 360 {
-        detail = format!("{}…", detail.chars().take(360).collect::<String>());
+    if let Some((end, _)) = detail.char_indices().nth(360) {
+        detail.truncate(end);
+        detail.push('…');
     }
-    emit(category, event_name, format!("[trace] {event_name}"), detail, None);
+    let target = (event_name == "file_operation_captured").then(||
+        value.pointer("/request/captured/target/path").and_then(|p| p.as_str()).map(str::to_owned)).flatten();
+    emit(category, event_name, format!("[trace] {event_name}"), detail, target);
 }
 
 pub(crate) fn snapshot_events() -> Vec<DiagEvent> {
@@ -1714,9 +1731,22 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn reports_failure_even_after_a_long_success_and_does_not_count_cancellation_as_an_error() {
+        let ok = serde_json::json!({"report":{"items":[{"state":"Complete"},{"state":"Cancelled"}]}});
+        assert!(operation_failure(&ok).is_none());
+        for kind in ["Failed", "OutcomeUnknown"] {
+            let report = serde_json::json!({"report":{"items":[
+                {"state":"Complete","source":"x".repeat(500)},{"state":{(kind):"os error 5"}}
+            ]}});
+            assert_eq!(operation_failure(&report), Some("os error 5"));
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn export_report_writes_summary_events_and_live_state_with_masking() {
         let tmp = std::env::temp_dir().join(format!("fm-diag-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
+        let was_enabled = DEBUG_MODE.swap(true, Ordering::AcqRel);
         emit(
             Category::Anomaly,
             "test.blank_cache",
@@ -1724,6 +1754,7 @@ mod tests {
             "rows=4 cache=0 path=D:\\Secret\\drawing.dwg",
             Some(r"D:\Secret\drawing.dwg".into()),
         );
+        DEBUG_MODE.store(was_enabled, Ordering::Release);
         let snap = vec![WindowSnapshot {
             hwnd: 12345,
             role: "主窗口".into(),

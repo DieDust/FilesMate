@@ -16,6 +16,8 @@ fn compact_session_memory_defer_keeps_last_window_until_real_drained(){
     for name in ["source","target","profile","registry","directory","data"]{std::fs::create_dir(base.join(name)).unwrap();}
     let root=base.join("source");std::fs::write(root.join("kept.txt"),b"owned").unwrap();
     fm_application::configure_data_directory(&base.join("data")).unwrap();
+    #[cfg(feature = "experimental-compact-index")]
+    let directory_owner = crate::compact_product_startup::start_external().unwrap();
     let profile=fm_settings::profile_paths::resolve(&std::env::current_exe().unwrap(),&Request{mode:RequestedMode::Auto,data_override:Some(base.join("data")),settings_override:Some(base.join("profile")),local_app_data:None}).unwrap();
     let primary=match fm_settings::single_instance::coordinate(&profile,false).unwrap(){fm_settings::single_instance::Launch::Primary(p)=>Arc::new(p),_=>panic!("fresh fixture unexpectedly activated another process")};
     let(store,mut loaded)=fm_settings::Store::open(base.join("profile"),None).unwrap();
@@ -85,6 +87,8 @@ fn compact_session_memory_defer_keeps_last_window_until_real_drained(){
         }).detach();
     });
     fm_application::shutdown_index_background();
+    #[cfg(feature = "experimental-compact-index")]
+    directory_owner.shutdown(Duration::from_secs(30)).unwrap();
     assert!(observed_wait.get(),"never reached actual session-memory defer with real Draining");
     result.borrow_mut().take().expect("real window-close callback required").unwrap();
 }

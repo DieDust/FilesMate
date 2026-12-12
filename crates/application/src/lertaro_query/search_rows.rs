@@ -14,7 +14,7 @@ pub(super) struct Rows {
     #[cfg(feature = "experimental-native-filename-index")]
     names: Option<Arc<name_order::NameOrder>>,
     #[cfg(feature = "experimental-native-filename-index")]
-    descending: bool,
+    pub(super) descending: bool,
 }
 
 pub(super) fn result_row(index: usize, entry: Entry) -> DirectoryRow {
@@ -222,7 +222,7 @@ mod sorting {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            self.entries.sort_unstable_by(|a, b| self.order.compare_for_storage(a, b));
+            self.order.sort_for_storage(&mut self.entries);
             let mut file = tempfile::NamedTempFile::new()?;
             {
                 let mut writer = BufWriter::new(file.as_file_mut());
@@ -239,7 +239,7 @@ mod sorting {
         pub fn finish(mut self, cancel: &Cancel) -> io::Result<Rows> {
             let descending = self.order.name_direction();
             if self.runs.is_empty() {
-                self.entries.sort_unstable_by(|a, b| self.order.compare_for_storage(a, b));
+                self.order.sort_for_storage(&mut self.entries);
                 let names = descending.map(|_| {
                     let mut builder = name_order::Builder::default();
                     let mut previous = None;
@@ -365,6 +365,43 @@ mod tests {
     use fm_contracts::{Cancel, EntryGrouping, FileId, SearchSnapshot, ViewOptions};
     use fm_directory::alphabet_jump::Scope;
     use fm_query::conditions::SearchQuery;
+
+    #[test]
+    fn cached_name_keys_match_the_merge_order_across_runs_and_ties() {
+        let query = SearchQuery { text: "report".into(), ..Default::default() };
+        let names = ["Report2", "REPORT2", "Report02", "Report12", "财务", "資料", "見積書", "ΩΣ", "İ"];
+        let entries: Vec<_> = (0..4127).map(|i| {
+            let name = names[i * 17 % names.len()];
+            Entry {
+                file: LocatedFile { id: FileId { volume: 7, object: i as u64 },
+                    path: format!(r"C:\batch\{i}\{name}").into() },
+                name: name.into(), is_dir: i % 5 == 0, is_link: false, size: (i % 7) as u64,
+                modified_ms: 0, details: Default::default(),
+            }
+        }).collect();
+        let mut search = SearchSnapshot::default();
+        search.sort = "name".into();
+        search.ranking.smart_enabled = true;
+        search.ranking.secondary_sort = Some("size".into());
+        search.ranking.secondary_descending = true;
+        let options = ViewOptions { search: Some(search), grouping: EntryGrouping::FilesFirst, ..Default::default() };
+        let order = fm_index::native_entry_order(&options, &query).unwrap();
+        let mut sorter = Sorter::new(&order);
+        for entry in &entries { sorter.push(entry.clone()).unwrap(); }
+        let mut rows = sorter.finish(&Cancel::default()).unwrap();
+        for descending in [false, true] {
+            let mut options = options.clone();
+            options.search.as_mut().unwrap().descending = descending;
+            let order = fm_index::native_entry_order(&options, &query).unwrap();
+            let mut expected = entries.clone();
+            expected.sort_by(|a, b| order.compare(a, b));
+            assert!(rows.set_name_direction(descending));
+            for (i, page) in expected.chunks(137).enumerate() {
+                let found = rows.page(i * 137, page.len()).unwrap();
+                assert!(found.iter().map(|r| &r.entry).eq(page));
+            }
+        }
+    }
 
     #[test]
     fn descending_name_keeps_folder_order_and_equal_name_ties() {

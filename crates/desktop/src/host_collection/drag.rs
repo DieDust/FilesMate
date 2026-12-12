@@ -439,10 +439,7 @@ impl Browser {
                     s.operation_error(fm_settings::localization::tr("收纳或来源已变化；未添加引用").into(),cx);return;
                 }
                 match result {
-                    Ok(candidate)=>{if s.collection_commit(original.revision,candidate,cx) {
-                        s.collection.set_open(true, true);
-                        s.operation_error(fm_settings::localization::tr("已加入收纳引用；原文件保持原位").into(),cx);
-                    }},
+                    Ok(candidate) => s.accept_collection_add(original.revision, candidate, None, cx),
                     Err(error)=>s.operation_error(error,cx),
                 }
                 cx.notify();

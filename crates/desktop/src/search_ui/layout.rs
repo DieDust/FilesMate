@@ -396,7 +396,8 @@ mod tests {
             "search-clear-query",
             "search-settings",
             "search-close",
-            "search-more",
+            "quick-all-results",
+            "quick-inline-details",
             "quick-clear-folder",
             "search-apply",
             "search-clear-current",
@@ -599,7 +600,7 @@ mod page_id_checks {
         assert_eq!(native_id("search-page-previous", None), Some(55002));
         assert_eq!(native_id("search-page-next", None), Some(55003));
         assert_ne!(
-            native_id("search-more", None),
+            native_id("quick-all-results", None),
             native_id("search-page-next", None)
         );
         assert!(native_id("search-page-next", None).unwrap() < (1 << 48));

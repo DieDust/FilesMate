@@ -241,7 +241,10 @@ fn wake_native_actor() {
     if let Some(client) = CLIENT.get() { let _ = client.tx.try_send(Work::NativeChanged); }
 }
 
-enum Work{Command(Command),Ancestor{ticket:Ticket,qg:u64,revision:u64,file:LocatedFile,levels_up:usize,reply:SyncSender<Result<IndexDirectoryScope,String>>},Stop(SyncSender<()>),NativeChanged}
+enum Work{Command(Command),Ancestor{ticket:Ticket,qg:u64,revision:u64,file:LocatedFile,levels_up:usize,reply:SyncSender<Result<IndexDirectoryScope,String>>},Stop(SyncSender<()>),NativeChanged,
+    #[cfg(feature = "experimental-native-filename-index")]
+    QueryReady,
+}
 struct Client{allow_multiple:bool,native:bool,tx:SyncSender<Work>,sessions:Mutex<HashSet<u64>>,stop:Cancel}
 static SOURCE_HEALTHY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 pub fn source_ready()->bool{SOURCE_HEALTHY.load(Ordering::Acquire)}
@@ -312,6 +315,8 @@ fn spawn_query_actor(c: Config, scope: fm_index::read_scope::ReadScope, expected
                     let _ = reply.try_send(ancestor_for(&scope, &panels, ticket, qg, revision, &file, levels_up));
                 }
                 Ok(Work::Command(command)) => handle(&c, &scope, expected.as_ref(), &mut panels, command),
+                #[cfg(feature = "experimental-native-filename-index")]
+                Ok(Work::QueryReady) => {} // The regular poll below consumes the result.
                  Ok(Work::NativeChanged) => {
                      let epoch = backend::epoch();
                      for panel in panels.values_mut().filter(|panel| panel.authority_epoch == epoch && !panel.cancel.is_cancelled()) {
@@ -606,6 +611,17 @@ fn handle(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Option<&Loca
  #[cfg(not(feature = "experimental-native-filename-index"))]
  let reordering = false;
  if !reordering { p.publish(); }
+ // A newly submitted full search must not wait for the periodic 500 ms
+ // revision check. Check only this panel, using the same source, revision,
+ // cancellation and worker limits as the regular refresh. Pending sources
+ // still wake on publication, and reused/reordered rows need no new scan.
+ #[cfg(feature = "experimental-native-filename-index")]
+ if complete_filename_query && !reordering && p.host_revision == 0
+     && !p.failed && !p.cancel.is_cancelled() && !backend::native_pending()
+ {
+     let revision = backend::status(c, &p.cancel);
+     full_search::refresh(&mut p, &revision);
+ }
  panels.insert(ticket.session,p);},Err(message)=>{let _=reply.try_send(DirectoryUpdate::Error{ticket,message});}}
  },Command::Directory(D::Close(id))=>{if let Some(p)=panels.remove(&id){p.cancel.cancel();}},Command::Directory(d)=>{
   let Some(t)=ticket(&d)else{return};let Some(p)=panels.get_mut(&t.session).filter(|p|p.ticket==t)else{reject_old_action(d,t);return};if p.cancel.is_cancelled(){reject_old_action(d,t);return}
@@ -878,8 +894,10 @@ fn query_rows(
         rows.push(DirectoryRow { tree_lines: None, id: RowId(0), entry, depth: 0, expanded: false, selected: false, available: true, state: LoadState::Complete });
     }
 
-    let mut seen = HashSet::new();
-    rows.retain(|row| seen.insert((row.entry.file.id, row.entry.file.path.clone())));
+    {
+        let mut seen = HashSet::with_capacity(rows.len());
+        rows.retain(|row| seen.insert((row.entry.file.id, row.entry.file.path.clone())));
+    }
     if backend::native_limit().is_none() {
         let snapshot = options.search.as_ref().expect("validated search");
         let literal = if snapshot.ranking.smart_enabled {

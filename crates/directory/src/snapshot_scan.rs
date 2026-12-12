@@ -8,7 +8,7 @@ use std::time::Instant;
 pub(crate) enum Progress<'a> {
     None,
     Names(&'a mut dyn FnMut(&Entry)),
-    Dates {
+    Ranked {
         window: crate::date_first_page::Window,
         publish: &'a mut dyn FnMut(Vec<Entry>),
     },
@@ -23,7 +23,7 @@ impl Progress<'_> {
 
     #[cfg(windows)]
     fn native_entry(&mut self, entry: &Entry, key: Option<&str>) {
-        if let Self::Dates { window, .. } = self {
+        if let Self::Ranked { window, .. } = self {
             if let Some(key) = key {
                 window.observe(entry, key);
             } else {
@@ -35,14 +35,14 @@ impl Progress<'_> {
     }
 
     #[cfg(windows)]
-    fn is_date_page(&self) -> bool {
-        matches!(self, Self::Dates { .. })
+    fn is_ranked_page(&self) -> bool {
+        matches!(self, Self::Ranked { .. })
     }
 
     #[cfg(windows)]
     fn native_complete(&mut self, cancel: &Cancel) {
         if !cancel.is_cancelled()
-            && let Self::Dates { window, publish } = self
+            && let Self::Ranked { window, publish } = self
         {
             publish(window.take_rows());
         }
@@ -209,7 +209,7 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
         // before the SQLite stage is written. The same observed rows flow into
         // the stage below. Larger directories spill into the original stream.
         let mut native_exhausted = false;
-        if progress.is_date_page() && !prefetched_inline {
+        if progress.is_ranked_page() && !prefetched_inline {
             const MAX_ENTRIES: usize = 4096;
             const MAX_BYTES: usize = 2 * 1024 * 1024;
             let mut prefetched = Vec::with_capacity(MAX_ENTRIES);

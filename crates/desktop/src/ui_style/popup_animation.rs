@@ -40,10 +40,9 @@ impl SubmenuOpenings {
 
 /// A bounded, one-shot secondary-surface entry. The movement settles ahead of the fade.
 pub fn entry_sample(progress: f32, above_anchor: bool) -> (f32, f32) {
-    let p = if progress.is_finite() { progress.clamp(0., 1.) } else { 1. };
-    let opacity = 0.45 + 0.55 * (1. - (1. - p).powi(3));
-    let offset = (1. - p).powi(4) * if above_anchor { 7. } else { -7. };
-    (opacity, offset)
+    let remaining = 1. - super::motion::ease_out(progress);
+    let offset = remaining * remaining * if above_anchor { 4. } else { -4. };
+    (1. - 0.24 * remaining, offset)
 }
 #[cfg(test)] mod tests {
     use super::*;
@@ -51,7 +50,7 @@ pub fn entry_sample(progress: f32, above_anchor: bool) -> (f32, f32) {
         for above in [false, true] {
             let mut last = 0.;
             for i in 0..=100 { let (alpha, offset)=entry_sample(i as f32 / 100.,above);
-                assert!(alpha >= last && alpha <= 1. && offset.abs() <= 7.); last=alpha;
+                assert!(alpha >= last && (0.75..=1.).contains(&alpha) && offset.abs() <= 4.); last=alpha;
             }
             assert_eq!(entry_sample(1.,above),(1.,0.));
             assert_eq!(entry_sample(f32::NAN,above),(1.,0.));

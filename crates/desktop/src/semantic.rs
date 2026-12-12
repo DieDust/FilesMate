@@ -361,6 +361,9 @@ impl Element for Semantic {
         if !f.nodes.contains_key(&f.focus) {
             f.focus = NodeId(1);
         }
+        // Embedded panes publish through the host's combined tree. Their
+        // local nodes and routes are still needed, but no second snapshot is.
+        let Some(bridge) = self.bridge.clone() else { return; };
         let update = TreeUpdate {
             nodes: f
                 .nodes
@@ -377,7 +380,7 @@ impl Element for Semantic {
         };
         let epoch = f.epoch;
         drop(f);
-        if let Some(bridge) = self.bridge.clone() {
+        {
             // Updating/raising UIA can re-enter WM_GETOBJECT. Defer past rendering.
             w.defer(cx, move |_, _| {
                 let events = { bridge.borrow_mut().publish(epoch, update) };

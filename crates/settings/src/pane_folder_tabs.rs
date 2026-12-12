@@ -29,10 +29,10 @@ pub fn pane_tab_title(value: &str) -> Result<Option<String>, String> {
     Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
-fn validate_title(value: Option<&str>) -> Result<(), String> {
+pub(super) fn validate_title(value: Option<&str>) -> Result<(), String> {
     if let Some(value) = value
         && pane_tab_title(value)?.as_deref() != Some(value) {
-        return Err("Invalid saved folder tab title".into());
+        return Err(crate::localization::tr("workspace.pane_tab.invalid_title").into());
     }
     Ok(())
 }
@@ -571,6 +571,7 @@ mod tests {
             order: DEFAULT_PANE_ORDER,
             peer_kinds: vec![],
             peer_tags: Default::default(),
+            peer_titles: Default::default(),
             folder_tabs: Some(folder_tabs),
         });
         let navigation = Navigation {
@@ -604,6 +605,7 @@ mod tests {
             order: DEFAULT_PANE_ORDER,
             peer_kinds: vec![],
             peer_tags: Default::default(),
+            peer_titles: Default::default(),
             folder_tabs: Some(old_tabs),
         });
         let mut navigation = Navigation {

@@ -1167,13 +1167,18 @@ fn snapshot_pages(c: &Catalog, p: &Panel, focus: Option<usize>, reads:&mut Reads
     }
     starts.truncate(DIRECTORY_UI_PAGES);
     let mut rows=Vec::new(); let mut bytes=4096;
+    // Serialize to the same wire format for the exact frame bound, reusing
+    // the scratch buffer instead of growing a fresh Vec for every row.
+    let mut scratch = Vec::new();
     for start in starts {
         let Ok(page)=c.page(p.ticket.session,start) else {continue};
         // Rows inserted into an already cached page also need demand resolution.
         // Existing in-flight observations are deduplicated by file identity/version.
         let _=resolution::page(reads,p,start,&page);
         for (offset,row) in page.into_iter().enumerate() {
-            let cost=serde_json::to_vec(&row).map_or(MAX_FRAME_BYTES,|r|r.len()+32);
+            scratch.clear();
+            if serde_json::to_writer(&mut scratch, &row).is_err() { return rows; }
+            let cost = scratch.len() + 32;
             if bytes+cost>MAX_FRAME_BYTES/2 { return rows; }
             bytes+=cost;rows.push((start+offset,row));
         }
@@ -1209,8 +1214,8 @@ fn apply_file_focus(catalog: &mut Catalog, panel: &mut Panel, anchor: usize) -> 
     }
     Some((index, anchor_index))
 }
-fn date_order(catalog: &Catalog, panel: &Panel) -> Option<crate::date_first_page::Order> {
-    (!panel.watch_recursive).then(|| catalog.native_date_order(&panel.options)).flatten()
+fn first_page_order(catalog: &Catalog, panel: &Panel) -> Option<crate::date_first_page::Order> {
+    (!panel.watch_recursive).then(|| catalog.native_page_order(&panel.options)).flatten()
 }
 
 fn provisional_page(session:&FirstBatchSession<Entry>, start: usize, count: usize,
@@ -1663,7 +1668,7 @@ fn run(
                         (identity==session.root_identity()).then(||DirectoryUpdate::ProvisionalRows{
                         provisional_epoch:session.epoch(),
                             ticket:p.ticket,revision:p.revision,query_generation:p.query_generation,root,
-                            rows:provisional_page(session,0,crate::date_first_page::ROWS,date_order(&catalog,p)),total_seen:session.row_count(),
+                            rows:provisional_page(session,0,crate::date_first_page::ROWS,first_page_order(&catalog,p)),total_seen:session.row_count(),
                         })
                     });
                     if let Some(update)=update {
@@ -2018,7 +2023,7 @@ fn run(
                     (identity==session.root_identity()).then(||DirectoryUpdate::ProvisionalRows{
                         provisional_epoch:session.epoch(),
                         ticket:p.ticket,revision:p.revision,query_generation:p.query_generation,root,
-                        rows:provisional_page(session,0,crate::date_first_page::ROWS,date_order(&catalog,p)),total_seen:session.row_count(),
+                        rows:provisional_page(session,0,crate::date_first_page::ROWS,first_page_order(&catalog,p)),total_seen:session.row_count(),
                     })
                 });
                 p.provisional_publish_pending=false;
@@ -2334,7 +2339,7 @@ fn run(
                                 let lease_started=Instant::now();
                                 let provisional_epoch=(id==p.root&&p.provisional_active)
                                     .then(||p.provisional.as_ref().map(FirstBatchSession::epoch)).flatten();
-                                let order = (id == p.root).then(|| date_order(&catalog,p)).flatten();
+                                let order = (id == p.root).then(|| first_page_order(&catalog,p)).flatten();
                                 let snapshot = order.is_some() || !resolution::requires_exact(&p.options);
                                 let scan=if let Some(epoch)=provisional_epoch {
                                     p.provisional_watch_generation=watcher.as_ref().and_then(|watcher|
@@ -2453,7 +2458,7 @@ fn run(
             // usable rows while it runs; inaccessible retained descendants cannot cause
             // an automatic resync loop after the attempted scan has terminated.
             if p.dirty && p.pending.is_none() && resolution::requires_exact(&p.options)
-                && date_order(&catalog,p).is_none()
+                && (p.watch_recursive || catalog.native_date_order(&p.options).is_none())
                 && !p.cancel.is_cancelled() && !p.running && !p.sort_waiting
                 && !matches!(p.state,LoadState::Failed(_)) && catalog.pending_metadata(p.root).unwrap_or(false) {
                 let _=catalog.resync_queue(p.ticket.session);
@@ -3511,7 +3516,7 @@ fn handle_queued(
                     // retire the preview so results from its old order stay private.
                     if (options != p.options || query_generation > p.query_generation)
                         && (p.revision != 0 || !p.inflight.is_empty()
-                            || (options != ViewOptions::default() && c.native_date_order(&options).is_none()))
+                            || (options != ViewOptions::default() && c.native_page_order(&options).is_none()))
                     {
                         discard_provisional(p);
                     }
@@ -3668,7 +3673,7 @@ fn handle_queued(
                     let provisional=p.provisional_active.then(||p.provisional.as_ref()).flatten()
                         .filter(|session|root_identity==Some(session.root_identity()));
                     let rows=if let Some(session)=provisional {
-                        provisional_page(session,start,DIRECTORY_PAGE,date_order(c,p))
+                        provisional_page(session,start,DIRECTORY_PAGE,first_page_order(c,p))
                     }else{
                         let rows={
                             let _page_timing=fm_contracts::directory_timing::Span::new("catalog_page",&p.path);

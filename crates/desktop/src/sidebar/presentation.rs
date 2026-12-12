@@ -227,8 +227,9 @@ pub(crate) fn drive(
     density: Density,
     t: &ThemeSnapshot,
     letter: Option<char>,
-    is_selected: bool,
+    sidebar: Option<(bool, f32)>,
 ) -> Stateful<Div> {
+    let is_selected = sidebar.is_some_and(|(selected, _)| selected);
     let m = metrics(t);
     let label = label.into();
     let capacity = capacity.into();
@@ -240,8 +241,16 @@ pub(crate) fn drive(
     let bar = chrome::capacity_fraction(used, total);
     let icon =
         Icon::SidebarDrive(letter).render(t, m.icon, if is_selected { t.accent } else { t.text });
-    // One information component serves both the sidebar and Home. Keep capacity
-    // on one measured line; middle elision preserves its unit and the tooltip retains the full reading.
+    // The Home card and sidebar share the same measured capacity label.
+    // Only split a sidebar row, keeping numbers and units on one line.
+    let split = density.sidebar_labels() && sidebar.is_some_and(|(_, width)| {
+        let reserved = 16. + 2. * m.padding + m.icon + m.gap + m.label * 1.1;
+        // Reserve space for two four-digit amounts with decimals and the unit.
+        named_drive || width - reserved < m.secondary * 9.5
+    });
+    let capacity_label = || ui_elided_label::label(
+        capacity.clone(), m.secondary, ui_elided_label::Elide::Middle,
+    ).align_right();
     let row = div()
         .id(id).w_full()
         .h_auto().min_h(px(if density.sidebar_labels() {m.drive}else{m.row}))
@@ -267,10 +276,12 @@ pub(crate) fn drive(
                     .child(div().w(px(m.label * if named_drive {11.} else if letter.is_some() {1.1} else {4.}))
                         .max_w(relative(if named_drive {0.56} else {0.32})).min_w_0().flex_shrink_0().child(ui_elided_label::label(
                         label, m.label, ui_elided_label::Elide::Tail)))
-                    .child(div().flex_1().min_w_0().text_color(rgb(t.muted))
-                        .child(ui_elided_label::label(capacity, m.secondary, ui_elided_label::Elide::Middle).align_right())))
+                    .when(!split, |d| d.child(div().flex_1().min_w_0()
+                        .text_color(rgb(t.muted)).child(capacity_label()))))
                 .when(!density.sidebar_labels(), |d| d.justify_center()),
         )
+        .when(split, |d| d.py(px(4.)).child(div().flex_none().w_full().min_w_0()
+            .text_color(rgb(t.muted)).child(capacity_label())))
         .when(density.sidebar_labels(), |d| {
             d.children(bar.map(|fraction| {
                         let fill_color = if fraction >= 0.90 { t.danger } else { t.accent };

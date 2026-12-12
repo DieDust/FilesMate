@@ -45,10 +45,20 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
         .collect::<Vec<_>>();
     require_stopped(&executables)?;
 
-    let menu = env.programs.join(channel.display_name);
-    no_reparse(&menu)?;
-    require_separate(target, &menu)?;
-    let mut shortcuts = owned_shortcuts(env, channel, target, &menu)?;
+    let mut menus = Vec::new();
+    let mut shortcuts = Vec::new();
+    for folder in [Some(channel.display_name), channel.legacy_display_name, channel.alternate_menu()]
+        .into_iter().flatten()
+    {
+        let menu = env.programs.join(folder);
+        require_separate(target, &menu)?;
+        let name = if Some(folder) == channel.alternate_menu() { channel.display_name } else { folder };
+        let owned = owned_shortcuts(env, target, &menu, name)?;
+        if !owned.is_empty() {
+            menus.push(menu);
+            shortcuts.extend(owned);
+        }
+    }
     let registration = Registration::new(env, channel);
     let snapshot = registration.snapshot(target)?;
 
@@ -142,7 +152,7 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
     directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     for directory in directories
         .into_iter()
-        .chain([menu.as_path(), target.as_path()])
+        .chain(menus.iter().map(PathBuf::as_path).chain([target.as_path()]))
     {
         remove_if_empty(directory)?;
     }
@@ -173,9 +183,9 @@ fn remove_if_empty(path: &Path) -> Result<()> {
     }
 }
 
-struct LinkBackup {
-    path: PathBuf,
-    bytes: Vec<u8>,
+pub(crate) struct LinkBackup {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: Vec<u8>,
     removed: bool,
 }
 
@@ -203,17 +213,18 @@ impl LinkBackup {
     }
 }
 
-fn owned_shortcuts(
+pub(crate) fn owned_shortcuts(
     env: &Environment,
-    channel: Channel,
     target: &Path,
     menu: &Path,
+    name: &str,
 ) -> Result<Vec<LinkBackup>> {
+    no_reparse(menu)?;
     let mut owned = Vec::new();
     for (path, uninstall) in [
-        (menu.join(format!("{}.lnk", channel.display_name)), false),
+        (menu.join(format!("{name}.lnk")), false),
         (
-            menu.join(format!("Uninstall {}.lnk", channel.display_name)),
+            menu.join(format!("Uninstall {name}.lnk")),
             true,
         ),
     ] {
@@ -224,7 +235,11 @@ fn owned_shortcuts(
             Ok(_) => {}
         }
         let bytes = read_limited(&path, 1024 * 1024)?;
-        let shortcut = Shortcut::read(&path)?;
+        // An unreadable or customized launcher does not establish ownership.
+        let Ok(shortcut) = Shortcut::read(&path) else { continue };
+        if !uninstall && !shortcut.arguments.is_empty() {
+            continue;
+        }
         let Ok(destination) = full_path(&shortcut.target) else {
             continue;
         };
@@ -327,6 +342,25 @@ mod tests {
             b"user settings"
         );
         assert_eq!(fs::read_dir(target)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn uninstall_preserves_an_unrelated_launcher_and_removes_the_alternate() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (env, channel, target) = fixture(workspace.path())?;
+        let normal = env.programs.join(channel.display_name).join("FilesMate.lnk");
+        let alternate = env.programs.join(channel.alternate_menu().unwrap()).join("FilesMate.lnk");
+        for link in [&normal, &alternate] {
+            fs::create_dir_all(link.parent().unwrap())?;
+        }
+        let other = target.join("keep.txt");
+        Shortcut::write(&normal, &other, &target, "Other application")?;
+        let original = fs::read(&normal)?;
+        Shortcut::write(&alternate, &target.join(MAIN), &target, channel.display_name)?;
+        run(&env, channel, &target)?;
+        assert_eq!(fs::read(&normal)?, original);
+        assert!(!alternate.exists());
         Ok(())
     }
 

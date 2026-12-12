@@ -134,6 +134,8 @@ pub struct SavedTab {
     pub page_kind: SavedPageKind,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
     /// Optional in older profiles; peer points never recursively contain pane layouts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panes: Option<SavedPanes>,
@@ -228,6 +230,9 @@ pub struct SavedPanes {
     /// An older version can restore these peers as ordinary directories.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_tags: BTreeMap<usize, SavedTagScope>,
+    /// Top-level captions keyed by peer index, with zero denoting the first peer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_titles: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_tabs: Option<SavedPaneFolderTabs>,
 }
@@ -236,12 +241,16 @@ impl SavedPanes {
         let count = self.layout.count();
         let order = &self.order[..count];
         if self.active>=count || self.peers.len()!=count-1
+            || self.peer_titles.keys().any(|&index| index >= self.peers.len())
             || !self.peer_kinds.is_empty() && self.peer_kinds.len() != self.peers.len()
             || order.iter().enumerate().any(|(index, slot)| *slot >= count || order[..index].contains(slot))
             || self.ratios.iter().any(|r|!r.is_finite() || *r<=0. || *r>=1.) {
             return Err("Saved pane layout, ratios or peer count are invalid".into());
         }
         for peer in &self.peers {validate_point(peer)?;}
+        for title in self.peer_titles.values() {
+            pane_folder_tabs::validate_title(Some(title))?;
+        }
         for (&index, scope) in &self.peer_tags {
             if index >= self.peers.len()
                 || self.peer_kinds.get(index).is_some_and(|kind| *kind != SavedPeerKind::Directory)
@@ -277,6 +286,7 @@ impl SavedTab {
         Self {
             page_kind: SavedPageKind::Directory,
             pinned: false,
+            custom_title: None,
             panes: None,
             directory: p.directory,
             options: p.options,
@@ -380,6 +390,7 @@ impl Navigation {
         }
         for t in self.tabs.iter().chain(self.closed.iter().map(|closed| &closed.tab)) {
             validate_point(&t.point())?;
+            pane_folder_tabs::validate_title(t.custom_title.as_deref())?;
             if t.page_kind==SavedPageKind::Search {
                 if t.options.query.is_none() || t.options.search.is_none() || t.panes.is_some() {
                     return Err("Saved search page requires a captured query and a single result owner".into());
@@ -450,6 +461,7 @@ mod recursive_presentation_tests {
         let mut tab = SavedTab {
             page_kind: SavedPageKind::Directory,
             pinned: false,
+            custom_title: None,
             panes: None,
             directory: fm_contracts::SavedRoot { id: None, path: std::env::temp_dir() },
             options: ViewOptions::default(), scope: SearchScope::Directory, depth: 1,
@@ -502,7 +514,7 @@ mod pane_persistence_tests {
     }
     fn panes()->SavedPanes {
         SavedPanes {layout:SavedPaneLayout::LeftOneRightTwo,ratios:[0.37,0.61],active:2,
-            peers:vec![point("peer-a"),point("peer-b")],order:DEFAULT_PANE_ORDER,peer_kinds:vec![],peer_tags:BTreeMap::new(),folder_tabs:None}
+            peers:vec![point("peer-a"),point("peer-b")],order:DEFAULT_PANE_ORDER,peer_kinds:vec![],peer_tags:BTreeMap::new(),peer_titles:BTreeMap::new(),folder_tabs:None}
     }
     #[test]
     fn layouts_ratios_active_peer_and_paths_roundtrip_with_legacy_default() {
@@ -513,6 +525,34 @@ mod pane_persistence_tests {
         let mut legacy=value;legacy.as_object_mut().unwrap().remove("panes");
         assert_eq!(serde_json::from_value::<SavedTab>(legacy).unwrap().panes,None);
         assert!(tab.navigation_only().panes.is_none());
+    }
+    #[test]
+    fn top_and_folder_tab_names_roundtrip_independently() {
+        let mut tab = SavedTab::from_point(point("primary"));
+        let mut split = panes();
+        let mut folders = SavedPaneFolderTabs::default();
+        let right_folder = &mut folders.slots[1];
+        let id = right_folder.append(&SavedTab::from_point(split.peers[0].clone())).unwrap();
+        assert!(right_folder.rename(id, Some("Folder alias".into())));
+        split.folder_tabs = Some(folders);
+        tab.panes = Some(split);
+
+        // Older sessions have the folder alias but no saved top-level names.
+        let legacy: SavedTab = serde_json::from_value(serde_json::to_value(&tab).unwrap()).unwrap();
+        assert!(legacy.custom_title.is_none());
+        assert!(legacy.panes.as_ref().unwrap().peer_titles.is_empty());
+        assert_eq!(legacy.panes.as_ref().unwrap().folder_tabs, tab.panes.as_ref().unwrap().folder_tabs);
+
+        tab.custom_title = Some("Primary alias".into());
+        tab.panes.as_mut().unwrap().peer_titles.insert(0, "Peer alias".into());
+        let nav = Navigation { initialized: true, tabs: vec![tab.clone()], ..Default::default() };
+        let mut restored: Navigation = serde_json::from_slice(&serde_json::to_vec(&nav).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.tabs[0], tab);
+        assert!(restored.tabs[0].navigation_only().custom_title.is_none());
+
+        restored.tabs[0].panes.as_mut().unwrap().peer_titles.insert(2, "Missing peer".into());
+        assert!(restored.validate().is_err());
     }
     #[test]
     fn unbounded_or_invalid_layout_records_are_rejected_before_restore() {

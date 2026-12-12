@@ -639,7 +639,7 @@ fn verify_four_recycle_empty_scenarios_and_header_stability() {
 
                 // Wait for failed terminal
                 let deadline = Instant::now() + Duration::from_secs(5);
-                let (s4_refresh_req_on_fail, s4_err_visible_on_fail) = loop {
+                let (s4_refresh_req_on_fail, s4_reads_on_fail, s4_err_visible_on_fail) = loop {
                     Timer::after(Duration::from_millis(10)).await;
                     let state = host
                         .update(cx, |s, cx| {
@@ -649,6 +649,7 @@ fn verify_four_recycle_empty_scenarios_and_header_stability() {
                             (!hub.recycle.is_busy() && !page.running).then(|| {
                                 (
                                     hub.recycle.refresh_required(sess4),
+                                    s4.enumerate_calls.load(Ordering::SeqCst),
                                     hub.recycle
                                         .empty_feedback(sess4)
                                         .and_then(empty_motion::EmptyFeedback::failure)
@@ -694,9 +695,12 @@ fn verify_four_recycle_empty_scenarios_and_header_stability() {
                 .map_err(|e| e.to_string())?;
                 let (s4_dismiss_hdr, _) = draw_and_measure(window, &host, cx).await?;
 
-                if !s4_refresh_req_on_fail || s4_enum_calls != 2 {
+                // The normal UI drain may consume the refresh before we observe
+                // the terminal state. Require one pending or one completed re-read.
+                let refresh_accounted_for = matches!((s4_refresh_req_on_fail, s4_reads_on_fail), (true, 1) | (false, 2));
+                if !refresh_accounted_for || s4_enum_calls != 2 {
                     return Err(format!(
-                        "scenario 4 failed: expected failure to retain refresh (req={s4_refresh_req_on_fail}, enum_calls={s4_enum_calls})"
+                        "scenario 4 failed: expected exactly one refresh (pending={s4_refresh_req_on_fail}, before={s4_reads_on_fail}, after={s4_enum_calls})"
                     ));
                 }
                 if !s4_err_visible_on_fail || !s4_err_still_visible {

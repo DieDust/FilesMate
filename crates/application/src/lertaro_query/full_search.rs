@@ -21,7 +21,6 @@ pub(super) struct State {
     retry_after: Option<Instant>,
 }
 
-#[derive(Clone)]
 struct Cached {
     rows: Rows,
     revision: u64,
@@ -84,9 +83,10 @@ impl Drop for WorkerSlot {
     fn drop(&mut self) { ACTIVE.fetch_sub(1, Ordering::AcqRel); }
 }
 
-fn start(query: wire::Query, revision: u64, parent: &Cancel, cached: Option<&Cached>) -> Result<Option<Job>, String> {
+fn start(query: wire::Query, revision: u64, parent: &Cancel, cached: &mut Option<Cached>) -> Result<Option<Job>, String> {
     let Some(slot) = WorkerSlot::acquire() else { return Ok(None); };
-    let cached = cached.cloned();
+    // Retain the queued reorder until a worker slot is actually available.
+    let cached = cached.take();
     let reordering = cached.is_some();
     let cancel = parent.child();
     let worker = cancel.clone();
@@ -97,7 +97,13 @@ fn start(query: wire::Query, revision: u64, parent: &Cancel, cached: Option<&Cac
             Some(cached) => reorder(&query, &worker, cached),
             None => backend::collect_full_query(&query, &worker),
         };
-        if !worker.is_cancelled() { let _ = done.send(result); }
+        if !worker.is_cancelled() && done.send(result).is_ok() {
+            // Wake the actor without triggering a source refresh. If the queue
+            // is already full its next message also polls completed jobs.
+            if let Some(client) = super::CLIENT.get() {
+                let _ = client.tx.try_send(super::Work::QueryReady);
+            }
+        }
     }).map_err(|error| error.to_string())?;
     Ok(Some(Job { requested: revision, reordering, cancel, messages }))
 }
@@ -106,10 +112,19 @@ fn reorder(query: &wire::Query, cancel: &Cancel, cached: Cached) -> Batch {
     let order = super::native::entry_order(query)?;
     let mut sorter = super::search_rows::Sorter::new(&order);
     const BATCH: usize = 1024;
-    for start in (0..cached.rows.len()).step_by(BATCH) {
-        if cancel.is_cancelled() { return Err("Search cancelled".into()); }
-        for row in cached.rows.page(start, BATCH)? {
+    // Descending name views use an indirect display order. Keep paging
+    // those and disk-backed results in that order, including equal names.
+    if cached.rows.is_inline() && !cached.rows.descending {
+        for row in cached.rows.inline {
+            if cancel.is_cancelled() { return Err("Search cancelled".into()); }
             sorter.push(row.entry).map_err(|error| error.to_string())?;
+        }
+    } else {
+        for start in (0..cached.rows.len()).step_by(BATCH) {
+            if cancel.is_cancelled() { return Err("Search cancelled".into()); }
+            for row in cached.rows.page(start, BATCH)? {
+                sorter.push(row.entry).map_err(|error| error.to_string())?;
+            }
         }
     }
     let rows = sorter.finish(cancel).map_err(|error| error.to_string())?;
@@ -193,7 +208,7 @@ pub(super) fn refresh(panel: &mut Panel, status: &Result<u64, String>) {
     if panel.full.job.is_some() || panel.full.reorder.is_some() || panel.full.searched_revision >= *revision
         || panel.full.retry_after.is_some_and(|time| time > Instant::now()) { return; }
     let outcome = validate(fm_index::Scope::Global, &panel.options)
-        .and_then(|query| start(query, *revision, &panel.cancel, None));
+        .and_then(|query| start(query, *revision, &panel.cancel, &mut None));
     match outcome {
         Ok(job) => panel.full.job = job,
         Err(error) => panel.fail(&error),
@@ -213,14 +228,11 @@ pub(super) fn poll(panel: &mut Panel) {
         settle(panel, outcome, requested, Instant::now());
         return;
     }
-    let Some(cached) = panel.full.reorder.as_ref() else { return; };
+    if panel.full.reorder.is_none() { return; }
     let outcome = validate(fm_index::Scope::Global, &panel.options)
-        .and_then(|query| start(query, panel.full.searched_revision, &panel.cancel, Some(cached)));
+        .and_then(|query| start(query, panel.full.searched_revision, &panel.cancel, &mut panel.full.reorder));
     match outcome {
-        Ok(Some(job)) => {
-            panel.full.job = Some(job);
-            panel.full.reorder = None;
-        }
+        Ok(Some(job)) => panel.full.job = Some(job),
         Ok(None) => {}
         Err(error) => panel.fail(&error),
     }

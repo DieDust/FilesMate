@@ -78,10 +78,14 @@ impl Browser {
                     self.workspace_policy.inline_create=Some((self.tabs[self.active].session.id,target.clone()));
                     let tab=&mut self.tabs[self.active];
                     let Some(view)=tab.view.as_ref() else {return;};
-                    if tab.send_directory_command(&self.directories.client,crate::DirectoryCommand::Select {
+                    if let Err(error) = tab.send_directory_command(&self.directories.client,crate::DirectoryCommand::Select {
                         ticket:view.ticket,revision:view.revision,
                         selection:crate::SelectionCommand::Clear,primary:None,
-                    },cx).is_err() {self.workspace_policy.cancel_rename();return;}
+                    },cx) {
+                        self.workspace_policy.cancel_rename();
+                        self.operation_error(error, cx);
+                        return;
+                    }
                     tab.note_memory_selection_queued();tab.selection_fresh.clear();
                 }
                 self.naming = Some(FileRequest {
@@ -100,7 +104,7 @@ impl Browser {
                     cx.notify();
                 });
                 if inline {
-                    self.workspace_policy.focus_inline_rename = true;
+                    // sync_inline_rename focuses the editor after the selection clear is acknowledged.
                     crate::record(serde_json::json!({"event":"inline_create_begin","session":self.tabs[self.active].session.id,"directory":target}));
                 }
                 cx.notify();

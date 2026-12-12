@@ -13,7 +13,7 @@ fn builtins_retain_original_and_expose_complete_project_presets() {
     assert_eq!(
         builtin_skins::list().iter().map(|entry| entry.id).collect::<Vec<_>>(),
         [BuiltinSkinId::Original, BuiltinSkinId::Ocean, BuiltinSkinId::Paper,
-         BuiltinSkinId::Grove, BuiltinSkinId::Windows11, BuiltinSkinId::Explorer]
+         BuiltinSkinId::Grove, BuiltinSkinId::Gray, BuiltinSkinId::Explorer]
     );
     let id = BuiltinSkinId::Original;
     let document = builtin_skins::document(id);

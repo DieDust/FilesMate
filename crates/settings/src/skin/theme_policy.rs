@@ -31,9 +31,7 @@ impl ThemePolicy {
         appearance: Option<SystemAppearance>,
         revision: u64,
     ) -> ThemeSnapshot {
-        let mut effective = preferences.clone();
-        effective.skin = self.resolve(preferences.skin, appearance);
-        effective.theme(revision)
+        preferences.theme_for_mode(self.resolve(preferences.skin, appearance), revision)
     }
 }
 

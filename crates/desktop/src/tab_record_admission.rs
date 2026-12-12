@@ -17,11 +17,11 @@ impl Browser {
   let active=records.len().saturating_sub(1);
   self.fitted_navigation(records,closed,active,cx).map(|_| ())
  }
- pub(super) fn fitted_navigation(&self, records:Vec<fm_settings::SavedTab>, closed:Vec<fm_settings::SavedClosedTab>, active:usize, cx:&App)->Result<fm_settings::Navigation,String>{
+ pub(super) fn fitted_navigation(&self, records:Vec<fm_settings::SavedTab>, closed:Vec<fm_settings::SavedClosedTab>, active:usize, cx:&App)->Result<fm_settings::Snapshot,String>{
   let p=self.preferences.read(cx);
-  let mut snapshot=fm_settings::Snapshot{schema:fm_settings::SCHEMA,revision:p.revision.saturating_add(1),preferences:p.prefs.clone()};
+  let mut snapshot=fm_settings::Snapshot{schema:fm_settings::SCHEMA,revision:p.revision.checked_add(1).ok_or("设置版本已达上限")?,preferences:p.prefs.clone()};
   prepare_navigation(&mut snapshot,self.is_primary,records,closed,active)?;
-  Ok(if self.is_primary {snapshot.preferences.navigation} else {snapshot.preferences.search_navigation})
+  Ok(snapshot)
  }
  /// Only recovery may temporarily add a nonpersistent Home beyond the cap.
  pub(crate) fn ensure_recovery_home(&mut self,cx:&mut Context<Self>)->Result<usize,String>{
@@ -36,7 +36,7 @@ impl Browser {
 fn prospective_record(path:&Path,kind:TabKind,saved:Option<&fm_settings::SavedTab>,primary:bool,p:&fm_settings::Preferences)->Option<fm_settings::SavedTab>{
   if !matches!(kind,TabKind::Directory|TabKind::Search){return None;}
   if let Some(saved)=saved{return Some(saved.clone());}
-  Some(fm_settings::SavedTab{page_kind:if kind==TabKind::Search{fm_settings::SavedPageKind::Search}else{fm_settings::SavedPageKind::Directory},pinned:false,panes:None,
+  Some(fm_settings::SavedTab{page_kind:if kind==TabKind::Search{fm_settings::SavedPageKind::Search}else{fm_settings::SavedPageKind::Directory},pinned:false,custom_title:None,panes:None,
    directory:fm_contracts::SavedRoot{id:None,path:path.to_owned()},
    options:crate::folder_view_memory::options(p,(primary && kind==TabKind::Directory).then_some(path)),
    scope:p.search_scope,depth:p.recursive_depth,recursive:Some(primary&&kind==TabKind::Directory&&p.view.default_recursive),

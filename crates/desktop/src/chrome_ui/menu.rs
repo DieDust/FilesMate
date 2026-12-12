@@ -1301,7 +1301,7 @@ impl Render for MenuView {
             .id("approved-menu-overlay")
             .absolute()
             .inset_0()
-            .font(Font { weight: FontWeight::NORMAL, ..ui_style::font(&self.theme) })
+            .font(ui_style::font(&self.theme))
             .text_size(px(super::MenuRoles::LABEL))
             .text_color(rgb(self.theme.text))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {

@@ -24,6 +24,7 @@ use gpui::{prelude::*, *};
 use std::{cell::Cell, path::Path, rc::Rc};
 #[path = "remote_layout.rs"]
 mod remote_layout;
+use remote_layout::{BUTTON, GAP, SEPARATOR};
 
 struct RemoteDragPreview {
     icons: Vec<FileIcon>,
@@ -229,7 +230,7 @@ fn slim_header_icon_btn(
     let hint_theme = t.clone();
     div()
         .id(id)
-        .size(px(22.))
+        .size(px(BUTTON))
         .flex_none()
         .rounded(px(radii.row))
         .flex()
@@ -311,6 +312,7 @@ impl Browser {
 
     fn render_remote_drawer_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.read(cx).clone();
+        self.focus_remote_control(w, cx);
         let dt = presentation::main_details_theme(&t);
         let details = presentation::DetailsMetrics::main(&dt);
         let m = chrome::metrics(&t);
@@ -423,14 +425,13 @@ impl Browser {
         };
         let root_for_crumb = current_root_id.clone();
         let has_multiple_roots = roots.len() > 1;
-        let measure_text = |value: &str, font_size: f32| {
-            let run = TextRun {
-                len: value.len(), font: ui_style::font(&t), color: rgb(t.text).into(),
-                background_color: None, underline: None, strikethrough: None,
-            };
-            f32::from(w.text_system().shape_line(value.to_owned().into(), px(font_size), &[run], None).width).ceil()
+        let measure = |value: &str, size: f32, weight: FontWeight| {
+            let mut font = ui_style::font(&t);
+            font.weight = weight;
+            crate::ui_elided_label::tab_title_width(value, size, font, rgb(t.text).into(), w).ceil()
         };
-        let text_width = |value: &str| measure_text(value, t.font_size);
+        let normal = FontWeight(t.font_weight as f32);
+        let measure_text = |value: &str, size: f32| measure(value, size, normal);
         let inner_w = (width - t.gap - 2.).max(1.);
         let left_pad = dt.gap * 1.5;
         let right_pad = dt.gap * 2.;
@@ -454,43 +455,25 @@ impl Browser {
         let row_h = geometry::physical_row_height(if compact {
             dt.row_height + line_h * if separate_date { 2. } else { 1. } + 2.
         } else { dt.row_height }, scale);
-        let gap = 2.;
-        let segment_chrome = 20.;
-        let overflow_width = 28.;
-        let available =
-            (width - 22. - 2. * 4. - 2. * (t.gap * 0.65).max(5.) - 8.).max(0.);
-        let leading_chrome = 43.
-            + if has_multiple_roots {
-                if segments.is_empty() { 12. } else { 26. }
-            } else {
-                0.
-            };
-        let device_width = text_width(&title).min(160.);
-        let root_width = text_width(&active_root_label).min(180.);
+        let header_pad = (t.gap * 0.65).max(5.);
+        let address_space = (inner_w - 2. * header_pad - BUTTON - 4.).max(0.);
+        let device_weight = if remote_active { FontWeight::MEDIUM } else { normal };
+        let browsing = has_source && !needs_pairing;
+        // A single WebDAV/SFTP share often repeats the server caption. Keep the
+        // root as the clickable target and the device icon for connection details.
+        let same_name = browsing && roots.len() == 1 && title == active_root_label;
+        let device = if same_name { 0. } else { measure(&title, t.font_size, device_weight) + 1. };
+        let text_width = |label: &str| measure_text(label, t.font_size) + 1.;
         let segment_widths: Vec<_> = segments.iter().map(|(name, _)| text_width(name)).collect();
-        let path_width: f32 = segment_widths.iter().map(|width| width + segment_chrome + gap).sum();
-        let shows_overflow =
-            segments.len() > 1 && leading_chrome + device_width + root_width + path_width > available;
-        let last_reserve = segment_widths.last().map_or(0., |width| {
-            (width + segment_chrome + gap).min(available * 0.48)
-        });
-        let leading_text = (available - leading_chrome - last_reserve
-            - if shows_overflow { overflow_width } else { 0. })
-            .max(0.);
-        let device_cap = (leading_text - root_width).max(leading_text * 0.48).min(device_width);
-        let root_cap = (leading_text - device_cap).min(root_width);
-        let leading = leading_chrome + device_cap + root_cap;
-        let mut widths = vec![leading];
-        widths.extend(segment_widths.iter().map(|width| width + segment_chrome));
-        let first_visible =
-            crate::host_chrome::breadcrumb_suffix(&widths, gap, overflow_width, available)
-                .saturating_sub(1);
-        let suffix_width: f32 = segment_widths[first_visible..]
-            .iter().rev().skip(1)
-            .map(|width| width + segment_chrome + gap).sum();
-        let last_width = (available - leading - suffix_width - segment_chrome - gap
-            - if first_visible > 0 { overflow_width } else { 0. })
-            .max(0.);
+        let address = remote_layout::address(
+            address_space, device, text_width(&active_root_label), has_multiple_roots,
+            &segment_widths, if segments.len() > 1 { text_width("…") } else { 0. },
+        );
+        let device_cap = if browsing { address.device } else { device.min((address_space - 26.).max(0.)) };
+        let middle_label = |text: String| {
+            crate::ui_elided_label::label(text, t.font_size, crate::ui_elided_label::Elide::Middle)
+                .with_clipped_tooltip(Some(&t))
+        };
         let peer_tooltip = if proto.is_empty() {
             title.clone()
         } else {
@@ -522,7 +505,7 @@ impl Browser {
             .h(px(m.control_height))
             .w_full()
             .flex_shrink_0()
-            .px(px((t.gap * 0.65).max(5.)))
+            .px(px(header_pad))
             .rounded(px(m.control_radius))
             .border_1()
             .border_color(if address_editing { rgb(t.accent).into() } else { header_border })
@@ -535,6 +518,10 @@ impl Browser {
             .gap(px(4.))
             .text_size(px(t.font_size))
             .text_color(rgb(if remote_active { t.text } else { t.muted }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                s.open_remote_address_menu(e.position, window, cx);
+                cx.stop_propagation();
+            }))
             // Center slot: either live inline address Input OR clickable breadcrumbs + blank edit area!
             .when(address_editing && has_source && !needs_pairing, |row| {
                 row.child(
@@ -584,7 +571,7 @@ impl Browser {
                         .overflow_hidden()
                         .flex()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(px(GAP))
                         .child(
                             div()
                                 .id("remote-addr-device")
@@ -606,29 +593,25 @@ impl Browser {
                                     Glyph::DesktopPc,
                                     13.,
                                     if remote_active { t.accent } else { t.muted },
-                                ))
-                                .child(
-                                    div()
-                                        .max_w(px(device_cap))
-                                        .truncate()
-                                        .font_weight(if remote_active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(rgb(if remote_active { t.text } else { t.muted }))
-                                        .child(title),
-                                ),
+                                ).w(px(13.)))
+                                .when(device_cap > 0., |peer| peer.child(
+                                    div().w(px(device_cap)).flex_none().overflow_hidden()
+                                        .font_weight(device_weight)
+                                        .child(crate::ui_elided_label::label(
+                                            title, t.font_size, crate::ui_elided_label::Elide::Middle,
+                                        )),
+                                )),
                         )
-                        .when(has_source && !needs_pairing, |bar| {
+                        .when(browsing, |bar| {
                             let rid = root_for_crumb.clone();
                             let has_segs = !segments.is_empty();
-                            bar.child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
+                            let separator = || ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted).w(px(SEPARATOR));
+                            bar.when(device_cap > 0., |bar| bar.child(separator()))
                                 .child(
                                     div()
                                         .id("remote-crumb-root")
                                         .flex_none()
-                                        .max_w(px(root_cap + 10. + if has_multiple_roots && !has_segs { 12. } else { 0. }))
+                                        .w(px(address.root + 10. + if has_multiple_roots && !has_segs { 12. } else { 0. }))
                                         .px(px(5.))
                                         .py(px(1.))
                                         .rounded(px(radii.row))
@@ -656,9 +639,9 @@ impl Browser {
                                             }
                                             cx.stop_propagation();
                                         }))
-                                        .child(div().min_w_0().truncate().child(active_root_label))
+                                        .child(div().w(px(address.root)).flex_none().overflow_hidden().child(middle_label(active_root_label)))
                                         .when(has_multiple_roots && !has_segs, |d| {
-                                            d.child(ui_style::glyph(Glyph::ChevronDown, 9., t.muted))
+                                            d.child(ui_style::glyph(Glyph::ChevronDown, 9., t.muted).w(px(9.)))
                                         }),
                                 )
                                 .when(has_multiple_roots && has_segs, |bar| {
@@ -681,9 +664,8 @@ impl Browser {
                                         })),
                                     )
                                 })
-                                .when(first_visible > 0, |bar| {
-                                    bar.child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
-                                        .child(div().id("remote-crumb-overflow").flex_none().px(px(4.))
+                                .when(address.first_visible > 0, |bar| {
+                                    bar.child(div().id("remote-crumb-overflow").flex_none().px(px(4.))
                                             .rounded(px(radii.row)).cursor_pointer()
                                             .hover(move |style| style.bg(hover_ctrl))
                                             .child("…")
@@ -692,10 +674,10 @@ impl Browser {
                                                 cx.stop_propagation();
                                             })))
                                 })
-                                .children(segments.iter().enumerate().skip(first_visible).map(|(idx, (name, full_rel))| {
+                                .children(segments.iter().enumerate().skip(address.first_visible).map(|(idx, (name, full_rel))| {
                                     let is_last = idx + 1 == segments.len();
                                     let label_width = if is_last {
-                                        segment_widths[idx].min(last_width)
+                                        address.last
                                     } else {
                                         segment_widths[idx]
                                     };
@@ -704,9 +686,9 @@ impl Browser {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(2.))
+                                        .gap(px(GAP))
                                         .flex_none()
-                                        .child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
+                                        .child(separator())
                                         .child(
                                             div()
                                                 .id(("remote-crumb-seg", idx))
@@ -734,7 +716,7 @@ impl Browser {
                                                     );
                                                     cx.stop_propagation();
                                                 }))
-                                                .child(crate::ui_elided_label::label(name.clone(), t.font_size, crate::ui_elided_label::Elide::Middle)),
+                                                .overflow_hidden().child(middle_label(name.clone())),
                                         )
                                 }))
                                 // Clickable blank address area -> switches in-place to editable path input!
@@ -742,7 +724,7 @@ impl Browser {
                                     div()
                                         .id("remote-addr-blank-edit")
                                         .flex_1()
-                                        .min_w(px(4.))
+                                        .min_w(px(address.edit))
                                         .h_full()
                                         .cursor_text()
                                         .tooltip(move |_, cx| {
@@ -1149,7 +1131,7 @@ impl Browser {
                                     .py(px(7.))
                                     .rounded(px(radii.control))
                                     .bg(rgba((danger << 8) | 0x16))
-                                    .text_size(px(11.5))
+                                    .text_size(px(t.details_font_size))
                                     .text_color(rgb(danger))
                                     .child(err),
                             )
@@ -1208,6 +1190,7 @@ impl Browser {
             };
             div()
                 .absolute()
+                .occlude()
                 .top(px(header_mt + m.control_height + header_mb + 6.))
                 .left(px(8.))
                 .right(px(t.gap + 8.))
@@ -1227,18 +1210,19 @@ impl Browser {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .text_size(px(chrome::ChromeRoles::LABEL))
+                        .min_w_0().truncate()
+                        .text_size(px(t.font_size))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(t.text))
                         .child(label),
                 )
-                .child(div().flex_1().min_w_0().h(px(m.control_height)).child(inline_input))
+                .child(div().flex_1().min_w(px(54.)).h(px(m.control_height)).child(inline_input))
                 .child(
                     chrome::action_with_emphasis(
                         "remote-inline-ok",
                         l10n("确定", "確定", "OK", "確定"),
                         Glyph::Check.into(),
-                        true,
+                        width >= 320.,
                         true,
                         false,
                         true,
@@ -1261,6 +1245,7 @@ impl Browser {
                     )
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.transfer_ui.remote_drawer.inline_action = None;
+                        s.transfer_ui.remote_drawer.focus_pending = true;
                         cx.notify();
                         cx.stop_propagation();
                     })),
@@ -1269,10 +1254,18 @@ impl Browser {
 
         // ── 4. Floating Root Picker Popover (0px when closed — replaces redundant root toolbar!) ──
         let root_picker_overlay = (root_picker_open && roots.len() > 1).then(|| {
+            let widest = roots.iter().map(|root| {
+                let weight = if root.id == current_root_id { FontWeight::MEDIUM } else { normal };
+                measure(&root.label, t.font_size, weight) + 1.
+            }).fold(0., f32::max);
+            let (menu_x, menu_width) = remote_layout::root_menu(
+                width - t.gap, 1. + header_pad + address.root_offset, widest,
+            );
             let cur_rid = current_root_id.clone();
             let menu_hover = ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover);
             div()
                 .id("remote-root-picker-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .on_mouse_down(
@@ -1287,8 +1280,11 @@ impl Browser {
                     div()
                         .absolute()
                         .top(px(header_mt + m.control_height + 2.))
-                        .left(px(88.))
-                        .w(px(210.))
+                        .id("remote-root-picker-list")
+                        .left(px(menu_x))
+                        .w(px(menu_width))
+                        .max_h(relative(0.8))
+                        .overflow_y_scroll()
                         .p(px(4.))
                         .rounded(px(radii.surface))
                         .border_1()
@@ -1315,7 +1311,8 @@ impl Browser {
                             div()
                                 .id(("remote-root-menu-item", idx))
                                 .w_full()
-                                .h(px(28.))
+                                .flex_none()
+                                .h(px((t.font_size * 1.5 + 6.).ceil().max(28.)))
                                 .px(px(8.))
                                 .rounded(px(radii.control - 1.5))
                                 .cursor_pointer()
@@ -1335,22 +1332,14 @@ impl Browser {
                                     icon,
                                     12.5,
                                     if is_active { t.accent } else { t.muted },
-                                ))
+                                ).w(px(13.)))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .font_weight(if is_active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
+                                    div().flex_1().min_w_0().overflow_hidden()
+                                        .font_weight(if is_active { FontWeight::MEDIUM } else { normal })
                                         .text_color(rgb(t.text))
-                                        .child(root.label.clone()),
+                                        .child(middle_label(root.label.clone())),
                                 )
-                                .when(is_active, |d| d.child(ui_style::glyph(Glyph::Check, 11.5, t.accent)))
+                                .when(is_active, |d| d.child(ui_style::glyph(Glyph::Check, 11.5, t.accent).w(px(12.))))
                         })),
                 )
         });
@@ -1384,7 +1373,8 @@ impl Browser {
                 .left(px(0.))
                 .right(px(t.gap))
                 .bottom(px(t.gap))
-                .max_h(px(200.))
+                .occlude()
+                .max_h(px((t.font_size * 15.).max(200.)))
                 .rounded(px(m.control_radius))
                 .border_1()
                 .border_color(rgb(t.border))
@@ -1409,7 +1399,7 @@ impl Browser {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(12.))
+                                .text_size(px(t.font_size))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(t.text))
                                 .child(format!("{} · {}", pv.file_name, format_bytes(pv.size))),
@@ -1436,14 +1426,14 @@ impl Browser {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .text_size(px(11.5))
+                        .text_size(px(t.details_font_size))
                         .text_color(rgb(color))
                         .child(text),
                 )
                 .child(
                     div().flex().flex_none().items_center().gap(px(8.))
                         .child(
-                            div().flex_1().text_size(px(10.5)).text_color(rgb(t.muted))
+                            div().flex_1().text_size(px(t.details_font_size)).text_color(rgb(t.muted))
                                 .when(truncated, |d| d.child(l10n(
                                     "仅显示文件开头", "僅顯示檔案開頭", "Showing the start of the file", "ファイルの先頭のみを表示",
                                 ))),
@@ -1452,7 +1442,7 @@ impl Browser {
                             div().id("remote-preview-download")
                                 .flex().items_center().gap(px(5.)).px(px(8.)).py(px(4.))
                                 .rounded(px(radii.control)).cursor_pointer()
-                                .text_size(px(11.5)).text_color(rgb(t.accent))
+                                .text_size(px(t.details_font_size)).text_color(rgb(t.accent))
                                 .hover(|style| style.bg(ui_style::surface(&t, t.hover)))
                                 .child(ui_style::glyph(Glyph::Download, 12., t.accent))
                                 .child(download_label)
@@ -1474,9 +1464,12 @@ impl Browser {
             .flex_none()
             .flex()
             .flex_col()
+            .font(ui_style::font(&t))
+            .text_size(px(t.font_size))
+            .text_color(rgb(t.text))
             .track_focus(&drawer_focus)
             .capture_any_mouse_down(cx.listener(|s, _, window, cx| {
-                s.set_remote_drawer_active(true, cx);
+                crate::workspace_host::take_remote_focus(s, cx);
                 if s.transfer_ui.remote_drawer.inline_action.is_none()
                     && !s.transfer_ui.remote_drawer.address_editing
                 {
@@ -1514,6 +1507,10 @@ impl Browser {
             .on_action(cx.listener(|_, _: &crate::CutFiles, _, cx| cx.stop_propagation()))
             .on_action(cx.listener(|host, _: &crate::PasteFiles, _, cx| {
                 host.paste_local_files_into_remote(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|host, _: &crate::NewFolder, _, cx| {
+                host.remote_drawer_begin_new_folder(cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|host, _: &crate::RenameFile, _, cx| {
@@ -1588,13 +1585,13 @@ impl Browser {
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|s, files: &ExternalAttachments, _, cx| {
-                if let Ok(staging) = tempfile::Builder::new().prefix("FilesMate-remote-drop-").tempdir()
-                    && let Ok(paths) = files.materialize(staging.path())
-                    && !paths.is_empty()
-                {
-                    files.accept_copy();
-                    s.transfer_ui.remote_drawer.attachment_stagings.push(staging);
-                    s.remote_drawer_upload_local_paths(paths, cx);
+                match crate::external_drag::stage_attachments(files) {
+                    Ok((staging, paths)) => {
+                        files.accept_copy();
+                        s.transfer_ui.remote_drawer.attachment_stagings.push(staging);
+                        s.remote_drawer_upload_local_paths(paths, cx);
+                    }
+                    Err(error) => s.operation_error(error, cx),
                 }
                 cx.stop_propagation();
             }))
@@ -1667,20 +1664,20 @@ impl Browser {
                         s.open_remote_peer(pid.clone(), cx);
                         cx.stop_propagation();
                     }))
-                    .child(ui_style::glyph(Glyph::DesktopPc, 14., 0x10b981))
+                    .child(ui_style::glyph(Glyph::DesktopPc, 14., t.accent))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(px(t.font_size))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(t.text))
                             .child(peer.alias.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(t.details_font_size))
                             .text_color(rgb(t.muted))
                             .child(peer.ip.clone()),
                     )
@@ -1708,17 +1705,17 @@ impl Browser {
                         s.open_remote_webdav(sid.clone(), cx);
                         cx.stop_propagation();
                     }))
-                    .child(ui_style::glyph(Glyph::Files, 14., 0x3b82f6))
+                    .child(ui_style::glyph(Glyph::Files, 14., t.accent))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(px(t.font_size))
                             .text_color(rgb(t.text))
                             .child(srv.label.clone()),
                     )
-                    .child(div().text_size(px(10.5)).text_color(rgb(0x3b82f6)).child("WebDAV"))
+                    .child(div().text_size(px(t.details_font_size)).text_color(rgb(t.accent)).child("WebDAV"))
                     .into_any_element(),
             );
         }
@@ -1743,17 +1740,17 @@ impl Browser {
                         s.open_remote_sftp(sid.clone(), cx);
                         cx.stop_propagation();
                     }))
-                    .child(ui_style::glyph(Glyph::Files, 14., 0x8b5cf6))
+                    .child(ui_style::glyph(Glyph::Files, 14., t.accent))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(px(t.font_size))
                             .text_color(rgb(t.text))
                             .child(srv.label.clone()),
                     )
-                    .child(div().text_size(px(10.5)).text_color(rgb(0x8b5cf6)).child("SFTP"))
+                    .child(div().text_size(px(t.details_font_size)).text_color(rgb(t.accent)).child("SFTP"))
                     .into_any_element(),
             );
         }
@@ -1779,7 +1776,7 @@ impl Browser {
             )
             .child(
                 div()
-                    .text_size(px(13.5))
+                    .text_size(px(t.font_size))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(t.text))
                     .child("选择要实时浏览的远端设备"),
@@ -1787,7 +1784,7 @@ impl Browser {
             .child(
                 div()
                     .text_center()
-                    .text_size(px(11.5))
+                    .text_size(px(t.details_font_size))
                     .text_color(rgb(t.muted))
                     .child("远端目录直接以 FilesMate 原生双栏呈现，共享顶部工具栏与拖拽互传。"),
             )
@@ -1864,7 +1861,7 @@ impl Browser {
             )
             .child(
                 div()
-                    .text_size(px(13.5))
+                    .text_size(px(t.font_size))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(t.text))
                     .child(l10n("需要首次安全配对", "需要首次安全配對", "First-time Pairing Required", "初回ペアリングが必要です")),
@@ -1872,7 +1869,7 @@ impl Browser {
             .child(
                 div()
                     .text_center()
-                    .text_size(px(11.5))
+                    .text_size(px(t.details_font_size))
                     .text_color(rgb(t.muted))
                     .child(l10n(
                         "点击下方按钮向对方电脑发送配对请求，确认后即可实时浏览、双向复制与管理目录。",
@@ -1888,7 +1885,7 @@ impl Browser {
                         .py(px(6.))
                         .rounded(px(radii.control))
                         .bg(rgba((t.accent << 8) | 0x16))
-                        .text_size(px(11.5))
+                        .text_size(px(t.details_font_size))
                         .text_color(rgb(t.accent))
                         .child(msg),
                 )
@@ -1899,9 +1896,9 @@ impl Browser {
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(radii.control))
-                        .bg(rgba((0xef4444 << 8) | 0x18))
-                        .text_size(px(11.5))
-                        .text_color(rgb(0xef4444))
+                        .bg(rgba((t.danger << 8) | 0x18))
+                        .text_size(px(t.details_font_size))
+                        .text_color(rgb(t.danger))
                         .child(err),
                 )
             })
@@ -1957,6 +1954,46 @@ impl Browser {
         } else {
             self.remote_drawer_preview_selected(cx);
         }
+    }
+
+    fn open_remote_address_menu(
+        &mut self, anchor: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        use fm_settings::localization::tr;
+        let drawer = &self.transfer_ui.remote_drawer;
+        let Some(source) = drawer.source.clone() else { return };
+        if drawer.needs_pairing || drawer.inline_action.is_some() { return; }
+        let request = drawer.browse_request;
+        let path = self.remote_drawer_editable_path();
+        let current = move |host: &Self| {
+            let d = &host.transfer_ui.remote_drawer;
+            d.open && d.active && !d.needs_pairing && d.source.as_ref() == Some(&source)
+                && d.browse_request == request && d.inline_action.is_none()
+        };
+        let mut menu = Menu::default();
+        let ready = drawer.roots.iter().any(|root| root.id == drawer.current_root_id);
+        let still_current = current.clone();
+        menu.add(62821, tr("复制路径"), Glyph::Link.into(), ready, move |host, cx| {
+            if still_current(host) { cx.write_to_clipboard(ClipboardItem::new_string(path.clone())); }
+        });
+        let still_current = current.clone();
+        menu.add(62822, tr("编辑路径"), Glyph::Rename.into(), true, move |host, cx| {
+            if still_current(host) { host.request_remote_address_edit(cx); }
+        });
+        menu.shortcut("Ctrl+L");
+        menu.separator();
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        let path = text.as_deref().and_then(super::remote_clipboard_path).map(str::to_owned);
+        menu.add(62823, tr("粘贴并转向"), Glyph::Paste.into(),
+            ready && drawer.permission.can_browse() && path.is_some(), move |host, cx| {
+                let Some(path) = &path else { return };
+                if current(host) && host.transfer_ui.remote_drawer.permission.can_browse()
+                    && cx.read_from_clipboard().and_then(|item| item.text()) == text
+                {
+                    host.go_to_remote_address(path, cx);
+                }
+            });
+        menu.open(self, anchor, window, cx);
     }
 
     fn open_remote_context_menu(

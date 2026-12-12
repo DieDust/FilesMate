@@ -1,7 +1,7 @@
 //! Application-owned UI text only. Never pass file names, paths or user labels to `tr`.
 //! Locale is persisted by Preferences and published by the existing shared UI state.
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::{OnceLock, atomic::{AtomicU8, Ordering}}};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -67,16 +67,17 @@ pub fn apply_preference(choice: Option<Language>) {
     set_current(choice.unwrap_or_else(Language::system));
 }
 
-type Catalog = BTreeMap<String, String>;
-fn catalogs() -> &'static [Catalog; 4] {
-    static CATALOGS: OnceLock<[Catalog; 4]> = OnceLock::new();
-    CATALOGS.get_or_init(|| [
-        include_str!("zh-CN.json"), include_str!("zh-TW.json"),
-        include_str!("ja-JP.json"), include_str!("en-US.json"),
-    ].map(|json| serde_json::from_str(json).expect("validated bundled UI catalog")))
-}
+mod slots;
+include!(concat!(env!("OUT_DIR"), "/catalogs.rs"));
+
 pub fn lookup(language: Language, source: &str) -> Option<&'static str> {
-    catalogs()[language as usize].get(source).map(String::as_str)
+    let mut at = slots::first(source, SLOTS.len());
+    while SLOTS[at] != 0 {
+        let index = usize::from(SLOTS[at] - 1);
+        if KEYS[index] == source { return Some(TRANSLATIONS[language as usize][index]); }
+        at = (at + 1) & (SLOTS.len() - 1);
+    }
+    None
 }
 /// The source-language text is a stable key and an explicit fallback for gaps.
 pub fn text(language: Language, source: &'static str) -> &'static str {
@@ -258,14 +259,26 @@ mod tests {
 
     #[test]
     fn four_catalogs_have_identical_keys_and_format_arguments() {
-        let source=&catalogs()[0]; assert!(source.len()>500);
+        assert!(KEYS.len() > 500);
+        assert!(SLOTS.len().is_power_of_two() && SLOTS.contains(&0));
+        for missing in ["", "unknown translation", "保留原始文件名📁", "フォルダー🗂"] {
+            assert_eq!(lookup(Language::ZhCn, missing), None);
+        }
         for language in Language::ALL {
-            let target=&catalogs()[language as usize];
-            assert_eq!(source.keys().collect::<Vec<_>>(),target.keys().collect::<Vec<_>>());
-            for (key,value) in target {
-                assert!(!value.is_empty(),"{}: {key}",language.tag());
-                assert!(!value.contains('\u{fffd}'),"{}: {key}",language.tag());
-                assert_eq!(placeholders(&source[key]),placeholders(value),"{}: {key}",language.tag());
+            // Verify the compiled table against the original files, including locale order.
+            let raw = match language {
+                Language::ZhCn => include_str!("zh-CN.json"),
+                Language::ZhTw => include_str!("zh-TW.json"),
+                Language::Ja => include_str!("ja-JP.json"),
+                Language::En => include_str!("en-US.json"),
+            };
+            let original: std::collections::BTreeMap<String, String> = serde_json::from_str(raw).unwrap();
+            assert_eq!(KEYS.len(), original.len());
+            for (key, value) in &original {
+                assert_eq!(lookup(language, key), Some(value.as_str()), "{}: {key}", language.tag());
+                assert!(!value.is_empty(), "{}: {key}", language.tag());
+                assert!(!value.contains('\u{fffd}'), "{}: {key}", language.tag());
+                assert_eq!(placeholders(lookup(Language::ZhCn, key).unwrap()), placeholders(value), "{}: {key}", language.tag());
             }
         }
     }

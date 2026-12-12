@@ -3,6 +3,28 @@ use crate::*;
 
 const WAITING_FOR_DROP: &str = "外部目标仍在处理；正在等待完成确认";
 
+/// Virtual files can come from archives or mail. The inherited TEMP may point
+/// to Windows\Temp where a standard user cannot reopen the parent chain.
+/// Use the application's current profile and keep the lease until completion.
+pub(crate) fn stage_attachments(files: &ExternalAttachments) -> Result<(tempfile::TempDir, Vec<PathBuf>), String> {
+    let staged = (|| {
+        let root = fm_application::data_directory();
+        let staging = tempfile::Builder::new().prefix("FilesMate-attachments-").tempdir_in(&root)
+            .map_err(|e| e.to_string())?;
+        let paths = files.materialize(staging.path())?;
+        if paths.is_empty() {
+            return Err(fm_settings::localization::tr("没有可接收的附件").to_owned());
+        }
+        Ok((staging, paths))
+    })();
+    staged.map_err(|error| {
+        if crate::record_enabled() {
+            record(serde_json::json!({"event":"attachment_staging_failed","error":error}));
+        }
+        fm_settings::localization::format("无法暂存拖入的文件：{error}", &[("error", error)])
+    })
+}
+
 pub(crate) fn watch_drag_boundary(
     source: FileDrag,
     owner: WeakEntity<Browser>,
@@ -181,14 +203,13 @@ impl Browser {
             return;
         }
         let staged = (|| {
-            let staging = tempfile::Builder::new().prefix("FilesMate-attachments-").tempdir()
-                .map_err(|error| error.to_string())?;
-            let sources = files.materialize(staging.path())?.into_iter()
+            let (staging, paths) = stage_attachments(files)?;
+            if paths.len() > fm_contracts::DIRECTORY_OPERATION_LIMIT {
+                return Err(fm_settings::localization::format("一次最多可拖入 {limit} 项", &[("limit", fm_contracts::DIRECTORY_OPERATION_LIMIT.to_string())]));
+            }
+            let sources = paths.into_iter()
                 .map(|path| fm_platform_windows::locate(&path).map_err(|error| error.to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
-            if sources.is_empty() || sources.len() > fm_contracts::DIRECTORY_OPERATION_LIMIT {
-                return Err("Attachment selection is empty or too large".to_owned());
-            }
             let request = OperationIntent {
                 id: next(), origin: CommandOrigin::ExternalDrop, kind: OperationKind::Copy, sources, target,
             };
@@ -503,7 +524,7 @@ impl Browser {
 
 #[cfg(test)]mod source_binding_tests {
  use super::*;
- #[test]fn source_view_is_required_not_target_view(){let t=Ticket{session:7,lane:Lane::Directory,generation:3};let source=(t,4,5,6);assert!(source_tuple_matches(source,Some(source),true,false,false));let target=(Ticket{session:8,lane:Lane::Directory,generation:3},4,5,6);assert!(!source_tuple_matches(source,Some(target),true,false,false));assert!(!source_tuple_matches(source,None,true,false));}
+ #[test]fn source_view_is_required_not_target_view(){let t=Ticket{session:7,lane:Lane::Directory,generation:3};let source=(t,4,5,6);assert!(source_tuple_matches(source,Some(source),true,false,false));let target=(Ticket{session:8,lane:Lane::Directory,generation:3},4,5,6);assert!(!source_tuple_matches(source,Some(target),true,false,false));assert!(!source_tuple_matches(source,None,true,false,false));}
  #[test]fn stale_query_selection_navigation_or_pending_source_is_rejected(){let t=Ticket{session:7,lane:Lane::Directory,generation:3};let e=(t,4,5,6);for a in [(t,9,5,6),(t,4,9,6),(t,4,5,9)]{assert!(!source_tuple_matches(e,Some(a),true,false,false));}assert!(!source_tuple_matches(e,Some(e),false,false,false));assert!(!source_tuple_matches(e,Some(e),true,true,false));}
  #[test]
  fn exactly_captured_files_survive_background_revision_but_not_navigation() {

@@ -60,11 +60,13 @@ mod tests {
     fn first_runtime_admission_precedes_gpui_and_is_passed_once() {
         let source = include_str!("main.rs");
         let main = source.split_once("fn main() {").unwrap().1;
-        let admission = main.find("let initial_directories = match DirectoryRuntime::new()").unwrap();
-        let gpui = main.find("Application::new().with_assets(ui_icons::Assets).run").unwrap();
+        let admission = main.find(".spawn(DirectoryRuntime::new)").unwrap();
+        let graphics = main.find("Application::new().with_assets(ui_icons::Assets)").unwrap();
+        let joined = main.find("thread.join()").unwrap();
+        let gpui = main.find("application.run(move |cx|").unwrap();
         assert!(main[..admission].contains("lifecycle::start(data_dir.clone())"));
-        assert!(admission < gpui);
-        assert_eq!(main.matches("DirectoryRuntime::new()").count(), 1);
+        assert!(admission < graphics && graphics < joined && joined < gpui);
+        assert_eq!(main.matches("DirectoryRuntime::new").count(), 1);
         assert_eq!(main.matches("Some(initial_directories)").count(), 1);
         assert!(main[admission..gpui].contains("startup_error::exit("));
         assert!(main[admission..gpui].contains("directory_runtime_detail(&index_output, &error)"));

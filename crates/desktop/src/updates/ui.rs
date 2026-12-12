@@ -587,7 +587,7 @@ impl Browser {
                 .child(div().flex().items_center().flex_wrap().gap(px(6.))
                     .child(div().text_size(px(ui_style::Typography::SECTION)).font_weight(FontWeight::SEMIBOLD).child(title))
                     .when_some(version_badge, |d, v| d.child(
-                        div().px(px(7.)).py(px(1.5)).rounded_full()
+                        div().max_w_full().truncate().px(px(7.)).py(px(1.5)).rounded_full()
                             .bg(rgba((theme.accent << 8) | 0x16))
                             .font_family("Consolas").text_size(px((theme.details_font_size - 0.5).max(10.5)))
                             .font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.accent))
@@ -597,13 +597,10 @@ impl Browser {
                     div().whitespace_normal().text_size(px(theme.details_font_size))
                         .text_color(rgb(theme.muted)).child(detail)
                 )));
-        let body = crate::notification_card::surface(&theme, "software-update-card", width)
-            .p(px((theme.gap * 1.75).max(14.))).gap(px((theme.gap * 1.1).max(9.)))
+        let body = crate::notification_card::floating(&theme, "software-update-card", width)
             .child(header)
             .when_some(downloading, |body, ratio| body.child(
-                div().w_full().h(px(6.)).rounded_full().overflow_hidden()
-                    .bg(rgba((theme.border << 8) | 0x85))
-                    .child(div().h_full().w(relative(ratio)).rounded_full().bg(rgb(theme.accent)))
+                crate::notification_card::progress_meter(897648, Some(ratio), &theme, theme.accent)
             ))
             .when(!notes.is_empty(), |body| body.child(
                 div().id("software-update-notes").w_full().max_h(px(max_notes)).min_w_0().overflow_y_scroll()

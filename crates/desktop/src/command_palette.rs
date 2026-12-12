@@ -143,6 +143,11 @@ pub(crate) fn record_directory_visit(directory: &fm_contracts::LocatedFile, cx: 
     }
 }
 
+pub(crate) fn export_frecency(cx: &App) -> Option<serde_json::Value> {
+    let store = cx.try_global::<FrecencyStore>().filter(|store| store.loaded)?;
+    serde_json::to_value(&store.entries).ok()
+}
+
 /// Persist frecency history cleanly on exit (small bounded JSON, < 16 KiB).
 pub(crate) fn flush_frecency(cx: &App) {
     let Some(store) = cx.try_global::<FrecencyStore>() else {
@@ -265,7 +270,7 @@ struct PaletteCommand {
     id: CommandId,
     group: &'static str,
     title: &'static str,
-    subtitle: String,
+    subtitle: &'static str,
     keywords: &'static str,
     shortcut: &'static str,
     state_pill: Option<(&'static str, bool)>,
@@ -297,7 +302,7 @@ impl PaletteState {
         cx: &mut Context<Browser>,
     ) -> Self {
         let input = cx.new(|cx| {
-            let mut i = input::Input::new("搜索命令或功能…", theme, cx);
+            let mut i = input::Input::new(tr("搜索命令或功能…"), theme, cx);
             i.chrome = false;
             i.role = input::InputRole::ChromeField;
             i
@@ -337,7 +342,7 @@ fn launch_terminal_at(dir: &Path) -> Result<(), String> {
         ))
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("无法打开终端：{e}"))
+        .map_err(|e| fm_settings::localization::format("无法打开终端：{e}", &[("e", e.to_string())]))
 }
 
 fn compact_path_display(path: &Path) -> String {
@@ -420,14 +425,16 @@ impl Browser {
         let show_hidden = prefs.view.show_hidden;
         let is_dark = prefs.skin == fm_contracts::Skin::Dark;
         let preview_on = self.preview_sidebar;
+        let elevated = fm_platform_windows::elevation::is_elevated();
+        let debug = crate::debug_console::is_debug_mode();
 
-        let mut cmds = Vec::new();
+        let mut cmds = Vec::with_capacity(32);
         if selected_is_zip {
             cmds.push(PaletteCommand {
                 id: CommandId::ExtractZipSubfolder,
                 group: "当前项",
                 title: "解压到同名文件夹",
-                subtitle: "流式解压并自动防路径穿越".into(),
+                subtitle: "流式解压并自动防路径穿越",
                 keywords: "extract unzip zip 解压 压缩包 同名文件夹",
                 shortcut: "",
                 state_pill: None,
@@ -438,7 +445,7 @@ impl Browser {
                 id: CommandId::ExtractZipCurrent,
                 group: "当前项",
                 title: "解压到当前目录",
-                subtitle: "直接释放到压缩包所在位置".into(),
+                subtitle: "直接释放到压缩包所在位置",
                 keywords: "extract unzip zip 解压 压缩包 当前目录",
                 shortcut: "",
                 state_pill: None,
@@ -451,7 +458,7 @@ impl Browser {
                 id: CommandId::HashSelected,
                 group: "当前项",
                 title: "校验文件哈希",
-                subtitle: "MD5 · SHA-1 · SHA-256 · SHA-512 一键比对".into(),
+                subtitle: "MD5 · SHA-1 · SHA-256 · SHA-512 一键比对",
                 keywords: "hash checksum md5 sha1 sha256 sha512 校验 哈希 验证",
                 shortcut: "",
                 state_pill: None,
@@ -464,7 +471,7 @@ impl Browser {
                 id: CommandId::OpenTerminalHere,
                 group: "当前项",
                 title: "在当前目录打开终端",
-                subtitle: "Windows Terminal / PowerShell".into(),
+                subtitle: "Windows Terminal / PowerShell",
                 keywords: "terminal powershell wt cmd shell 终端 命令行",
                 shortcut: "",
                 state_pill: None,
@@ -475,7 +482,7 @@ impl Browser {
                 id: CommandId::CopyFullPath,
                 group: "当前项",
                 title: "复制完整路径",
-                subtitle: "选中项或当前目录的完整路径".into(),
+                subtitle: "选中项或当前目录的完整路径",
                 keywords: "copy full path 复制 完整 路径",
                 shortcut: "",
                 state_pill: None,
@@ -486,7 +493,7 @@ impl Browser {
                 id: CommandId::CopyFileName,
                 group: "当前项",
                 title: "复制文件名",
-                subtitle: "仅名称（含扩展名）".into(),
+                subtitle: "仅名称（含扩展名）",
                 keywords: "copy filename name 复制 文件名 名称",
                 shortcut: "",
                 state_pill: None,
@@ -497,7 +504,7 @@ impl Browser {
                 id: CommandId::NewFolder,
                 group: "当前项",
                 title: "新建文件夹",
-                subtitle: "在当前目录快速创建".into(),
+                subtitle: "在当前目录快速创建",
                 keywords: "new folder mkdir 新建 文件夹",
                 shortcut: "Ctrl+Shift+N",
                 state_pill: None,
@@ -509,7 +516,7 @@ impl Browser {
                 id: CommandId::CopyFileStem,
                 group: "更多复制",
                 title: "复制主文件名（不含扩展名）",
-                subtitle: "去掉扩展名后的纯名称".into(),
+                subtitle: "去掉扩展名后的纯名称",
                 keywords: "copy stem basename 复制 主文件名 无扩展名",
                 shortcut: "",
                 state_pill: None,
@@ -520,7 +527,7 @@ impl Browser {
                 id: CommandId::CopyParentDir,
                 group: "更多复制",
                 title: "复制所在文件夹路径",
-                subtitle: "复制父目录路径".into(),
+                subtitle: "复制父目录路径",
                 keywords: "copy parent folder dir 复制 父目录 所在文件夹",
                 shortcut: "",
                 state_pill: None,
@@ -531,7 +538,7 @@ impl Browser {
                 id: CommandId::CopyForwardSlash,
                 group: "更多复制",
                 title: "复制正斜杠路径 (/)",
-                subtitle: "反斜杠自动转为 /".into(),
+                subtitle: "反斜杠自动转为 /",
                 keywords: "copy unix slash forward path 复制 正斜杠 代码",
                 shortcut: "",
                 state_pill: None,
@@ -542,7 +549,7 @@ impl Browser {
                 id: CommandId::CopyQuotedPath,
                 group: "更多复制",
                 title: "复制带双引号路径",
-                subtitle: "用 \"...\" 包裹含空格路径".into(),
+                subtitle: "为含空格的路径加上双引号",
                 keywords: "copy quoted path 复制 引号 路径",
                 shortcut: "",
                 state_pill: None,
@@ -554,7 +561,7 @@ impl Browser {
                 id: CommandId::TogglePreviewPane,
                 group: "视图与布局",
                 title: "右侧预览面板",
-                subtitle: "展开或收起侧边预览栏".into(),
+                subtitle: "展开或收起侧边预览栏",
                 keywords: "preview sidebar inspector 预览 侧边栏 信息栏",
                 shortcut: "Alt+P",
                 state_pill: Some((if preview_on { "已开启" } else { "已关闭" }, preview_on)),
@@ -565,7 +572,7 @@ impl Browser {
                 id: CommandId::ToggleSplitPane,
                 group: "视图与布局",
                 title: "双栏分窗",
-                subtitle: "左右并排浏览与拖拽文件".into(),
+                subtitle: "左右并排浏览与拖拽文件",
                 keywords: "split dual pane 分栏 双栏 分窗",
                 shortcut: "Ctrl+Alt+2",
                 state_pill: None,
@@ -576,7 +583,7 @@ impl Browser {
                 id: CommandId::ToggleHiddenFiles,
                 group: "视图与布局",
                 title: "显示隐藏文件",
-                subtitle: "切换隐藏与系统属性文件可见性".into(),
+                subtitle: "切换隐藏与系统属性文件可见性",
                 keywords: "hidden files toggle 隐藏 文件 显示",
                 shortcut: "",
                 state_pill: Some((if show_hidden { "已显示" } else { "已隐藏" }, show_hidden)),
@@ -587,7 +594,7 @@ impl Browser {
                 id: CommandId::ToggleSkinTheme,
                 group: "视图与布局",
                 title: "切换浅色 / 深色主题",
-                subtitle: "即时切换窗口外观配色".into(),
+                subtitle: "即时切换窗口外观配色",
                 keywords: "theme skin dark light 皮肤 主题 深色 浅色 外观",
                 shortcut: "",
                 state_pill: Some((if is_dark { "当前深色" } else { "当前浅色" }, is_dark)),
@@ -598,7 +605,7 @@ impl Browser {
                 id: CommandId::RefreshDir,
                 group: "视图与布局",
                 title: "刷新当前目录",
-                subtitle: "重新读取目录列表".into(),
+                subtitle: "重新读取目录列表",
                 keywords: "refresh reload 刷新 重载",
                 shortcut: "F5",
                 state_pill: None,
@@ -610,7 +617,7 @@ impl Browser {
                 id: CommandId::SwitchToFrecencyJump,
                 group: "导航与工具",
                 title: "快速直达文件夹",
-                subtitle: "在常用目录、标签和固定书签间一键跳转".into(),
+                subtitle: "在常用目录、标签和固定书签间一键跳转",
                 keywords: "jump frecency 跳转 直达 常用 目录 文件夹",
                 shortcut: "Ctrl+J",
                 state_pill: None,
@@ -621,7 +628,7 @@ impl Browser {
                 id: CommandId::NewTab,
                 group: "导航与工具",
                 title: "新建标签页",
-                subtitle: "在顶栏新增一个浏览标签".into(),
+                subtitle: "在顶栏新增一个浏览标签",
                 keywords: "new tab 新建 标签页",
                 shortcut: "Ctrl+T",
                 state_pill: None,
@@ -632,7 +639,7 @@ impl Browser {
                 id: CommandId::OpenQuickSearch,
                 group: "导航与工具",
                 title: "打开全局快速搜索",
-                subtitle: "搜索本地文件与内容".into(),
+                subtitle: "搜索本地文件与内容",
                 keywords: "search quick launcher 搜索 查找",
                 shortcut: "",
                 state_pill: None,
@@ -643,10 +650,10 @@ impl Browser {
                 id: CommandId::OpenQuickTransfer,
                 group: "导航与工具",
                 title: "打开快速传送窗口",
-                subtitle: tr("局域网互传、扫码收发或上传至 WebDAV / SFTP").into(),
+                subtitle: "局域网互传、扫码收发或上传至 WebDAV / SFTP",
                 keywords: "transfer send share lan localsend qr webdav sftp 快传 传输 发送 手机 扫码",
                 shortcut: "",
-                state_pill: self.preferences.read(cx).prefs.transfer.enabled.then_some((tr("已启用"), true)),
+                state_pill: self.preferences.read(cx).prefs.transfer.enabled.then_some(("已启用", true)),
                 glyph: Glyph::Share,
                 search_only: false,
             },
@@ -654,10 +661,10 @@ impl Browser {
                 id: CommandId::ToggleCollection,
                 group: "导航与工具",
                 title: "打开 / 隐藏收纳栏",
-                subtitle: tr("跨目录暂存常用文件，批量复制、移动或快传").into(),
+                subtitle: "跨目录暂存常用文件，批量复制、移动或快传",
                 keywords: "collection shelf stash basket 收纳 暂存 收藏",
                 shortcut: "",
-                state_pill: self.collection.open.then_some((tr("已展开"), true)),
+                state_pill: self.collection.open.then_some(("已展开", true)),
                 glyph: Glyph::Files,
                 search_only: false,
             },
@@ -665,10 +672,10 @@ impl Browser {
                 id: CommandId::OpenRemoteFiles,
                 group: "导航与工具",
                 title: "打开远端文件分栏",
-                subtitle: tr("双栏浏览已连接的远端设备、WebDAV 或 SFTP 目录").into(),
+                subtitle: "双栏浏览已连接的远端设备、WebDAV 或 SFTP 目录",
                 keywords: "remote sftp webdav fmlink nas 远端 远程 设备 服务器 双栏",
                 shortcut: "",
-                state_pill: self.transfer_ui.remote_drawer.open.then_some((tr("已展开"), true)),
+                state_pill: self.transfer_ui.remote_drawer.open.then_some(("已展开", true)),
                 glyph: Glyph::DesktopPc,
                 search_only: false,
             },
@@ -676,7 +683,7 @@ impl Browser {
                 id: CommandId::OpenTagManager,
                 group: "导航与工具",
                 title: "管理文件标签",
-                subtitle: tr("新建、编辑或按颜色分类文件标签（也可输入 #标签名 直达）").into(),
+                subtitle: "新建、编辑或按颜色分类文件标签（也可输入 #标签名 直达）",
                 keywords: "tag label color 标签 管理 颜色 分类",
                 shortcut: "",
                 state_pill: None,
@@ -687,7 +694,7 @@ impl Browser {
                 id: CommandId::OpenRecycleBin,
                 group: "导航与工具",
                 title: "打开回收站",
-                subtitle: tr("浏览并还原或清理系统回收站中的项目").into(),
+                subtitle: "浏览并还原或清理系统回收站中的项目",
                 keywords: "recycle bin trash delete 回收站 垃圾桶 还原 删除",
                 shortcut: "",
                 state_pill: None,
@@ -698,7 +705,7 @@ impl Browser {
                 id: CommandId::BatchRenameSelected,
                 group: "导航与工具",
                 title: "重命名 / 批量重命名所选",
-                subtitle: tr("对当前选中的单个或多个项目发起重命名").into(),
+                subtitle: "对当前选中的单个或多个项目发起重命名",
                 keywords: "rename batch 批量 重命名 改名",
                 shortcut: "F2",
                 state_pill: None,
@@ -709,7 +716,7 @@ impl Browser {
                 id: CommandId::OpenSettings,
                 group: "导航与工具",
                 title: "打开设置",
-                subtitle: "常规、外观、文件、索引与对话框助手".into(),
+                subtitle: "常规、外观、文件、索引与对话框助手",
                 keywords: "settings preferences dialog companion 设置 偏好 对话框 助手",
                 shortcut: "Ctrl+,",
                 state_pill: None,
@@ -719,19 +726,19 @@ impl Browser {
             PaletteCommand {
                 id: CommandId::RelaunchAsAdmin,
                 group: "导航与工具",
-                title: if fm_platform_windows::elevation::is_elevated() {
+                title: if elevated {
                     "当前已以管理员身份运行"
                 } else {
                     "以管理员身份重启 FilesMate"
                 },
-                subtitle: if fm_platform_windows::elevation::is_elevated() {
-                    "当前会话已持有管理员权限，可操作受保护目录".into()
+                subtitle: if elevated {
+                    "当前会话已持有管理员权限，可操作受保护目录"
                 } else {
-                    "通过 UAC 提权重启，用于浏览或修改受系统权限保护的目录".into()
+                    "通过 UAC 提权重启，用于浏览或修改受系统权限保护的目录"
                 },
                 keywords: "admin administrator uac elevate root 管理员 提权 权限 重启",
                 shortcut: "",
-                state_pill: fm_platform_windows::elevation::is_elevated()
+                state_pill: elevated
                     .then_some(("管理员", true)),
                 glyph: Glyph::Info,
                 search_only: false,
@@ -740,10 +747,10 @@ impl Browser {
                 id: CommandId::OpenDiagnosticsConsole,
                 group: "导航与工具",
                 title: "打开诊断与调试台",
-                subtitle: "实时查看操作轨迹、目录缓存变化与异常告警".into(),
+                subtitle: "实时查看操作轨迹、目录缓存变化与异常告警",
                 keywords: "debug diagnostics log console 诊断 调试 日志 报错 反馈 排查",
                 shortcut: "",
-                state_pill: crate::debug_console::is_debug_mode().then_some(("记录中", true)),
+                state_pill: debug.then_some(("记录中", true)),
                 glyph: Glyph::History,
                 search_only: false,
             },
@@ -751,16 +758,16 @@ impl Browser {
                 id: CommandId::ToggleDebugMode,
                 group: "导航与工具",
                 title: "详细调试落盘模式",
-                subtitle: "开启后实时持久化操作与目录变化日志，便于排查偶发问题".into(),
+                subtitle: "开启后实时持久化操作与目录变化日志，便于排查偶发问题",
                 keywords: "debug mode log trace 详细 调试 模式 落盘 日志",
                 shortcut: "",
                 state_pill: Some((
-                    if crate::debug_console::is_debug_mode() {
+                    if debug {
                         "已开启"
                     } else {
                         "已关闭"
                     },
-                    crate::debug_console::is_debug_mode(),
+                    debug,
                 )),
                 glyph: Glyph::Info,
                 search_only: false,
@@ -769,7 +776,7 @@ impl Browser {
                 id: CommandId::ExportDiagnosticsReport,
                 group: "导航与工具",
                 title: "一键导出诊断报告",
-                subtitle: "导出当前窗口快照与近期时间线报告（SUMMARY.md + JSONL）".into(),
+                subtitle: "导出当前窗口快照与近期时间线报告（SUMMARY.md + JSONL）",
                 keywords: "export diagnostics report log debug 导出 诊断 调试 报告 日志 反馈",
                 shortcut: "",
                 state_pill: None,
@@ -1020,9 +1027,9 @@ impl Browser {
                 let on = crate::debug_console::toggle_debug_mode();
                 self.operation_notice(
                     if on {
-                        "已开启详细调试模式（日志实时落盘，可在「诊断与调试台」一键导出）".into()
+                        tr("已开启详细调试模式（日志实时落盘，可在「诊断与调试台」一键导出）").into()
                     } else {
-                        "已关闭详细调试落盘模式".into()
+                        tr("已关闭详细调试落盘模式").into()
                     },
                     cx,
                 );
@@ -1038,12 +1045,12 @@ impl Browser {
         &mut self,
         path: &Path,
         variant: CopyVariant,
-        label: &str,
+        label: &'static str,
         cx: &mut Context<Self>,
     ) {
         let text = format_copy_variant(path, variant);
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        self.operation_notice(format!("{label}：{text}"), cx);
+        self.operation_notice(fm_settings::localization::format("{label}：{path}", &[("label", tr(label).into()), ("path", text)]), cx);
     }
 
     pub(crate) fn run_zip_extract(
@@ -1056,7 +1063,7 @@ impl Browser {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "压缩包".into());
-        self.operation_notice(format!("正在后台解压 {name}…"), cx);
+        self.operation_notice(fm_settings::localization::format("正在后台解压 {name}…", &[("name", name.to_string())]), cx);
         let task = cx
             .background_executor()
             .spawn(async move { archive_extract::extract_zip(&zip_path, mode, &Cancel::default()) });
@@ -1066,21 +1073,17 @@ impl Browser {
                 match outcome {
                     Ok(summary) => {
                         host.operation_notice(
-                            format!(
-                                "解压完成：共 {} 个文件 → {}",
-                                summary.files_extracted,
-                                summary
-                                    .destination
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| summary.destination.display().to_string())
-                            ),
+                            fm_settings::localization::format("解压完成：共 {count} 个文件 → {destination}", &[
+                                ("count", summary.files_extracted.to_string()),
+                                ("destination", summary.destination.file_name().unwrap_or(summary.destination.as_os_str())
+                                    .to_string_lossy().into_owned()),
+                            ]),
                             cx,
                         );
                         host.refresh_active(cx);
                     }
                     Err(err) => {
-                        host.operation_error(format!("解压失败：{err}"), cx);
+                        host.operation_error(fm_settings::localization::format("解压失败：{err}", &[("err", err.to_string())]), cx);
                     }
                 }
             });
@@ -1119,12 +1122,22 @@ impl Browser {
         struct DisplayRow {
             group: &'static str,
             glyph: Glyph,
-            title: String,
-            subtitle: String,
-            badge: String,
+            title: SharedString,
+            subtitle: SharedString,
+            badge: SharedString,
             state_pill: Option<(&'static str, bool)>,
             action: RowAction,
         }
+
+        let command_row = |cmd: PaletteCommand| DisplayRow {
+            group: if has_query { "" } else { cmd.group },
+            glyph: cmd.glyph,
+            title: tr(cmd.title).into(),
+            subtitle: tr(cmd.subtitle).into(),
+            badge: cmd.shortcut.into(),
+            state_pill: cmd.state_pill,
+            action: RowAction::Command(cmd.id),
+        };
 
         let mut rows: Vec<DisplayRow> = Vec::new();
         let trimmed_query = query.trim();
@@ -1143,7 +1156,7 @@ impl Browser {
                 rows.push(DisplayRow {
                     group: "文件标签",
                     glyph: Glyph::Tag,
-                    title: format!("#{name}"),
+                    title: format!("#{name}").into(),
                     subtitle: tr("打开此标签下的所有文件").into(),
                     badge: tr("标签").into(),
                     state_pill: None,
@@ -1156,36 +1169,20 @@ impl Browser {
                 let all = self.palette_commands(cx);
                 if !has_query {
                     for cmd in all.into_iter().filter(|c| !c.search_only) {
-                        rows.push(DisplayRow {
-                            group: cmd.group,
-                            glyph: cmd.glyph,
-                            title: tr(cmd.title).to_owned(),
-                            subtitle: cmd.subtitle,
-                            badge: cmd.shortcut.to_owned(),
-                            state_pill: cmd.state_pill,
-                            action: RowAction::Command(cmd.id),
-                        });
+                        rows.push(command_row(cmd));
                     }
                 } else {
                     let mut matched: Vec<(i32, PaletteCommand)> = all
                         .into_iter()
                         .filter_map(|cmd| {
-                            let hay = format!("{} {} {} {}", tr(cmd.title), cmd.title, cmd.subtitle, cmd.keywords);
+                            let hay = format!("{} {} {} {} {}", tr(cmd.title), cmd.title, cmd.subtitle, cmd.keywords, tr(cmd.subtitle));
                             let score = fuzzy_score(&query, &hay)?;
                             Some((score, cmd))
                         })
                         .collect();
                     matched.sort_by(|a, b| b.0.cmp(&a.0));
                     for (_, cmd) in matched {
-                        rows.push(DisplayRow {
-                            group: "",
-                            glyph: cmd.glyph,
-                            title: tr(cmd.title).to_owned(),
-                            subtitle: cmd.subtitle,
-                            badge: cmd.shortcut.to_owned(),
-                            state_pill: cmd.state_pill,
-                            action: RowAction::Command(cmd.id),
-                        });
+                        rows.push(command_row(cmd));
                     }
                 }
             }
@@ -1194,9 +1191,9 @@ impl Browser {
                     rows.push(DisplayRow {
                         group: if has_query { "" } else { cand.group },
                         glyph: Glyph::Folder,
-                        title: cand.label,
-                        subtitle: compact_path_display(&cand.path),
-                        badge: cand.badge.to_owned(),
+                        title: cand.label.into(),
+                        subtitle: compact_path_display(&cand.path).into(),
+                        badge: tr(cand.badge).into(),
                         state_pill: None,
                         action: RowAction::Jump(cand.path),
                     });
@@ -1241,9 +1238,9 @@ impl Browser {
                             .text_size(px(13.))
                             .text_color(rgb(t.muted))
                             .child(if mode == PaletteMode::Commands {
-                                "没有找到匹配的命令"
+                                tr("没有找到匹配的命令")
                             } else {
-                                "没有找到匹配的文件夹"
+                                tr("没有找到匹配的文件夹")
                             }),
                     ),
             );
@@ -1314,11 +1311,10 @@ impl Browser {
                         )
                         .child(
                             div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
+                                .flex_1().min_w_0().overflow_hidden()
                                 .text_color(rgb(t.muted))
-                                .child(row.subtitle),
+                                .child(crate::ui_elided_label::label(row.subtitle, 12., crate::ui_elided_label::Elide::Tail)
+                                    .with_clipped_tooltip(Some(&t))),
                         )
                         .into_any_element()
                 };
@@ -1387,7 +1383,7 @@ impl Browser {
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(if on { t.accent } else { t.muted }))
-                                .child(label),
+                                .child(tr(label)),
                         )
                     })
                     .when_some(new_tab_path.filter(|_| selected), |d, dir| {
@@ -1404,7 +1400,7 @@ impl Browser {
                                 .justify_center()
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| ui_style::Hint {
-                                        text: "在新标签页打开 · Ctrl+Enter".into(),
+                                        text: tr("在新标签页打开 · Ctrl+Enter").into(),
                                         theme: tip_theme.clone(),
                                     })
                                     .into()
@@ -1460,7 +1456,7 @@ impl Browser {
                         host.open_command_palette(target, window, cx);
                     }
                 }))
-                .child(label);
+                .child(tr(label));
             modes.item(key, button)
         };
 
@@ -1476,7 +1472,7 @@ impl Browser {
                 .child(k)
         };
 
-        let card_radius = 14.;
+        let card_radius = ui_style::CornerRadii::new(&t).surface;
         let card = div()
             .id("filesmate-command-palette-card")
             .w(px(600.))
@@ -1630,18 +1626,18 @@ impl Browser {
                     .justify_between()
                     .text_size(px(11.5))
                     .text_color(rgb(t.muted))
-                    .child(format!("共 {total} 项"))
+                    .child(fm_settings::localization::format("共 {total} 项", &[("total", total.to_string())]))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().flex().items_center().gap(px(4.)).child(keycap("Enter")).child(if mode == PaletteMode::Commands { "执行" } else { "跳转" }))
+                            .child(div().flex().items_center().gap(px(4.)).child(keycap("Enter")).child(if mode == PaletteMode::Commands { tr("执行") } else { tr("跳转") }))
                             .when(mode == PaletteMode::FrecencyJump, |d| {
-                                d.child(div().flex().items_center().gap(px(4.)).child(keycap("Ctrl+Enter")).child("新标签"))
+                                d.child(div().flex().items_center().gap(px(4.)).child(keycap("Ctrl+Enter")).child(tr("新标签")))
                             })
-                            .child(div().flex().items_center().gap(px(4.)).child(keycap("Tab")).child("切换"))
-                            .child(div().flex().items_center().gap(px(4.)).child(keycap("Esc")).child("关闭")),
+                            .child(div().flex().items_center().gap(px(4.)).child(keycap("Tab")).child(tr("切换")))
+                            .child(div().flex().items_center().gap(px(4.)).child(keycap("Esc")).child(tr("关闭"))),
                     ),
             );
 

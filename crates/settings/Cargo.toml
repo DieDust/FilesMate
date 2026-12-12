@@ -10,3 +10,6 @@ fm-platform-windows.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "=0.10.9"
+
+[build-dependencies]
+serde_json.workspace = true

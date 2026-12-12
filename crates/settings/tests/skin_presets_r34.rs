@@ -86,16 +86,17 @@ fn r34_presets_queue_and_restart_without_touching_saved_skins_or_explicit_opt_ou
     let (tx, rx) = sync_channel(1);
     // Return to Original last, exercising reset without reverting unrelated preferences.
     for id in [BuiltinSkinId::Ocean, BuiltinSkinId::Paper, BuiltinSkinId::Grove,
-               BuiltinSkinId::Explorer, BuiltinSkinId::Windows11, BuiltinSkinId::Original] {
+               BuiltinSkinId::Gray, BuiltinSkinId::Explorer, BuiltinSkinId::Windows11, BuiltinSkinId::Original] {
+        let expected = if id == BuiltinSkinId::Windows11 { BuiltinSkinId::Explorer } else { id };
         let document = if id == BuiltinSkinId::Original { None } else { Some(builtin_skins::document(id)) };
         snapshot = queue_skin(&snapshot.preferences, snapshot.revision, document, &tx).unwrap();
         let queued = rx.recv().unwrap(); assert_eq!(queued.revision, snapshot.revision);
-        assert_eq!(builtin_skins::active(&snapshot.preferences), Some(id));
+        assert_eq!(builtin_skins::active(&snapshot.preferences), Some(expected));
         assert!(!snapshot.preferences.view.thumbnails.videos); assert_eq!(snapshot.preferences.skin_library, library);
         store.save(&snapshot).unwrap();
         let bytes = fs::read(root.join("settings.json")).unwrap(); drop(store);
         let (next, loaded) = Store::open(root.clone(), None).unwrap(); store = next; snapshot = loaded.snapshot;
-        assert_eq!(builtin_skins::active(&snapshot.preferences), Some(id));
+        assert_eq!(builtin_skins::active(&snapshot.preferences), Some(expected));
         assert_eq!(fs::read(root.join("settings.json")).unwrap(), bytes);
         assert!(!snapshot.preferences.view.thumbnails.videos); assert_eq!(snapshot.preferences.name_size, 16.);
         assert_eq!(snapshot.preferences.skin_library, library); assert_eq!(snapshot.preferences.theme_policy(), ThemePolicy::System);

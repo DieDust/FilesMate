@@ -9,11 +9,16 @@ pub fn type_rank(name: &str, is_dir: bool, ranking: &SearchRanking) -> u8 {
         Kind::Folder
     } else {
         let extension = std::path::Path::new(name).extension()
-            .and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+            .and_then(|value| value.to_str()).unwrap_or_default();
+        let folded;
+        let extension = if extension.bytes().any(|b| b.is_ascii_uppercase()) {
+            folded = extension.to_ascii_lowercase();
+            folded.as_str()
+        } else { extension };
         if let Some(index) = ranking.extension_priority.iter().position(|rule| rule.extension.as_str() == extension) {
             return ranking.extension_rank(index) as u8;
         }
-        match extension.as_str() {
+        match extension {
             "exe" | "com" => Kind::Application,
             "lnk" | "url" | "appref-ms" => Kind::Shortcut,
             "pdf" | "doc" | "docx" | "odt" | "rtf" | "xls" | "xlsx" | "ods"

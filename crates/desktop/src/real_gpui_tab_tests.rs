@@ -321,6 +321,11 @@ impl Browser {
         let transfer_ui = transfer_ui::State::new(&theme, cx);
         let mut s = Self {
             window_title: Default::default(),
+            operation_notice: Default::default(),
+            top_tab_rename: None,
+            blank_projection_recovery: None,
+            bookmark_editor: None,
+            bookmark_editor_return_focus: None,
             workspace,
             workspace_transfer: None,
             search_panel,
@@ -351,6 +356,7 @@ impl Browser {
             is_primary: primary,
             session_io: None,
             session_leases: vec![],
+            tab_checkpoint: None,
             session_closing: None,
             session_close_ready: false,
             session_close_failed: false,
@@ -532,6 +538,8 @@ fn run_owned_motion(target_move:bool){
     for p in [&alpha,&bravo,&target]{std::fs::create_dir(p).unwrap();}
     let scope=fm_application::ReadScope::private(vec![sample.clone()]).unwrap();assert!(!scope.volume_allowed());
     fm_application::configure_index_read_scope(scope).unwrap();fm_application::configure_data_directory(&root.join("data")).unwrap();
+    #[cfg(feature = "experimental-compact-index")]
+    let directory_owner = crate::compact_product_startup::start_external().unwrap();
     TRACE.set(root.join("trace.jsonl")).unwrap();
     let initial=fm_platform_windows::locate(&alpha).unwrap();let directories=DirectoryRuntime::new().unwrap();
     let(store,mut loaded)=fm_settings::Store::open(root.join("settings"),None).unwrap();
@@ -620,5 +628,7 @@ fn run_owned_motion(target_move:bool){
         *done.borrow_mut()=Some(result);cx.quit();
     });
     fm_application::shutdown_index_background();
+    #[cfg(feature = "experimental-compact-index")]
+    directory_owner.shutdown(Duration::from_secs(30)).unwrap();
     let result=outcome.borrow_mut().take().expect("real GPUI callback terminal required");if let Err(primary)=result{std::panic::resume_unwind(primary);}
 }

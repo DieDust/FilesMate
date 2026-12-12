@@ -25,7 +25,7 @@ fn many_logical_tabs_roundtrip_and_exact_pretty_budget() {
     s.preferences.navigation.tabs[31].back=vec![point(201)];
     s.preferences.navigation.tabs[31].forward=vec![point(202)];
     s.preferences.navigation.tabs[31].panes=Some(SavedPanes {layout:SavedPaneLayout::LeftRight,
-        ratios:[0.4,0.6],active:1,peers:vec![point(203)],order:DEFAULT_PANE_ORDER,peer_kinds:vec![],peer_tags:Default::default(),folder_tabs:None});
+        ratios:[0.4,0.6],active:1,peers:vec![point(203)],order:DEFAULT_PANE_ORDER,peer_kinds:vec![],peer_tags:Default::default(),peer_titles:Default::default(),folder_tabs:None});
     let bytes=serde_json::to_vec_pretty(&s).unwrap();
     assert_eq!(validate_snapshot_bytes(&s).unwrap(),bytes.len());
     let copy:Snapshot=serde_json::from_slice(&bytes).unwrap();
@@ -44,6 +44,7 @@ fn pane_order_keeps_three_pane_settings_and_accepts_reordered_four_panes() {
         order: [2, 0, 1, 3],
         peer_kinds: vec![],
         peer_tags: Default::default(),
+        peer_titles: Default::default(),
         folder_tabs: None,
     };
     let legacy = serde_json::to_value(&panes).unwrap();

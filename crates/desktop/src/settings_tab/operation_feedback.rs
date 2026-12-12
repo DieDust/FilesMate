@@ -6,8 +6,8 @@ use gpui::{prelude::*, *};
 #[path="history_popup_geometry.rs"] mod popup_geometry;
 
 impl Browser {
-    pub(crate) fn anchor_operation_panel(window: &Window, body: impl IntoElement, priority: usize) -> AnyElement {
-        crate::notification_card::place(window, crate::notification_card::Position::Operations, body, priority)
+    pub(crate) fn anchor_operation_panel(window: &Window, theme: &fm_contracts::ThemeSnapshot, body: impl IntoElement, priority: usize) -> AnyElement {
+        crate::notification_card::place(window, crate::notification_card::Position::Operations(crate::chrome_ui::status_height(theme)), body, priority)
     }
 
     pub(crate) fn compact_operation_feedback(&self,cx:&App)->operation_feedback_model::Feedback {
@@ -254,7 +254,7 @@ impl Browser {
             Some(semantic::Route::Button { key: "operation-history-clear", run: clear_run }),
             Some(clear_focus), frame).disabled(count == 0);
         let key_scroll=scroll.clone();
-        let card=crate::notification_card::surface(&t,"operation-history-popup",geometry.width)
+        let card=crate::notification_card::floating(&t,"operation-history-popup",geometry.width)
             .max_h(px(geometry.max_height)).p(px(padding)).gap(px(design.gap)).track_focus(&panel_focus)
             .on_key_down(cx.listener(move|s,e:&KeyDownEvent,_,cx|{
                 if e.keystroke.key=="escape"{s.close_operation_details(notification,cx);cx.stop_propagation();}
@@ -270,11 +270,11 @@ impl Browser {
                     .bg(rgba((t.accent << 8) | 0x16))
                     .flex().items_center().justify_center()
                     .child(ui_style::glyph(crate::ui_catalog::Glyph::History, 13.5, t.accent)))
-                .child(div().text_size(px(ui_style::Typography::BODY + 1.)).font_weight(FontWeight::SEMIBOLD)
+                .child(div().min_w_0().text_size(px(t.font_size.max(ui_style::Typography::BODY + 1.))).font_weight(FontWeight::SEMIBOLD)
                     .child(fm_settings::localization::tr("操作记录")))
                 .child(div().px(px(8.)).py(px(1.5)).rounded_full()
                     .bg(rgba((t.accent << 8) | 0x14))
-                    .font_family("Consolas").text_size(px(t.details_font_size))
+                    .text_size(px(t.details_font_size))
                     .font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.accent))
                     .child(count.to_string()))
                 .child(div().flex_1()).child(clear).child(close))
@@ -285,6 +285,6 @@ impl Browser {
                 .child(self.history_panel.clone()))
               .child(crate::operation_history::scroll_rail::render(self.history_panel.clone(),frame,&t,cx)));
         let card = ui_style::appear_menu(entry, card, &t, true);
-        result.child(Self::anchor_operation_panel(window, card, 100))
+        result.child(Self::anchor_operation_panel(window, &t, card, 100))
     }
 }

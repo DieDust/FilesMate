@@ -55,9 +55,15 @@ struct OpenSource {
     selection: fm_contracts::Cancel,
 }
 
+#[derive(Clone, Copy)]
+enum SelectionScroll {
+    KeepPosition,
+    Reveal,
+}
+
 #[derive(Clone)]
 enum Action {
-    Select(u64),
+    Select { id: u64, scroll: SelectionScroll },
     Duplicate(Option<u64>),
     Pin(u64, bool),
     BeginRename(u64),
@@ -565,7 +571,7 @@ fn apply(
         }
         _ => false,
     };
-    let replace_view_capture = verified_open || matches!(&action, Action::Select(_));
+    let replace_view_capture = verified_open || matches!(&action, Action::Select { .. });
     let current = browser.saved_folder_tab(browser.active);
     let mut tabs = sharing.borrow_mut();
     let slot = &mut tabs.slots[target.slot];
@@ -573,11 +579,15 @@ fn apply(
     let previous = slot.clone();
     let mut destination = None;
     let mut reveal = None;
+    let mut clicked = None;
     let changed = match action {
-        Action::Select(id) => {
+        Action::Select { id, scroll } => {
             let select = slot.select(id);
             if select || current.is_none() {
                 destination = slot.tab(id).map(SavedPaneFolderTab::to_saved);
+            }
+            if matches!(scroll, SelectionScroll::KeepPosition) {
+                clicked = slot.tabs.iter().position(|tab| tab.id == id).map(|index| (id, index));
             }
             select || destination.is_some()
         }
@@ -723,6 +733,10 @@ fn apply(
         }
     }
     if changed {
+        if let Some(clicked) = clicked {
+            // A clipped tab can be clicked. Keep it under the pointer during selection.
+            strip(browser).revealed.set(Some(clicked));
+        }
         browser.accessibility_epoch += 1;
         cx.notify();
     }
@@ -791,7 +805,7 @@ fn focus_after_render(browser: &mut Browser, focus: FocusHandle, cx: &mut Contex
     }
 }
 
-pub(super) fn rename_folder_tab(
+fn rename_folder_tab(
     browser: &Browser, slot: &mut SavedPaneFolderSlot, logical: usize, id: u64,
     title: Option<String>, cx: &mut Context<Browser>,
 ) -> Result<bool, String> {
@@ -993,7 +1007,7 @@ fn focus_neighbour(
     let next = next.id;
     drop(tabs);
     if next != id {
-        route(browser, target, Action::Select(next), cx);
+        route(browser, target, Action::Select { id: next, scroll: SelectionScroll::Reveal }, cx);
         browser.restore_list_focus = false;
         // The next tab can be clipped in the current frame. Keep focus on the
         // strip while layout brings that tab into view.
@@ -1142,7 +1156,7 @@ fn row_tab(
                 if e.click_count() >= 2 {
                     route(s, target, Action::Close(id), cx);
                 } else {
-                    route(s, target, Action::Select(id), cx);
+                    route(s, target, Action::Select { id, scroll: SelectionScroll::KeepPosition }, cx);
                     s.restore_list_focus = false;
                     w.focus(&pointer_focus);
                 }
@@ -1158,7 +1172,7 @@ fn row_tab(
                 focus_neighbour(s, target, id, step, &keyboard_focus, w, cx);
                 cx.stop_propagation();
             } else if !event.is_held && matches!(key, "enter" | "space") {
-                route(s, target, Action::Select(id), cx);
+                route(s, target, Action::Select { id, scroll: SelectionScroll::Reveal }, cx);
                 cx.stop_propagation();
             }
         }));
@@ -1171,7 +1185,7 @@ fn row_tab(
             caption,
             Some(semantic::Route::Button {
                 key: "pane-folder-tab",
-                run: Rc::new(move |s, cx| route(s, target, Action::Select(id), cx)),
+                run: Rc::new(move |s, cx| route(s, target, Action::Select { id, scroll: SelectionScroll::Reveal }, cx)),
             }),
             Some(focus),
             frame,

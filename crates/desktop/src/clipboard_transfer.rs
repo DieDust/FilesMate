@@ -3,6 +3,7 @@ use crate::{Browser, CapturedAction, DirectoryCommand, OperationHub, next};
 use fm_contracts::{FileReport, ItemState, LocatedFile, Ticket};
 use fm_platform_windows::file_clipboard;
 use gpui::Context;
+use fm_settings::localization::tr;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,10 +27,27 @@ pub(super) struct Capture {
     expected: Option<LocatedFile>,
 }
 
-pub(super) struct WaitingPaste {
-    claim: Claim,
-    target: LocatedFile,
-    ticket: Ticket,
+pub(super) enum PasteTarget {
+    Local(LocatedFile, Ticket),
+    Remote(u64),
+}
+
+pub(super) enum WaitingPaste {
+    Publishing(Claim, PasteTarget),
+    Reading(u64),
+}
+
+// A clipboard manager may own OpenClipboard briefly. Yield to the event loop,
+// keep the captured sequence, and never retry a dispatched file operation.
+fn retry_delay(error: &std::io::Error, attempt: usize) -> Option<Duration> {
+    if error.raw_os_error() != Some(5) { return None; }
+    [12, 28, 60, 100].get(attempt).copied().map(Duration::from_millis)
+}
+
+fn clipboard_error(e: std::io::Error) -> String {
+    if e.raw_os_error() == Some(5) {
+        format!("{} ({e})", tr("operation.clipboard_busy"))
+    } else { e.to_string() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +110,7 @@ fn remaining_cut_files(files: &[LocatedFile], report: &FileReport) -> Option<Vec
 
 impl Browser {
     pub(super) fn capture_file_clipboard(&mut self, cut: bool, cx: &mut Context<Self>) {
+        self.waiting_file_paste = None;
         let claim = Claim {
             request: next(), previous: file_clipboard::sequence(), deadline: Instant::now() + Duration::from_secs(5),
         };
@@ -100,7 +119,7 @@ impl Browser {
         let sent = (|| -> Result<Option<LocatedFile>, String> {
             let tab = &self.tabs[self.active];
             let view = tab.view.as_ref().filter(|_| self.directory_projection_current())
-                .ok_or("文件列表尚未就绪，请重新复制或剪切")?;
+                .ok_or_else(|| tr("当前目录尚未就绪"))?;
             if self.pending_operations.len() >= 4 {
                 return Err(fm_settings::localization::tr("选择捕获队列已满").into());
             }
@@ -111,7 +130,7 @@ impl Browser {
                 Some(tab.click_intent.as_ref().filter(|click|
                     click.matches(view)
                         && tab.primary.as_ref().is_some_and(|(id, file)| *id == click.row && *file == click.entry.file)
-                ).ok_or("选择正在确认，请重新复制或剪切")?)
+                ).ok_or_else(|| tr("operation.selection_pending"))?)
             } else {
                 None
             };
@@ -132,18 +151,39 @@ impl Browser {
     pub(super) fn finish_file_clipboard(
         &mut self, capture: Capture, result: Result<Vec<LocatedFile>, String>, cx: &mut Context<Self>,
     ) {
-        let active = matches!(self.operations.read(cx).file_clipboard_transfer, State::Writing(claim) if claim == capture.claim);
-        if !active { return; }
-        let result = result.and_then(|files| {
-            if Instant::now() >= capture.claim.deadline
-                || capture.expected.as_ref().is_some_and(|expected| files.as_slice() != std::slice::from_ref(expected))
-            {
-                return Err("选择已变化，请重新复制或剪切".into());
-            }
-            let sequence = file_clipboard::write_if_sequence(self.native_handle, &files, capture.cut, capture.claim.previous)
-                .map_err(|error| error.to_string())?;
-            Ok((sequence, files))
-        });
+        self.write_file_clipboard(capture, result, 0, cx);
+    }
+
+    fn write_file_clipboard(
+        &mut self, capture: Capture, result: Result<Vec<LocatedFile>, String>,
+        attempt: usize, cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.operations.read(cx).file_clipboard_transfer, State::Writing(claim) if claim == capture.claim) {
+            return;
+        }
+        let result = match result {
+            Err(error) => Err(error),
+            Ok(_) if Instant::now() >= capture.claim.deadline => Err(tr("operation.clipboard_pending").into()),
+            Ok(files) if capture.expected.as_ref().is_some_and(|f| files.as_slice() != std::slice::from_ref(f)) =>
+                Err(tr("operation.selection_changed").into()),
+            Ok(files) => match file_clipboard::write_if_sequence(
+                self.native_handle, &files, capture.cut, capture.claim.previous,
+            ) {
+                Ok(sequence) => Ok((sequence, files)),
+                Err(error) => {
+                    if let Some(delay) = retry_delay(&error, attempt)
+                        && file_clipboard::sequence() == capture.claim.previous
+                    {
+                        cx.spawn(async move |this, cx| {
+                            gpui::Timer::after(delay).await;
+                            let _ = this.update(cx, |s, cx| s.write_file_clipboard(capture, Ok(files), attempt+1, cx));
+                        }).detach();
+                        return;
+                    }
+                    Err(clipboard_error(error))
+                }
+            },
+        };
         match result {
             Ok((sequence, files)) => self.operations.update(cx, |hub, cx| {
                 hub.file_clipboard_transfer = State::Finished(capture.claim, Some(sequence));
@@ -158,37 +198,65 @@ impl Browser {
         }
     }
 
-    pub(super) fn wait_for_file_clipboard(
-        &mut self, target: &LocatedFile, ticket: Ticket, cx: &mut Context<Self>,
-    ) -> bool {
+    pub(super) fn wait_for_file_clipboard(&mut self, target: PasteTarget, cx: &mut Context<Self>) -> bool {
+        self.waiting_file_paste = None;
         let previous = file_clipboard::sequence();
-        let now = Instant::now();
         match self.operations.read(cx).file_clipboard_transfer {
-            State::Writing(claim) if claim.previous == previous && now < claim.deadline => {
-                self.waiting_file_paste = Some(WaitingPaste { claim, target: target.clone(), ticket });
-                crate::record(serde_json::json!({"event":"file_clipboard_paste_waiting","request":claim.request,"ticket":ticket}));
+            State::Writing(claim) if claim.previous == previous => {
+                self.waiting_file_paste = Some(WaitingPaste::Publishing(claim, target));
                 true
             }
-            State::Finished(claim, None) if claim.previous == previous && now < claim.deadline => {
-                self.operation_error("复制或剪切未完成，请重试".into(), cx);
+            State::Finished(claim, None) if claim.previous == previous && Instant::now() < claim.deadline => {
+                self.operation_error(tr("operation.clipboard_pending").into(), cx);
                 true
             }
             _ => false,
         }
     }
 
-    pub(super) fn poll_waiting_file_paste(&mut self, cx: &mut Context<Self>) {
-        let Some(paste) = self.waiting_file_paste.take() else { return; };
-        let tab = &self.tabs[self.active];
-        if !self.directory_projection_current()
-            || tab.view.as_ref().is_none_or(|view| view.ticket != paste.ticket || view.root_file.as_ref() != Some(&paste.target))
-        {
-            return;
+    fn resume_paste(&mut self, target: PasteTarget, expected: Option<u32>, attempt: usize, cx: &mut Context<Self>) {
+        match target {
+            PasteTarget::Local(root, ticket) if self.ready_paste_target(cx) == Some((root.clone(), ticket)) =>
+                self.paste_files_sequence(expected, attempt, cx),
+            PasteTarget::Remote(request) if self.remote_paste_request() == Some(request) =>
+                self.paste_remote_sequence(request, expected, attempt, cx),
+            _ => self.operation_error(tr("operation.clipboard_changed").into(), cx),
         }
-        match self.operations.read(cx).file_clipboard_transfer.route(paste.claim, file_clipboard::sequence(), Instant::now()) {
-            Paste::Wait => self.waiting_file_paste = Some(paste),
-            Paste::Ready(sequence) => self.paste_files_sequence(Some(sequence), cx),
-            Paste::Cancel => self.operation_error("剪贴板未完成写入或内容已变化，请重新粘贴".into(), cx),
+    }
+
+    pub(super) fn retry_clipboard_read(&mut self, target: PasteTarget, expected: Option<u32>,
+        sequence: u32, attempt: usize, error: std::io::Error, cx: &mut Context<Self>,
+    ) {
+        let Some(delay) = retry_delay(&error, attempt) else {
+            self.operation_error(clipboard_error(error), cx);
+            return;
+        };
+        let token = next();
+        self.waiting_file_paste = Some(WaitingPaste::Reading(token));
+        cx.spawn(async move |this, cx| {
+            gpui::Timer::after(delay).await;
+            let _ = this.update(cx, |s, cx| {
+                if !matches!(s.waiting_file_paste, Some(WaitingPaste::Reading(id)) if id == token) { return; }
+                s.waiting_file_paste = None;
+                if file_clipboard::sequence() != sequence || expected.is_some_and(|seq| seq != sequence)
+                    || matches!(s.operations.read(cx).file_clipboard_transfer, State::Writing(_)) {
+                    s.operation_error(tr("operation.clipboard_changed").into(), cx);
+                    return;
+                }
+                s.resume_paste(target, expected, attempt+1, cx);
+            });
+        }).detach();
+    }
+
+    pub(super) fn poll_waiting_file_paste(&mut self, cx: &mut Context<Self>) {
+        let Some(WaitingPaste::Publishing(claim, _)) = &self.waiting_file_paste else { return; };
+        let state = self.operations.read(cx).file_clipboard_transfer.route(*claim, file_clipboard::sequence(), Instant::now());
+        if state == Paste::Wait { return; }
+        let Some(WaitingPaste::Publishing(_, target)) = self.waiting_file_paste.take() else { return; };
+        if let Paste::Ready(sequence) = state {
+            self.resume_paste(target, Some(sequence), 0, cx);
+        } else {
+            self.operation_error(tr("operation.clipboard_changed").into(), cx);
         }
     }
 }
@@ -196,6 +264,15 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_retries_only_transient_access_and_stops_within_a_short_budget() {
+        let busy = std::io::Error::from_raw_os_error(5);
+        assert_eq!((0..6).filter_map(|i| retry_delay(&busy, i)).sum::<Duration>(), Duration::from_millis(200));
+        assert_eq!(retry_delay(&busy, 4), None);
+        assert_eq!(retry_delay(&std::io::Error::from_raw_os_error(87), 0), None);
+        assert_eq!(retry_delay(&std::io::Error::other("clipboard replaced"), 0), None);
+    }
 
     #[test]
     fn a_pending_paste_uses_only_the_exact_successful_clipboard_write() {

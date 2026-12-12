@@ -50,13 +50,12 @@ impl Motion {
     pub fn update(&mut self, selected: Option<u64>, layout: &BTreeMap<u64, Rect>,
                   duration: Duration, now: Instant) -> Option<(Rect, bool)> {
         let target = selected.and_then(|key| layout.get(&key).copied());
-        let previous = self.transition.as_ref().map(|t| t.sample(now));
         let changed_layout = self.layout != *layout;
         if let Some(to) = target {
-            if changed_layout || duration.is_zero() || previous.is_none() || self.selected.is_none() {
+            if changed_layout || duration.is_zero() || self.transition.is_none() || self.selected.is_none() {
                 self.transition = Some(Transition::new(to, [0.; 4], to, Duration::ZERO, now));
-            } else if selected != self.selected {
-                let (from, speed, _) = previous.unwrap();
+            } else if selected != self.selected && let Some(current) = &self.transition {
+                let (from, speed, _) = current.sample(now);
                 self.transition = Some(Transition::new(from, speed, to, duration, now));
             }
         } else {

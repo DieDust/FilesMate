@@ -454,7 +454,8 @@ impl<T: Clone> FirstBatchSession<T> {
         compare: impl Fn(&NativeEntry<T>, &NativeEntry<T>) -> std::cmp::Ordering,
     ) -> Vec<ProvisionalRow<T>> {
         let mut rows: Vec<_> = self.rows.values().collect();
-        rows.sort_by(|a, b| compare(&a.entry, &b.entry));
+        // Preserve the producer's tiebreaker even when MemberKey order differs.
+        rows.sort_by(|a, b| compare(&a.entry, &b.entry).then_with(|| a.id.slot.cmp(&b.id.slot)));
         rows.into_iter().skip(start).take(count).cloned().collect()
     }
 

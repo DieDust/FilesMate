@@ -59,6 +59,33 @@ E:\目标\报告.txt";
     }
 }
 
+// These are reference acknowledgements, not transfer receipts. Keep their
+// full text in history, including after a language switch. Never match a
+// prefix: an error with extra details must still stand out.
+pub(crate) fn collection_confirmation(added: bool) -> &'static str {
+    if added { "已加入收纳引用；原文件保持原位" } else { "所选项目已在收纳中" }
+}
+
+pub(crate) fn is_collection_confirmation(message: &str) -> bool {
+    [true, false].into_iter().any(|added| {
+        fm_settings::localization::is_text(collection_confirmation(added), message)
+    })
+}
+
+#[test]
+fn collection_feedback_distinguishes_confirmation_from_failure_in_all_languages() {
+    use fm_settings::localization::{Language, text};
+    for language in Language::ALL {
+        for added in [true, false] {
+            let message = text(language, collection_confirmation(added));
+            assert!(is_collection_confirmation(message));
+            assert!(!is_collection_confirmation(&format!("{message} (os error 5)")));
+            assert_eq!(feedback(message, None, false, true, "").details.as_deref(), Some(message));
+        }
+    }
+    assert!(!is_collection_confirmation("Access denied (os error 5)"));
+}
+
 // Clipboard publication acknowledges readiness only; Paste starts the transfer.
 pub(crate) fn clipboard_prepared(count:usize,cut:bool)->String {
     let template=if cut {"已准备剪切 {count} 项 · 粘贴后移动"} else {"已准备复制 {count} 项 · 粘贴后传输"};

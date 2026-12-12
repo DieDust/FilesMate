@@ -31,14 +31,24 @@ impl SmartRank {
     }
     Some(Self { literal, usage: s.usage.clone(), ranking: s.ranking.clone() })
  }
- pub(super) fn key(&self, name: &str, is_dir: bool, id: FileId) -> Vec<u8> {
-    let mut key = vec![crate::type_rank(name, is_dir, &self.ranking)];
+ // In-memory sort and merge compare millions of keys. Only the storage
+ // adapter needs an owned, variable-length byte vector.
+ fn sort_key(&self, name: &str, is_dir: bool, id: FileId) -> [u8; 6] {
+    let mut key = [0; 6];
+    key[0] = crate::type_rank(name, is_dir, &self.ranking);
     if let Some(literal) = &self.literal {
-        key.extend(fm_query::ranking::literal_rank_key(literal, &self.usage, name, is_dir, id));
+        key[1..].copy_from_slice(&fm_query::ranking::literal_rank_key(literal, &self.usage, name, is_dir, id));
     }
     key
  }
- pub(super) fn compare(&self,a:&Entry,b:&Entry)->std::cmp::Ordering{self.key(&a.name,a.is_dir,a.file.id).cmp(&self.key(&b.name,b.is_dir,b.file.id))}
+ pub(super) fn key(&self, name: &str, is_dir: bool, id: FileId) -> Vec<u8> {
+    let len = if self.literal.is_some() { 6 } else { 1 };
+    self.sort_key(name, is_dir, id)[..len].to_vec()
+ }
+ pub(super) fn compare(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+    let key = |e: &Entry| self.sort_key(&e.name, e.is_dir, e.file.id);
+    key(a).cmp(&key(b))
+ }
 }
 
 impl QueryRequest{
@@ -199,13 +209,45 @@ impl NativeEntryOrder {
     }
 
     pub fn fixed_order(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+        self.rank.as_ref().map_or(std::cmp::Ordering::Equal, |rank| rank.compare(a, b))
+            .then_with(|| self.group_order(a, b))
+    }
+
+    fn group_order(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        let grouped = match self.grouping {
+        match self.grouping {
             EntryGrouping::FoldersFirst => b.is_dir.cmp(&a.is_dir),
             EntryGrouping::FilesFirst => a.is_dir.cmp(&b.is_dir),
             EntryGrouping::Mixed => Ordering::Equal,
-        };
-        self.rank.as_ref().map_or(Ordering::Equal, |rank| rank.compare(a, b)).then(grouped)
+        }
+    }
+
+    /// Sort one bounded run, keeping exactly the merge comparator's order.
+    /// Name results are stored ascending even for a descending display.
+    pub fn sort_for_storage(&self, entries: &mut [Entry]) {
+        if self.name_direction().is_none() || entries.len() < 32 {
+            entries.sort_unstable_by(|a, b| self.compare_for_storage(a, b));
+            return;
+        }
+        let mut keys: Vec<_> = entries.iter().enumerate().map(|(i, entry)| {
+            let rank = self.rank.as_ref().map_or([0; 6], |rank|
+                rank.sort_key(&entry.name, entry.is_dir, entry.file.id));
+            (i, rank, entry.name.to_lowercase())
+        }).collect();
+        keys.sort_unstable_by(|(i, left, a), (j, right, b)| {
+            left.cmp(right)
+                .then_with(|| self.group_order(&entries[*i], &entries[*j]))
+                .then_with(|| fm_directory::catalog::natural(a, b))
+                // Preserve secondary columns, path and identity tie breakers.
+                .then_with(|| self.compare_for_storage(&entries[*i], &entries[*j]))
+        });
+        // Follow earlier swaps to the current location of the original entry.
+        for i in 0..keys.len() {
+            let mut from = keys[i].0;
+            while from < i { from = keys[from].0; }
+            keys[i].0 = from;
+            entries.swap(i, from);
+        }
     }
 
     pub fn primary_order(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
@@ -312,7 +354,7 @@ pub(super) fn evaluate(rows:&[CandidateRow],published:&[(PathBuf,i64)],r:&QueryR
         let e=&row.entry;
         row.refresh>=0&&root_epochs.get(&raw(&row.root))==Some(&row.epoch)
         &&inside(&e.file.path,&r.directory,r.scope==Scope::Subtree)
-        &&expression.matches(e)&&e.name.to_lowercase().contains(&filter)
+        &&expression.matches(e)&&(filter.is_empty() || e.name.to_lowercase().contains(&filter))
         &&!r.hidden.contains(&e.file.id)
         &&(r.include_executables||e.is_dir||!matches!(extension(e).as_str(),"exe"|"com"))
         &&(r.show_hidden||(e.details.attributes.unwrap_or(0)&2==0&&(r.scope==Scope::Directory||!ancestor_hidden(row,&ancestry,&boundary))))
@@ -320,9 +362,11 @@ pub(super) fn evaluate(rows:&[CandidateRow],published:&[(PathBuf,i64)],r:&QueryR
     selected.sort_by(|a,b|{
         let(ea,eb)=(&a.entry,&b.entry);
         let group=match r.grouping{EntryGrouping::FoldersFirst=>eb.is_dir.cmp(&ea.is_dir),EntryGrouping::FilesFirst=>ea.is_dir.cmp(&eb.is_dir),EntryGrouping::Mixed=>std::cmp::Ordering::Equal};
-        let na=ea.name.to_lowercase();let nb=eb.name.to_lowercase();
-        let primary=compare_primary(ea,eb,r.sort);
-        r.smart.as_ref().map_or(std::cmp::Ordering::Equal,|rank|rank.compare(ea,eb)).then(group).then(primary).then_with(||fm_directory::catalog::natural(&na,&nb)).then_with(||key(&ea.file.path).cmp(&key(&eb.file.path))).then(a.id.cmp(&b.id))
+        r.smart.as_ref().map_or(std::cmp::Ordering::Equal,|rank|rank.compare(ea,eb))
+            .then(group)
+            .then_with(||compare_primary(ea,eb,r.sort))
+            .then_with(||fm_directory::catalog::natural(&ea.name.to_lowercase(),&eb.name.to_lowercase()))
+            .then_with(||key(&ea.file.path).cmp(&key(&eb.file.path))).then(a.id.cmp(&b.id))
     });
     let total=selected.len();let selected:Vec<_>=selected.into_iter().skip(r.offset).take(r.limit).collect();
     Ok(CandidatePage{total,ids:selected.iter().map(|x|x.id).collect(),entries:selected.into_iter().map(|x|x.entry.clone()).collect()})
@@ -372,7 +416,7 @@ pub(super) fn pushed_plan(r:&QueryRequest,root:&Path,volume:u64)->Result<filesma
   if c.file_id[8..].iter().any(|b|*b!=0){return Err("Unsupported: compact object identity exceeds production u64".into())}
   let e=Entry{file:LocatedFile{path:PathBuf::from(OsString::from_wide(&c.raw_name)),id:FileId{volume,object:u64::from_le_bytes(c.file_id[..8].try_into().unwrap())}},name:c.name.clone(),is_dir:c.is_dir,is_link:false,size:c.size,modified_ms:c.modified,
    details:EntryDetails{verification:EntryVerification::DirectorySnapshot,created_ms:None,accessed_ms:None,attributes:c.attributes}};
-  Ok((needs_path||early.matches(&e))&&e.name.to_lowercase().contains(&filter)&&!hidden.contains(&e.file.id)
+  Ok((needs_path||early.matches(&e))&&(filter.is_empty() || e.name.to_lowercase().contains(&filter))&&!hidden.contains(&e.file.id)
    &&(include_executables||e.is_dir||!matches!(extension(&e).as_str(),"exe"|"com"))
    &&(show_hidden||e.details.attributes.unwrap_or(0)&2==0))
  });

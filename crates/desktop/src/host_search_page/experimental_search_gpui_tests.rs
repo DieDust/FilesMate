@@ -12,6 +12,8 @@ fn search_editor_preserves_old_projection_until_real_commit_and_reports_refusal(
  for name in ["source","target","profile","registry","directory","data"]{std::fs::create_dir(base.join(name)).unwrap();}
  let root=base.join("source");for name in ["alpha-1.txt","alpha-2.txt","beta.txt"]{std::fs::write(root.join(name),b"owned").unwrap();}
  fm_application::configure_data_directory(&base.join("data")).unwrap();
+ #[cfg(feature = "experimental-compact-index")]
+ let directory_owner = crate::compact_product_startup::start_external().unwrap();
  let(store,mut loaded)=fm_settings::Store::open(base.join("profile"),None).unwrap();
  loaded.snapshot.preferences.navigation.initialized=true;loaded.snapshot.preferences.navigation.restore=false;
  loaded.snapshot.preferences.use_system_file_icons=false;loaded.snapshot.preferences.view.default_recursive=false;
@@ -102,5 +104,8 @@ fn search_editor_preserves_old_projection_until_real_commit_and_reports_refusal(
    }
   }).detach();
  });
- fm_application::shutdown_index_background();outcome.borrow_mut().take().expect("real UI test terminal").unwrap();
+ fm_application::shutdown_index_background();
+ #[cfg(feature = "experimental-compact-index")]
+ directory_owner.shutdown(Duration::from_secs(30)).unwrap();
+ outcome.borrow_mut().take().expect("real UI test terminal").unwrap();
 }

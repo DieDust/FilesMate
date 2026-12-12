@@ -5,7 +5,51 @@ use fm_application::{DirectoryCommand, SearchScope};
 use fm_contracts::*;
 use fm_settings::{HISTORY_LIMIT, Pin, SavedTab, TAB_LIMIT};
 use gpui::{prelude::*, *};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::{Duration, Instant}};
+
+#[derive(PartialEq, Eq)]
+enum SaveReason { Maintenance, Explicit, TabClosed }
+
+// Only selection changes may wait. Keep a deadline even when cycling through
+// many tabs, and reuse the browser's maintenance wake instead of a new timer.
+pub(super) struct TabCheckpoint {
+    session: u64,
+    first: Instant,
+    changed: Instant,
+}
+
+impl TabCheckpoint {
+    fn waiting(slot: &mut Option<Self>, session: u64, now: Instant) -> bool {
+        let pending = slot.get_or_insert(Self { session, first: now, changed: now });
+        if pending.session != session {
+            pending.session = session;
+            pending.changed = now;
+        }
+        now.duration_since(pending.changed) < Duration::from_millis(950)
+            && now.duration_since(pending.first) < Duration::from_secs(3)
+    }
+}
+
+#[cfg(test)]
+mod polish390_tests {
+    use super::{TabCheckpoint, Instant, Duration};
+
+    #[test]
+    fn tab_checkpoint_waits_for_quiet_but_caps_continuous_switching() {
+        let mut pending = None;
+        let start = Instant::now();
+        let mut wait = |session, ms| TabCheckpoint::waiting(&mut pending, session, start + Duration::from_millis(ms));
+        assert!(wait(1, 0));
+        assert!(wait(1, 850));
+        assert!(wait(2, 900));
+        assert!(wait(2, 1100));
+        assert!(!wait(2, 1850));
+        assert!(wait(3, 2000));
+        assert!(wait(4, 2900));
+        assert!(!wait(5, 3000));
+    }
+}
+
 
 #[cfg(windows)]
 pub(crate) fn seed_default_pins(prefs: &mut fm_settings::Preferences) {
@@ -139,11 +183,13 @@ mod tab_drag_visual_tests {
     #[test]
     fn icon_policy_matches_every_existing_tab_kind() {
         use crate::chrome_ui::Icon;
-        assert!(matches!(tab_icon(TabKind::Settings), (Icon::Shared(crate::ui_catalog::Glyph::Settings), 13.)));
-        assert!(matches!(tab_icon(TabKind::Home), (Icon::Home, 13.)));
-        assert!(matches!(tab_icon(TabKind::Directory), (Icon::File { name: "", directory: true }, 12.)));
-        for kind in [TabKind::Search, TabKind::Recycle] {
-            assert!(matches!(tab_icon(kind), (Icon::File { name: "", directory: true }, 13.)));
+        assert!(matches!(tab_icon(TabKind::Settings).0, Icon::Shared(crate::ui_catalog::Glyph::Settings)));
+        assert!(matches!(tab_icon(TabKind::Home).0, Icon::Home));
+        for kind in [TabKind::Directory, TabKind::Search, TabKind::Recycle] {
+            assert!(matches!(tab_icon(kind).0, Icon::File { name: "", directory: true }));
+        }
+        for kind in [TabKind::Settings, TabKind::Home, TabKind::Directory, TabKind::Search, TabKind::Recycle] {
+            assert_eq!(tab_icon(kind).1, crate::chrome_ui::ChromeRoles::TAB_ICON);
         }
     }
 }
@@ -198,7 +244,7 @@ fn reusable_pin_projection(current:bool,state:Option<&LoadState>,recursive:bool,
     #[test] fn pin_reuse_needs_a_current_finished_plain_projection(){
         use super::*; let plain=ViewOptions::default(); let allowed=|current,recursive,split:bool,o:&ViewOptions,state:&LoadState|
             reusable_pin_projection(current,Some(state),recursive,split,o,&plain);
-        let mut panes=fm_settings::SavedPanes{layout:fm_settings::SavedPaneLayout::Single,ratios:[0.5,0.5],active:0,peers:vec![],order:fm_settings::DEFAULT_PANE_ORDER,peer_kinds:vec![],peer_tags:Default::default(),folder_tabs:None};
+        let mut panes=fm_settings::SavedPanes{layout:fm_settings::SavedPaneLayout::Single,ratios:[0.5,0.5],active:0,peers:vec![],order:fm_settings::DEFAULT_PANE_ORDER,peer_kinds:vec![],peer_tags:Default::default(),peer_titles:Default::default(),folder_tabs:None};
         assert!(!special_saved_panes(None)); assert!(!special_saved_panes(Some(&panes)));
         panes.layout=fm_settings::SavedPaneLayout::LeftRight;assert!(special_saved_panes(Some(&panes)));
         assert!(allowed(true,false,false,&plain,&LoadState::Complete));
@@ -347,11 +393,17 @@ impl Browser {
 
     pub(super) fn initialize_navigation(&mut self, restore_tabs: bool, cx: &mut Context<Self>) {
         if self.workspace.is_some() { return; }
-        let nav = if self.is_primary {
-            self.preferences.read(cx).prefs.navigation.clone()
-        } else {
-            self.preferences.read(cx).prefs.search_navigation.clone()
-        };
+        let prefs = &self.preferences.read(cx).prefs;
+        let nav = if self.is_primary { &prefs.navigation } else { &prefs.search_navigation };
+        // Keep a snapshot only of the tabs we will restore. The closed list is
+        // converted directly from the live preferences before any pin updates.
+        let restore = (restore_tabs && nav.initialized && !nav.tabs.is_empty())
+            .then(|| (nav.tabs.clone(), nav.active));
+        let limit = prefs.workspace.navigation.recent_closed_limit;
+        let closed = (limit > 0).then(|| nav.closed.iter()
+            .skip(nav.closed.len().saturating_sub(limit))
+            .map(crate::tab_lifecycle::ClosedTab::from_saved)
+            .collect());
         if self.is_primary && !nav.initialized && nav.pins.is_empty()
             && nav.bookmarks.as_ref().is_none_or(Vec::is_empty) {
             let mut pins = Vec::new();
@@ -381,23 +433,15 @@ impl Browser {
             });
         }
         let previous_closed=if restore_tabs{Some(std::mem::take(&mut self.closed_tabs))}else{None};
-        let limit = self.preferences.read(cx).prefs.workspace.navigation.recent_closed_limit;
-        if limit > 0 {
-            self.closed_tabs = nav
-                .closed
-                .iter()
-                .skip(nav.closed.len().saturating_sub(limit))
-                .map(crate::tab_lifecycle::ClosedTab::from_saved)
-                .collect();
-        }
-        if nav.initialized && restore_tabs && !nav.tabs.is_empty() {
+        if let Some(closed) = closed { self.closed_tabs = closed; }
+        if let Some((tabs, active)) = restore {
             // Admit the whole saved batch before releasing even one existing actor.
-            if let Err(error)=self.preflight_tab_snapshot(nav.tabs.clone(),cx){if let Some(old)=previous_closed{self.closed_tabs=old;}self.operation_error(error,cx);return;}
+            if let Err(error)=self.preflight_tab_snapshot(tabs.clone(),cx){if let Some(old)=previous_closed{self.closed_tabs=old;}self.operation_error(error,cx);return;}
             let mut replacement=Vec::new();
-            if replacement.try_reserve(nav.tabs.len()).is_err(){if let Some(old)=previous_closed{self.closed_tabs=old;}self.operation_error("Not enough memory to restore tabs; existing pages retained".into(),cx);return;}
+            if replacement.try_reserve(tabs.len()).is_err(){if let Some(old)=previous_closed{self.closed_tabs=old;}self.operation_error("Not enough memory to restore tabs; existing pages retained".into(),cx);return;}
             let previous_active=self.active;
             let previous=std::mem::replace(&mut self.tabs,replacement);self.active=0;
-            for saved in &nav.tabs {
+            for saved in &tabs {
                 self.insert_tab_saved_record(saved.directory.path.clone(),
                     if saved.page_kind==fm_settings::SavedPageKind::Search{TabKind::Search}else{TabKind::Directory},Some(saved),true,cx);
             }
@@ -408,12 +452,12 @@ impl Browser {
             }
             for t in previous {t.task.cancel();let _=self.directories.client.send(DirectoryCommand::Close(t.session.id));}
             // All logical records survive global actor refusal. Start reads only now.
-            for (i,saved) in nav.tabs.iter().enumerate(){self.start_inserted_tab_io(i,Some(saved),cx);}
-            self.active = nav.active.min(self.tabs.len() - 1);
+            for (i,saved) in tabs.iter().enumerate(){self.start_inserted_tab_io(i,Some(saved),cx);}
+            self.active = active.min(self.tabs.len() - 1);
             self.resume_tab(self.active, cx);
-            record(
-                serde_json::json!({"event":"workspace_restored","primary":self.is_primary,"tabs":nav.tabs,"active":self.active}),
-            );
+            if crate::record_enabled() {
+                record(serde_json::json!({"event":"workspace_restored","primary":self.is_primary,"tabs":tabs,"active":self.active}));
+            }
         }
     }
     pub(crate) fn active_folder_view<'a>(&self, cx: &'a App)
@@ -515,6 +559,7 @@ impl Browser {
         Some(SavedTab {
             page_kind: if t.kind==TabKind::Search {fm_settings::SavedPageKind::Search}else{fm_settings::SavedPageKind::Directory},
             pinned: t.top_pinned,
+            custom_title: if include_panes { t.custom_title.clone() } else { None },
             panes: (include_panes && t.kind == TabKind::Directory).then(|| t.panes.saved.clone()).flatten(),
             directory: fm_contracts::SavedRoot {
                 id: t.root_file.as_ref().map(|f| f.id).or(t.navigation_expected),
@@ -539,15 +584,19 @@ impl Browser {
             forward: t.forward.iter().map(SavedTab::point).collect(),
         })
     }
+    pub(super) fn checkpoint_workspace(&mut self, cx: &mut Context<Self>) {
+        self.persist_workspace_state(SaveReason::Maintenance, cx);
+    }
+
     pub(super) fn persist_workspace(&mut self, cx: &mut Context<Self>) {
-        self.persist_workspace_state(false, cx);
+        self.persist_workspace_state(SaveReason::Explicit, cx);
     }
 
     pub(super) fn persist_workspace_after_tab_close(&mut self, cx: &mut Context<Self>) {
-        self.persist_workspace_state(true, cx);
+        self.persist_workspace_state(SaveReason::TabClosed, cx);
     }
 
-    fn persist_workspace_state(&mut self, explicit_close: bool, cx: &mut Context<Self>) {
+    fn persist_workspace_state(&mut self, reason: SaveReason, cx: &mut Context<Self>) {
         let _timing=fm_contracts::directory_timing::Span::new("ui_workspace_snapshot_queue",std::path::Path::new(""));
         if crate::workspace_host::persist_pane_owner(self,cx) { return; }
         // New hosts stay in memory until persistence and GC support keyed windows.
@@ -568,7 +617,7 @@ impl Browser {
         else {
             return;
         };
-        if saved.is_empty() && (!explicit_close || self.tabs.iter().any(|tab| tab.pending_tab_admission.is_some())) {
+        if saved.is_empty() && (reason != SaveReason::TabClosed || self.tabs.iter().any(|tab| tab.pending_tab_admission.is_some())) {
             return;
         }
         let session = if matches!(self.tabs[self.active].kind,TabKind::Directory|TabKind::Search) {
@@ -581,24 +630,31 @@ impl Browser {
             .iter()
             .position(|i| self.tabs[*i].session.id == session)
             .unwrap_or(0);
-        let closed = self.saved_closed_tabs();
         let primary = self.is_primary;
         let old = if primary {
             &self.preferences.read(cx).prefs.navigation
         } else {
             &self.preferences.read(cx).prefs.search_navigation
         };
-        if old.tabs == saved && old.active == active && old.closed == closed {
-            self.bind_initial_navigation_publications(cx);
-            return;
+        if old.tabs == saved && self.closed_history_matches(&old.closed) {
+            if old.active == active {
+                self.tab_checkpoint = None;
+                self.bind_initial_navigation_publications(cx);
+                return;
+            }
+            if reason == SaveReason::Maintenance && self.session_closing.is_none()
+                && !self.navigation_close_publication_pending()
+                && TabCheckpoint::waiting(&mut self.tab_checkpoint, session, Instant::now())
+            {
+                return;
+            }
         }
-        let nav = match self.fitted_navigation(saved, closed, active, cx) {
-            Ok(nav) => nav,
+        self.tab_checkpoint = None;
+        let snapshot = match self.fitted_navigation(saved, self.saved_closed_tabs(), active, cx) {
+            Ok(snapshot) => snapshot,
             Err(error) => { self.operation_error(error, cx); return; }
         };
-        self.preferences.update(cx, |s, cx| s.change(|p| {
-            if primary { p.navigation = nav; } else { p.search_navigation = nav; }
-        }, cx));
+        self.preferences.update(cx, |s, cx| s.save_workspace(snapshot, primary, cx));
         record(
             serde_json::json!({"event":"workspace_changed","primary":self.is_primary,"sessions":indexes.iter().map(|i|self.tabs[*i].session.id).collect::<Vec<_>>(),"active":active}),
         );

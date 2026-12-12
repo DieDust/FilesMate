@@ -1,7 +1,11 @@
 use fm_contracts::ThemeSnapshot;
 use fm_settings::Preferences;
-pub(super) fn preferences_changed(a:&Preferences,b:&Preferences)->bool {
-    match(serde_json::to_value(a),serde_json::to_value(b)){(Ok(a),Ok(b))=>a!=b,_=>true}
+// Keep the same serialized pair for comparison and field-level undo.
+pub(super) fn preference_edit(a: &Preferences, b: &Preferences)
+    -> serde_json::Result<Option<(serde_json::Value, serde_json::Value)>> {
+    let before = serde_json::to_value(a)?;
+    let after = serde_json::to_value(b)?;
+    Ok((before != after).then_some((before, after)))
 }
 pub(crate) fn same_theme(a:&ThemeSnapshot,b:&ThemeSnapshot)->bool {
     let(mut a,mut b)=(a.clone(),b.clone());a.revision=0;b.revision=0;
@@ -12,9 +16,9 @@ pub(crate) fn same_theme(a:&ThemeSnapshot,b:&ThemeSnapshot)->bool {
     #[test] fn p0_navigation_save_does_not_publish_a_theme_change() {
         let a=Preferences::default();let mut b=a.clone();
         b.navigation.active=1;
-        assert!(preferences_changed(&a,&b));
+        assert!(preference_edit(&a,&b).unwrap().is_some());
         assert!(same_theme(&a.theme(1),&b.theme(99)));
-        assert!(!preferences_changed(&a,&a));
+        assert!(preference_edit(&a,&a).unwrap().is_none());
     }
     #[test] fn p0_real_appearance_change_still_publishes() {
         let a=Preferences::default();let mut b=a.clone();b.name_size+=2.;

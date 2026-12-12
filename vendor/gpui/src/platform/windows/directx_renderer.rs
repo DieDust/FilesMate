@@ -416,6 +416,10 @@ impl DirectXRenderer {
         Ok(true)
     }
 
+    pub(crate) fn uses_direct_composition(&self) -> bool {
+        self.direct_composition.is_some()
+    }
+
     pub(crate) fn graphics_rendering_status(&self) -> Option<crate::GraphicsRenderingStatus> {
         if !self.graphics_presentation.confirmed || self.resources.is_none() {
             return None;

@@ -6,10 +6,21 @@ use super::transfers::Record as TransferRecord;
 
 pub(crate) fn card_description(title: &str, subject: Option<&str>, subtitle: &str,
     subtitle_color: u32, t: &ThemeSnapshot) -> Div {
+    // A percentage max-width inside an intrinsic wrapping row collapses to
+    // a single glyph in deferred popovers. Give the title a definite line.
+    let title_line = div().text_size(px(t.font_size)).line_height(px((t.font_size * 1.4).ceil()))
+        .font_weight(FontWeight::SEMIBOLD).child(title.to_owned());
+    let heading = if let Some(name) = subject.filter(|name| !name.is_empty()) {
+        div().w_full().min_w_0().flex().items_center().gap(px(4.))
+            .child(title_line.flex_none().whitespace_nowrap())
+            .child(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(t.muted))
+                .child(crate::ui_elided_label::label(name.to_owned(), t.details_font_size,
+                    crate::ui_elided_label::Elide::Middle).with_clipped_tooltip(Some(t))))
+    } else {
+        title_line.w_full().min_w_0().whitespace_normal()
+    };
     div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
-        .child(div().min_w_0().flex().items_center().gap(px(6.))
-            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
-            .when_some(subject, |line, name| line.child(div().flex_1().min_w_0().truncate().child(name.to_owned()))))
+        .child(heading)
         .when(!subtitle.is_empty() && subtitle != title, |description| description.child(
             div().w_full().min_w_0().overflow_hidden()
                 .text_size(px(t.details_font_size)).line_height(px((t.details_font_size * 1.25).ceil()))
@@ -39,7 +50,7 @@ pub(super) fn card_header(button: Stateful<Div>, icon: Glyph, description: Div, 
         .rounded(px(crate::ui_style::CornerRadii::new(t).row))
         .border_0().bg(rgba(0)).hover(|row| row.bg(crate::ui_style::surface(t, t.hover)))
         .child(card_badge(icon, t.accent, false)).child(description).child(card_badge(state, color, true))
-        .child(div().flex_none().font_family("Consolas").text_size(px(t.details_font_size))
+        .child(div().flex_none().text_size(px(t.details_font_size))
             .text_color(rgb(t.muted)).child(time_caption(at, false)))
         .child(crate::ui_style::glyph(if expanded { Glyph::ChevronDown } else { Glyph::ChevronRight }, 11., t.muted))
 }
@@ -209,7 +220,7 @@ impl HistoryPanel{
                 .child(div().font_weight(FontWeight::MEDIUM).child(name))
                 .child(div().px(px(6.)).py(px(0.5)).rounded_full()
                     .bg(crate::ui_style::surface(t, t.canvas))
-                    .font_family("Consolas").text_size(px((t.details_font_size - 1.).max(10.5)))
+                    .text_size(px((t.details_font_size - 1.).max(10.5)))
                     .child(entries.len().to_string()))
                 .child(div().flex_1().h(px(1.)).bg(rgba((t.border << 8) | 0x45)));
             rows = rows.child(self.disclosure(9_200_020 + group as u64, &label, action, open, header, cx));
@@ -316,11 +327,12 @@ impl HistoryPanel{
     }
     fn detail_line(&self,index:usize,row:usize,label:&str,icon:Glyph,value:String,location:card_summary::Endpoint<'_>,t:&ThemeSnapshot,cx:&mut Context<Self>)->AnyElement{
         let accessible=format!("{label}：{value}");let hint=value.clone();let theme=t.clone();
+        let label_width = t.details_font_size * if label.is_ascii() { 6. } else { 4. };
         let mut line=div().w_full().min_w_0().flex().items_center().gap(px(6.)).min_h(px(27.))
             .child(crate::ui_style::glyph(icon,12.,t.muted))
-            .child(div().w(px(t.details_font_size * 4.)).flex_none().truncate()
+            .child(div().min_w(px(label_width)).flex_none().whitespace_nowrap()
                 .text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(label.to_owned()));
-        line=line.child(div().id(("history-path-value",index*4+row)).flex_1().min_w_0().overflow_hidden().h(px(22.)).child(middle_ellipsis::render(value.clone(),t))
+        line=line.child(div().id(("history-path-value",index*4+row)).flex_1().min_w_0().overflow_hidden().h(px((t.details_font_size * 1.5).ceil().max(22.))).child(middle_ellipsis::render(value,t))
             .tooltip(move|_,cx|cx.new(|_|crate::ui_style::Hint{text:hint.clone(),theme:theme.clone()}).into()));
         let base=9_220_000+index as u64*16+row as u64*2;
         if let card_summary::Endpoint::Path { file, .. }=location {

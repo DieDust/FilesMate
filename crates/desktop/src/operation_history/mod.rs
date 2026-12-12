@@ -667,7 +667,7 @@ impl HistoryPanel {
         use fm_settings::localization::{format, tr};
         let rows=self.render_groups(t,cx);
         let mut root=div().id("history-popup-panel").w_full().flex_none().min_h_0().flex().flex_col().gap(px(8.))
-            .font(crate::ui_style::font(t)).text_size(px(crate::ui_style::Typography::BODY))
+            .font(crate::ui_style::font(t)).text_size(px(t.font_size))
             .when(self.active_operation, |d| d.child(self.running_row(t, cx)))
             .when(!self.active_operation && self.snapshot.as_ref().is_some_and(|s| s.outcome_unknown),
                 |panel| panel.child(self.interrupted_operations(t, cx)))
@@ -711,7 +711,16 @@ impl HistoryPanel {
                 }
             }
         }
-        if let Some(feedback)=&self.feedback {root=root.child(div().id("history-popup-feedback").max_h(px(96.)).overflow_y_scroll().text_color(rgb(t.danger)).child(feedback.clone()));}
+        if let Some(feedback) = &self.feedback {
+            let ink = if crate::operation_feedback_model::is_collection_confirmation(feedback) {
+                t.muted
+            } else {
+                t.danger
+            };
+            root = root.child(div().id("history-popup-feedback").w_full().min_w_0()
+                .max_h(px((t.details_font_size * 7.).max(96.))).overflow_y_scroll()
+                .text_size(px(t.details_font_size)).text_color(rgb(ink)).child(feedback.clone()));
+        }
         root.into_any_element()
     }
 }
@@ -947,7 +956,7 @@ impl Render for HistoryPanel {
             .bg(crate::ui_style::surface(&t, t.panel))
             .text_color(rgb(t.text))
             .font(face)
-            .text_size(px(crate::ui_style::Typography::BODY))
+            .text_size(px(t.font_size))
             .on_action(cx.listener(|s, _: &UndoHistory, _, cx| s.dispatch(HistoryAction::Undo, cx)))
             .on_action(cx.listener(|s, _: &RedoHistory, _, cx| s.dispatch(HistoryAction::Redo, cx)))
             .on_action(

@@ -1,6 +1,6 @@
 //! Locale projection for application-owned validation/transport errors only.
 //! Query text, file names and arbitrary user content must never enter this API.
-use super::{Language, catalogs, format_at, lookup, text};
+use super::{Language, TRANSLATIONS, format_at, lookup, text};
 
 const WRAPPERS: &[(&str, &str)] = &[
     ("Invalid filter/sort settings: {e}", "e"),
@@ -18,9 +18,9 @@ pub fn validation_error_at(language: Language, source: &str) -> String {
     if source.is_empty() { return String::new(); }
     if let Some(translated) = lookup(language, source) { return translated.to_owned(); }
     // A retained failure may have been generated before the language changed.
-    for catalog in catalogs() {
-        if let Some((key, _)) = catalog.iter().find(|(_, value)| value.as_str() == source) {
-            if let Some(translated) = lookup(language, key) { return translated.to_owned(); }
+    for catalog in TRANSLATIONS {
+        if let Some(index) = catalog.iter().position(|&value| value == source) {
+            return TRANSLATIONS[language as usize][index].to_owned();
         }
     }
     for &(key, argument) in WRAPPERS {

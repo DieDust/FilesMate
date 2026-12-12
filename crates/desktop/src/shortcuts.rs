@@ -358,6 +358,30 @@ pub(crate) fn current_label(command: Command, cx: &App) -> Option<String> {
     )
 }
 
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = filesmate, no_json)]
+pub(crate) struct NumberedTab { pub number: u8 }
+
+fn tab_number_available(bindings: &Bindings, key: &str) -> bool {
+    !Command::all().any(|command| bindings.keys(command).any(|bound| bound == key))
+}
+
+#[cfg(test)]
+mod polish390_tests {
+    use super::{Bindings, Command, tab_number_available};
+
+    #[test]
+    fn custom_shortcut_keeps_priority_over_tab_number() {
+        let mut bindings = Bindings::default();
+        assert!(tab_number_available(&bindings, "ctrl-3"));
+        bindings.assign(Command::Refresh, Some("ctrl-3".into())).unwrap();
+        assert!(!tab_number_available(&bindings, "ctrl-3"));
+        assert!(tab_number_available(&bindings, "ctrl-9"));
+        bindings.reset(Command::Refresh).unwrap();
+        assert!(tab_number_available(&bindings, "ctrl-3"));
+    }
+}
+
 fn rebind(next: Bindings, cx: &mut App) {
     if cx.try_global::<Bindings>() == Some(&next) {
         return;
@@ -374,8 +398,16 @@ fn rebind(next: Bindings, cx: &mut App) {
         next.keys(command)
             .filter_map(move |key| command.binding(key))
     });
+    let numbers = (1..=9).filter_map(|n| {
+        let key = format!("ctrl-{n}");
+        tab_number_available(&next, &key).then(|| KeyBinding::new(
+            &key, NumberedTab { number: n },
+            Some("Browser && !QuickSearch && !TextInput && !PreviewTextReader && !TagSelectionCard"),
+        ))
+    });
     cx.clear_key_bindings();
-    cx.bind_keys(fixed_keys().into_iter().chain(fixed_files).chain(managed).chain(crate::file_compression::bindings()));
+    cx.bind_keys(fixed_keys().into_iter().chain(fixed_files).chain(managed)
+        .chain(numbers).chain(crate::file_compression::bindings()));
     cx.set_global(next);
 }
 

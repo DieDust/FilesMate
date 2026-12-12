@@ -34,11 +34,14 @@ impl Global for Shared {}
 use fm_settings::skin::builtin_skins::explorer_active as explorer_document;
 pub struct State {
     explorer_list: std::cell::Cell<bool>,
+    bookmark_drag_source: std::cell::RefCell<std::rc::Rc<[fm_settings::Pin]>>,
     pub prefs: Preferences,
     history: history::History,
     pub sessions: fm_settings::SessionRepository,
     pub revision: u64,
     last_sidebar_revision: Option<u64>,
+    last_workspace_revision: Option<u64>,
+    pub(crate) last_collection_revision: Option<u64>,
     pub saved: u64,
     pub last_save_failure: Option<(u64,String)>,
     collection_writable: bool,
@@ -60,6 +63,15 @@ pub struct State {
 }
 impl State {
     pub(crate) fn explorer_list(&self) -> bool { self.explorer_list.get() }
+    // A drag owns the original order. An edit replaces this immutable snapshot,
+    // leaving any in-flight drag's stale-source check intact.
+    pub(crate) fn bookmark_drag_source(&self) -> std::rc::Rc<[fm_settings::Pin]> {
+        let pins = self.prefs.navigation.references(fm_settings::bookmarks::Surface::Bar);
+        let mut cached = self.bookmark_drag_source.borrow_mut();
+        if &**cached != pins { *cached = pins.into(); }
+        cached.clone()
+    }
+
     pub(crate) fn theme(&self) -> Entity<ThemeSnapshot> {
         self.theme.clone()
     }
@@ -110,10 +122,13 @@ impl State {
         let revision = loaded.snapshot.revision;
         Self {
             explorer_list: std::cell::Cell::new(explorer_document(&loaded.snapshot.preferences)),
+            bookmark_drag_source: Default::default(),
             history: history::History::default(), prefs: loaded.snapshot.preferences,
             sessions,
             revision,
             last_sidebar_revision: None,
+            last_workspace_revision: None,
+            last_collection_revision: None,
             saved: if loaded.writable { revision } else { 0 },
             last_save_failure: None,
             collection_writable: loaded.writable,
@@ -194,9 +209,12 @@ impl State {
             }
             return;
         }
-        if !policy::preferences_changed(&self.prefs,&next) { return; }
+        match policy::preference_edit(&self.prefs, &next) {
+            Ok(None) => return,
+            Ok(Some((before, after))) => self.history.record(&before, &after),
+            Err(_) => {} // As before, let the writer report an unencodable change.
+        }
         fm_settings::localization::apply_preference(next.language);
-        self.record_edit(&next);
         self.prefs = next;
         self.revision += 1;
         self.publish_theme(cx);
@@ -205,6 +223,31 @@ impl State {
             revision: self.revision,
             preferences: self.prefs.clone(),
         };
+        self.queue_snapshot(snapshot, cx);
+    }
+
+    pub(crate) fn workspace_only_update_since(&self, previous: u64) -> bool {
+        self.last_workspace_revision == Some(self.revision) && previous.checked_add(1) == Some(self.revision)
+    }
+
+    // This is the exact snapshot just checked by fit_navigation_history. Closing
+    // tabs has its own history. Session checkpoints must not consume settings undo.
+    pub(crate) fn save_workspace(&mut self, snapshot: Snapshot, primary: bool, cx: &mut Context<Self>) {
+        if self.observer || self.compact_closing || self.compatibility_pending.is_some()
+            || !self.collection_writable || self.revision.checked_add(1) != Some(snapshot.revision) { return; }
+        let (current, next) = if primary {
+            (&mut self.prefs.navigation, &snapshot.preferences.navigation)
+        } else {
+            (&mut self.prefs.search_navigation, &snapshot.preferences.search_navigation)
+        };
+        if current == next { return; }
+        current.clone_from(next);
+        self.revision = snapshot.revision;
+        self.last_workspace_revision = Some(self.revision);
+        self.queue_snapshot(snapshot, cx);
+    }
+
+    fn queue_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         self.notice = match self.tx.try_send(snapshot) {
             Ok(()) => fm_settings::localization::tr("正在保存独立设置").into(),
             Err(e) => {
@@ -214,9 +257,9 @@ impl State {
             },
         };
         if fm_contracts::directory_timing::enabled() {fm_contracts::directory_timing::emit("ui_preferences_queued",std::path::Path::new(""),serde_json::json!({"revision":self.revision}));}
-        crate::record(
-            serde_json::json!({"event":"settings_changed","revision":self.revision,"preferences":self.prefs}),
-        );
+        if crate::record_enabled() {
+            crate::record(serde_json::json!({"event":"settings_changed","revision":self.revision,"preferences":self.prefs}));
+        }
         cx.notify();
     }
     fn record_edit(&mut self, next: &Preferences) {
@@ -395,6 +438,7 @@ impl State {
         match crate::host_collection::bridge::queue_snapshot(&self.prefs,self.revision,expected,next,&self.tx) {
             Ok(snapshot)=>{
                 self.prefs=snapshot.preferences;self.revision=snapshot.revision;
+                self.last_collection_revision = Some(self.revision);
                 self.notice=fm_settings::localization::tr("Collection references are saving").into();
                 crate::record(serde_json::json!({"event":"collection_reference_changed","revision":self.revision,"count":self.prefs.collection.items.len()}));
                 cx.notify();Ok(())

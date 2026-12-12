@@ -9,22 +9,23 @@ pub(super) struct State {
     pub(super) grab: Rc<Cell<Option<(usize, f32)>>>,
 }
 
-pub(super) fn section(host: &Browser, width: f32, title: &str, empty: &str,
+pub(super) fn section(host: &Browser, width: f32, title: &str, heading: Option<AnyElement>, empty: &str,
     items: Vec<AnyElement>, tools: Option<AnyElement>, slot: usize,
     t: &ThemeSnapshot, cx: &mut Context<Browser>) -> AnyElement {
     let m = ui_style::Metrics::new(t);
     // Use a definite header width: percentage/intrinsic sizing let nonempty rows move the tools.
-    let header = div().w(px(width)).min_w_0().h(px(m.control_height + 4.)).flex_none()
-        .flex().items_center().gap(px(t.gap))
-        .child(div().flex_1().min_w_0().flex().items_center().gap(px(t.gap)).overflow_hidden()
+    let heading = heading.unwrap_or_else(|| div().min_w_0().whitespace_normal()
+        .text_size(px(t.font_size * 1.15)).font_weight(FontWeight::SEMIBOLD)
+        .child(fm_settings::localization::placeholder(title)).into_any_element());
+    let header = div().w(px(width)).min_w_0().min_h(px(m.control_height + 4.)).flex_none()
+        .flex().flex_wrap().justify_between().items_center().gap(px(t.gap))
+        .child(div().min_w_0().max_w_full().flex().items_center().gap(px(t.gap))
             .child(div().size(px(28.)).flex_none().rounded(px(7.))
                 .border_1().border_color(rgb(ui_style::blend(t.accent, t.canvas, 0.16)))
                 .bg(ui_style::surface(t, ui_style::blend(t.accent, t.canvas, 0.10)))
                 .flex().items_center().justify_center()
                 .child((if slot==2 {crate::chrome_ui::Icon::Bookmark} else {ui_catalog::Glyph::History.into()}).render(t, t.font_size.max(16.), t.accent)))
-            .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap()
-                .text_size(px(t.font_size * 1.15)).font_weight(FontWeight::SEMIBOLD)
-                .child(fm_settings::localization::placeholder(title).to_owned())))
+            .child(heading))
         .children(tools.map(|tool| div().flex_none().flex().items_center().child(tool)));
     let scroll = host.workspace_policy.home.recent_scroll.handles[slot].clone();
     let hover = host.workspace_policy.home.recent_scroll.hover[slot].clone();

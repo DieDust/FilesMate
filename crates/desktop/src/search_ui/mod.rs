@@ -302,8 +302,9 @@ impl SearchPanel {
         let folder = make(fm_settings::localization::tr("指定目录（可选）"), cx);
         let extensions = make("pdf;docx;txt", cx);
         let size = make(">100mb / 10mb..50mb", cx);
-        let size_min = make("不设下限", cx);
-        let size_max = make("不设上限", cx);
+        // Input resolves its placeholder from the current catalog at paint time.
+        let size_min = make("不限", cx);
+        let size_max = make("不限", cx);
         let modified = make("today / 7days / YYYY-MM-DD..YYYY-MM-DD", cx);
         let date_start = make("YYYY-MM-DD", cx);
         let date_end = make("YYYY-MM-DD", cx);
@@ -2725,6 +2726,15 @@ impl SearchPanel {
         } else if selected && !card_surface {
             button = button.bg(crate::ui_style::surface(&t, t.selected));
         }
+        // Let the live filter's wrapping rows break before a translated
+        // choice loses its caption, even at the largest details font.
+        if kind == Kind::Choice && popup == Some(Flyout::Matching)
+            && matches!(action, Action::Flag(_) | Action::Scope(_)) {
+            let text = scope_hint::text_width(&label, t.details_font_size, &t, w);
+            let extra = if icon.is_some() { 24. } else { 0. };
+            let available = (m.popup_width(Flyout::Matching) - 2. * m.gap - 4.).max(1.);
+            button = button.min_w(px((text.ceil() + 2. * m.gap + extra + 6.).min(available)));
+        }
         let icon_only = kind == Kind::Icon && icon.is_some();
         if let Some(icon) = icon {
             button = button.child(icon);
@@ -3018,7 +3028,7 @@ impl SearchPanel {
         row = row.child(div().flex_1().min_w_0().flex().flex_col()
             .when(quick, |field| field.h_full().justify_center()).child(query));
         if !quick && self.surface==Surface::Local && self.local_scope_owner.is_some() {
-            let label=if self.surface==Surface::Local {"搜本目录正文"} else if self.quick_folder_chip.is_some() {"搜范围正文"} else {"搜正文…"};
+            let label=fm_settings::localization::tr("搜本目录正文");
             row=row.child(self.button("search-scoped-body",label,Action::StartScopedBody,false,Kind::Quiet,false,None,m,w,cx));
         }
         if self.surface == Surface::Page {
@@ -3709,12 +3719,12 @@ impl SearchPanel {
         let hover_theme=theme.clone();
         let roles=ui_style::Metrics::new(&theme);
         let verb=if clear {fm_settings::localization::tr("清除目录范围")} else {
-            "长按锁定仅在此文件夹中搜索（含子文件夹）"};
-        let accessible_name=format!("{verb}：{full_path}");
+            fm_settings::localization::tr("长按锁定仅在此文件夹中搜索（含子文件夹）")};
+        let accessible_name=fm_settings::localization::format("{label}：{path}", &[("label",verb.into()),("path",full_path.clone())]);
         let tooltip = if clear {
             full_path.clone()
         } else {
-            format!("长按锁定此目录搜索：{full_path}")
+            fm_settings::localization::format("长按锁定此目录搜索：{path}", &[("path", full_path.clone())])
         };
         let focus=self.focus_handle(key,false,w,cx);
         let key_focus=focus.clone();
@@ -4554,8 +4564,8 @@ pub(crate) fn quick_enter<E: IntoElement + Styled + 'static>(
     if duration.is_zero() {
         return element.into_any_element();
     }
-    element.with_animation(id, Animation::new(duration).with_easing(|p| 1. - (1. - p).powi(3)),
-        move |element, p| element.relative().top(px(distance * (1. - p))).opacity(0.72 + 0.28 * p))
+    element.with_animation(id, Animation::new(duration).with_easing(ui_style::motion::ease_out),
+        move |element, p| element.relative().top(px(distance * (1. - p).powi(2))).opacity(0.76 + 0.24 * p))
         .into_any_element()
 }
 fn quick_section_height(style: compact::Style) -> f32 {

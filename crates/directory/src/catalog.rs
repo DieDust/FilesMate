@@ -1281,8 +1281,11 @@ impl Catalog {
     pub fn project(&mut self,panel:u64,options:&ViewOptions,anchor:Option<RowId>,fallback:usize)->Result<(usize,usize,usize,usize)>{
         self.project_interruptible(panel,options,anchor,fallback,None)?.ok_or_else(||"unexpected projection yield without control".into())
     }
-    pub(crate) fn native_date_order(&self, options: &ViewOptions) -> Option<crate::date_first_page::Order> {
+    pub(crate) fn native_page_order(&self, options: &ViewOptions) -> Option<crate::date_first_page::Order> {
         self.native_date_display.then_some(()).and_then(|()| crate::date_first_page::Order::for_options(options))
+    }
+    pub(crate) fn native_date_order(&self, options: &ViewOptions) -> Option<crate::date_first_page::Order> {
+        self.native_page_order(options).filter(|_| options.sort != SortKey::Name)
     }
     pub(crate) fn project_interruptible(&mut self,panel:u64,options:&ViewOptions,anchor:Option<RowId>,fallback:usize,control:Option<projection_control::Control>)->Result<Option<(usize,usize,usize,usize)>> {
         self.project_with_branch(panel, options, anchor, fallback, control, None)

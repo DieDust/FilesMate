@@ -468,7 +468,7 @@ impl Browser {
         .into_any_element()
     }
     pub(crate) fn sidebar_drive_count(&self)->usize {self.workspace_policy.home.capacities.drives.len()}
-    pub(crate) fn render_main_drives(&mut self,density:crate::chrome_ui::Density,
+    pub(crate) fn render_main_drives(&mut self,density:crate::chrome_ui::Density,sidebar_width:f32,
         frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
         // Share Home's bounded asynchronous cache; rendering does not query native capacity.
         if self.workspace_policy.home.generation==0 {self.refresh_home(cx);}
@@ -501,7 +501,7 @@ impl Browser {
             });
             let keyboard=run.clone();let context=run.clone();let context_label=label.clone();
             let row = crate::sidebar::presentation::drive(("sidebar-drive",node),label.clone(),usage.clone(),
-                used,total,density,&t,letter,selected)
+                used,total,density,&t,letter,Some((selected, sidebar_width)))
                 .when(explorer_light && selected, |drive| drive.text_color(rgb(t.text)))
                 .track_focus(&focus).tab_stop(true)
                 .on_mouse_down(MouseButton::Right,cx.listener(move|s,e:&MouseDownEvent,w,cx|{
@@ -598,16 +598,17 @@ impl Browser {
         let density = crate::chrome_ui::Density::for_width(width);
         let available = (workspace_host::page_body_width(self, window, cx) - theme.gap * 6.).max(1.);
         let columns = sections::tile_columns(available, theme.font_size.max(theme.details_font_size), theme.gap * 2.);
-        let prefs = self.preferences.read(cx).prefs.workspace.home.clone();
+        let show_drives = self.preferences.read(cx).prefs.workspace.home.show_drives;
         let mut drives = Vec::new();
         for (index, drive) in self
             .workspace_policy
             .home
             .capacities
             .drives
-            .clone()
-            .into_iter()
-            .enumerate().filter(|_| prefs.show_drives)
+            .iter()
+            .filter(|_| show_drives)
+            .cloned()
+            .enumerate()
         {
             drives.push(div().w_full().min_w_0().child(self.home_drive_card(
                 DRIVE_NODE + index as u64,
@@ -639,23 +640,15 @@ impl Browser {
                 if s.home_current(owner, generation) { s.refresh_home(cx); }
             }), frame, cx);
         let body = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(theme.gap * 2.)).children(quick)
-            .when(prefs.show_drives, |d| d.child(sections::section("驱动器", crate::chrome_ui::Icon::SidebarDrive(None),
+            .when(show_drives, |d| d.child(sections::section("驱动器", crate::chrome_ui::Icon::SidebarDrive(None),
                 columns, drives, empty_drives, Some(refresh), &theme)))
             .children(lower);
-        let (home_epoch, _) = self
-            .approved_chrome
-            .view_transition
-            .observe(owner, std::path::Path::new(""));
-        let body = if home_epoch > 0 {
-            ui_style::appear_content_switch(
-                ("home-view-transition", home_epoch),
-                0,
-                div().relative().w_full().min_w_0().flex_none().child(body),
-                &theme,
-            )
-        } else {
-            body.into_any_element()
-        };
+        let transition = self.approved_chrome.view_transition.observe(
+            owner, std::path::Path::new(""), std::time::Instant::now(),
+            ui_style::content_duration(&theme), true);
+        let body = body.when_some(transition, |body, sample| {
+            ui_style::appear_content_switch(body, sample, window)
+        }).into_any_element();
         let content = home_content(header, body, "", "", &theme);
         let status = crate::chrome_ui::status(self.workspace_policy.home.message.clone(),
             self.render_main_recent(frame, cx), &theme);

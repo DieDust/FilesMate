@@ -81,7 +81,7 @@ impl Browser{
   if self.functionality.insertion.borrow().moving(Instant::now()){cx.notify();w.request_animation_frame();}
  }
  pub(crate) fn insertion_gap(&self,surface:u8,id:u64,after:bool,cx:&mut Context<Self>)->AnyElement{
-  let t=self.theme.read(cx).clone();let(a,b,moving)=self.functionality.insertion.borrow_mut().sample(surface,id,Instant::now(),t.reduce_motion);
+  let t=self.theme.read(cx).clone();let(a,b,moving)=self.functionality.insertion.borrow_mut().sample(surface,id,Instant::now(),t.reduce_motion || t.animation_ms == 0);
   if moving{cx.notify();}
   let extent=if after{b}else{a};let horizontal=surface!=1;
   div().flex_none().overflow_hidden().when(horizontal,|d|d.w(px(extent)).h(px(chrome_ui::metrics(&t).control_height)))

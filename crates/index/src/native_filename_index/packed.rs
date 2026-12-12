@@ -1324,36 +1324,21 @@ impl<'db> PackedLookup<'db> {
             })
             .optional()?
             .unwrap_or(sec_start);
-        let mut to_visit = Vec::new();
-        {
-            let mut rows = self
-                .scan_blocks
-                .query(params![i64::from(start_block), i64::from(sec_end)])?;
-            while let Some(row) = rows.next()? {
-                let first_parent = row.get::<_, i64>(2)? as u64;
-                if first_parent > parent {
-                    break;
-                }
-                let last_parent = row.get::<_, i64>(3)? as u64;
-                if last_parent < parent {
-                    continue;
-                }
-                let block_id = row.get::<_, i64>(0)? as u32;
-                let first_id = row.get::<_, i64>(1)? as u64;
-                // Check if already cached so we skip copying BLOB if cached!
-                let cached = self.cache.slots.iter().any(|(id, _, _)| *id == block_id);
-                let blob = if cached {
-                    None
-                } else {
-                    Some(row.get::<_, Vec<u8>>(4)?)
-                };
-                to_visit.push((block_id, first_id, blob));
+        // Earlier rows can evict a later hit. Resolve each block while its
+        // SQLite row is live, so a miss always has access to the original data.
+        let mut rows = self.scan_blocks.query(params![i64::from(start_block), i64::from(sec_end)])?;
+        while let Some(row) = rows.next()? {
+            let first_parent = row.get::<_, i64>(2)? as u64;
+            if first_parent > parent {
+                break;
             }
-        }
-        for (block_id, first_id, blob) in to_visit {
-            let blk = self.cache.get_or_load(block_id, first_id, || {
-                Ok(blob.expect("uncached block carries blob"))
-            })?;
+            let last_parent = row.get::<_, i64>(3)? as u64;
+            if last_parent < parent {
+                continue;
+            }
+            let block_id = row.get::<_, i64>(0)? as u32;
+            let first_id = row.get::<_, i64>(1)? as u64;
+            let blk = self.cache.get_or_load(block_id, first_id, || Ok(row.get(4)?))?;
             if !f(blk)? {
                 return Ok(false);
             }
@@ -2811,6 +2796,33 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("live/schema_v7.sql")).unwrap();
         db
+    }
+
+    #[test]
+    fn repeated_parent_walk_can_evict_blocks_needed_later_in_the_same_scan() {
+        let db = test_db();
+        let mut writer = BlockEmitter::new(&db).unwrap();
+        writer.begin_files().unwrap();
+        let count = BLOCK_CACHE_SLOTS + 2;
+        for n in 0..count {
+            writer.push(ROOT_ID, format!("{n:04}.txt").as_bytes(), 32).unwrap();
+            writer.flush().unwrap();
+        }
+        let meta = writer.finish(&db, || Ok(())).unwrap();
+        db.execute("INSERT INTO packed_meta (id, dir_blocks_end, max_packed_id, total_blocks) VALUES (1,0,?1,?2)",
+            params![meta.max_packed_id as i64, meta.total_blocks as i64]).unwrap();
+        let mut lookup = PackedLookup::new(&db).unwrap();
+        for _ in 0..3 {
+            let mut seen = 0;
+            lookup.visit_children(ROOT_ID, &HashSet::new(), |name, id, _| {
+                assert_eq!(name, format!("{seen:04}.txt").as_bytes());
+                assert_eq!(id, ROOT_ID + 1 + seen as u64);
+                seen += 1;
+                Ok(true)
+            }).unwrap();
+            assert_eq!(seen, count);
+            assert_eq!(lookup.find_child(ROOT_ID, b"0003.txt", &HashSet::new()).unwrap().unwrap().0, ROOT_ID + 4);
+        }
     }
 
     #[test]

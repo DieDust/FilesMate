@@ -84,7 +84,7 @@ struct PlatformCallbacks {
 }
 
 impl WindowsPlatformState {
-    fn new(directx_devices: Option<DirectXDevices>) -> Self {
+    fn new() -> Self {
         let callbacks = PlatformCallbacks::default();
         let jump_list = JumpList::new();
         let current_cursor = load_cursor(CursorStyle::Arrow);
@@ -94,7 +94,7 @@ impl WindowsPlatformState {
             jump_list,
             quit_on_last_window_closed: true,
             current_cursor,
-            directx_devices,
+            directx_devices: None,
             frame_requests: None,
             menus: Vec::new(),
         }
@@ -106,11 +106,24 @@ impl WindowsPlatform {
         // Initialize first so every later construction failure releases OLE last.
         let ole_apartment =
             Rc::new(OleApartment::new().context("unable to initialize Windows OLE")?);
-        let directx_devices = if defer_graphics {
-            None
-        } else {
-            Some(DirectXDevices::new().context("Creating DirectX devices")?)
-        };
+        if defer_graphics {
+            return Self::new_window_system(ole_apartment);
+        }
+        // Device selection has no window dependency. Keep OLE, fonts and HWNDs
+        // on the UI thread and hand off the unused device context exactly once.
+        std::thread::scope(|scope| {
+            let job = std::thread::Builder::new().name("GPUI-DirectX".into())
+                .spawn_scoped(scope, DirectXDevices::new);
+            let platform = Self::new_window_system(ole_apartment)?;
+            // If the worker cannot start or the driver requires the UI thread,
+            // retain the synchronous creation path and its normal error report.
+            let prepared = job.ok().and_then(|job| job.join().ok()).and_then(Result::ok);
+            platform.ensure_graphics(prepared)?;
+            Ok(platform)
+        })
+    }
+
+    fn new_window_system(ole_apartment: Rc<OleApartment>) -> Result<Self> {
         let (main_sender, main_receiver) = flume::unbounded::<Runnable>();
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
@@ -119,7 +132,7 @@ impl WindowsPlatform {
         };
         let raw_window_handles = Arc::new(RwLock::new(SmallVec::new()));
         let text_system = Arc::new(
-            DirectWriteTextSystem::new(directx_devices.as_ref())
+            DirectWriteTextSystem::new(None)
                 .context("Error creating DirectWriteTextSystem")?,
         );
         register_platform_window_class();
@@ -129,7 +142,6 @@ impl WindowsPlatform {
             text_system: Arc::downgrade(&text_system),
             validation_number,
             main_receiver: Some(main_receiver),
-            directx_devices,
             ole_apartment: ole_apartment.clone(),
         };
         let result = unsafe {
@@ -201,10 +213,17 @@ impl WindowsPlatform {
     }
 
     fn graphics_devices(&self) -> Result<DirectXDevices> {
+        self.ensure_graphics(None)
+    }
+
+    fn ensure_graphics(&self, prepared: Option<DirectXDevices>) -> Result<DirectXDevices> {
         if let Some(devices) = &self.inner.state.borrow().directx_devices {
             return Ok(devices.clone());
         }
-        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        let devices = match prepared {
+            Some(devices) => devices,
+            None => DirectXDevices::new().context("Creating DirectX devices")?,
+        };
         self.text_system.attach_gpu(&devices).context("Attaching DirectWrite graphics")?;
         self.inner.state.borrow_mut().directx_devices = Some(devices.clone());
         Ok(devices)
@@ -776,9 +795,7 @@ impl Platform for WindowsPlatform {
 
 impl WindowsPlatformInner {
     fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
-        let state = RefCell::new(WindowsPlatformState::new(
-            context.directx_devices.take(),
-        ));
+        let state = RefCell::new(WindowsPlatformState::new());
         Ok(Rc::new(Self {
             state,
             raw_window_handles: context.raw_window_handles.clone(),
@@ -952,7 +969,6 @@ struct PlatformWindowCreateContext {
     text_system: std::sync::Weak<DirectWriteTextSystem>,
     validation_number: usize,
     main_receiver: Option<flume::Receiver<Runnable>>,
-    directx_devices: Option<DirectXDevices>,
     ole_apartment: Rc<OleApartment>,
 }
 

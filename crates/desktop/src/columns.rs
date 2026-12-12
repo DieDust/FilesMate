@@ -535,7 +535,14 @@ mod snapshot_display_tests {
         let s=Layout::for_search(column_defaults::DIRECTORY,&p,820.,8.);
         assert_eq!(&ids(&s)[..2], &[Column::Name, Column::Location]);
         assert_eq!(ids(&s).into_iter().filter(|c|*c!=Column::Location).collect::<Vec<_>>(),ids(&d));
-        assert!(s.cells.iter().find(|c|c.0==Column::Name).unwrap().1>=d.cells[0].1);
+        // Location has a real column. Its width can come out of the automatic
+        // name budget, but never out of a manually sized column or the minimum.
+        let location = s.cells[1].1;
+        assert_eq!(location, p.width(Column::Location));
+        assert!(s.cells[0].1 >= (d.cells[0].1 - location).max(96.));
+        let occupied = s.cells.iter().map(|cell| cell.1).sum::<f32>() + s.left + s.right;
+        assert_eq!(s.content_width, occupied);
+        assert!(occupied >= 820.);
     }
     #[test] fn local_column_choices_survive_search_without_mutation() {
         let mut p=ViewPreferences::default();p.set_width(Column::Location,233.);

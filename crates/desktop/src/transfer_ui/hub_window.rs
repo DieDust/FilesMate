@@ -1818,7 +1818,7 @@ impl Render for TransferHubView {
 
         let refresh_glyph = {
             let g = ui_style::glyph(Glyph::Refresh, 13., if scanning { t.accent } else { t.muted });
-            if scanning {
+            if scanning && !t.reduce_motion && t.animation_ms > 0 {
                 g.with_animation(
                     ("hub-refresh-pulse", self.scan_epoch),
                     Animation::new(Duration::from_millis(650))
@@ -2017,25 +2017,9 @@ impl Render for TransferHubView {
                     ),
             );
 
-        // Subtle shimmer line during active scan
         let scan_bar = scanning.then(|| {
-            div()
-                .w_full()
-                .h(px(1.5))
-                .flex_none()
-                .bg(rgba((t.accent << 8) | 0x1c))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(0.38))
-                        .bg(rgb(t.accent))
-                        .with_animation(
-                            ("hub-scan-bar", self.scan_epoch),
-                            Animation::new(Duration::from_millis(950)).repeat(),
-                            |el, delta| el.ml(relative(delta * 0.68)),
-                        ),
-                )
+            crate::notification_card::progress_meter(self.scan_epoch, None, &t, t.accent)
+                .h(px(1.5)).flex_none().bg(rgba((t.accent << 8) | 0x1c))
         });
 
         let notice_banner = self.notice.as_ref().map(|(msg, is_err, _)| {
@@ -2650,13 +2634,13 @@ impl TransferHubView {
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|v, files: &ExternalAttachments, _, cx| {
-                if let Ok(staging) = tempfile::Builder::new().prefix("FilesMate-hub-drop-").tempdir()
-                    && let Ok(paths) = files.materialize(staging.path())
-                    && !paths.is_empty()
-                {
-                    files.accept_copy();
-                    v.attachment_stagings.push(staging);
-                    v.stage_paths_for_send(paths, cx);
+                match crate::external_drag::stage_attachments(files) {
+                    Ok((staging, paths)) => {
+                        files.accept_copy();
+                        v.attachment_stagings.push(staging);
+                        v.stage_paths_for_send(paths, cx);
+                    }
+                    Err(error) => v.set_notice(error, true, cx),
                 }
                 cx.stop_propagation();
             }))
@@ -4593,13 +4577,13 @@ impl TransferHubView {
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|v, files: &ExternalAttachments, _, cx| {
-                if let Ok(staging) = tempfile::Builder::new().prefix("FilesMate-qr-drop-").tempdir()
-                    && let Ok(paths) = files.materialize(staging.path())
-                    && !paths.is_empty()
-                {
-                    files.accept_copy();
-                    v.attachment_stagings.push(staging);
-                    v.add_qr_share_files(paths, cx);
+                match crate::external_drag::stage_attachments(files) {
+                    Ok((staging, paths)) => {
+                        files.accept_copy();
+                        v.attachment_stagings.push(staging);
+                        v.add_qr_share_files(paths, cx);
+                    }
+                    Err(error) => v.set_notice(error, true, cx),
                 }
                 cx.stop_propagation();
             }))

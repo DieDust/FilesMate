@@ -26,6 +26,8 @@ pub(crate) fn file_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-c", CopyFiles, Some(FILE_KEYS)),
         KeyBinding::new("ctrl-x", CutFiles, Some(FILE_KEYS)),
         KeyBinding::new("ctrl-v", PasteFiles, Some(FILE_KEYS)),
+        KeyBinding::new("ctrl-insert", CopyFiles, Some(FILE_KEYS)),
+        KeyBinding::new("shift-insert", PasteFiles, Some(FILE_KEYS)),
         KeyBinding::new("f2", RenameFile, Some(FILE_KEYS)),
         KeyBinding::new("delete", RecycleFiles, Some(FILE_KEYS)),
         KeyBinding::new("ctrl-shift-n", NewFolder, Some(FILE_KEYS)),

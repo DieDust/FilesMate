@@ -116,16 +116,15 @@ impl Browser {
             || fm_platform_windows::native_drag::is_active()
     }
     pub(super) fn collection_action_state(&self,key:&str,cx:&App)->ui_catalog::CommandState {
-        let ready=self.collection_target().is_some();
-        let source_ready=self.collection_source().is_some();
         let selected=!self.collection.controller.selection().selected.is_empty();
         let idle=self.collection.pending.is_none();
         let enabled=match key {
             "collection"=>self.collection_available(),
-            "collection-add"=>source_ready && idle && self.tabs[self.active].view.as_ref().is_some_and(|v|v.selected>0 && v.selected<=fm_settings::collection::ITEM_LIMIT),
+            "collection-add"=>idle && self.collection_source().is_some() && self.tabs[self.active].view.as_ref().is_some_and(|v|v.selected>0 && v.selected<=fm_settings::collection::ITEM_LIMIT),
+            "collection-select-all"=>!self.collection.controller.persisted().items.is_empty(),
             "collection-remove"=>idle && selected,
             "collection-clear"=>idle && !self.collection.controller.persisted().items.is_empty(),
-            "collection-copy"|"collection-move"=>ready && self.collection.controller.has_available_selection()
+            "collection-copy"|"collection-move"=>selected && self.collection_target().is_some() && self.collection.controller.has_available_selection()
                 && !self.collection_busy(cx),
             "collection-refresh"=>idle,
             "collection-close"=>true,
@@ -150,30 +149,57 @@ impl Browser {
         if !self.collection_source().is_some_and(|(t, rev)| t == ticket && rev == view_revision) {
             self.operation_error(fm_settings::localization::tr("目录选择已变化，未加入收纳").into(),cx);return;
         }
-        let mut next=self.preferences.read(cx).prefs.collection.clone();
-        match next.command(revision,Command::Add(files)) {
-            Ok(_)=>{if self.collection_commit(revision,next,cx){self.collection.set_open(true, true);}}
-            Err(error)=>self.operation_error(error,cx),
-        }
+        self.add_collection_files(revision, files, cx);
     }
     pub(crate) fn collect_located_files(&mut self, files: Vec<LocatedFile>, cx: &mut Context<Self>) {
         if files.is_empty() || self.collection.pending.is_some() { return; }
         let revision = self.preferences.read(cx).prefs.collection.revision;
-        let mut next = self.preferences.read(cx).prefs.collection.clone();
-        match next.command(revision, Command::Add(files)) {
-            Ok(_) => {
-                if self.collection_commit(revision, next, cx) {
-                    if self.collection_available() {
-                        self.collection.set_open(true, true);
-                    }
-                    self.operation_notice(
-                        crate::transfer_ui::l10n("已加入收纳栏", "已加入收納列", "Added to Collection", "コレクションに追加しました").into(),
-                        cx,
-                    );
-                }
-            }
+        self.add_collection_files(revision, files, cx);
+    }
+    fn add_collection_files(&mut self, revision: u64, files: Vec<LocatedFile>, cx: &mut Context<Self>) {
+        let mut candidate = self.preferences.read(cx).prefs.collection.clone();
+        match candidate.command(revision, Command::Add(files)) {
+            Ok(change) => self.accept_collection_add(revision, candidate, change.ids.last().copied(), cx),
             Err(error) => self.operation_error(error, cx),
         }
+    }
+    fn accept_collection_add(&mut self, revision: u64, candidate: Collection, last: Option<u64>, cx: &mut Context<Self>) {
+        let added = candidate.revision != revision;
+        if !self.collection_commit(revision, candidate, cx) { return; }
+        if self.collection_available() {
+            self.collection.set_open(true, true);
+            let items = &self.collection.controller.persisted().items;
+            let index = if added { items.len().checked_sub(1) }
+                else { last.and_then(|id| items.iter().position(|item| item.id == id)) };
+            if let Some(index) = index {
+                self.collection.scroll.scroll_to_item(index, ScrollStrategy::Bottom);
+            }
+        }
+        let message = crate::operation_feedback_model::collection_confirmation(added);
+        self.operation_notice(fm_settings::localization::tr(message).into(), cx);
+        cx.notify();
+    }
+    // Keep the collection's selection separate from the active directory. The shared
+    // system command handler checks file identities again before invoking the shell.
+    fn collection_system(&mut self, command: SystemCommand, origin: CommandOrigin, cx: &mut Context<Self>) {
+        self.sync_collection(cx);
+        if !self.collection.open || self.collection.pending.is_some() { return; }
+        let controller = &self.collection.controller;
+        let selected = controller.selection().selected.len();
+        if selected == 0 || (selected > 1 && command != SystemCommand::CopyPath) {
+            let message = if selected == 0 { "请先选择文件" } else { "此操作只能选择一项" };
+            self.operation_notice(fm_settings::localization::tr(message).into(), cx);
+            return;
+        }
+        let Some(capture) = controller.capture(controller.persisted().revision)
+            .ok().filter(|capture| capture.files.len() == selected) else {
+            self.operation_notice(fm_settings::localization::tr("所选项目包含失效引用，请检查引用").into(), cx);
+            return;
+        };
+        self.submit_captured_system(SystemRequest {
+            schema: SYSTEM_COMMAND_SCHEMA, id: next(), origin, session: self.tabs[self.active].session.id,
+            command, files: capture.files,
+        }, cx);
     }
     fn remove_collection_references(&mut self,revision:u64,cx:&mut Context<Self>) {
         let ids=self.collection.controller.selection().selected.iter().copied().collect();
@@ -222,24 +248,33 @@ impl Browser {
     fn collection_start(&mut self,kind:OperationKind,clipboard:bool,origin:CommandOrigin,cx:&mut Context<Self>) {
         self.sync_collection(cx);
         if self.collection_busy(cx){self.operation_error(fm_settings::localization::tr("共享操作仍在运行，收纳操作未执行").into(),cx);return;}
-        let Some(target)=self.collection_target() else{return;};
+        // Clipboard operations also work in a search tab, which has no transfer destination.
+        let target = if clipboard { None } else {
+            let Some(target) = self.collection_target() else { return; };
+            Some(target)
+        };
         let original=self.preferences.read(cx).prefs.collection.clone();
         let captured=match self.collection.controller.capture(original.revision) {
             Ok(value)=>value,Err(error)=>{self.operation_error(error,cx);return;}
         };
         let id=next();let epoch=self.collection.epoch;
         self.collection.pending=Some(id);
-        let copy=original.clone();let capture=captured.clone();let destination=target.file.clone();
+        let copy=original.clone();let capture=captured.clone();
+        let destination=target.as_ref().map(|target|target.file.clone());
         let task=cx.background_executor().spawn(async move {
-            if clipboard {Controller::new(copy)?.verify_capture(&capture)?;Ok(None)}
-            else {bridge::prepare_transfer(&copy,&capture,&destination,kind,id,origin).map(Some)}
+            if let Some(destination) = destination {
+                bridge::prepare_transfer(&copy,&capture,&destination,kind,id,origin).map(Some)
+            } else {
+                Controller::new(copy)?.verify_capture(&capture)?;
+                Ok(None)
+            }
         });
         cx.spawn(async move |owner,cx| {
             let result:Result<Option<FileRequest>,String>=task.await;
             let _=owner.update(cx,|s,cx| {
                 if s.collection.pending!=Some(id){return;}
                 s.collection.pending=None;s.sync_collection(cx);
-                if s.collection.epoch!=epoch || s.collection_target()!=Some(target)
+                if s.collection.epoch!=epoch || (!clipboard && s.collection_target()!=target)
                     || s.preferences.read(cx).prefs.collection!=original
                     || !bridge::unchanged_capture(&original,&captured) {
                     s.operation_error(fm_settings::localization::tr("收纳或目标视图已变化，操作未执行").into(),cx);return;

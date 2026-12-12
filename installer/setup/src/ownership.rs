@@ -22,17 +22,25 @@ pub(crate) const UNINSTALLER: &str = "FilesMate.Uninstall.exe";
 pub(crate) struct Channel {
     pub id: &'static str,
     pub display_name: &'static str,
+    pub legacy_display_name: Option<&'static str>,
     profile_dir: &'static str,
     program_dir: &'static str,
     legacy_program_dir: &'static str,
 }
 
 impl Channel {
+    // Keep the launcher display name unchanged when another installation already
+    // owns the primary shortcut. Only the single-launcher channel uses this slot.
+    pub(crate) fn alternate_menu(self) -> Option<&'static str> {
+        self.legacy_display_name.map(|_| "FilesMate (x64)")
+    }
+
     pub(crate) fn read(id: &str) -> Result<Self> {
         match id {
             "FilesMate.TestBeta.StartupP0" => Ok(Self {
                 id: "FilesMate.TestBeta.StartupP0",
-                display_name: "FilesMate Startup P0",
+                display_name: "FilesMate",
+                legacy_display_name: Some("FilesMate Startup P0"),
                 profile_dir: "FilesMate-Test-Beta-StartupP0",
                 program_dir: "FilesMate",
                 legacy_program_dir: "FilesMate-Startup-P0-App",
@@ -40,6 +48,7 @@ impl Channel {
             "FilesMate.TestBeta.Latest" => Ok(Self {
                 id: "FilesMate.TestBeta.Latest",
                 display_name: "FilesMate Test Beta",
+                legacy_display_name: None,
                 profile_dir: "FilesMate-Test-Beta",
                 program_dir: "FilesMate Test Beta",
                 legacy_program_dir: "FilesMate-Test-Beta-App",

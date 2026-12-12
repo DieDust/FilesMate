@@ -10,7 +10,7 @@ fn old_profile_without_marker_gets_view_specific_defaults() {
     legacy["view"].as_object_mut().unwrap().remove("column_order_customized");
     let p: Preferences = serde_json::from_value(legacy).unwrap();
     assert!(!p.view.column_order_customized);
-    assert_eq!(p.directory_columns(false), &[Column::Name, Column::Type, Column::Size, Column::Modified, Column::Tags]);
+    assert_eq!(p.directory_columns(false), &[Column::Name, Column::Type, Column::Size, Column::Modified, Column::Created, Column::Tags]);
     assert_eq!(&p.directory_columns(true)[..2], &[Column::Location, Column::Name]);
 }
 

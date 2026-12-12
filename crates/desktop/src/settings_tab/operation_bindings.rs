@@ -263,6 +263,9 @@ impl Browser {
             .child(self.files_line(cx))
             .child(self.files_row(tr("自动备份配置"), "", width, d.toggle_width, config, cx))
             .child(self.files_line(cx))
+            .children(self.configuration_backup_controls(cx).map(|controls| {
+                div().child(controls).child(self.files_line(cx))
+            }))
             .child(manage);
         if !open {
             return body;

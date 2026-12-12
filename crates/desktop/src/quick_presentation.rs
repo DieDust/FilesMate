@@ -11,7 +11,7 @@ pub(crate) struct Visual {
 }
 
 const OPEN: Visual = Visual { opacity: 1., offset: 0. };
-const ENTER: Visual = Visual { opacity: 0.78, offset: 8. };
+const ENTER: Visual = Visual { opacity: 0.84, offset: 4. };
 const EXIT: Visual = Visual { opacity: 0., offset: 4. };
 
 #[derive(Debug, Default)]

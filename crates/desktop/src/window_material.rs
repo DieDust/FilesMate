@@ -452,7 +452,7 @@ fn source_crop(width: u32, height: u32, crop: Option<BackgroundImageCrop>) -> (u
 }
 
 #[cfg(test)]
-#[test]
+#[::core::prelude::v1::test]
 fn wallpaper_crop_tracks_the_rotated_preview() {
     let source = image::RgbaImage::from_fn(12, 8, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
     let rotate = |image: &image::RgbaImage, turns| match turns {

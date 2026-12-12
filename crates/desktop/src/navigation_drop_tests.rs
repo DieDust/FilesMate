@@ -100,10 +100,10 @@ fn pin_motion_uses_stable_ids_not_a_stale_index() {
 
 #[test]
 fn adjacent_pin_motion_starts_at_the_old_rendered_row() {
-    for (font,pitch) in [(8.,31.),(13.,31.),(14.,32.),(18.,38.),(24.,47.)] {
+    for (font,pitch) in [(8.,37.),(13.,37.),(14.,38.),(18.,44.),(24.,53.)] {
         let mut theme=fm_contracts::ThemeSnapshot::new(fm_contracts::Skin::Light,1);
         theme.font_size=font;
-        let rendered_pitch=crate::sidebar::presentation::metrics(&theme).row+1.;
+        let rendered_pitch=crate::sidebar::presentation::metrics(&theme).row+PIN_ROW_GAP;
         assert_eq!(pin_row_pitch(&theme),rendered_pitch);
         assert_eq!(pin_row_pitch(&theme),pitch);
         let before=[10,20];let after=[20,10];
@@ -124,7 +124,7 @@ fn cross_list_pin_motion_reaches_the_new_rendered_row() {
     for font in [13.,14.,18.,24.] {
         let mut theme=fm_contracts::ThemeSnapshot::new(fm_contracts::Skin::Light,1);
         theme.font_size=font;
-        let rendered_pitch=crate::sidebar::presentation::metrics(&theme).row+1.;
+        let rendered_pitch=crate::sidebar::presentation::metrics(&theme).row+PIN_ROW_GAP;
         for after in [&down,&up] {
             for id in &before {
                 let from=before.iter().position(|value|value==id).unwrap() as f32;

@@ -30,8 +30,8 @@ impl Browser {
         let run: semantic::Command = std::rc::Rc::new(move |s, cx| { if enabled { run(s, cx); } });
         let mouse = run.clone(); let key = run.clone();
         let recent_segment = matches!(node, n if n == HOME_ACTION_BASE + 10 || n == HOME_ACTION_BASE + 11);
-        let surface = if recent_segment {ui_style::choice_group_card(&t, ui_style::ChoiceCardState {selected, enabled})
-            .border_color(rgba(0x00000000))} else {ui_style::choice_card(&t, ui_style::ChoiceCardState {selected, enabled})};
+        let surface = if recent_segment {ui_style::choice_segment_item(&t, ui_style::ChoiceCardState {selected, enabled})
+            .when(selected, |d| d.bg(ui_style::surface(&t, t.selected)))} else {ui_style::choice_card(&t, ui_style::ChoiceCardState {selected, enabled})};
         let row = surface
             .id(("home-action", node)).min_h(px(m.control_height)).px(px(t.gap)).py(px(t.gap * 0.5))
             .flex_shrink_0().flex().items_center().gap(px(t.gap * 0.75)).text_size(px(t.font_size))

@@ -320,7 +320,7 @@ impl IoPool {
         &mut self,ticket:Ticket,row:RowId,depth:i64,entry:Entry,file:PathBuf,
         cancel:Cancel,allow_snapshot:bool,keep_cache:impl Send+'static,
         revision:u64,query_generation:u64,browse_id:u64,epoch:u64,
-        date_order: Option<crate::date_first_page::Order>,
+        page_order: Option<crate::date_first_page::Order>,
     )->Result<u64,String> {
         let read=file_reads().enter(&entry.file.path,true,&cancel)
             .map_err(|e|read_failure::product("scan.read_admission",&entry.file.path,e))?;
@@ -353,9 +353,9 @@ impl IoPool {
                     wake.unpark();
                 }
             };
-            let result = if let Some(order) = date_order {
+            let result = if let Some(order) = page_order {
                 crate::catalog::prepare_scan_pooled_with_progress(entry,file,&token,allow_snapshot,loan,
-                    ScanProgress::Dates { window: crate::date_first_page::Window::new(order), publish: &mut publish })
+                    ScanProgress::Ranked { window: crate::date_first_page::Window::new(order), publish: &mut publish })
             } else {
                 const PAGE_ROWS: usize = crate::date_first_page::ROWS;
                 let mut first_page = Some(Vec::with_capacity(PAGE_ROWS));

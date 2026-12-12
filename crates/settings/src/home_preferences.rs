@@ -23,7 +23,7 @@ impl Component {
     pub fn label(self) -> &'static str {
         match self {
             Self::QuickAccess => "快速访问", Self::Drives => "驱动器",
-            Self::RecentUsed => "最近使用", Self::RecentClosed => "最近关闭", Self::Bookmarks => "书签",
+            Self::RecentUsed => "home.recent.used", Self::RecentClosed => "最近关闭", Self::Bookmarks => "书签",
         }
     }
 }

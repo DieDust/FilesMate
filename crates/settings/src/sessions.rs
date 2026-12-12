@@ -50,6 +50,43 @@ pub struct SessionRepository {
     writable: bool,
 }
 impl SessionRepository {
+    pub fn backup_key(memory: &ViewMemory) -> Result<String, String> {
+        memory.validate()?;
+        let bytes = serde_json::to_vec(memory).map_err(|e| e.to_string())?;
+        if bytes.len() > VIEW_MEMORY_BYTES {
+            return Err("Invalid view memory size".into());
+        }
+        Ok(digest(&bytes))
+    }
+
+    /// Import the referenced immutable objects before publishing their settings snapshot.
+    pub fn install_backup_views(&self, views: &std::collections::BTreeMap<String, ViewMemory>) -> Result<(), String> {
+        if views.is_empty() { return Ok(()); }
+        if !self.writable { return Err(crate::localization::tr("源配置不可写，会话快照未保存").into()); }
+        let _gate = self.gate.lock().map_err(|e| e.to_string())?;
+        let _root = self.root(true)?;
+        let mut entries = self.entries()?;
+        let mut total = entries.iter().map(|entry| entry.2).sum::<u64>();
+        let mut stored: HashSet<String> = entries.drain(..).map(|entry| entry.0).collect();
+        for (key, memory) in views {
+            let bytes = serde_json::to_vec(memory).map_err(|e| e.to_string())?;
+            memory.validate()?;
+            if !valid_key(key) || bytes.len() > VIEW_MEMORY_BYTES || digest(&bytes) != *key {
+                return Err("Configuration backup contains an invalid view digest".into());
+            }
+            if stored.contains(key) {
+                self.bytes(key)?;
+                continue;
+            }
+            total += bytes.len() as u64;
+            if total > REPOSITORY_BYTES || stored.len() >= REPOSITORY_FILES {
+                return Err(crate::localization::tr("会话仓库64MiB预算已满，未截断或淘汰引用状态").into());
+            }
+            self.publish_new(key, &bytes)?;
+            stored.insert(key.clone());
+        }
+        Ok(())
+    }
     pub(crate) fn new(profile: &Path, writable: bool) -> Self {
         Self {
             root: profile.join("sessions-v1"),
@@ -113,6 +150,23 @@ impl SessionRepository {
         }
         Ok(bytes)
     }
+    fn publish_new(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        // The exclusively locked profile and repository gate own this temp file.
+        let temp = self.root.with_file_name("session-write-v1.json");
+        if temp.exists() {
+            let meta = fs::symlink_metadata(&temp).map_err(|e| e.to_string())?;
+            if !meta.is_file() || reparse(&meta) {
+                return Err(crate::localization::tr("会话临时文件类型无效，原件保留").into());
+            }
+            fs::remove_file(&temp).map_err(|e| e.to_string())?;
+        }
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)
+            .map_err(|e| e.to_string())?;
+        file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+        drop(file);
+        fm_platform_windows::publish_no_replace(&temp, &self.root.join(format!("{key}.json")))
+            .map_err(|e| e.to_string())
+    }
     pub fn save(&self, memory: &ViewMemory, lease: u64) -> Result<ViewReference, String> {
         if !self.writable {
             return Err(crate::localization::tr("源配置不可写，会话快照未保存").into());
@@ -144,25 +198,7 @@ impl SessionRepository {
             {
                 return Err(crate::localization::tr("会话仓库64MiB预算已满，未截断或淘汰引用状态").into());
             }
-            // The exclusively locked profile and repository gate own this single temp.
-            let temp = self.root.with_file_name("session-write-v1.json");
-            if temp.exists() {
-                let meta = fs::symlink_metadata(&temp).map_err(|e| e.to_string())?;
-                if !meta.is_file() || reparse(&meta) {
-                    return Err(crate::localization::tr("会话临时文件类型无效，原件保留").into());
-                }
-                fs::remove_file(&temp).map_err(|e| e.to_string())?;
-            }
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-                .map_err(|e| e.to_string())?;
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|e| e.to_string())?;
-            drop(file);
-            fm_platform_windows::replace_owned_file(&temp, &target).map_err(|e| e.to_string())?;
+            self.publish_new(&key, &bytes)?;
         }
         self.pending
             .lock()

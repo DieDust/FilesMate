@@ -1,19 +1,16 @@
 //! Persistent reminders for file operations, backed by the existing progress and receipt data.
 use crate::*;
 use crate::operation_dialog::{Action, Tone};
-use fm_settings::localization::{current, Language};
+use fm_settings::localization::tr;
 use fm_platform_windows::accessibility::Role;
 use std::{collections::HashSet, sync::Arc, time::{Duration, Instant}};
 
-fn label(zh:&'static str,tw:&'static str,en:&'static str,ja:&'static str)->&'static str {
-    match current(){Language::ZhCn=>zh,Language::ZhTw=>tw,Language::En=>en,Language::Ja=>ja}
-}
 fn running()->&'static str {fm_settings::localization::tr("正在移到回收站")}
-fn unsuccessful()->&'static str {label("未移到回收站","未移到資源回收筒","Not moved to the Recycle Bin","ごみ箱に移動できませんでした")}
-fn successful()->&'static str {label("已移到回收站","已移到資源回收筒","Moved to the Recycle Bin","ごみ箱に移動しました")}
-fn busy_hint()->&'static str {label("文件或文件夹被占用。请关闭正在使用它的程序后重试。","檔案或資料夾正在使用中。請先關閉使用它的程式再重試。","File or folder in use. Close the program using it, then try again.","ファイルまたはフォルダーは使用中です。使用中のアプリを閉じて再試行してください。")}
-fn access_hint()->&'static str {label("访问被拒绝，请检查权限。","存取遭拒，請檢查權限。","Access denied. Check permissions.","アクセスが拒否されました。アクセス権を確認してください。")}
-fn unknown_hint()->&'static str {label("结果未确认，请先检查原位置和回收站。","結果未確認，請先檢查原位置及資源回收筒。","Outcome unconfirmed. Check the original location and Recycle Bin first.","結果は未確認です。元の場所とごみ箱を先に確認してください。")}
+fn unsuccessful()->&'static str {tr("未移到回收站")}
+fn successful()->&'static str {tr("已移到回收站")}
+fn busy_hint()->&'static str {tr("文件或文件夹被占用。请关闭正在使用它的程序后重试。")}
+fn access_hint()->&'static str {tr("访问被拒绝，请检查权限。")}
+fn unknown_hint()->&'static str {tr("结果未确认，请先检查原位置和回收站。")}
 fn lock(error:&str)->bool {
     let e=error.trim_end().to_ascii_lowercase();
     ["(os error 32)","(os error 33)","(0x80070020)","(0x80070021)"].iter().any(|suffix|e.ends_with(suffix))
@@ -96,8 +93,8 @@ fn active_items(progress: &FileOperationProgress, total: u64) -> u64 {
 fn stage_title(command: &FileCommand) -> Option<&'static str> {
     use fm_settings::localization::tr;
     Some(match command {
-        FileCommand::Transfer(OperationKind::Copy) => label("正在复制", "正在複製", "Copying files", "コピー中"),
-        FileCommand::Transfer(OperationKind::Move) => label("正在移动", "正在移動", "Moving files", "移動中"),
+        FileCommand::Transfer(OperationKind::Copy) => tr("正在复制"),
+        FileCommand::Transfer(OperationKind::Move) => tr("正在移动"),
         FileCommand::Recycle => running(),
         FileCommand::DeleteNetwork { .. } => tr("operation.network_deleting"),
         FileCommand::DeletePermanent => tr("operation.permanent_deleting"),
@@ -239,13 +236,9 @@ impl State {
             card.explorer = first.cloned();
             card.retry = None;
             card.details = if retained.other_issues {
-                label("先前的回收操作还有未处理的项目，请查看记录。", "先前的回收操作還有未處理的項目，請查看記錄。",
-                    "The earlier recycle operation has unresolved items. See the activity record.",
-                    "以前のごみ箱への移動に未処理の項目があります。操作履歴を確認してください。").into()
+                tr("先前的回收操作还有未处理的项目，请查看记录。").into()
             } else {
-                label("还有 {count} 项未移到回收站，请查看记录。", "還有 {count} 項未移到資源回收筒，請查看記錄。",
-                    "{count} items remain from the earlier recycle operation. See the activity record.",
-                    "以前のごみ箱への移動で未処理の項目が {count} 件あります。操作履歴を確認してください。")
+                tr("还有 {count} 项未移到回收站，请查看记录。")
                     .replace("{count}", &retained.files.len().to_string())
             };
             true
@@ -270,13 +263,13 @@ fn finish_operation(card: &mut Notice, report: &FileReport) {
     });
     let state = if unknown { tr("结果待核对") }
         else if completed == total { tr("已完成") }
-        else if completed > 0 { label("部分完成", "部分完成", "Partially completed", "一部完了") }
-        else if error.is_some() { label("失败", "失敗", "Failed", "失敗") }
+        else if completed > 0 { tr("部分完成") }
+        else if error.is_some() { tr("失败") }
         else if report.items.iter().any(|item| matches!(item.state, ItemState::Cancelled)) { tr("已取消") }
-        else { label("已跳过", "已略過", "Skipped", "スキップしました") };
+        else { tr("已跳过") };
     let title = format!("{} · {state}", crate::operation_history::command_label(&report.command));
     let completed_items = (total > 1).then(|| {
-        label("已完成 {done}/{total} 项", "已完成 {done}/{total} 項", "{done}/{total} items completed", "{done}/{total} 件完了")
+        tr("已完成 {done}/{total} 项")
             .replace("{done}", &completed.to_string()).replace("{total}", &total.to_string())
     });
     if error.is_some() {
@@ -313,7 +306,7 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
             return;
         }
         let uncertain=r.items.is_empty() || r.items.len()!=total || r.items.iter().any(|i|matches!(i.state,ItemState::OutcomeUnknown(_)) || (matches!(i.state,ItemState::Complete)!=i.source_removed));
-        let title=if done>0 {format!("{} {done}/{total}",successful())}else if uncertain {label("移到回收站的结果未确认","移到資源回收筒的結果未確認","Recycle outcome unconfirmed","ごみ箱への移動結果は未確認です").into()}else{unsuccessful().into()};
+        let title=if done>0 {format!("{} {done}/{total}",successful())}else if uncertain {tr("移到回收站的结果未确认").into()}else{unsuccessful().into()};
         let bad=r.items.iter().find(|i|matches!(i.state,ItemState::OutcomeUnknown(_)))
             .or_else(||r.items.iter().find(|i|!matches!(i.state,ItemState::Complete)||!i.source_removed));
         let mut retry=false;let mut details=String::new();
@@ -332,8 +325,8 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
                     details.push_str(if friendly.len()==1{friendly[0].as_str()}else{e.as_str()});
                 }
                 ItemState::OutcomeUnknown(_)=>details.push_str(unknown_hint()),
-                ItemState::Cancelled=>details.push_str(label("已取消","已取消","Cancelled","キャンセルされました")),
-                ItemState::Skipped=>details.push_str(label("已跳过","已略過","Skipped","スキップしました")),
+                ItemState::Cancelled=>details.push_str(tr("已取消")),
+                ItemState::Skipped=>details.push_str(tr("已跳过")),
                 ItemState::Complete=>details.push_str(unknown_hint()),
             }
         } else {details.push_str(unknown_hint());}
@@ -361,8 +354,7 @@ fn notice_node(order: u64) -> u64 {
 }
 
 fn item_counts(done: u64, total: u64) -> String {
-    label("已处理 {done}/{total} 项", "已處理 {done}/{total} 項",
-        "{done}/{total} items processed", "{done}/{total} 件処理済み")
+    tr("已处理 {done}/{total} 项")
         .replace("{done}", &done.to_string()).replace("{total}", &total.to_string())
 }
 
@@ -413,19 +405,19 @@ impl Browser {
             return div();
         }
 
-        let width = (f32::from(window.viewport_size().width) - 30.).clamp(1., 378.);
+        let width = notification_card::operation_width(f32::from(window.viewport_size().width), &theme);
         let body = match card {
             OperationCard::File(notice) => self.render_file_notice(notice, width, frame, cx),
             OperationCard::Transfer(notice) => self.render_transfer_progress_notice(notice, width, frame, cx),
         };
-        let card = notification_card::animate(body, order, running, presentation.leaving, &theme);
-        div().child(Self::anchor_operation_panel(window, card, 90))
+        let card = notification_card::animate(body, order, presentation.leaving, &theme);
+        div().child(Self::anchor_operation_panel(window, &theme, card, 90))
     }
 
     fn render_transfer_progress_notice(&self, notice: crate::operation_history::TransferNotification,
         width: f32, frame: &semantic::Frame, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.theme.read(cx).clone();
-        let accent = if notice.error { t.danger } else { t.accent };
+        let accent = notification_card::status_ink(&t, notice.error, notice.complete);
         let node = notice_node(notice.order);
         let dismiss_key = notice.key.clone();
         let close = self.management_action(node + 2, fm_settings::localization::tr("关闭"), ui_catalog::Glyph::Close,
@@ -438,10 +430,9 @@ impl Browser {
         let accessible = [Some(notice.title), notice.subject.as_deref(), Some(notice.detail.as_str())]
             .into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let title = semantic::element(description, node + 1, 1, Role::Label, accessible, None, None, frame);
-        let glyph = if notice.complete { ui_catalog::Glyph::Check } else { notice.icon };
+        let glyph = if notice.error { ui_catalog::Glyph::Info } else if notice.complete { ui_catalog::Glyph::Check } else { notice.icon };
         let badge = notification_card::status_badge(&t, glyph, accent, 32., notice.active.then_some(notice.order));
-        crate::notification_card::surface(&t, ("operation-transfer-notice", notice.order), width)
-            .gap(px((t.gap * 0.85).max(8.))).p(px((t.gap * 1.4).max(12.)))
+        notification_card::floating(&t, ("operation-transfer-notice", notice.order), width)
             .child(notification_card::heading(badge, title, close))
             .when(notice.active, |body| body.child(crate::notification_card::progress_meter(notice.order,
                 notice.progress, &t, accent)))
@@ -463,7 +454,7 @@ impl Browser {
         let title = match live.map(|p| p.status) {
             Some(FileProgressStatus::Paused) => tr("已暂停").into(),
             Some(FileProgressStatus::CancelRequested) => tr("history.card.cancelling").into(),
-            _ if finishing => label("正在校验并保存…", "正在驗證並儲存…", "Verifying and saving…", "検証して保存中…").into(),
+            _ if finishing => tr("正在校验并保存…").into(),
             _ => n.title,
         };
         let counts = if let Some(OperationProgressDetail::Steps { completed, total, .. }) =
@@ -498,7 +489,7 @@ impl Browser {
         let theme = self.theme.read(cx).clone();
         let order = n.order;
         let node = notice_node(order);
-        let accent = if n.error { theme.danger } else { theme.accent };
+        let accent = notification_card::status_ink(&theme, n.error, n.complete);
         let close = self.management_action(node + 2, tr("关闭"), ui_catalog::Glyph::Close,
             true, move |host, cx| {
                 host.operations.update(cx, |hub, cx| {
@@ -514,7 +505,7 @@ impl Browser {
             description = description.child(semantic::element(path_text, node + 5, 1, Role::Label, path, None, None, frame));
         }
         if let Some((name, count)) = n.recycled_batch {
-            let suffix = label("等 {count} 项", "等 {count} 項", "· {count} items", "など計 {count} 件")
+            let suffix = tr("等 {count} 项")
                 .replace("{count}", &count.to_string());
             let accessible = format!("{name} {suffix}");
             let summary = div().w_full().min_w_0().flex().items_center().gap(px(4.))
@@ -530,8 +521,7 @@ impl Browser {
             n.kind.map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
         };
         let badge = notification_card::status_badge(&theme, glyph, accent, 32., n.active.then_some(order));
-        let mut body = crate::notification_card::surface(&theme, ("operation-file-notice", order), width)
-            .gap(px((theme.gap * 0.85).max(8.))).p(px((theme.gap * 1.4).max(12.)))
+        let mut body = notification_card::floating(&theme, ("operation-file-notice", order), width)
             .child(notification_card::heading(badge, heading, close))
             .when(n.active, |body| body.child(crate::notification_card::progress_meter(order, ratio, &theme, accent)));
         if !n.details.is_empty() {
@@ -559,7 +549,7 @@ impl Browser {
         if can_retry {
             let allowed=self.operations.read(cx).settings_delete_available() && self.operations.read(cx).operation_policy.pending_delete().is_none();
             actions = actions.child(operation_dialog::button(self, Action { key: "file-notice-retry", node: node + 8 },
-                label("重试","重試","Retry","再試行"), Tone::Neutral, allowed, move |host, cx| {
+                tr("重试"), Tone::Neutral, allowed, move |host, cx| {
                 host.operations.update(cx,|h,cx|{
                     if !h.settings_delete_available() || h.operation_policy.pending_delete().is_some() { return; }
                     if let Some(mut request) = h.delete_feedback.take_retry(order) {
@@ -576,16 +566,15 @@ impl Browser {
                 move |host, cx| host.request_operation_details(operation, cx), frame, cx));
         }
         if let Some(summary) = n.completed_items {
-            let text = div().flex_1().min_w_0().overflow_hidden()
+            let text = div().min_w_0().whitespace_normal()
                 .text_size(px(theme.details_font_size))
                 .line_height(px((theme.details_font_size * 1.25).ceil()))
                 .text_color(rgb(theme.muted))
-                .child(crate::ui_elided_label::label(summary.clone(), theme.details_font_size,
-                    crate::ui_elided_label::Elide::Tail).with_inherited_line_height());
+                .child(summary.clone());
             let text = semantic::element(text, node + 3, 1, Role::Label, summary, None, None, frame);
-            body = body.child(div().w_full().min_w_0().flex().items_center().gap(px(theme.gap))
+            body = body.child(div().w_full().min_w_0().flex().flex_wrap().justify_between().items_center().gap(px(theme.gap))
                 .child(text)
-                .when(view_history, |row| row.child(actions.flex_none())));
+                .when(view_history || can_retry || show_explorer, |row| row.child(actions.flex_wrap())));
         } else if can_retry || view_history || show_explorer {
             body = body.child(actions.w_full().flex_wrap());
         }

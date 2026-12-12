@@ -322,8 +322,12 @@ impl Preferences {
         Ok(())
     }
     pub fn theme(&self, revision: u64) -> ThemeSnapshot {
-        let mut t = ThemeSnapshot::new(self.skin, revision);
-        if let Some(skin) = skin::builtin_skins::effective_document(self) { skin.palette(self.skin).apply(&mut t); }
+        self.theme_for_mode(self.skin, revision)
+    }
+
+    fn theme_for_mode(&self, mode: Skin, revision: u64) -> ThemeSnapshot {
+        let mut t = ThemeSnapshot::new(mode, revision);
+        if let Some(skin) = skin::builtin_skins::effective_document(self) { skin.palette(mode).apply(&mut t); }
         t.font = self.font.clone();
         t.font_size = self.name_size;
         t.details_font_size = self.details_size;
@@ -482,6 +486,17 @@ impl Store {
         legacy: Option<&Path>,
         initialize: impl FnOnce(&mut Preferences),
     ) -> Result<(Self, Loaded), String> {
+        Self::open_with_admission(directory, legacy, initialize, |_| Ok(()))
+    }
+
+    /// Inspect the same size-checked document that will be loaded, under the owner
+    /// lock. Admission failures are fatal, before migration or recovery writes.
+    pub fn open_with_admission(
+        directory: PathBuf,
+        legacy: Option<&Path>,
+        initialize: impl FnOnce(&mut Preferences),
+        admit: impl FnOnce(&serde_json::Value) -> Result<(), String>,
+    ) -> Result<(Self, Loaded), String> {
         fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
         if fs::symlink_metadata(&directory)
             .map_err(|e| e.to_string())?
@@ -513,29 +528,29 @@ impl Store {
         };
         let file = store.directory.join("settings.json");
         if file.exists() {
-            let parsed = read(&file)
-                .and_then(|bytes| {
-                    // Carry the same protected read through parsing, retained backup,
-                    // and unknown-field checks; never reopen a different byte snapshot.
-                    let v = json(&bytes)?;
+            let document = read(&file).and_then(|bytes| Ok((json(&bytes)?, bytes)));
+            if let Ok((original, _)) = &document {
+                admit(original)?;
+            }
+            let parsed = document
+                .and_then(|(v, bytes)| {
                     let missing_search = v["preferences"].get("search").is_none();
-                    let mut snapshot =
-                        serde_json::from_value::<Snapshot>(v).map_err(|e| e.to_string())?;
+                    let mut snapshot = Snapshot::deserialize(&v).map_err(|e| e.to_string())?;
                     if missing_search {
                         snapshot.preferences.search.sort = snapshot.preferences.sort.id().into();
                         snapshot.preferences.search.descending = snapshot.preferences.descending;
                     }
-                    Ok((snapshot, bytes))
+                    Ok((snapshot, bytes, v))
                 })
-                .and_then(|(s, bytes)| {
+                .and_then(|(s, bytes, original)| {
                     if !(1..=SCHEMA).contains(&s.schema) {
                         return Err(crate::localization::format("不支持设置版本 {}", &[("0", format!("{}", s.schema))]));
                     }
                     validate_snapshot_structure(&s)?;
-                    Ok((s, bytes))
+                    Ok((s, bytes, original))
                 });
             return match parsed {
-                Ok((mut snapshot, bytes)) => {
+                Ok((mut snapshot, bytes, original)) => {
                     let legacy_envelope = snapshot.schema < 7;
                     let migrating = snapshot.schema != SCHEMA;
                     if migrating {
@@ -566,7 +581,6 @@ impl Store {
                         }
                         snapshot.schema = SCHEMA;
                     }
-                    let original = json(&bytes)?;
                     let normalized = serde_json::to_value(&snapshot).map_err(|e| e.to_string())?;
                     // Schemas 1–6 can carry opaque metadata in the archived outer document.
                     // Preferences are checked for every schema before enabling writes.
@@ -576,7 +590,12 @@ impl Store {
                         preserved_json_fields(&original, &normalized)
                     }.err();
                     // Preserve the legacy migration contract before granting write access.
-                    let budget_error = field_error.or_else(||encode_profile(&snapshot, !migrating).err());
+                    // The current schema has already passed structural validation.
+                    // A migrated document still needs validation under the new schema.
+                    let budget_error = field_error.or_else(|| {
+                        if migrating { encode_profile(&snapshot, false).err() }
+                        else { encode_validated_profile(&snapshot, true).err() }
+                    });
                     if budget_error.is_some() { store.blocked = true; store.sessions.disable(); }
                     let writable = budget_error.is_none();
                     Ok((
@@ -817,9 +836,13 @@ fn validate_snapshot_structure(snapshot: &Snapshot) -> Result<(), String> {
     if !(1..=SCHEMA).contains(&snapshot.schema) {
         return Err("Unsupported settings schema".into());
     }
+    // Preferences already checks both navigation histories against SCHEMA.
+    // Older files must additionally pass their original, stricter limits.
     snapshot.preferences.validate()?;
-    snapshot.preferences.navigation.validate_for_schema(snapshot.schema)?;
-    snapshot.preferences.search_navigation.validate_for_schema(snapshot.schema)?;
+    if snapshot.schema != SCHEMA {
+        snapshot.preferences.navigation.validate_for_schema(snapshot.schema)?;
+        snapshot.preferences.search_navigation.validate_for_schema(snapshot.schema)?;
+    }
     Ok(())
 }
 fn encode_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>, String> {
@@ -828,6 +851,10 @@ fn encode_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>, String> {
 
 fn encode_profile(snapshot: &Snapshot, allow_compact: bool) -> Result<Vec<u8>, String> {
     validate_snapshot_structure(snapshot)?;
+    encode_validated_profile(snapshot, allow_compact)
+}
+
+fn encode_validated_profile(snapshot: &Snapshot, allow_compact: bool) -> Result<Vec<u8>, String> {
     if let Some(bytes) = bounded_json(snapshot, true)? { return Ok(bytes); }
     if allow_compact && let Some(bytes) = bounded_json(snapshot, false)? { return Ok(bytes); }
     Err("Settings exceed 1 MiB".into())
@@ -967,6 +994,7 @@ mod tests {
         snapshot.preferences.navigation.tabs = vec![SavedTab {
             page_kind: SavedPageKind::Directory,
             pinned: false,
+            custom_title: None,
             panes: None,
             directory: file.into(),
             options: fm_contracts::ViewOptions {
@@ -1041,6 +1069,42 @@ mod tests {
         fs::create_dir_all(&p).unwrap();
         p
     }
+    #[test]
+    fn admission_sees_bom_document_before_any_migration_and_can_veto() {
+        let dir = fixture("admission");
+        let path = dir.join("settings.json");
+        let original = b"\xef\xbb\xbf{\"schema\":4,\"revision\":9,\"preferences\":{\"skin\":\"Forest\"}}";
+        fs::write(&path, original).unwrap();
+        let result = Store::open_with_admission(dir.clone(), None, |_| panic!(), |document| {
+            assert_eq!(document["preferences"]["skin"], "Forest");
+            Err("incompatible profile".into())
+        });
+        assert_eq!(result.err().as_deref(), Some("incompatible profile"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!dir.join("schema4-original.json").exists());
+        let (_store, loaded) = Store::open(dir.clone(), None).unwrap();
+        assert!(loaded.writable);
+        assert_eq!(loaded.snapshot.preferences.skin, Skin::Forest);
+        assert_eq!(fs::read(dir.join("schema4-original.json")).unwrap(), original);
+    }
+
+    #[test]
+    fn unknown_outer_field_blocks_overwriting_the_admitted_document() {
+        let dir = fixture("admission-unknown");
+        let path = dir.join("settings.json");
+        let original = serde_json::to_vec(&serde_json::json!({
+            "schema": SCHEMA, "revision": 9, "preferences": {}, "future_outer": [42]
+        })).unwrap();
+        fs::write(&path, &original).unwrap();
+        let (mut store, loaded) = Store::open_with_admission(dir, None, |_| panic!(), |document| {
+            assert_eq!(document["future_outer"][0], 42);
+            Ok(())
+        }).unwrap();
+        assert!(!loaded.writable);
+        assert!(store.save(&loaded.snapshot).is_err());
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+
     #[test]
     fn atomic_restart_and_backup() {
         let p = fixture("restart");
@@ -1162,13 +1226,20 @@ fn preserved_json_fields_at(path:&str,original:&serde_json::Value,normalized:&se
  match (original,normalized) {
   (serde_json::Value::Object(a),serde_json::Value::Object(b))=>for (key,value) in a {
    let target=b.get(key).ok_or_else(||format!("Unrecognized settings field {key}; original retained read-only"))?;
-   let child = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
-   preserved_json_fields_at(&child,value,target)?;
+   // Only this migration needs an exact path. Do not allocate every prefix
+   // of every field in a tab's navigation history.
+   let child = match (path, key.as_str()) {
+    ("", "preferences") => "preferences",
+    ("" | "preferences", "sidebar") => "sidebar",
+    ("sidebar", "order") => "sidebar.order",
+    _ => "*",
+   };
+   preserved_json_fields_at(child,value,target)?;
   },
   (serde_json::Value::Array(a),serde_json::Value::Array(b))=>{
    // Additive built-in sidebar group upgrades (e.g. 5 -> 6 groups adding "devices")
    // preserve every existing group without losing user order.
-   if (path == "preferences.sidebar.order" || path == "sidebar.order")
+   if path == "sidebar.order"
     && a.len() <= b.len()
     && a.iter().all(|item| b.contains(item))
    {

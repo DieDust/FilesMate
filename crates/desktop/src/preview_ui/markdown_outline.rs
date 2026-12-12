@@ -287,7 +287,7 @@ mod tests {
         let document = document(&source);
         let outline = Outline::from_document(&document);
         assert!(!outline.complete());
-        assert_eq!(outline.entries().len(), document.blocks.len());
+        assert_eq!(outline.entries().len(), document.blocks.len().min(MAX_HEADINGS));
         for entry in outline.entries() {
             assert_eq!(document.blocks[entry.block].anchor.as_ref(), Some(&entry.anchor));
         }

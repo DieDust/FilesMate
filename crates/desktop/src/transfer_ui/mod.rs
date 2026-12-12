@@ -349,6 +349,7 @@ pub(crate) struct RemoteDrawerState {
     column_widths: Option<Vec<(fm_settings::Column, f32)>>,
     resize_origin: Rc<Cell<Option<Pixels>>>,
     pub address_editing: bool,
+    focus_pending: bool,
     pub address_input: Entity<input::Input>,
     pub motion: RemoteDrawerMotion,
     /// Snapshot pushed by root owner `Browser` during `tab_panes::assemble` so embedded panes
@@ -455,6 +456,7 @@ impl RemoteDrawerState {
             column_widths: None,
             resize_origin: Rc::default(),
             address_editing: false,
+            focus_pending: false,
             address_input,
             motion: RemoteDrawerMotion::default(),
             owner_active_caps: None,
@@ -792,6 +794,7 @@ impl Browser {
         if self.transfer_ui.remote_drawer.source.is_some() {
             self.transfer_ui.remote_drawer.open = true;
             self.transfer_ui.remote_drawer.active = true;
+            self.transfer_ui.remote_drawer.focus_pending = true;
             self.transfer_ui.remote_drawer.root_picker_open = false;
             self.transfer_ui.remote_drawer.address_editing = false;
             self.remote_drawer_refresh(cx);
@@ -846,30 +849,33 @@ impl Browser {
     }
 
     fn toggle_remote_drawer_launcher(&mut self, cx: &mut Context<Self>) {
-        self.with_remote_drawer_owner(cx, |host, cx| {
-            if host.transfer_ui.remote_drawer.open {
-                host.close_remote_drawer(cx);
-            } else {
-                host.open_remote_drawer_launcher(cx);
-            }
-        });
+        self.toggle_remote_target(None, cx);
     }
 
     fn toggle_remote_sidebar_source(&mut self, source: RemoteSource, cx: &mut Context<Self>) {
+        self.toggle_remote_target(Some(source), cx);
+    }
+
+    fn toggle_remote_target(&mut self, source: Option<RemoteSource>, cx: &mut Context<Self>) {
+        use crate::workspace_host::{release_pane_popups, remote_drawer_owner, take_remote_focus};
+        // The sidebar can be rendered by the local peer. Release its menu
+        // directly before updating the owner to avoid re-entering that peer.
+        let embedded = remote_drawer_owner(self).is_some();
+        if embedded { release_pane_popups(self, cx); }
         self.with_remote_drawer_owner(cx, |host, cx| {
-            let drawer = &host.transfer_ui.remote_drawer;
-            if drawer.source.as_ref() == Some(&source) {
-                if drawer.open {
-                    host.close_remote_drawer(cx);
-                } else {
-                    host.open_remote_drawer_launcher(cx);
-                }
-                return;
+            if embedded {
+                release_pane_popups(host, cx);
+                host.set_remote_drawer_active(true, cx);
+            } else {
+                take_remote_focus(host, cx);
             }
-            match source {
-                RemoteSource::FmLink { peer_id } => host.open_remote_peer(peer_id, cx),
-                RemoteSource::WebDav { server_id } => host.open_remote_webdav(server_id, cx),
-                RemoteSource::Sftp { server_id } => host.open_remote_sftp(server_id, cx),
+            let drawer = &host.transfer_ui.remote_drawer;
+            match source.filter(|target| drawer.source.as_ref() != Some(target)) {
+                None if drawer.open => host.close_remote_drawer(cx),
+                None => host.open_remote_drawer_launcher(cx),
+                Some(RemoteSource::FmLink { peer_id }) => host.open_remote_peer(peer_id, cx),
+                Some(RemoteSource::WebDav { server_id }) => host.open_remote_webdav(server_id, cx),
+                Some(RemoteSource::Sftp { server_id }) => host.open_remote_sftp(server_id, cx),
             }
         });
     }
@@ -1097,6 +1103,12 @@ impl Browser {
         })
         .detach();
         cx.observe(&addr, |_, _, cx| cx.notify()).detach();
+        // Input consumes Enter before the parent drawer sees it. Listen to
+        // Submitted so IME confirmation never commits a half-composed name.
+        let inline = self.transfer_ui.remote_drawer.inline_input.clone();
+        cx.subscribe(&inline, |s, _, _: &input::Submitted, cx| {
+            s.remote_drawer_commit_inline(cx);
+        }).detach();
     }
 
     pub(crate) fn tab_supports_remote_pane(&self) -> bool {
@@ -1163,6 +1175,7 @@ impl Browser {
             self.restore_list_focus |= rd.active;
             rd.open = false;
             rd.active = false;
+            rd.focus_pending = false;
             rd.address_editing = false;
             rd.root_picker_open = false;
             rd.inline_action = None;
@@ -1227,6 +1240,7 @@ impl Browser {
         if self.transfer_ui.remote_drawer.active != active {
             self.transfer_ui.remote_drawer.active = active;
             if !active {
+                self.transfer_ui.remote_drawer.focus_pending = false;
                 self.transfer_ui.remote_drawer.root_picker_open = false;
                 self.transfer_ui.remote_drawer.address_editing = false;
             }
@@ -1285,25 +1299,39 @@ impl Browser {
             let _ = owner.update(cx, |root, cx| root.begin_remote_address_edit(window, cx));
             return;
         }
-        if !self.remote_drawer_visible(cx)
-            || self.transfer_ui.remote_drawer.source.is_none()
-            || self.transfer_ui.remote_drawer.needs_pairing
-        {
-            return;
-        }
-        let text = self.remote_drawer_editable_path();
-        self.transfer_ui.remote_drawer.active = true;
-        self.transfer_ui.remote_drawer.address_editing = true;
-        self.transfer_ui.remote_drawer.root_picker_open = false;
-        self.transfer_ui.remote_drawer.error = None;
-        let addr_input = self.transfer_ui.remote_drawer.address_input.clone();
-        addr_input.update(cx, |i, cx| {
-            i.buffer.text = text;
+        self.request_remote_address_edit(cx);
+        self.focus_remote_control(window, cx);
+    }
+
+    fn focus_remote_control(&mut self, window: &mut Window, cx: &App) {
+        let rd = &mut self.transfer_ui.remote_drawer;
+        if !std::mem::take(&mut rd.focus_pending) || !rd.open || !rd.active { return; }
+        window.focus(if rd.address_editing {
+            &rd.address_input.read(cx).focus
+        } else if rd.inline_action.is_some() {
+            &rd.inline_input.read(cx).focus
+        } else {
+            &rd.focus
+        });
+    }
+
+    fn request_remote_address_edit(&mut self, cx: &mut Context<Self>) {
+        let rd = &self.transfer_ui.remote_drawer;
+        if !self.remote_drawer_visible(cx) || rd.source.is_none() || rd.needs_pairing
+            || rd.inline_action.is_some() { return; }
+        let text = (!rd.address_editing).then(|| self.remote_drawer_editable_path());
+        let rd = &mut self.transfer_ui.remote_drawer;
+        rd.active = true;
+        rd.address_editing = true;
+        rd.focus_pending = true;
+        rd.root_picker_open = false;
+        rd.error = None;
+        rd.address_input.update(cx, |i, cx| {
+            if let Some(text) = text { i.buffer.text = text; }
             i.select_all();
             i.validation_error = None;
             cx.notify();
         });
-        window.focus(&addr_input.read(cx).focus);
         cx.notify();
     }
 
@@ -1319,9 +1347,14 @@ impl Browser {
             .buffer
             .text
             .clone();
-        self.transfer_ui.remote_drawer.address_editing = false;
-        let rd = &self.transfer_ui.remote_drawer;
-        match resolve_remote_address_input(&raw, &rd.roots, &rd.current_root_id, &rd.current_rel_path) {
+        self.go_to_remote_address(&raw, cx);
+    }
+
+    fn go_to_remote_address(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let rd = &mut self.transfer_ui.remote_drawer;
+        rd.address_editing = false;
+        rd.focus_pending = true;
+        match resolve_remote_address_input(raw, &rd.roots, &rd.current_root_id, &rd.current_rel_path) {
             Ok((root_id, rel_path)) => {
                 self.remote_drawer_navigate(root_id, rel_path, true, cx);
             }
@@ -1345,6 +1378,8 @@ impl Browser {
             || self.transfer_ui.remote_drawer.address_editing
             || self.transfer_ui.remote_drawer.inline_action.is_some()
             || self.transfer_ui.remote_drawer.preview.is_some();
+        let rd = &mut self.transfer_ui.remote_drawer;
+        rd.focus_pending |= rd.active && (rd.address_editing || rd.inline_action.is_some());
         self.transfer_ui.quick_send_open = false;
         self.transfer_ui.web_drop_modal_open = false;
         self.transfer_ui.server_modal = None;
@@ -1520,6 +1555,7 @@ impl Browser {
         let rd = &mut self.transfer_ui.remote_drawer;
         rd.open = true;
         rd.active = true;
+        rd.focus_pending = true;
         rd.root_picker_open = false;
         rd.source = Some(RemoteSource::FmLink {
             peer_id: peer.id.clone(),
@@ -1566,6 +1602,7 @@ impl Browser {
         let rd = &mut self.transfer_ui.remote_drawer;
         rd.open = true;
         rd.active = true;
+        rd.focus_pending = true;
         rd.root_picker_open = false;
         rd.source = Some(RemoteSource::WebDav { server_id });
         rd.title = server.label;
@@ -1605,6 +1642,7 @@ impl Browser {
         let rd = &mut self.transfer_ui.remote_drawer;
         rd.open = true;
         rd.active = true;
+        rd.focus_pending = true;
         rd.root_picker_open = false;
         rd.source = Some(RemoteSource::Sftp { server_id });
         rd.title = server.label;
@@ -1857,102 +1895,93 @@ impl Browser {
     }
 
     pub(crate) fn remote_drawer_begin_new_folder(&mut self, cx: &mut Context<Self>) {
-        if !self.transfer_ui.remote_drawer.permission.can_write() {
-            return;
-        }
-        self.transfer_ui.remote_drawer.inline_action = Some(RemoteInlineAction::NewFolder);
-        self.transfer_ui
-            .remote_drawer
-            .inline_input
-            .update(cx, |i, cx| {
-                i.buffer.text = "新建文件夹".into();
-                i.buffer.selection = 0..i.buffer.text.len();
-                i.buffer.anchor = 0;
-                cx.notify();
-            });
-        cx.notify();
+        self.begin_remote_name(RemoteInlineAction::NewFolder, cx);
     }
 
     pub(crate) fn remote_drawer_begin_rename(&mut self, cx: &mut Context<Self>) {
-        if !self.transfer_ui.remote_drawer.permission.can_write() {
-            return;
-        }
-        if let Some(sel) = self.transfer_ui.remote_drawer.single_selected()
-            && let Some(entry) = self
-                .transfer_ui
-                .remote_drawer
-                .entries
-                .iter()
-                .find(|e| e.rel_path == sel)
+        let rd = &self.transfer_ui.remote_drawer;
+        if let Some(path) = rd.single_selected()
+            && let Some(entry) = rd.entries.iter().find(|e| e.rel_path == path)
         {
-            let orig = entry.name.clone();
-            self.transfer_ui.remote_drawer.inline_action = Some(RemoteInlineAction::Rename {
-                rel_path: sel,
-                original: orig.clone(),
-            });
-            self.transfer_ui
-                .remote_drawer
-                .inline_input
-                .update(cx, |i, cx| {
-                    i.buffer.text = orig;
-                    i.buffer.selection = 0..i.buffer.text.len();
-                    i.buffer.anchor = 0;
-                    cx.notify();
-                });
-            cx.notify();
+            self.begin_remote_name(RemoteInlineAction::Rename {
+                rel_path: path, original: entry.name.clone(),
+            }, cx);
         }
     }
 
-    pub(crate) fn remote_drawer_commit_inline(&mut self, cx: &mut Context<Self>) {
-        let Some(action) = self.transfer_ui.remote_drawer.inline_action.take() else {
-            return;
-        };
-        let value = self
-            .transfer_ui
-            .remote_drawer
-            .inline_input
-            .read(cx)
-            .buffer
-            .text
-            .trim()
-            .to_owned();
-        if value.is_empty() {
-            cx.notify();
+    fn begin_remote_name(&mut self, action: RemoteInlineAction, cx: &mut Context<Self>) {
+        let rd = &mut self.transfer_ui.remote_drawer;
+        if let Err(reason) = rd.upload_destination() {
+            self.operation_error(reason.to_owned(), cx);
             return;
         }
+        let text = match &action {
+            RemoteInlineAction::NewFolder => fm_settings::localization::tr("新建文件夹").to_owned(),
+            RemoteInlineAction::Rename { original, .. } => original.clone(),
+        };
+        rd.address_editing = false;
+        rd.root_picker_open = false;
+        rd.active = true;
+        rd.focus_pending = true;
+        rd.inline_action = Some(action);
+        rd.inline_input.update(cx, |i, cx| {
+            i.buffer.marked = None;
+            i.buffer.text = text;
+            i.select_all();
+            i.validation_error = None;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn remote_drawer_commit_inline(&mut self, cx: &mut Context<Self>) {
+        let drawer = &mut self.transfer_ui.remote_drawer;
+        let Some(action) = drawer.inline_action.as_ref() else { return };
+        let input = drawer.inline_input.read(cx);
+        if input.buffer.marked.is_some() { return; }
+        let value = input.buffer.text.trim().to_owned();
+        let target = match drawer.upload_destination() {
+            Ok(target) => target,
+            Err(reason) => { self.operation_error(reason.to_owned(), cx); return; }
+        };
         let Some(svc) = self.transfer_ui.service.clone() else {
+            self.operation_error(fm_settings::localization::tr("remote.disconnected").into(), cx);
             return;
         };
-        let Some(source) = self.transfer_ui.remote_drawer.source.clone() else {
-            return;
-        };
-        let rid = self.transfer_ui.remote_drawer.current_root_id.clone();
-        let rel = self.transfer_ui.remote_drawer.current_rel_path.clone();
+        let unchanged = matches!(action, RemoteInlineAction::Rename { original, .. } if *original == value);
+        let Some(action) = drawer.inline_action.take() else { return };
+        drawer.focus_pending = true;
+        cx.notify();
+        if value.is_empty() || unchanged { return; }
+        let request = drawer.browse_request;
+        let source = target.source.clone();
         let rx = match action {
-            RemoteInlineAction::NewFolder => svc.remote_mkdir(source, rid, rel, value),
-            RemoteInlineAction::Rename { rel_path, .. } => {
-                svc.remote_rename(source, rid, rel_path, value)
-            }
+            RemoteInlineAction::NewFolder => svc.remote_mkdir(source, target.root, target.directory, value),
+            RemoteInlineAction::Rename { rel_path, .. } => svc.remote_rename(source, target.root, rel_path, value),
         };
         cx.spawn(async move |this, cx| {
-            let res = rx.await;
+            let result = rx.await;
             let _ = this.update(cx, |s, cx| {
-                match res {
-                    Ok(Ok(())) => s.remote_drawer_refresh(cx),
-                    Ok(Err(e)) => {
-                        s.transfer_ui.remote_drawer.error = Some(e);
-                        cx.notify();
+                let drawer = &s.transfer_ui.remote_drawer;
+                let current = drawer.open && drawer.browse_request == request
+                    && drawer.source.as_ref() == Some(&target.source);
+                match result {
+                    Ok(Ok(())) if current => s.remote_drawer_refresh(cx),
+                    Ok(Ok(())) => {}
+                    other => {
+                        let msg = other.ok().and_then(Result::err).unwrap_or_else(||
+                            fm_settings::localization::tr("remote.operation_unconfirmed").into());
+                        if current { s.transfer_ui.remote_drawer.error = Some(msg.clone()); }
+                        s.operation_error(msg, cx);
                     }
-                    Err(_) => {}
                 }
             });
-        })
-        .detach();
+        }).detach();
     }
 
     pub(crate) fn remote_drawer_recycle_selected(&mut self, cx: &mut Context<Self>) {
         let drawer = &self.transfer_ui.remote_drawer;
-        if !drawer.permission.can_recycle() {
+        if !drawer.open || drawer.loading || drawer.needs_pairing || !drawer.permission.can_recycle() {
             return;
         }
         let Some(source) = drawer.source.clone() else { return };
@@ -1965,12 +1994,11 @@ impl Browser {
         if entries.is_empty() {
             return;
         }
+        let request = drawer.browse_request;
         let root_id = drawer.current_root_id.clone();
         let recycle = matches!(source, RemoteSource::FmLink { .. });
         if recycle {
-            for entry in entries {
-                self.remove_remote_item(source.clone(), root_id.clone(), entry, true, cx);
-            }
+            self.remove_remote_items(source, root_id, entries, true, cx);
             return;
         }
 
@@ -2023,7 +2051,7 @@ impl Browser {
                 let _ = browser.update(cx, |host, cx| {
                     let live_entries: Vec<_> = {
                         let drawer = &host.transfer_ui.remote_drawer;
-                        if !drawer.open || !drawer.permission.can_recycle()
+                        if !drawer.open || drawer.loading || drawer.needs_pairing || drawer.browse_request != request || !drawer.permission.can_recycle()
                             || drawer.source.as_ref() != Some(&source) || drawer.current_root_id != root_id
                         {
                             return;
@@ -2036,19 +2064,17 @@ impl Browser {
                             .cloned()
                             .collect()
                     };
-                    for entry in live_entries {
-                        host.remove_remote_item(source.clone(), root_id.clone(), entry, false, cx);
-                    }
+                    host.remove_remote_items(source, root_id, live_entries, false, cx);
                 });
             }).detach();
         });
     }
 
-    fn remove_remote_item(
+    fn remove_remote_items(
         &mut self,
         source: RemoteSource,
         root_id: String,
-        entry: RemoteEntry,
+        entries: Vec<RemoteEntry>,
         recycle: bool,
         cx: &mut Context<Self>,
     ) {
@@ -2058,24 +2084,39 @@ impl Browser {
         } else {
             l10n("从服务器删除", "從伺服器刪除", "Delete from server", "サーバーから削除")
         };
-        let response = service.remote_recycle_or_delete(source, root_id, vec![(entry.rel_path, entry.is_dir)]);
-        let key = self.history_panel.update(cx, |panel, cx| {
-            panel.begin_remote_activity(title, entry.name, crate::ui_catalog::Glyph::Recycle, cx)
-        });
+        let request = self.transfer_ui.remote_drawer.browse_request;
+        // Keep an individual outcome per file. Refresh once after all replies,
+        // not after the first completion while other items are still present.
+        let responses: Vec<_> = entries.into_iter().map(|entry| {
+            let response = service.remote_recycle_or_delete(source.clone(), root_id.clone(),
+                vec![(entry.rel_path, entry.is_dir)]);
+            let key = self.history_panel.update(cx, |panel, cx| {
+                panel.begin_remote_activity(title, entry.name, crate::ui_catalog::Glyph::Recycle, cx)
+            });
+            (key, response)
+        }).collect();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = response.await.unwrap_or_else(|_| Err(
-                l10n("删除结果未确认，请刷新目录核对。", "刪除結果未確認，請重新整理目錄核對。",
-                    "Deletion is unconfirmed. Refresh the directory to check.",
-                    "削除結果は未確認です。フォルダーを更新して確認してください。").into()));
-            let _ = this.update(cx, |host, cx| {
-                let succeeded = result.is_ok();
-                host.history_panel.update(cx, |panel, cx| panel.finish_remote_activity(&key, result, cx));
-                if succeeded {
-                    host.remote_drawer_refresh(cx);
-                }
-                cx.notify();
-            });
+            let mut changed = false;
+            for (key, response) in responses {
+                let result = response.await.unwrap_or_else(|_| Err(
+                    l10n("删除结果未确认，请刷新目录核对。", "刪除結果未確認，請重新整理目錄核對。",
+                        "Deletion is unconfirmed. Refresh the directory to check.",
+                        "削除結果は未確認です。フォルダーを更新して確認してください。").into()));
+                changed |= result.is_ok();
+                let _ = this.update(cx, |host, cx| {
+                    host.history_panel.update(cx, |panel, cx| panel.finish_remote_activity(&key, result, cx));
+                    cx.notify();
+                });
+            }
+            if changed {
+                let _ = this.update(cx, |host, cx| {
+                    let drawer = &host.transfer_ui.remote_drawer;
+                    if drawer.open && drawer.browse_request == request && drawer.source.as_ref() == Some(&source) {
+                        host.remote_drawer_refresh(cx);
+                    }
+                });
+            }
         }).detach();
     }
 
@@ -2191,9 +2232,29 @@ impl Browser {
         }
     }
 
+    pub(crate) fn remote_paste_request(&self) -> Option<u64> {
+        let drawer = &self.transfer_ui.remote_drawer;
+        drawer.upload_destination().ok().map(|_| drawer.browse_request)
+    }
+
     pub(crate) fn paste_local_files_into_remote(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.remote_paste_request() else {
+            self.operation_error(fm_settings::localization::tr("当前目录尚未就绪").into(), cx);
+            return;
+        };
+        if !self.wait_for_file_clipboard(crate::clipboard_transfer::PasteTarget::Remote(request), cx) {
+            self.paste_remote_sequence(request, None, 0, cx);
+        }
+    }
+
+    pub(crate) fn paste_remote_sequence(&mut self, request: u64, expected: Option<u32>, attempt: usize, cx: &mut Context<Self>) {
+        let sequence = fm_platform_windows::file_clipboard::sequence();
         match fm_platform_windows::file_clipboard::read(self.native_handle) {
+            Ok(files) if expected.is_some_and(|seq| seq != files.sequence) =>
+                self.operation_error(fm_settings::localization::tr("operation.clipboard_changed").into(), cx),
             Ok(files) if !files.cut => self.remote_drawer_upload_local_paths(files.paths, cx),
+            Err(e) if e.raw_os_error() == Some(5) => self.retry_clipboard_read(
+                crate::clipboard_transfer::PasteTarget::Remote(request), expected, sequence, attempt, e, cx),
             _ => self.operation_error(l10n(
                 "请复制本地文件后再粘贴到远端。", "請複製本機檔案後再貼到遠端。",
                 "Copy local files before pasting them into the remote pane.", "ローカルファイルをコピーしてから貼り付けてください。",
@@ -2703,6 +2764,16 @@ fn remote_drive_letter(root: &RemoteRoot) -> Option<u8> {
         })
 }
 
+/// Accept one path, including an Explorer-style quoted path. Do not feed
+/// URLs, UNC hosts or a newline-separated file list to a relative navigation.
+fn remote_clipboard_path(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let path = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(trimmed);
+    (!path.trim().is_empty() && !path.chars().any(|c| c.is_control() || c == '"')
+        && !path.contains("://") && !path.starts_with("//") && !path.starts_with(r"\\"))
+        .then_some(path)
+}
+
 /// Resolve a user-typed path in the remote dual-pane address bar into `(root_id, rel_path)`.
 pub(crate) fn resolve_remote_address_input(
     raw: &str,
@@ -2780,6 +2851,19 @@ pub(crate) fn resolve_remote_address_input(
 mod remote_address_tests {
     use super::*;
     use fm_transfer::RemoteRootKind;
+
+    #[::core::prelude::v1::test]
+    fn remote_clipboard_carries_one_path_and_preserves_the_remote_root() {
+        for text in ["", "  ", "one\r\ntwo", "https://host/dav", r"\\server\share", "a\0b", "\"abc"] {
+            assert!(remote_clipboard_path(text).is_none(), "{text:?}");
+        }
+        for (text, root, path) in [(r#""D:\new folder\图""#, "drive:D", "new folder/图"),
+            ("/日本語/123", "inbox", "日本語/123"), ("工作共享/設計", "shared-work", "設計"),
+            ("../docs", "inbox", "old/docs"), ("/", "inbox", "")] {
+            assert_eq!(resolve_remote_address_input(remote_clipboard_path(text).unwrap(), &sample_roots(), "inbox", "old/sub"),
+                Ok((root.into(), path.into())));
+        }
+    }
 
     fn sample_roots() -> Vec<RemoteRoot> {
         vec![

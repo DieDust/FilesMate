@@ -61,7 +61,16 @@ fn schema13_migrates_with_original_bytes_retained_and_stale_snapshot_scores_are_
     let root=std::env::temp_dir().join(format!("fm-search-schema13-{}-{}",std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     std::fs::create_dir(&root).unwrap();
-    let bytes=br#"{"schema":13,"revision":7,"preferences":{"search":{"sort":"size","descending":true}},"unknown":"preserve"}"#;
+    let protected = root.join("unknown-envelope");
+    std::fs::create_dir(&protected).unwrap();
+    let retained=br#"{"schema":13,"revision":7,"preferences":{"search":{"sort":"size","descending":true}},"unknown":"preserve"}"#;
+    std::fs::write(protected.join("settings.json"), retained).unwrap();
+    let (_, recovery) = Store::open(protected.clone(), None).unwrap();
+    assert!(!recovery.writable);
+    assert_eq!(std::fs::read(protected.join("settings.json")).unwrap(), retained);
+    assert_eq!(std::fs::read(protected.join("schema13-original.json")).unwrap(), retained);
+
+    let bytes=br#"{"schema":13,"revision":7,"preferences":{"search":{"sort":"size","descending":true},"unknown":"preserve"}}"#;
     std::fs::write(root.join("settings.json"),bytes).unwrap();
     let (mut store,loaded)=Store::open(root.clone(),None).unwrap();
     assert_eq!(loaded.snapshot.schema,SCHEMA);assert!(loaded.writable);
@@ -75,6 +84,7 @@ fn schema13_migrates_with_original_bytes_retained_and_stale_snapshot_scores_are_
     assert!(snapshot.ranking.smart_enabled);assert!(snapshot.usage.is_empty());
     store.save(&loaded.snapshot).unwrap();drop(store);
     let (_,loaded)=Store::open(root.clone(),None).unwrap();assert_eq!(loaded.snapshot.schema,SCHEMA);
+    assert_eq!(loaded.snapshot.preferences.extensions["unknown"], "preserve");
     assert_eq!(std::fs::read(root.join("schema13-original.json")).unwrap(),bytes);
 }
 

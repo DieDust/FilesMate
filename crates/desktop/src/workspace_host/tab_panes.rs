@@ -339,6 +339,28 @@ fn close_pane_transients(s: &mut Browser, cx: &mut Context<Browser>) {
     // destination pane owns focus; an inactive Browser must not restore it.
     s.restore_list_focus = false;
 }
+/// Sidebar actions and the remote drawer can be outside the local menu's
+/// dismissal layer. Reuse pane handoff instead of dismissing just one submenu.
+pub(crate) fn release_pane_popups(s: &mut Browser, cx: &mut Context<Browser>) {
+    if s.file_context_requested() || s.current_chrome_menu().is_some()
+        || s.approved_chrome.pending_main.is_some() || s.view_menu.open || s.menu
+    {
+        close_pane_transients(s, cx);
+    }
+    s.restore_list_focus = false;
+}
+
+pub(crate) fn take_remote_focus(s: &mut Browser, cx: &mut Context<Browser>) {
+    release_pane_popups(s, cx);
+    let panes = &s.tabs[s.active].panes.model;
+    if let Some(i) = panes.active_index().checked_sub(1)
+        && let Some(peer) = panes.visible().nth(i)
+    {
+        peer.update(cx, release_pane_popups);
+    }
+    s.set_remote_drawer_active(true, cx);
+}
+
 fn set_active(s: &mut Browser, index: usize, cx: &mut Context<Browser>) {
     let tab = &mut s.tabs[s.active];
     if index >= tab.panes.model.geometry.layout.count() || tab.panes.model.geometry.active == index { return; }
@@ -943,6 +965,7 @@ pub(crate) fn prepare(s: &mut Browser, cx: &mut Context<Browser>) {
                 for (index, (peer,point)) in peers.iter().zip(saved.peers).enumerate() {
                     let kind = kinds.next().unwrap_or_default();
                     let tag = saved.peer_tags.get(&index).copied();
+                    let title = saved.peer_titles.get(&index).cloned();
                     peer.update(cx,|peer,cx| {
                         let saved=fm_settings::SavedTab::from_point(point);
                         // Installation alone does not change the actor's path or
@@ -965,6 +988,7 @@ pub(crate) fn prepare(s: &mut Browser, cx: &mut Context<Browser>) {
                             fm_settings::SavedPeerKind::Home => { open_initial_content(peer, &PaneContent::Home, cx); }
                             fm_settings::SavedPeerKind::Search => { open_initial_content(peer, &PaneContent::Search(Box::new(saved)), cx); }
                         }
+                        peer.tabs[peer.active].custom_title = title;
                     });
                 }
                 s.tabs[index].panes.model.geometry.order=saved.order;
@@ -1084,9 +1108,13 @@ fn saved_layout<'a>(
         let mut points = Vec::new();
         let mut peer_kinds = Vec::new();
         let mut peer_tags = std::collections::BTreeMap::new();
+        let mut peer_titles = std::collections::BTreeMap::new();
         for (index, peer) in peers.take(layout.count()-1).enumerate() {
             use fm_settings::{SavedPeerKind, SavedTagScope};
             let peer = peer.read(cx);
+            if let Some(title) = &peer.tabs[peer.active].custom_title {
+                peer_titles.insert(index, title.clone());
+            }
             let kind = match peer.tabs[peer.active].kind {
                 TabKind::Search => SavedPeerKind::Search,
                 TabKind::Recycle => SavedPeerKind::RecycleBin,
@@ -1124,7 +1152,7 @@ fn saved_layout<'a>(
         if points.len()==layout.count()-1 {
             if peer_kinds.iter().all(|kind| *kind == fm_settings::SavedPeerKind::Directory) { peer_kinds.clear(); }
             Some(fm_settings::SavedPanes {layout,ratios:geometry.ratios,
-                active:geometry.active.min(layout.count()-1),peers:points,order:geometry.order,peer_kinds,peer_tags,folder_tabs:None})
+                active:geometry.active.min(layout.count()-1),peers:points,order:geometry.order,peer_kinds,peer_tags,peer_titles,folder_tabs:None})
         } else {
             None
         }

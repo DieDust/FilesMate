@@ -53,6 +53,7 @@ fn tab(memory: &ViewMemory, reference: ViewReference) -> SavedTab {
     SavedTab {
         page_kind: crate::SavedPageKind::Directory,
         pinned: false,
+        custom_title: None,
         panes: None,
         directory: memory.root.clone().into(),
         options: memory.options.clone(),

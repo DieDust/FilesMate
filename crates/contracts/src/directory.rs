@@ -290,6 +290,24 @@ impl ViewSummary {
     /// Commit pages atomically with their projection. Selection-only updates keep
     /// in-flight pages and cached content; a new projection never reuses stale indices.
     pub fn update_cached_rows(&self, previous: Option<&Self>, cache: &mut std::collections::BTreeMap<usize, DirectoryRow>) -> bool {
+        let changed = self.prepare_row_cache(previous, cache);
+        cache.extend(self.cached_rows.iter().cloned());
+        changed
+    }
+
+    /// The desktop owns the incoming rows and can move them into its live cache.
+    /// Only the delivered indices are needed later for selection freshness.
+    pub fn take_cached_rows(&mut self, previous: Option<&Self>, cache: &mut std::collections::BTreeMap<usize, DirectoryRow>) -> (bool, Vec<usize>) {
+        let changed = self.prepare_row_cache(previous, cache);
+        let mut indices = Vec::with_capacity(self.cached_rows.len());
+        for (index, row) in std::mem::take(&mut self.cached_rows) {
+            cache.insert(index, row);
+            indices.push(index);
+        }
+        (changed, indices)
+    }
+
+    fn prepare_row_cache(&self, previous: Option<&Self>, cache: &mut std::collections::BTreeMap<usize, DirectoryRow>) -> bool {
         let changed = previous.is_none_or(|v| {
             let verified_refresh = self.cache_epoch != 0 && self.cache_epoch == v.cache_epoch
                 && self.ticket.session == v.ticket.session && self.ticket.lane == v.ticket.lane
@@ -300,7 +318,6 @@ impl ViewSummary {
                 || v.root != self.root || v.root_file != self.root_file
         });
         if changed { cache.clear(); }
-        for (index,row) in &self.cached_rows { cache.insert(*index,row.clone()); }
         changed
     }
 }
@@ -471,6 +488,25 @@ impl Entry {
         let mut cache=std::collections::BTreeMap::from([(0,row(9)),(128,row(10))]);
         assert!(!next.update_cached_rows(Some(&previous),&mut cache));
         assert_eq!(cache.len(),2);assert!(cache[&0].selected);
+    }
+    #[test]
+    fn owned_pages_move_without_copying_or_promoting_retained_rows() {
+        let previous = view();
+        for changed in [false, true] {
+            let mut next = previous.clone();
+            if changed { next.revision += 1; }
+            next.selection_revision += 1;
+            next.cached_rows = vec![(2, row(5)), (0, row(10))];
+            next.cached_rows[0].1.selected = true;
+            let name = next.cached_rows[0].1.entry.name.as_ptr();
+            let mut cache = std::collections::BTreeMap::from([(128, row(11))]);
+            let mut expected = cache.clone();
+            assert_eq!(next.update_cached_rows(Some(&previous), &mut expected), changed);
+            assert_eq!(next.take_cached_rows(Some(&previous), &mut cache), (changed, vec![2, 0]));
+            assert!(next.cached_rows.is_empty());
+            assert_eq!(name, cache[&2].entry.name.as_ptr());
+            assert_eq!(serde_json::to_value(&cache).unwrap(), serde_json::to_value(expected).unwrap());
+        }
     }
     #[test] fn p0_new_projection_atomically_replaces_indices_without_stale_targets() {
         let previous=view();let mut next=previous.clone();next.revision+=1;next.cached_rows=vec![(0,row(11))];

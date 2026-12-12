@@ -128,19 +128,61 @@ mod tests {
 
 /// Name relevance independent of usage and file type.
 pub fn literal_name_tier(literal: &LiteralQuery, name: &str, is_dir: bool) -> u8 {
-  let name=if literal.case_sensitive{name.to_owned()}else{name.to_lowercase()};
-  let q=&literal.text;
-  let stem=if !is_dir {name.rsplit_once('.').filter(|(a,b)|!a.is_empty()&&!b.is_empty()).map(|(a,_)|a)}else{None};
-  if name==*q||stem==Some(q.as_str()){0}else if name.starts_with(q){1}else if name.contains(q){2}else{3}
+    let q = literal.text.as_str();
+    // ASCII names can be compared in place. Preserve full Unicode lowercasing
+    // for non-ASCII names (including expansions and context-sensitive sigma).
+    let folded;
+    let ascii = !literal.case_sensitive && name.is_ascii();
+    let name = if literal.case_sensitive || ascii {
+        name
+    } else {
+        folded = name.to_lowercase();
+        &folded
+    };
+    let same = |s: &str| if ascii { s.eq_ignore_ascii_case(q) } else { s == q };
+    if same(name) || (!is_dir && name.rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && same(stem))) {
+        return 0;
+    }
+    if name.get(..q.len()).is_some_and(same) { return 1; }
+    let contains = if ascii {
+        name.as_bytes().windows(q.len()).any(|w| w.eq_ignore_ascii_case(q.as_bytes()))
+    } else {
+        name.contains(q)
+    };
+    if contains { 2 } else { 3 }
 }
 
-/// Shared existing literal-tier and query-scoped usage rule. This orders only supplied matches.
-pub fn literal_rank_key(literal:&LiteralQuery,usage:&[fm_contracts::SearchUsageScore],name:&str,is_dir:bool,id:FileId)->Vec<u8>{
-  let tier=literal_name_tier(literal,name,is_dir);
-  let opens=usage.iter().find(|s|s.file==id).map_or(0,|s|s.opens);
-  let mut key=vec![tier];key.extend_from_slice(&(u32::MAX-opens).to_be_bytes());key
+/// Type ordering is applied by the caller. Usage only breaks ties within a tier.
+pub fn literal_rank_key(
+    literal: &LiteralQuery, usage: &[fm_contracts::SearchUsageScore], name: &str, is_dir: bool, id: FileId,
+) -> [u8; 5] {
+    let opens = usage.iter().find(|s| s.file == id).map_or(0, |s| s.opens);
+    let [a, b, c, d] = (u32::MAX - opens).to_be_bytes();
+    [literal_name_tier(literal, name, is_dir), a, b, c, d]
 }
 #[cfg(test)]mod shared_literal_key_tests{use super::*;
+ #[test]
+ fn optimization_keeps_unicode_case_stems_and_usage_order() {
+    let id = FileId { volume: 1, object: 2 };
+    for case_sensitive in [true, false] {
+        for term in ["a", "A", "12", "report", "财务", "i\u{307}", "ος", "k", ""] {
+            let q = if case_sensitive { term.to_owned() } else { term.to_lowercase() };
+            let literal = LiteralQuery { case_sensitive, text: q.clone(), key: String::new() };
+            for original in ["", "A", "a.txt", ".a", "Report.", "Report.TXT", "xyz12.TXT",
+                "A-财务", "İ", "ΟΣ", "K", "XREPORT", "Abc", "ABC.Report.TXT"] {
+                let name = if case_sensitive { original.to_owned() } else { original.to_lowercase() };
+                for folder in [true, false] {
+                    let stem = name.rsplit_once('.').filter(|(a,b)| !folder && !a.is_empty() && !b.is_empty());
+                    let expected = if name == q || stem.is_some_and(|(a,_)| a == q) { 0 }
+                        else if name.starts_with(&q) { 1 } else if name.contains(&q) { 2 } else { 3 };
+                    let usage = [fm_contracts::SearchUsageScore { file: id, opens: 256 }];
+                    assert_eq!(literal_rank_key(&literal, &usage, original, folder, id), [expected, 255, 255, 254, 255]);
+                }
+            }
+        }
+    }
+ }
  #[test]fn default_smart_is_not_equivalent_to_alphabetical_order(){let q=literal_query(&SearchQuery{text:"term".into(),..Default::default()}).unwrap();let id=FileId{volume:1,object:1};assert!(literal_rank_key(&q,&[],"term.txt",false,id)<literal_rank_key(&q,&[],"a-term.txt",false,id));assert!(literal_rank_key(&q,&[],"term-folder",true,id)<literal_rank_key(&q,&[],"a-term",true,id));}
  #[test]fn usage_cannot_cross_tier_and_directory_extension_not_a_stem(){let q=literal_query(&SearchQuery{text:"term".into(),..Default::default()}).unwrap();let a=FileId{volume:1,object:1};let b=FileId{volume:1,object:2};let usage=[fm_contracts::SearchUsageScore{file:b,opens:100}];assert!(literal_rank_key(&q,&usage,"term.txt",false,a)<literal_rank_key(&q,&usage,"xterm.txt",false,b));assert_eq!(literal_rank_key(&q,&[],"term.txt",true,a)[0],1);assert_eq!(literal_rank_key(&q,&[],"TERM.TXT",false,a)[0],0);}
 }

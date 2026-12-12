@@ -158,6 +158,7 @@ fn reply_pair<T>() -> (DialogSender<T>, DialogReply<T>) {
 
 #[derive(Clone, Default)]
 struct OpenTabsRegistry {
+    source: Vec<PathBuf>,
     dirs: Vec<PathBuf>,
 }
 
@@ -165,20 +166,17 @@ impl Global for OpenTabsRegistry {}
 
 /// Keep a live, deduplicated snapshot of directories currently open in FilesMate main Browser tabs.
 /// Used by both the native-Browser File Picker header pills and the external Companion Dock Bar.
-pub(crate) fn sync_open_tab_directories(dirs: Vec<PathBuf>, cx: &mut App) {
+pub(crate) fn sync_open_tab_directories<'a>(
+    dirs: impl Iterator<Item = &'a std::path::Path> + Clone, cx: &mut App,
+) {
+    if cx.try_global::<OpenTabsRegistry>().is_some_and(|registry| {
+        dirs.clone().map(|dir| dir.as_os_str()).eq(registry.source.iter().map(|p| p.as_os_str()))
+    }) { return; }
+    let source: Vec<_> = dirs.map(std::path::Path::to_owned).collect();
     let mut seen = HashSet::new();
-    let mut dedup = Vec::new();
-    for dir in dirs {
-        let key = dir.to_string_lossy().to_ascii_lowercase();
-        if seen.insert(key) {
-            dedup.push(dir);
-        }
-    }
-    if cx.has_global::<OpenTabsRegistry>() {
-        cx.global_mut::<OpenTabsRegistry>().dirs = dedup;
-    } else {
-        cx.set_global(OpenTabsRegistry { dirs: dedup });
-    }
+    let dirs = source.iter().filter(|dir| seen.insert(dir.to_string_lossy().to_ascii_lowercase()))
+        .cloned().collect();
+    cx.set_global(OpenTabsRegistry { source, dirs });
 }
 
 pub(crate) fn open_tab_directories(cx: &App) -> Vec<PathBuf> {
@@ -308,7 +306,7 @@ impl PickerSession {
         };
         let is_save = matches!(init.mode, DialogMode::SaveFile { .. });
         let save_input = cx.new(|cx| {
-            let mut inp = input::Input::new("输入保存文件名…", theme, cx);
+            let mut inp = input::Input::new(fm_settings::localization::tr("输入保存文件名…"), theme, cx);
             inp.chrome = false;
             inp.role = input::InputRole::ChromeField;
             if !suggested.is_empty() {
@@ -462,7 +460,7 @@ pub(crate) fn prompt_for_paths_with_dir(
         .unwrap_or_else(|| match mode {
             DialogMode::PickFolder => "选择文件夹".to_owned(),
             DialogMode::OpenFiles { .. } => "打开文件".to_owned(),
-            DialogMode::SaveFile { .. } => "另存为".to_owned(),
+            DialogMode::SaveFile { .. } => fm_settings::localization::tr("另存为").to_owned(),
         });
     open_dialog_window(title, mode, initial_dir, Vec::new(), 0, ReplySlot::Paths(Some(tx)), None, cx);
     rx
@@ -481,7 +479,7 @@ pub(crate) fn prompt_for_new_path(
         None
     };
     open_dialog_window(
-        "另存为".to_owned(),
+        fm_settings::localization::tr("另存为").to_owned(),
         DialogMode::SaveFile {
             suggested_name: suggested,
         },
@@ -908,7 +906,7 @@ impl Browser {
         };
         let name = save_filename(&session.save_input.read(cx).buffer.text);
         if name.is_empty() {
-            session.notice = Some("请输入有效的文件名".into());
+            session.notice = Some(fm_settings::localization::tr("请输入有效的文件名").into());
             if let Some(window) = window {
                 window.focus(&session.save_input.read(cx).focus);
             }
@@ -1539,7 +1537,7 @@ impl Browser {
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(t.text))
-                                            .child("文件名"),
+                                            .child(fm_settings::localization::tr("文件名")),
                                     )
                                     .child(
                                         div()
@@ -1569,7 +1567,7 @@ impl Browser {
                                                 .bg(rgba((0xd97706 << 8) | 0x1a))
                                                 .text_size(px(11.5))
                                                 .text_color(rgb(0xb45309))
-                                                .child("将覆盖同名文件"),
+                                                .child(fm_settings::localization::tr("将覆盖同名文件")),
                                         )
                                     })
                                     .when_some(notice, |d, msg| {

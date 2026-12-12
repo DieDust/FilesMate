@@ -8,7 +8,25 @@ mod slot;
 pub(crate) use slot::{NotificationSlot, RESULT_RETENTION};
 
 #[derive(Clone, Copy)]
-pub(crate) enum Position { Operations, Updates, ReleaseNotes }
+pub(crate) enum Position { Operations(f32), Updates, ReleaseNotes }
+
+pub(crate) fn operation_width(available: f32, t: &ThemeSnapshot) -> f32 {
+    let scale = (t.font_size.max(t.details_font_size) / 14.).clamp(1., 1.45);
+    (available - 32.).clamp(1., 378. * scale)
+}
+
+pub(crate) fn status_ink(t: &ThemeSnapshot, error: bool, complete: bool) -> u32 {
+    if error { ui_style::status::danger(t, t.panel) }
+    else if complete { ui_style::status::success(t, t.panel) }
+    else { ui_style::color_math::readable(t.accent, t.panel, 4.5) }
+}
+
+/// Keep elevation small enough for the inset at the bottom and right edges.
+pub(crate) fn floating(theme: &ThemeSnapshot, id: impl Into<ElementId>, width: f32) -> Stateful<Div> {
+    surface(theme, id, width)
+        .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Popover))
+        .p(px((theme.gap * 1.5).clamp(12., 18.))).gap(px(theme.gap.clamp(8., 12.)))
+}
 
 pub(crate) fn surface(theme: &ThemeSnapshot, id: impl Into<ElementId>, width: f32) -> Stateful<Div> {
     let radius = ui_style::CornerRadii::new(theme).surface.max(12.);
@@ -30,26 +48,20 @@ pub(crate) fn exit_duration(theme: &ThemeSnapshot) -> Duration {
     ui_style::motion_duration(theme, ui_style::MotionRole::Popup).min(Duration::from_millis(120))
 }
 
-pub(crate) fn animate(body: Stateful<Div>, order: u64, running: bool, leaving: bool, theme: &ThemeSnapshot) -> AnyElement {
-    if leaving {
-        return body.with_animation(("operation-notice-exit", order), Animation::new(exit_duration(theme)),
-            |body, progress| body.opacity(1. - progress).top(px(7. * progress.powi(2))))
-            .into_any_element();
+pub(crate) fn animate(body: Stateful<Div>, order: u64, leaving: bool, theme: &ThemeSnapshot) -> AnyElement {
+    if !leaving {
+        // Progress and completion share one opening, even for very short jobs.
+        return reveal_result(("operation-notice-entry", order), body, theme);
     }
-    if running {
-        return ui_style::appear_menu(("operation-notice-entry", order), body, theme, true);
-    }
-    reveal_result(("operation-notice-result", order), body, theme)
+    let duration = exit_duration(theme);
+    if duration.is_zero() { return body.into_any_element(); }
+    body.with_animation(("operation-notice-exit", order), Animation::new(duration),
+        |body, progress| body.opacity(1. - progress).top(px(4. * progress.powi(2))))
+        .into_any_element()
 }
 
 pub(crate) fn reveal_result(id: impl Into<ElementId>, body: Stateful<Div>, theme: &ThemeSnapshot) -> AnyElement {
-    if !empty_motion::motion_enabled(theme) {
-        return body.into_any_element();
-    }
-    body.with_animation(id, Animation::new(Duration::from_millis(200))
-        .with_easing(ui_style::motion::ease_out),
-        |body, progress| body.opacity(0.35 + 0.65 * progress).top(px((1. - progress) * 6.)))
-        .into_any_element()
+    ui_style::appear_menu(id, body, theme, true)
 }
 
 pub(crate) fn status_badge(theme: &ThemeSnapshot, glyph: Glyph, accent: u32, size: f32,
@@ -81,7 +93,7 @@ pub(crate) fn progress_meter(order: u64, ratio: Option<f32>, theme: &ThemeSnapsh
     let animate = empty_motion::motion_enabled(theme);
     let fill = match ratio {
         Some(ratio) => fill.relative().w(relative(ratio.clamp(0., 1.))).overflow_hidden()
-            .when(animate, |fill| fill.child(div().absolute().top_0().bottom_0()
+            .when(animate && ratio > 0. && ratio < 1., |fill| fill.child(div().absolute().top_0().bottom_0()
                 .w(relative(0.32)).rounded_full().bg(rgba((theme.on_accent << 8) | 0x42))
                 .with_animation(("operation-progress-sheen", order),
                     Animation::new(Duration::from_millis(1150)).repeat(),
@@ -101,7 +113,7 @@ pub(crate) fn place(window: &Window, position: Position, body: impl IntoElement,
     let size = window.viewport_size();
     let inset = px(12.);
     let (anchor, x, bottom) = match position {
-        Position::Operations => (Corner::BottomRight, size.width - inset, px(38.)),
+        Position::Operations(status_height) => (Corner::BottomRight, size.width - inset, px(status_height) + inset),
         Position::Updates | Position::ReleaseNotes => (Corner::BottomLeft, inset, inset),
     };
     deferred(anchored().position_mode(AnchoredPositionMode::Window).anchor(anchor)

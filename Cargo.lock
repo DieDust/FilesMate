@@ -1542,6 +1542,7 @@ dependencies = [
 name = "fm-application"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "flate2",
  "fm-contracts",
  "fm-directory",

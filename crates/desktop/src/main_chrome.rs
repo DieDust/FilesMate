@@ -101,6 +101,12 @@ pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
         }
         cx.stop_propagation();
     }))
+    .on_action(cx.listener(|host, action: &shortcuts::NumberedTab, _, cx| {
+        if host.workspace_shortcuts_available(cx) && !host.command_palette.open {
+            host.jump_to_top_tab(action.number, cx);
+        }
+        cx.stop_propagation();
+    }))
     .on_action(cx.listener(|host, _: &NextTopTab, _, cx| {
         if host.workspace_shortcuts_available(cx) { host.cycle_top_tab(false, cx); }
         cx.stop_propagation();
@@ -503,7 +509,10 @@ impl Browser {
         });
         let stop = body.is_none() && tab.session.state == LoadState::Loading;
         let session = tab.session.id;
-        let submit = self.search_page_query_action(stop, frame, &theme, std::rc::Rc::new(move |host, cx| {
+        let command = if stop { ui_catalog::CommandId::SearchCancel } else { ui_catalog::CommandId::SearchSubmit };
+        let spec = command.spec();
+        let submit = self.search_page_action("search", spec.label, spec.icon.expect("query action glyph"),
+            frame, &theme, std::rc::Rc::new(move |host, cx| {
             let tab = &host.tabs[host.active];
             if tab.session.id != session { return; }
             if stop {
@@ -521,12 +530,17 @@ impl Browser {
             let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
             let full_path = path.display().to_string();
             let hint_theme = theme.clone();
+            let name_width = crate::ui_elided_label::tab_title_width(
+                &name, theme.font_size, ui_style::font(&theme), rgb(theme.muted).into(), w,
+            ).ceil().min(116.);
             div().id("search-index-directory").max_w(px(180.)).min_w_0().flex().items_center()
                 .gap(px(theme.gap * 0.5)).pl(px(4.)).text_color(rgb(theme.muted))
                 .tooltip(move |_,cx| cx.new(|_| ui_style::Hint{text:full_path.clone(),theme:hint_theme.clone()}).into())
                 .child(ui_style::glyph(ui_catalog::Glyph::Folder, 14., theme.accent))
-                .child(div().min_w_0().truncate().child(name))
-                .child(self.icon_button("close","清除目录范围",|host,cx|host.clear_search_index_directory(cx),cx))
+                .child(div().w(px(name_width)).min_w_0().overflow_hidden().child(crate::ui_elided_label::label(
+                    name, theme.font_size, crate::ui_elided_label::Elide::Middle)))
+                .child(self.search_page_action("page-clear-folder", fm_settings::localization::tr("清除目录范围"),
+                    ui_catalog::Glyph::Close, frame, &theme, std::rc::Rc::new(Self::clear_search_index_directory), cx))
                 .into_any_element()
         });
         let editor = self.address_field(&theme, &chrome::metrics(&theme), cx)
@@ -534,17 +548,14 @@ impl Browser {
         self.render_query_navigation(self.main_navigation_controls(cx),
             self.main_sidebar_width(width,Density::for_width(width),cx), editor, prefix, query, mode, submit, &theme)
     }
-    fn search_page_query_action(&self, stop: bool, frame: &semantic::Frame, theme: &ThemeSnapshot,
-        run: semantic::Command, cx: &mut Context<Self>) -> AnyElement {
-        let id = "search";
+    fn search_page_action(&self, id: &'static str, label: &'static str, icon: ui_catalog::Glyph,
+        frame: &semantic::Frame, theme: &ThemeSnapshot, run: semantic::Command, cx: &mut Context<Self>) -> AnyElement {
         let node = button_ids::node(id);
-        let command = if stop { ui_catalog::CommandId::SearchCancel } else { ui_catalog::CommandId::SearchSubmit };
-        let spec = command.spec();
         let focus = self.semantic_focus(node, cx);
         let key_focus = focus.clone();
         let click = run.clone();
         let keyboard = run.clone();
-        let action = chrome::action(id, spec.label, spec.icon.expect("query action glyph").into(), false, true, false, theme)
+        let action = chrome::action(id, label, icon.into(), false, true, false, theme)
             .track_focus(&focus).tab_stop(true)
             .on_click(cx.listener(move |host, event: &ClickEvent, _, cx| {
                 if !event.is_keyboard() { click(host, cx); }
@@ -557,7 +568,7 @@ impl Browser {
                 }
             }));
         semantic::element(action, node, 1, fm_platform_windows::accessibility::Role::Button,
-            spec.label, Some(semantic::Route::Button { key: id, run }), Some(focus), frame).into_any_element()
+            label, Some(semantic::Route::Button { key: id, run }), Some(focus), frame).into_any_element()
     }
     pub(crate) fn render_query_navigation(&self, controls: Vec<AnyElement>, sidebar_width: f32, editor: Div,
         prefix: Option<AnyElement>, query: AnyElement, mode: Option<AnyElement>, submit: AnyElement,
@@ -592,7 +603,7 @@ impl Browser {
             }
             let body=match group {
                 Group::Pins=>div().mt(px(if compact {0.}else{12.})).flex_shrink_0().child(self.render_pins(compact,frame,cx)).into_any_element(),
-                Group::Drives=>self.render_main_drives(density,frame,cx),
+                Group::Drives=>self.render_main_drives(density,displayed,frame,cx),
                 Group::Tags=>self.render_tag_sidebar(density,frame,cx),
                 Group::Cloud=>self.render_cloud_sidebar(density,frame,cx),
                 Group::Devices=>self.render_devices_sidebar(density,frame,cx),
@@ -675,7 +686,11 @@ impl Browser {
         let t=&theme;
         let feedback=self.compact_operation_feedback(cx);
         let summary=feedback.label;
-        let visible_feedback=(feedback.kind!=crate::operation_feedback_model::Kind::Idle).then(||summary.clone());
+        let visible_feedback=(!summary.is_empty() && feedback.kind!=crate::operation_feedback_model::Kind::Idle).then(||summary.clone());
+        let ink = match feedback.kind {
+            crate::operation_feedback_model::Kind::Active => crate::notification_card::status_ink(t, false, false),
+            _ => t.muted,
+        };
         
         let count=self.history_panel.read(cx).record_count();
         let tooltip_theme=theme.clone();
@@ -685,7 +700,7 @@ impl Browser {
             s.toggle_operation_details(cx);
         });
         let mouse=run.clone();let keyboard=run.clone();
-        let recent=semantic::element(div().id("main-recent-operation").h(px(24.)).max_w(px(190.))
+        let recent=semantic::element(div().id("main-recent-operation").h(px((crate::chrome_ui::status_height(t) - 3.).max(22.))).max_w(px((t.details_font_size * 16.).max(190.)))
             .min_w_0().flex().items_center().gap(px(t.gap)).px(px(t.gap))
             .rounded(px(ui_style::CornerRadii::new(t).control)).when(self.show_history,|d|d.bg(ui_style::surface(t,t.selected))).cursor_pointer().hover(|d|d.bg(ui_style::surface(t,t.hover)))
             .child(ui_style::glyph(ui_catalog::Glyph::History,11.,t.muted)
@@ -707,7 +722,7 @@ impl Browser {
             .expanded(self.show_history).into_any_element();
         div().min_w_0().flex().items_center().gap(px(t.gap * 0.5))
             .when_some(visible_feedback,|d,label|d.child(semantic::element(
-                div().min_w_0().max_w(px(360.)).truncate().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(label.clone()),
+                div().min_w_0().max_w(px(360.)).truncate().text_size(px(t.details_font_size)).text_color(rgb(ink)).child(label.clone()),
                 54011,1,fm_platform_windows::accessibility::Role::Label,label,None,None,frame)))
             .child(recent)
             .into_any_element()

@@ -7,10 +7,8 @@ use std::path::{Path, PathBuf};
 pub fn owned_history_directory() -> PathBuf {
     data_directory().join("operations-v1")
 }
-fn owned_journal(path: &Path) -> Result<PathBuf, String> {
-    let parent = owned_history_directory()
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
+fn owned_journal(directory: &Path, path: &Path) -> Result<PathBuf, String> {
+    let parent = directory.canonicalize().map_err(|e| e.to_string())?;
     if std::fs::symlink_metadata(path)
         .map_err(|e| e.to_string())?
         .file_type()
@@ -23,6 +21,44 @@ fn owned_journal(path: &Path) -> Result<PathBuf, String> {
         return Err("Journal is outside the owned history directory".into());
     }
     Ok(file)
+}
+
+pub(crate) fn read_history_directory(
+    directory: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<(PathBuf, RecoveryReview)>, String> {
+    let mut newest = std::collections::BTreeSet::new();
+    if directory.try_exists().map_err(|error| error.to_string())? {
+        for (index, entry) in std::fs::read_dir(directory).map_err(|error| error.to_string())?.enumerate() {
+            if cancelled() {
+                return Err("Journal review cancelled".into());
+            }
+            if index >= 4096 {
+                return Err("Journal enumeration budget exceeded; no partial review".into());
+            }
+            let path = entry.map_err(|error| error.to_string())?.path();
+            if path.extension().is_some_and(|extension| extension == "jsonl") {
+                newest.insert(path);
+                if newest.len() > 32 {
+                    newest.pop_first();
+                }
+            }
+        }
+    }
+    let mut reviews = Vec::new();
+    for path in newest.into_iter().rev() {
+        if cancelled() {
+            return Err("Journal review cancelled".into());
+        }
+        let path = owned_journal(directory, &path)?;
+        let review = Coordinator::review_journal(&path).unwrap_or_else(|error| RecoveryReview {
+            status: fm_operations::coordinator::history::RecoveryStatus::OutcomeUnknown,
+            notice: error.to_string(),
+            snapshot: None,
+        });
+        reviews.push((path, review));
+    }
+    Ok(reviews)
 }
 impl Runtime {
     pub fn review_owned_history(&mut self, generation: u64) -> Result<(), String> {
@@ -37,48 +73,7 @@ impl Runtime {
             .name("fm-history".into())
             .spawn(move || {
                 let _permit = permit;
-                let result = (|| {
-                    let directory = owned_history_directory();
-                    let mut newest = std::collections::BTreeSet::new();
-                    if directory.exists() {
-                        for (i, entry) in std::fs::read_dir(&directory)
-                            .map_err(|e| e.to_string())?
-                            .enumerate()
-                        {
-                            if cancel.is_cancelled() {
-                                return Err("Journal review cancelled".into());
-                            }
-                            if i >= 4096 {
-                                return Err(
-                                    "Journal enumeration budget exceeded; no partial review".into(),
-                                );
-                            }
-                            let path = entry.map_err(|e| e.to_string())?.path();
-                            if path.extension().is_some_and(|e| e == "jsonl") {
-                                newest.insert(path);
-                                if newest.len() > 32 {
-                                    newest.pop_first();
-                                }
-                            }
-                        }
-                    }
-                    let paths = newest.into_iter().rev();
-                    let mut reviews = Vec::new();
-                    for path in paths {
-                        if cancel.is_cancelled() {
-                            return Err("Journal review cancelled".into());
-                        }
-                        let path = owned_journal(&path)?;
-                        let review = Coordinator::review_journal(&path).unwrap_or_else(|e| {
-                            RecoveryReview {
-                        status: fm_operations::coordinator::history::RecoveryStatus::OutcomeUnknown,
-                        notice: e.to_string(), snapshot: None,
-                    }
-                        });
-                        reviews.push((path, review));
-                    }
-                    Ok(reviews)
-                })();
+                let result = read_history_directory(&owned_history_directory(), || cancel.is_cancelled());
                 let _ = tx.send(Event::HistoryReviewed { generation, result });
             });
         if let Err(e) = spawned {
@@ -111,7 +106,7 @@ impl Runtime {
                 );
             }
         }
-        let path = owned_journal(&path)?;
+        let path = owned_journal(&owned_history_directory(), &path)?;
         let scope = self.operation_scope(roots);
         let permit = self.permit().ok_or("History workers are busy")?;
         let cancel = Cancel::default();

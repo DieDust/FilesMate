@@ -538,7 +538,7 @@ fn named_library_survives_restart_and_preserves_both_modes() {
         .unwrap();
     assert_eq!(doc.light, draft.document.light);
     assert_eq!(doc.dark.sidebar_color().rgb(), 0x123456);
-    assert!(restarted.snapshot.preferences.custom_skin.is_none());
+    assert_eq!(restarted.snapshot.preferences.custom_skin, loaded.snapshot.preferences.custom_skin);
 }
 
 #[path = "../../desktop/src/skin_editor/layout.rs"]
@@ -548,8 +548,8 @@ fn responsive_editor_preserves_field_width_and_reference_columns() {
     let l = editor_layout::Layout::new(1488., 1174., 13.);
     assert!(l.columns && l.inline_header);
     assert_eq!(l.field_columns, 2);
-    assert!((l.left - 488.).abs() < 1.);
-    assert!((l.right - 674.).abs() < 1.);
+    assert!((l.left - 651.84).abs() < 1.);
+    assert!((l.right - 512.16).abs() < 1.);
     assert!(l.field_width >= 190.);
     for (viewport, content, font) in [
         (1360., 1040., 13.),
@@ -562,7 +562,7 @@ fn responsive_editor_preserves_field_width_and_reference_columns() {
         assert!(l.left <= content);
         if l.columns {
             assert!(l.left + l.gap + l.right <= content + 0.01);
-            assert!(l.right >= 500. * l.scale);
+            assert!(l.left >= 420. * l.scale && l.right >= 340. * l.scale);
         }
         assert!(l.field_columns == 1 || l.field_width >= 190. * l.scale);
     }

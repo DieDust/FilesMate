@@ -623,7 +623,7 @@ impl Browser {
         if self.workspace.is_some() {return;}
         let preferences=self.preferences.read(cx);
         let revision=preferences.revision;
-        let nav=if self.is_primary {preferences.prefs.navigation.clone()} else {preferences.prefs.search_navigation.clone()};
+        let nav = if self.is_primary { &preferences.prefs.navigation } else { &preferences.prefs.search_navigation };
         let mut published_index=0usize;
         let mut peers=Vec::new();
         for i in 0..self.tabs.len() {

@@ -6,6 +6,7 @@ fn saved(path: PathBuf) -> SavedTab {
     SavedTab {
         page_kind: crate::SavedPageKind::Directory,
         pinned: false,
+        custom_title: None,
         panes: None,
         directory: SavedRoot {
             id: Some(FileId {

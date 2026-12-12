@@ -70,8 +70,10 @@ impl Setup<'_> {
     pub(crate) fn target(&self, path: &Path) -> Result<Install> {
         let install = Install::new(path, &self.package.channel.profile(&self.env.local))?;
         self.env.require_target(&install.target)?;
-        let menu = self.env.programs.join(self.package.channel.display_name);
-        require_separate(&install.target, &menu)?;
+        let channel = self.package.channel;
+        for name in [Some(channel.display_name), channel.legacy_display_name, channel.alternate_menu()].into_iter().flatten() {
+            require_separate(&install.target, &self.env.programs.join(name))?;
+        }
         Ok(install)
     }
 
@@ -435,16 +437,50 @@ struct Integration<'a> {
 struct Link {
     path: PathBuf,
     before: Option<Vec<u8>>,
-    after: Option<Vec<u8>>,
-    target: PathBuf,
-    description: String,
+    after: Option<Option<Vec<u8>>>,
+    write: Option<(PathBuf, String)>,
 }
 
 impl<'a> Integration<'a> {
+    fn can_replace(
+        env: &Environment, destination: &Destination, path: &Path,
+        destination_path: &Path, removing: bool,
+    ) -> bool {
+        let target = &destination.install.target;
+        let Ok(link) = Shortcut::read(path) else { return false };
+        let Ok(current) = full_path(&link.target) else { return false };
+        let owned_legacy_app = !removing
+            && [LEGACY_MAIN, LEGACY_LAUNCHER].iter().any(|name| {
+                same_path(&target.join(name), &current)
+                    && destination.previous.as_ref().is_some_and(|entry| {
+                        entry
+                            .owner
+                            .files
+                            .iter()
+                            .any(|file| file.path.eq_ignore_ascii_case(name))
+                    })
+            });
+        let legacy_uninstall = removing
+            && destination.previous.is_some()
+            && same_path(
+                &current,
+                &env.windows
+                    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            )
+            && link.arguments.to_string_lossy().to_uppercase().contains(
+                &target
+                    .join(LEGACY_UNINSTALLER)
+                    .to_string_lossy()
+                    .to_uppercase(),
+            );
+        (same_path(&current, destination_path) || owned_legacy_app || legacy_uninstall)
+            && (removing || link.arguments.is_empty())
+    }
+
     fn take(env: &'a Environment, package: &'a Package, destination: &Destination) -> Result<Self> {
         let target = &destination.install.target;
         let channel = package.channel;
-        let menu = env.programs.join(channel.display_name);
+        let mut menu = env.programs.join(channel.display_name);
         no_reparse(&menu)?;
         let registered = Registration::new(env, channel);
         let snapshot = registered.snapshot(target)?;
@@ -457,49 +493,52 @@ impl<'a> Integration<'a> {
                 true,
             ),
         ] {
-            let path = menu.join(format!("{name}.lnk"));
-            let before = optional_bytes(&path)?;
+            if removing && channel.legacy_display_name.is_some() {
+                continue;
+            }
             let destination_path = target.join(file);
-            if before.is_some() {
-                let link = Shortcut::read(&path)?;
-                let current = full_path(&link.target)?;
-                let owned_legacy_app = !removing
-                    && [LEGACY_MAIN, LEGACY_LAUNCHER].iter().any(|name| {
-                        same_path(&target.join(name), &current)
-                            && destination.previous.as_ref().is_some_and(|entry| {
-                                entry
-                                    .owner
-                                    .files
-                                    .iter()
-                                    .any(|file| file.path.eq_ignore_ascii_case(name))
-                            })
-                    });
-                let legacy_uninstall = removing
-                    && destination.previous.is_some()
-                    && same_path(
-                        &current,
-                        &env.windows
-                            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-                    )
-                    && link.arguments.to_string_lossy().to_uppercase().contains(
-                        &target
-                            .join(LEGACY_UNINSTALLER)
-                            .to_string_lossy()
-                            .to_uppercase(),
-                    );
-                ensure!(
-                    same_path(&current, &destination_path) || owned_legacy_app || legacy_uninstall,
+            let mut alternate = channel.alternate_menu().filter(|_| !removing);
+            let (path, before) = loop {
+                let path = menu.join(format!("{name}.lnk"));
+                let before = optional_bytes(&path)?;
+                if before.is_none() || Self::can_replace(
+                    env, destination, &path, &destination_path, removing,
+                ) {
+                    break (path, before);
+                }
+                // Never replace or back up a foreign link as part of our journal.
+                let folder = alternate.take().with_context(|| format!(
                     "A Start menu shortcut name already belongs to another target: {}",
                     path.display()
-                );
-            }
+                ))?;
+                menu = env.programs.join(folder);
+                no_reparse(&menu)?;
+            };
             links.push(Link {
                 path,
                 before,
                 after: None,
-                target: destination_path,
-                description: name,
+                write: Some((destination_path, name)),
             });
+        }
+        if destination.previous.is_some() && let Some(name) = channel.legacy_display_name {
+            let old_menu = env.programs.join(name);
+            let mut old_links = crate::uninstall::owned_shortcuts(env, target, &old_menu, name)?;
+            // The collision may have disappeared since the last upgrade.
+            if let Some(folder) = channel.alternate_menu() {
+                let alternate = env.programs.join(folder);
+                if menu != alternate {
+                    old_links.extend(crate::uninstall::owned_shortcuts(
+                        env, target, &alternate, channel.display_name,
+                    )?);
+                }
+            }
+            links.extend(old_links.into_iter().map(|link| Link {
+                path: link.path,
+                before: Some(link.bytes),
+                after: None,
+                write: None,
+            }));
         }
         Ok(Self {
             env,
@@ -526,8 +565,13 @@ impl<'a> Integration<'a> {
                 optional_bytes(&link.path)? == link.before,
                 "A Start menu shortcut changed during setup"
             );
-            Shortcut::write(&link.path, &link.target, &self.target, &link.description)?;
-            link.after = optional_bytes(&link.path)?;
+            link.after = Some(if let Some((target, description)) = &link.write {
+                Shortcut::write(&link.path, target, &self.target, description)?;
+                optional_bytes(&link.path)?
+            } else {
+                fs::remove_file(&link.path)?;
+                None
+            });
         }
         self.changed = true;
         self.registered.apply(
@@ -546,10 +590,10 @@ impl<'a> Integration<'a> {
                 errors.push(format!("{error:#}"));
             }
         }
-        for link in self.links.iter().rev().filter(|link| link.after.is_some()) {
+        for (link, after) in self.links.iter().rev().filter_map(|link| link.after.as_ref().map(|after| (link, after))) {
             let restore = (|| -> Result<()> {
                 ensure!(
-                    optional_bytes(&link.path)? == link.after,
+                    optional_bytes(&link.path)?.as_ref() == after.as_ref(),
                     "A shortcut changed before rollback: {}",
                     link.path.display()
                 );
