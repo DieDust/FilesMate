@@ -9,6 +9,7 @@ mod pdf_engine;
 pub mod media;
 pub mod office;
 pub mod thumbnails;
+mod video_thumbnail;
 pub mod catalog;
 mod archive_preview;
 mod additional_images;

@@ -5,7 +5,9 @@ use fm_application::view_thumbnails::{FolderFileTypes, FolderOccupancy};
 
 pub const MAX_ROWS: usize = DIRECTORY_PAGE * DIRECTORY_UI_PAGES;
 pub const MAX_IMAGES_PER_FOLDER: usize = 3;
-pub const MAX_RESIDENT_BYTES: usize = 12 * 1024 * 1024;
+// Soft target for speculative work. The user can see more than this on a
+// dense or high-DPI screen. Leases for the actual viewport expire on scroll.
+const CACHE_TARGET_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 1_000_000;
 // Original plus at most one presentation crop, including retired leases.
 pub const MAX_RETAINED_IMAGE_BYTES: usize = 2 * MAX_IMAGE_BYTES;
@@ -86,6 +88,8 @@ pub struct Snapshot<I> {
 }
 struct Cell<I> {
     request: Request,
+    // A resize can keep displaying slot 0 while its new request is pending.
+    resizing: bool,
     manifest: Option<Vec<Entry>>,
     occupancy: FolderOccupancy,
     file_types: FolderFileTypes,
@@ -101,7 +105,7 @@ pub struct Model<I> {
     ready_during_scroll: Option<BTreeSet<u64>>,
     cells: BTreeMap<usize, Cell<I>>,
     bytes: usize,
-    byte_limit: usize,
+    cache_target: usize,
     retired: Vec<(I, usize)>,
 }
 fn same_content(a: &Entry, b: &Entry) -> bool {
@@ -125,7 +129,7 @@ impl<I> Model<I> {
             ready_during_scroll: None,
             cells: BTreeMap::new(),
             bytes: 0,
-            byte_limit: MAX_RESIDENT_BYTES,
+            cache_target: CACHE_TARGET_BYTES,
             retired: vec![],
         }
     }
@@ -213,7 +217,7 @@ impl<I> Model<I> {
         visible.truncate(MAX_ROWS);
         let visible_indices: Vec<_> = visible.iter().map(|view| view.index).collect();
         let visible_bytes: usize = visible.iter().map(|view| self.reserve_bytes(view)).sum();
-        let mut warm_bytes = self.byte_limit.saturating_sub(visible_bytes).min(self.byte_limit / 4);
+        let mut warm_bytes = self.cache_target.saturating_sub(visible_bytes).min(self.cache_target / 4);
         let mut indices: BTreeSet<_> = visible_indices.iter().copied().collect();
         for view in nearby {
             let bytes = self.reserve_bytes(&view);
@@ -234,9 +238,11 @@ impl<I> Model<I> {
         {
             self.remove(index, &mut demand);
         }
+        // Reuse during zoom only when both the old and incoming pixels fit.
+        let keep_during_resize = self.bytes.saturating_add(visible_bytes) <= self.cache_target;
         for visible in visible {
             let edge = visible.physical_edge.clamp(1, MAX_PHYSICAL_EDGE);
-            if let Some(old) = self.cells.get(&visible.index) {
+            if let Some(old) = self.cells.get_mut(&visible.index) {
                 if (visible.entry.is_none() || old.request.token.physical_edge == edge)
                     // A cache gap is not evidence that the row survived a
                     // reprojection. Within one revision the existing lease is
@@ -247,6 +253,23 @@ impl<I> Model<I> {
                             && visible.row == Some(old.request.token.row)
                     })
                 {
+                    continue;
+                }
+                if keep_during_resize && !revision_changed && visible.allow_start && !old.request.entry.is_dir
+                    && visible.row == Some(old.request.token.row)
+                    && visible.entry.as_ref().is_some_and(|e| same_content(e, &old.request.entry))
+                    && matches!(old.slots[0], Slot::Ready { .. })
+                    && !old.request.cancel.is_cancelled()
+                    && let Some(sequence) = self.sequence.checked_add(1)
+                {
+                    let request = &mut old.request;
+                    request.cancel.cancel();
+                    demand.cancel.push(request.token);
+                    self.sequence = sequence;
+                    request.token = Token { sequence, scope, physical_edge: edge, ..request.token };
+                    request.cancel = Cancel::default();
+                    old.resizing = true;
+                    demand.start.push(request.clone());
                     continue;
                 }
                 self.remove(visible.index, &mut demand);
@@ -284,6 +307,7 @@ impl<I> Model<I> {
                 visible.index,
                 Cell {
                     request: request.clone(),
+                    resizing: false,
                     manifest,
                     folder_poster: None,
                     occupancy: FolderOccupancy::Unknown,
@@ -326,7 +350,7 @@ impl<I> Model<I> {
     }
 
     pub fn accept_folder_poster(&mut self, token: Token, image:I, bytes:usize) {
-        if bytes == 0 || bytes > MAX_RETAINED_IMAGE_BYTES || bytes > self.byte_limit.saturating_sub(self.bytes) { return; }
+        if bytes == 0 || bytes > MAX_RETAINED_IMAGE_BYTES { return; }
         let Some(cell)=self.cell_mut(token) else { return };
         if cell.folder_poster.is_some() || !cell.request.entry.is_dir || cell.manifest.is_none() ||
             !cell.file_types.entries().any(|(dir,s)| !dir && fm_preview::thumbnails::bundled_file_kind(s)=="video") { return; }
@@ -449,7 +473,6 @@ impl<I> Model<I> {
         candidate: &Entry,
         image: Option<(I, usize)>,
     ) -> bool {
-        let budget = self.byte_limit.saturating_sub(self.bytes);
         let Some(cell) = self.cell_mut(token) else {
             return false;
         };
@@ -458,21 +481,29 @@ impl<I> Model<I> {
             .as_ref()
             .and_then(|m| m.get(slot))
             .is_none_or(|e| !same_content(e, candidate))
-            || !matches!(cell.slots.get(slot), Some(Slot::Pending))
+            || !(matches!(cell.slots.get(slot), Some(Slot::Pending)) || (slot == 0 && cell.resizing))
         {
             return false;
         }
-        cell.slots[slot] = match image {
-            Some((image, bytes))
-                if bytes > 0 && bytes <= MAX_RETAINED_IMAGE_BYTES && bytes <= budget =>
+        cell.resizing = false;
+        let replacement = match image {
+            // Admission already limited nearby work. Never convert a valid
+            // result into a failed thumbnail because another one finished first.
+            Some((image, bytes)) if bytes > 0 && bytes <= MAX_RETAINED_IMAGE_BYTES =>
             {
                 Slot::Ready { image, bytes }
             }
             _ => Slot::Failed,
         };
-        if let Slot::Ready { bytes, .. } = cell.slots[slot] {
-            self.bytes += bytes;
+        let cost = match &replacement {
+            Slot::Ready { bytes, .. } => *bytes,
+            _ => 0,
+        };
+        let old = std::mem::replace(&mut cell.slots[slot], replacement);
+        if let Slot::Ready { image, bytes } = old {
+            self.retired.push((image, bytes));
         }
+        self.bytes += cost;
         true
     }
     pub fn image_for(
@@ -592,6 +623,32 @@ mod projection_reuse_tests {
         m.snapshot(scope(1), 0, RowId(30), e, 128).map(display).map_or(0, |s| s.reserved)
     }
     #[test]
+    fn zoom_keeps_current_file_until_replacement_and_rejects_stale_replies() {
+        let mut m = Model::<u32>::new(9);
+        let resize = |m: &mut Model<u32>, edge| {
+            m.reconcile(scope(1), vec![visible(0, 1, edge)]).start.remove(0)
+        };
+        let first = resize(&mut m, 96);
+        assert!(m.image_for(first.token, &first.entry, Some((11, 256))));
+        let middle = resize(&mut m, 144);
+        let last = resize(&mut m, 384);
+        assert!(first.cancel.is_cancelled() && middle.cancel.is_cancelled());
+        let snapshot = m.snapshot(scope(1), 0, last.token.row, &last.entry, 384).unwrap();
+        assert!(matches!(snapshot.slots[0], Slot::Ready { image: 11, .. }));
+        assert!(!m.image_for(middle.token, &middle.entry, Some((22, 512))));
+        assert!(m.image_for(last.token, &last.entry, Some((33, 1024))));
+        assert!(!m.image_for(last.token, &last.entry, Some((44, 1024))));
+        assert_eq!(m.bytes(), 1280);
+        assert_eq!(m.take_retired(), [11]);
+        assert_eq!(m.bytes(), 1024);
+        let mut changed = visible(0, 1, 192);
+        changed.entry.as_mut().unwrap().size += 1;
+        m.reconcile(scope(1), vec![changed]);
+        assert_eq!(m.take_retired(), [33]);
+        assert_eq!(m.bytes(), 0);
+    }
+
+    #[test]
     fn adjacent_thumbnail_keeps_its_decoded_image_and_is_promoted_on_scroll() {
         let mut model = Model::<u32>::new(4);
         let current = scope(1);
@@ -639,10 +696,32 @@ mod projection_reuse_tests {
     }
 
     #[test]
+    fn visible_files_survive_a_full_cache_at_both_ends_of_a_large_folder() {
+        let mut model = Model::<usize>::new(4);
+        for base in [0, 500_000, 999_960] {
+            let page = (base..base + 40).map(|i| visible(i, i as u64, 384)).collect();
+            let work = model.reconcile_viewport(scope(1), page, vec![visible(base + 40, 1000001, 384)]);
+            assert_eq!(work.start.len(), 40, "skip prefetch, keep every visible file");
+            model.take_retired();
+            for request in work.start {
+                let token = request.token;
+                let frame = (token.index, 384 * 216 * 4);
+                assert!(model.image_for(token, &request.entry, Some(frame)));
+                let current = model.snapshot(scope(1), token.index, token.row, &request.entry, 384).unwrap();
+                assert!(matches!(current.slots[0], Slot::Ready { image, .. } if image == token.index));
+            }
+            assert_eq!(model.bytes(), 40 * 384 * 216 * 4);
+        }
+        model.suspend();
+        assert_eq!(model.take_retired().len(), 40);
+        assert_eq!(model.bytes(), 0);
+    }
+
+    #[test]
     fn nearby_thumbnails_do_not_take_the_visible_decode_budget() {
         let mut model = Model::<u32>::new(4);
         let cost = 96 * 96 * 4;
-        model.byte_limit = cost * 2;
+        model.cache_target = cost * 2;
         let demand = model.reconcile_viewport(
             scope(1),
             vec![visible(3, 3, 96)],

@@ -3,7 +3,7 @@ use fm_contracts::LocatedFile;
 use std::{io, os::windows::ffi::OsStrExt};
 use windows::{
     Storage::{
-        FileProperties::{ThumbnailMode, ThumbnailType},
+        FileProperties::{ThumbnailMode, ThumbnailOptions, ThumbnailType},
         StorageFile,
         Streams::DataReader,
     },
@@ -62,17 +62,28 @@ pub fn render_at(file: &LocatedFile, edge: u32) -> io::Result<Vec<u8>> {
         .map_err(io::Error::other)?
         .get()
         .map_err(io::Error::other)?;
-    let thumbnail = stored
+    let mut thumbnail = stored
         .GetThumbnailAsyncOverloadDefaultOptions(ThumbnailMode::SingleItem, edge)
         .map_err(io::Error::other)?
         .get()
         .map_err(io::Error::other)?;
+    // A first lookup can return a large uncompressed BMP while populating the
+    // Shell cache with the compact poster. Read that entry once, without
+    // triggering a second extraction or relaxing the encoded reply budget.
+    if thumbnail.Size().map_err(io::Error::other)? > 1_000_000 {
+        let _ = thumbnail.Close();
+        thumbnail = stored
+            .GetThumbnailAsync(ThumbnailMode::SingleItem, edge, ThumbnailOptions::ReturnOnlyIfCached)
+            .and_then(|op| op.get())
+            .map_err(io::Error::other)?;
+    }
     if let Err(error) = require_content(thumbnail.Type().map_err(io::Error::other)?) {
         let _ = thumbnail.Close();
         return Err(error);
     }
     let size = thumbnail.Size().map_err(io::Error::other)?;
     if size == 0 || size > 1_000_000 {
+        let _ = thumbnail.Close();
         return Err(io::Error::other(
             "Native poster unavailable or exceeds budget",
         ));

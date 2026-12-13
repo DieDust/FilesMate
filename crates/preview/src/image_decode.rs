@@ -117,10 +117,21 @@ pub(crate) fn native(file: &LocatedFile, edge: u32) -> io::Result<Pixels> {
         // The decoder reads the verified leased handle, not a second path lookup.
         let decoder = factory.CreateDecoderFromFileHandle(source.as_raw_handle() as usize, std::ptr::null(), WICDecodeMetadataCacheOnDemand).map_err(io::Error::other)?;
         let frame = decoder.GetFrame(0).map_err(io::Error::other)?;
+        scale_wic(&factory, &frame, edge)
+    }
+}
+
+pub(crate) fn scale_wic(
+    factory: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapSource,
+    edge: u32,
+) -> io::Result<Pixels> {
+    use windows::Win32::Graphics::Imaging::*;
+    unsafe {
         let (mut width, mut height) = (0, 0); frame.GetSize(&mut width, &mut height).map_err(io::Error::other)?;
         let (width, height) = scaled_size(width, height, edge)?;
         let scaler = factory.CreateBitmapScaler().map_err(io::Error::other)?;
-        scaler.Initialize(&frame, width, height, WICBitmapInterpolationModeFant).map_err(io::Error::other)?;
+        scaler.Initialize(frame, width, height, WICBitmapInterpolationModeFant).map_err(io::Error::other)?;
         let converter = factory.CreateFormatConverter().map_err(io::Error::other)?;
         converter.Initialize(&scaler, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
             None, 0., WICBitmapPaletteTypeCustom).map_err(io::Error::other)?;

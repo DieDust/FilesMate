@@ -440,7 +440,9 @@ pub(crate) fn worker_pixels(file: &LocatedFile, edge: u32) -> io::Result<Pixels>
         let bytes = fm_platform_windows::thumbnail_preview::render_at(file, edge)?;
         crate::decode_poster_scaled(&bytes, edge, false)
     };
-    let pixels = if is_video(&file.path) { native_poster()? } else {
+    let pixels = if is_video(&file.path) {
+        crate::video_thumbnail::read(file, edge).or_else(|_| native_poster())?
+    } else {
         image_poster(file, edge).or_else(|_| native_poster())?
     };
     validate_pixels(&pixels, edge)?;

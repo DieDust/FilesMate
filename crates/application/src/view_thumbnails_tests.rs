@@ -310,6 +310,24 @@ fn latest_visible_batch_skips_cancelled_middle_and_preserves_order() {
     assert_eq!(fake.decodes.load(Ordering::Acquire), 3);
 }
 #[test]
+fn dense_visible_video_page_is_not_cut_off_by_prefetch_limits() {
+    let (service, rx) = setup(Fake::new());
+    let batch: Vec<_> = (1..=300).map(|id| {
+        let mut r = request(id, id);
+        r.entry.file.path.set_extension("mp4");
+        r
+    }).collect();
+    let visible: Vec<_> = batch.iter().map(|r| r.token).collect();
+    let dropped = service.submit_prioritized(batch, &[], &visible);
+    assert_eq!(dropped.len(), 0);
+    for expected in &visible {
+        assert!(matches!(receive(&rx), Event::Image { token, pixels: Some(_), .. } if token == *expected));
+    }
+    service.submit(Vec::new(), &visible);
+    assert_eq!(service.stats().requests, 0);
+}
+
+#[test]
 fn queue_and_event_pressure_remain_bounded_and_close_releases_resources() {
     let fake = Fake::new();
     fake.block.store(true, Ordering::Release);

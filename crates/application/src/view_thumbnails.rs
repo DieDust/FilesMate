@@ -198,6 +198,7 @@ struct State {
     disk_settings_changed: bool,
     owners: HashSet<u64>,
     active: HashMap<Token, Work>,
+    visible: HashSet<Token>,
     queue: VecDeque<Token>,
     events: VecDeque<Event>,
     cache: VecDeque<Cached>,
@@ -216,6 +217,7 @@ impl State {
                 .is_some_and(|w| !w.request.cancel.is_cancelled())
     }
     fn remove(&mut self, token: Token) {
+        self.visible.remove(&token);
         if let Some(work) = self.active.remove(&token) {
             work.request.cancel.cancel();
         }
@@ -446,6 +448,15 @@ impl Service {
             state.remove(*token);
         }
         state.prune();
+        // Reserve one lease per on-screen row, independently for each live
+        // pane. Only metadata is queued; pixel delivery still uses MAX_EVENTS.
+        if let Some(first) = visible.first().filter(|t| state.owners.contains(&t.owner)) {
+            state.visible.retain(|t| t.owner != first.owner);
+            let rows = fm_contracts::DIRECTORY_PAGE * fm_contracts::DIRECTORY_UI_PAGES;
+            state.visible.extend(visible.iter().filter(|t| t.owner == first.owner).take(rows));
+        }
+        let pending_limit = MAX_PENDING + state.visible.len();
+        let request_limit = MAX_REQUESTS + state.visible.len();
         let mut failed = vec![];
         let mut admitted = vec![];
         for mut request in start {
@@ -464,7 +475,7 @@ impl Service {
             if state.active.contains_key(&token) {
                 continue;
             }
-            if admitted.len() >= MAX_PENDING {
+            if admitted.len() >= pending_limit {
                 failed.push(token);
                 continue;
             }
@@ -481,13 +492,13 @@ impl Service {
                 }
                 state.remove(previous);
             }
-            if state.queue.len() >= MAX_PENDING {
-                if let Some(old) = state.queue.pop_back() {
-                    state.remove(old);
-                    failed.push(old);
-                }
+            if state.queue.len() >= pending_limit
+                && let Some(old) = state.queue.iter().rev().find(|t| !state.visible.contains(t)).copied()
+            {
+                state.remove(old);
+                failed.push(old);
             }
-            if state.active.len() >= MAX_REQUESTS {
+            if state.active.len() >= request_limit {
                 failed.push(token);
                 continue;
             }
@@ -520,9 +531,10 @@ impl Service {
                 state.queue.push_front(token);
             }
         }
-        if !visible.is_empty() {
-            let visible: HashSet<_> = visible.iter().copied().collect();
-            state.queue.make_contiguous().sort_by_key(|token| !visible.contains(token));
+        if !state.visible.is_empty() {
+            let State { visible, queue, active, .. } = &mut *state;
+            visible.retain(|token| active.contains_key(token));
+            queue.make_contiguous().sort_by_key(|token| !visible.contains(token));
         }
         if !state.active.is_empty() {
             state.idle_since = None;

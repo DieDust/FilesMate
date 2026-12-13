@@ -203,8 +203,8 @@ mod tests {
         fs::create_dir_all(&path).unwrap();
         let bin = Bin {
             file: crate::locate(&path).unwrap(),
-            _root: directory_lease(&root).unwrap(),
-            directory: directory_lease(&path).unwrap(),
+            _root: directory_lease(&root, UNSUPPORTED).unwrap(),
+            directory: directory_lease(&path, UNSUPPORTED).unwrap(),
         };
         let original = root.join("example.bin");
         let deleted = now_filetime().unwrap();
