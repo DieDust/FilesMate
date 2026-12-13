@@ -5,9 +5,9 @@
 <p align="center">An open-source file manager for Windows 11 x64 with split panes, full-text search, Quick Preview and device transfers.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish393/FilesMate-Rust-Polish393-Upgrade-x64.exe">Installer</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish393/FilesMate-Polish393-Portable-x64.zip">Portable ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261213.polish393.md#english">What’s new</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish394/FilesMate-Rust-Polish394-Upgrade-x64.exe">Installer</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish394/FilesMate-Polish394-Portable-x64.zip">Portable ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261213.polish394.md#english">What’s new</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">All releases</a>
 </p>
 
@@ -276,7 +276,7 @@ FilesMate runs on **Windows 11 x64**.
 
 FilesMate is written in Rust and uses GPUI for GPU-accelerated rendering.
 
-[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261213.polish393.md#english)
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261213.polish394.md#english)
 
 ## Credits
 
