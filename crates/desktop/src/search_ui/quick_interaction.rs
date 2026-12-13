@@ -289,7 +289,8 @@ impl SearchPanel {
             origin,
             Instant::now(),
         );
-        w.request_animation_frame();
+        // Start the first paint here. The path control schedules subsequent
+        // progress frames while the pointer is held.
         cx.notify();
         let timer = cx.background_executor().timer(delay);
         cx.spawn_in(w, async move |panel, cx| {

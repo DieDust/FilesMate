@@ -1744,8 +1744,13 @@ impl Window {
     ///
     /// If called from within a view, it will notify that view on the next frame. Otherwise, it will refresh the entire window.
     pub fn request_animation_frame(&self) {
-        let entity = self.current_view();
-        self.on_next_frame(move |_, cx| cx.notify(entity));
+        // Input callbacks run outside the render stack. Refresh on the paced
+        // frame in that case, while keeping in-view redraws scoped to the view.
+        if let Some(&entity) = self.rendered_entity_stack.last() {
+            self.on_next_frame(move |_, cx| cx.notify(entity));
+        } else {
+            self.on_next_frame(|window, _| window.refresh());
+        }
     }
 
     /// Coalesce pending paints while waiting briefly for a replacement scene.
