@@ -2,12 +2,12 @@
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <strong>繁體中文</strong> · <a href="README.ja.md">日本語</a></p>
 
-<p align="center">Windows 11 x64 開放原始碼檔案管理員，支援分割窗格、全文搜尋、快速預覽和跨裝置傳輸。</p>
+<p align="center">適用於 Windows 11 x64 的開放原始碼檔案管理員，支援分割窗格、全文搜尋、快速預覽與跨裝置檔案傳輸。</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish394/FilesMate-Rust-Polish394-Upgrade-x64.exe">下載安裝版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish394/FilesMate-Polish394-Portable-x64.zip">可攜版 ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261213.polish394.md#繁體中文">更新紀錄</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">下載安裝版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">可攜版 ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#繁體中文">更新紀錄</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">所有版本</a>
 </p>
 
@@ -16,7 +16,7 @@
   <img src="docs/screenshots/zh-TW/advanced-tabs.png" width="100%" alt="專案和資料庫並排顯示，各欄都有獨立的資料夾分頁">
 </picture>
 
-<p align="center"><a href="#分割窗格與資料夾分頁">分割與分頁</a> · <a href="#全域搜尋與啟動器">搜尋與啟動器</a> · <a href="#內建佈景主題">佈景主題</a> · <a href="#檔案工具">檔案工具</a> · <a href="#收納與遠端傳輸">收納與傳輸</a> · <a href="#選單書籤與標籤">選單與書籤</a> · <a href="#設定與移轉">設定與移轉</a> · <a href="#下載與建置">下載</a></p>
+<p align="center"><a href="#分割窗格與資料夾分頁">分割與分頁</a> · <a href="#全域搜尋與啟動器">搜尋與啟動器</a> · <a href="#檔案傳輸">檔案傳輸</a> · <a href="#內建佈景主題">佈景主題</a> · <a href="#檔案工具">檔案工具</a> · <a href="#收納與遠端傳輸">收納與遠端</a> · <a href="#選單書籤與標籤">選單與書籤</a> · <a href="#設定與移轉">設定與移轉</a> · <a href="#下載與建置">下載</a></p>
 
 ## 分割窗格與資料夾分頁
 
@@ -83,6 +83,35 @@
 </td>
 </tr>
 </table>
+
+## 檔案傳輸
+
+在 **設定 → 裝置與傳輸** 啟用跨裝置檔案傳輸，再按 **開啟快傳視窗**。將視窗置頂，就能從不同資料夾拖入檔案。
+
+<table>
+<tr>
+  <th width="50%">區域網路快傳</th>
+  <th width="50%">手機掃碼收發</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/zh-TW/quick-transfer.png"><img src="docs/screenshots/zh-TW/quick-transfer.png" alt="快傳視窗已選取 Studio，三份旅遊資料準備傳送，下方列出 FilesMate 與 LocalSend 裝置" width="320"></a></td>
+  <td align="center"><a href="docs/screenshots/zh-TW/qr-transfer.png"><img src="docs/screenshots/zh-TW/qr-transfer.png" alt="掃碼頁面顯示兩份可下載的檔案和手機傳來的集合時間，QR Code 僅供示範" width="320"></a></td>
+</tr>
+<tr>
+<td valign="top">
+
+選取一部或多部使用 FilesMate 或 LocalSend 的裝置，拖入檔案或資料夾即可傳送。切換到「每次詢問」，就能先核對清單與接收資料夾，再按「立即傳送」。
+
+</td>
+<td valign="top">
+
+手機與電腦連上同一個區域網路後，用手機掃描快傳視窗中的 QR Code。免裝 App 即可在瀏覽器上傳照片、下載檔案，或與電腦互傳文字和連結。
+
+</td>
+</tr>
+</table>
+
+在電腦上加入更多檔案時，手機網頁會自動更新，不必重新掃碼。傳輸卡片會顯示進度，完成後可在 **操作記錄** 查看結果。
 
 ## 內建佈景主題
 
@@ -190,7 +219,7 @@
 </table>
 
 - **拖放位置**　拖到醒目提示的資料夾時，檔案會存入該資料夾。拖到清單的空白處則存入目前的資料夾。
-- **跨裝置傳輸**　在「裝置與傳輸」管理連線。支援區域網路互傳、掃碼收發，以及上傳到 WebDAV 或 SFTP。傳輸卡片會顯示進度。
+- **連線至裝置和伺服器**　在快傳視窗按 **＋** 新增固定 IP、WebDAV 或 SFTP 伺服器。連線後可在遠端窗格瀏覽及傳輸檔案。
 - **遠端路徑**　在遠端位址列按右鍵，可複製、編輯路徑，或選擇「貼上並前往」。窄欄會省略長路徑的中段，複製時仍會取得完整路徑。
 
 ## 選單、書籤與標籤
@@ -276,7 +305,7 @@
 
 FilesMate 以 Rust 開發，透過 GPUI 提供 GPU 加速介面。
 
-[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261213.polish394.md#繁體中文)
+[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261214.polish395.md#繁體中文)
 
 ## 致謝
 

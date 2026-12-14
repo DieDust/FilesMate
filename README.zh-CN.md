@@ -2,12 +2,12 @@
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a></p>
 
-<p align="center">Windows 11 x64 开源文件管理器，支持独立分栏、全文搜索、快速预览和跨设备传输。</p>
+<p align="center">面向 Windows 11 x64 的开源文件管理器，支持独立分栏、全文搜索、快速预览和跨设备文件传输。</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish394/FilesMate-Rust-Polish394-Upgrade-x64.exe">下载安装版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish394/FilesMate-Polish394-Portable-x64.zip">便携版 ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261213.polish394.md#简体中文">更新日志</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">下载安装版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">便携版 ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#简体中文">更新日志</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a>
 </p>
 
@@ -16,7 +16,7 @@
   <img src="docs/screenshots/zh-CN/advanced-tabs.png" width="100%" alt="项目与资料库并排显示，每栏都有独立的文件夹标签页">
 </picture>
 
-<p align="center"><a href="#分栏与文件夹标签页">分栏与标签页</a> · <a href="#全局搜索与启动器">搜索与启动器</a> · <a href="#内置皮肤">皮肤</a> · <a href="#文件工具">文件工具</a> · <a href="#收纳与远程传输">收纳与传输</a> · <a href="#菜单书签与标签">菜单与书签</a> · <a href="#设置与配置迁移">设置与迁移</a> · <a href="#下载与构建">下载</a></p>
+<p align="center"><a href="#分栏与文件夹标签页">分栏与标签页</a> · <a href="#全局搜索与启动器">搜索与启动器</a> · <a href="#文件传输">文件传输</a> · <a href="#内置皮肤">皮肤</a> · <a href="#文件工具">文件工具</a> · <a href="#收纳与远程传输">收纳与远端</a> · <a href="#菜单书签与标签">菜单与书签</a> · <a href="#设置与配置迁移">设置与迁移</a> · <a href="#下载与构建">下载</a></p>
 
 ## 分栏与文件夹标签页
 
@@ -83,6 +83,35 @@
 </td>
 </tr>
 </table>
+
+## 文件传输
+
+在 **设置 → 设备与传输** 中启用跨设备文件传输，再点 **打开快传窗口**。把窗口置顶，就能从不同文件夹拖入文件。
+
+<table>
+<tr>
+  <th width="50%">局域网快传</th>
+  <th width="50%">手机扫码收发</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/zh-CN/quick-transfer.png"><img src="docs/screenshots/zh-CN/quick-transfer.png" alt="快传窗口中已选中 Studio，三份旅行资料等待发送，下方列出 FilesMate 和 LocalSend 设备" width="320"></a></td>
+  <td align="center"><a href="docs/screenshots/zh-CN/qr-transfer.png"><img src="docs/screenshots/zh-CN/qr-transfer.png" alt="扫码页显示两份可下载的文件和手机发来的集合时间，二维码仅作演示" width="320"></a></td>
+</tr>
+<tr>
+<td valign="top">
+
+选择一台或多台运行 FilesMate 或 LocalSend 的设备，拖入文件或文件夹即可发送。切到「每次询问」，可以先核对清单和接收目录，再点「立即发送」。
+
+</td>
+<td valign="top">
+
+手机与电脑连入同一局域网，用手机扫描快传窗口里的二维码。无需安装应用，就能在浏览器里上传照片、下载文件，或与电脑互发文字和链接。
+
+</td>
+</tr>
+</table>
+
+电脑上追加文件后，手机网页会自动更新，无需重新扫码。传输卡片显示进度，完成后可在 **操作记录** 中查看结果。
 
 ## 内置皮肤
 
@@ -190,7 +219,7 @@
 </table>
 
 - **拖放落点**　拖到高亮的文件夹时存进该文件夹，拖到列表留白处则存入当前目录。
-- **跨设备传输**　在「设备与传输」中管理连接。支持局域网互传、扫码收发，以及上传到 WebDAV 或 SFTP。传输卡片显示进度。
+- **连接设备与服务器**　在快传窗口点 **＋** 添加固定 IP、WebDAV 或 SFTP 服务器。连接后可在远端分栏中浏览和传输文件。
 - **远程路径**　右键点击远程地址栏可复制、编辑路径，或选择「粘贴并转向」。长路径在窄栏中省略中间部分，复制时仍得到完整路径。
 
 ## 菜单、书签与标签
@@ -276,7 +305,7 @@
 
 FilesMate 使用 Rust 开发，通过 GPUI 提供 GPU 加速界面。
 
-[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261213.polish394.md#简体中文)
+[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261214.polish395.md#简体中文)
 
 ## 致谢
 

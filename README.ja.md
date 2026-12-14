@@ -2,12 +2,12 @@
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <strong>日本語</strong></p>
 
-<p align="center">分割ペイン、全文検索、クイックプレビュー、デバイス間転送に対応した Windows 11 x64 用のオープンソースのファイルマネージャー。</p>
+<p align="center">Windows 11 x64 用のオープンソースファイルマネージャー。分割ペイン、全文検索、クイックプレビュー、PC とスマートフォン間のファイル転送に対応しています。</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish394/FilesMate-Rust-Polish394-Upgrade-x64.exe">インストーラー</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish394/FilesMate-Polish394-Portable-x64.zip">ZIP 版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261213.polish394.md#日本語">更新履歴</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">インストーラー</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">ZIP 版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#日本語">更新履歴</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全リリース</a>
 </p>
 
@@ -16,7 +16,7 @@
   <img src="docs/screenshots/ja-JP/advanced-tabs.png" width="100%" alt="企画と資料室を左右に並べ、各ペインにフォルダータブを固定した画面">
 </picture>
 
-<p align="center"><a href="#分割ペインとフォルダータブ">ペインとタブ</a> · <a href="#全体検索とランチャー">検索</a> · <a href="#テーマ">テーマ</a> · <a href="#ファイル操作">ファイル操作</a> · <a href="#コレクションとリモート転送">転送</a> · <a href="#メニューとブックマークとタグ">カスタマイズ</a> · <a href="#設定と移行">設定の移行</a> · <a href="#ダウンロードとビルド">ダウンロード</a></p>
+<p align="center"><a href="#分割ペインとフォルダータブ">ペインとタブ</a> · <a href="#全体検索とランチャー">検索</a> · <a href="#ファイル転送">ファイル転送</a> · <a href="#テーマ">テーマ</a> · <a href="#ファイル操作">ファイル操作</a> · <a href="#コレクションとリモート転送">コレクション</a> · <a href="#メニューとブックマークとタグ">カスタマイズ</a> · <a href="#設定と移行">設定の移行</a> · <a href="#ダウンロードとビルド">ダウンロード</a></p>
 
 ## 分割ペインとフォルダータブ
 
@@ -83,6 +83,35 @@
 </td>
 </tr>
 </table>
+
+## ファイル転送
+
+**設定 → デバイスと転送** で「クロスデバイス転送を有効にする」をオンにし、**転送ウィンドウを開く** を選びます。ウィンドウを最前面に固定すると、複数のフォルダーからファイルをドラッグできます。
+
+<table>
+<tr>
+  <th width="50%">LAN 内で送信</th>
+  <th width="50%">スマートフォンと共有</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/ja-JP/quick-transfer.png"><img src="docs/screenshots/ja-JP/quick-transfer.png" alt="FilesMate と LocalSend のデバイス一覧から Studio を選び、旅行用のファイル 3 件を送信する画面" width="320"></a></td>
+  <td align="center"><a href="docs/screenshots/ja-JP/qr-transfer.png"><img src="docs/screenshots/ja-JP/qr-transfer.png" alt="ダウンロード用のファイル 2 件とスマートフォンから届いた集合時刻を表示する QR タブ。コードは表示例です。" width="320"></a></td>
+</tr>
+<tr>
+<td valign="top">
+
+FilesMate または LocalSend のデバイスを 1 台以上選び、ファイルやフォルダーをドロップします。「毎回確認」にすると、一覧と送信先を確認してから「今すぐ送信」を押せます。
+
+</td>
+<td valign="top">
+
+同じネットワークに接続したスマートフォンで、転送ウィンドウの QR コードを読み取ります。アプリを入れずに、ブラウザーで写真のアップロード、ファイルのダウンロード、テキストやリンクの送受信ができます。
+
+</td>
+</tr>
+</table>
+
+PC でファイルを追加すると、スマートフォンのページに自動で反映されます。QR コードを読み取り直す必要はありません。進捗は転送カードで、結果は **操作履歴** で確認できます。
 
 ## テーマ
 
@@ -190,7 +219,7 @@
 </table>
 
 - **ドロップ先**　強調表示されたフォルダーにドロップするとその中に、一覧の空白にドロップすると現在のフォルダーに保存されます。
-- **デバイス間の転送**　「デバイスと転送」で接続を管理します。LAN 内の転送、QR コードでの送受信、WebDAV や SFTP へのアップロードに対応し、カードに進捗が表示されます。
+- **デバイスやサーバーの追加**　転送ウィンドウの **＋** から固定 IP アドレス、WebDAV または SFTP サーバーを追加できます。接続後はリモートペインでファイルを閲覧、転送できます。
 - **リモートパス**　アドレスバーを右クリックすると、パスのコピーや編集、「貼り付けて移動」ができます。長いパスの途中が省略されていても、コピーすると全体を取得できます。
 
 ## メニューとブックマークとタグ
@@ -276,7 +305,7 @@
 
 Rust で開発し、GPU アクセラレーション対応の GPUI で画面を描画します。
 
-[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261213.polish394.md#日本語)
+[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261214.polish395.md#日本語)
 
 ## 謝辞
 

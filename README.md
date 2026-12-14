@@ -2,12 +2,12 @@
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a></p>
 
-<p align="center">An open-source file manager for Windows 11 x64 with split panes, full-text search, Quick Preview and device transfers.</p>
+<p align="center">An open-source file manager for Windows 11 x64 with split panes, full-text search, Quick Preview and file transfers between PCs and phones.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish394/FilesMate-Rust-Polish394-Upgrade-x64.exe">Installer</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261213.polish394/FilesMate-Polish394-Portable-x64.zip">Portable ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261213.polish394.md#english">What’s new</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">Installer</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">Portable ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#english">What’s new</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">All releases</a>
 </p>
 
@@ -16,7 +16,7 @@
   <img src="docs/screenshots/en-US/advanced-tabs.png" width="100%" alt="Projects and Library side by side, each with its own pinned folder tab">
 </picture>
 
-<p align="center"><a href="#folder-tabs-and-split-panes">Tabs &amp; panes</a> · <a href="#global-search-and-launcher">Search</a> · <a href="#skins">Skins</a> · <a href="#work-with-files">File tools</a> · <a href="#collection-and-remote-transfers">Transfers</a> · <a href="#menus-bookmarks-and-tags">Customization</a> · <a href="#settings-and-migration">Settings</a> · <a href="#download-and-build">Download</a></p>
+<p align="center"><a href="#folder-tabs-and-split-panes">Tabs &amp; panes</a> · <a href="#global-search-and-launcher">Search</a> · <a href="#file-transfer">File transfer</a> · <a href="#skins">Skins</a> · <a href="#work-with-files">File tools</a> · <a href="#collection-and-remote-transfers">Collection</a> · <a href="#menus-bookmarks-and-tags">Customization</a> · <a href="#settings-and-migration">Settings</a> · <a href="#download-and-build">Download</a></p>
 
 ## Folder tabs and split panes
 
@@ -83,6 +83,35 @@ Press <kbd>Ctrl+J</kbd> to find frequent folders. Filter by `#tag` or `@bookmark
 </td>
 </tr>
 </table>
+
+## File transfer
+
+In **Settings → Devices & Transfer**, turn on **Enable Cross-Device Transfer** and select **Open Transfer Hub**. Pin the window on top to drag in files from different folders.
+
+<table>
+<tr>
+  <th width="50%">Send over the local network</th>
+  <th width="50%">Share with a phone</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/en-US/quick-transfer.png"><img src="docs/screenshots/en-US/quick-transfer.png" alt="The Transfer Hub with three travel files ready to send to Studio and a list of FilesMate and LocalSend devices" width="320"></a></td>
+  <td align="center"><a href="docs/screenshots/en-US/qr-transfer.png"><img src="docs/screenshots/en-US/qr-transfer.png" alt="The QR tab with two files for download and a message from a phone. The code is for illustration only." width="320"></a></td>
+</tr>
+<tr>
+<td valign="top">
+
+Select one or more FilesMate or LocalSend devices, then drop in files or folders. Choose **Ask every time** to review the list and destination before clicking **Send now**.
+
+</td>
+<td valign="top">
+
+Connect your phone to the same network and scan the QR code in your Transfer Hub. Use the browser to upload photos, download files or exchange text and links. No mobile app is required.
+
+</td>
+</tr>
+</table>
+
+Add more files on your PC and the page on your phone updates without another scan. Transfer cards show progress. Check **Operation history** for the results.
 
 ## Skins
 
@@ -190,7 +219,7 @@ Open a remote pane from Home or a folder. Browse a connected device, WebDAV or S
 </table>
 
 - **Drop targets.** Drop on a highlighted folder to put files inside it. Drop on empty space to use the current directory.
-- **Device transfers.** Manage connections in **Devices & Transfer**. Send files over the local network, use a QR code to send or receive files, or upload to WebDAV or SFTP. Transfer cards show progress.
+- **Connect a device or server.** Click **+** in the Transfer Hub to add a fixed IP address, WebDAV server or SFTP server. Browse and transfer files in the remote pane.
 - **Remote paths.** Right-click the address bar to copy or edit a path, or choose **Paste and go**. Narrow panes shorten the middle of long paths on screen. Copy still gives you the full path.
 
 ## Menus, bookmarks, and tags
@@ -276,7 +305,7 @@ FilesMate runs on **Windows 11 x64**.
 
 FilesMate is written in Rust and uses GPUI for GPU-accelerated rendering.
 
-[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261213.polish394.md#english)
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261214.polish395.md#english)
 
 ## Credits
 
