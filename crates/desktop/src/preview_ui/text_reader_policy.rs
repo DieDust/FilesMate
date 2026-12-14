@@ -210,12 +210,12 @@ pub(crate) fn visible_rows(prefix:&[f32],offset:f32,viewport:f32,overscan:usize)
 
 
 pub(crate) fn type_label(path:&std::path::Path,source:bool)->&'static str {
-    match path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+    fm_settings::localization::tr(match path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "xlsx"|"xlsm"|"xltx"|"xltm"=>"工作表摘要",
         "csv"=>if source{"\u{6e90}\u{7801}"}else{"CSV \u{8868}\u{683c}"},
         "txt"|"log"|"json"|"jsonc"=>"",
         "md"|"markdown"=>if source{"Markdown \u{6e90}\u{7801}"}else{"Markdown"}, _=>"\u{4ee3}\u{7801}",
-    }
+    })
 }
 #[cfg(test)]mod label_tests {
     use super::*;use std::path::Path;

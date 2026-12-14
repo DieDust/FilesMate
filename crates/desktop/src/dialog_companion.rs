@@ -338,9 +338,9 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cx: &mut App) {
     let active_filter = dialog.active_filter_index;
     let title = if dialog.title.trim().is_empty() {
         match dialog.kind {
-            ExternalDialogKind::Open => "打开文件".to_owned(),
-            ExternalDialogKind::Save => "另存为".to_owned(),
-            ExternalDialogKind::SelectFolder => "选择文件夹".to_owned(),
+            ExternalDialogKind::Open => fm_settings::localization::tr("打开文件").to_owned(),
+            ExternalDialogKind::Save => fm_settings::localization::tr("另存为").to_owned(),
+            ExternalDialogKind::SelectFolder => fm_settings::localization::tr("选择文件夹").to_owned(),
         }
     } else {
         dialog.title.clone()
@@ -524,9 +524,9 @@ fn collect_companion_shortcuts(cx: &mut App) -> CompanionShortcuts {
     if pins.is_empty() {
         using_default_common = true;
         for (folder, label) in [
-            (fm_settings::DefaultPinnedFolder::Desktop, "桌面"),
-            (fm_settings::DefaultPinnedFolder::Downloads, "下载"),
-            (fm_settings::DefaultPinnedFolder::Documents, "文档"),
+            (fm_settings::DefaultPinnedFolder::Desktop, fm_settings::localization::tr("桌面")),
+            (fm_settings::DefaultPinnedFolder::Downloads, fm_settings::localization::tr("下载")),
+            (fm_settings::DefaultPinnedFolder::Documents, fm_settings::localization::tr("文档")),
         ] {
             if let Ok(path) = crate::known_folder_labels::current_path(folder) {
                 let key = path.to_string_lossy().to_ascii_lowercase();
@@ -796,10 +796,10 @@ impl Render for CompanionBarView {
         }
 
         if !self.shortcuts.tabs.is_empty() {
-            track = track.child(section_tag("标签", self.shortcuts.tabs.len()));
+            track = track.child(section_tag(fm_settings::localization::tr("标签"), self.shortcuts.tabs.len()));
             for (idx, (label, path)) in self.shortcuts.tabs.iter().enumerate() {
                 let target = path.clone();
-                let tip_text = format!("点击跳转至当前标签目录：\n{}", path.display());
+                let tip_text = fm_settings::localization::format("点击跳转至当前标签目录：\n{path}", &[("path", path.display().to_string())]);
                 let tip_theme = t.clone();
                 track = track.child(
                     div()
@@ -848,14 +848,14 @@ impl Render for CompanionBarView {
 
         if !self.shortcuts.pins.is_empty() {
             let group_name = if self.shortcuts.using_default_common {
-                "常用"
+                fm_settings::localization::tr("常用")
             } else {
-                "已固定"
+                fm_settings::localization::tr("已固定")
             };
             track = track.child(section_tag(group_name, self.shortcuts.pins.len()));
             for (idx, (label, path)) in self.shortcuts.pins.iter().enumerate() {
                 let target = path.clone();
-                let tip_text = format!("点击跳转至{group_name}目录（滚轮可横向浏览全部）：\n{}", path.display());
+                let tip_text = fm_settings::localization::format("跳转到{group}中的目录，滚轮可横向浏览\n{path}", &[("group", group_name.to_owned()), ("path", path.display().to_string())]);
                 let tip_theme = t.clone();
                 track = track.child(
                     div()
@@ -958,7 +958,7 @@ impl Render for CompanionBarView {
                     .gap(px(6.))
                     .tooltip(move |_, cx| {
                         cx.new(|_| ui_style::Hint {
-                            text: "FilesMate 目录快跳条：点击任意目录可让当前系统对话框直接跳转（滚轮可横向查看全部固定书签）".into(),
+                            text: fm_settings::localization::tr("FilesMate 目录快跳条：点击任意目录可让当前系统对话框直接跳转（滚轮可横向查看全部固定书签）").into(),
                             theme: brand_tip_theme.clone(),
                         })
                         .into()
@@ -969,7 +969,7 @@ impl Render for CompanionBarView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(12.))
                             .text_color(rgb(t.text))
-                            .child("快跳"),
+                            .child(fm_settings::localization::tr("快跳")),
                     ),
             )
             .child(div().w(px(1.)).h(px(18.)).flex_none().bg(rgba((t.border << 8) | 0x90)))
@@ -1002,7 +1002,7 @@ impl Render for CompanionBarView {
                     .hover(move |s| s.opacity(0.92))
                     .tooltip(move |_, cx| {
                         cx.new(|_| ui_style::Hint {
-                            text: "切换为 FilesMate 完整文件选择器（支持框选、多视图、侧边栏与空格预览）".into(),
+                            text: fm_settings::localization::tr("切换为 FilesMate 完整文件选择器（支持框选、多视图、侧边栏与空格预览）").into(),
                             theme: pick_tip_theme.clone(),
                         })
                         .into()
@@ -1011,7 +1011,7 @@ impl Render for CompanionBarView {
                         this.pick_with_filesmate(cx);
                     }))
                     .child(ui_style::glyph(Glyph::Open, 12., t.on_accent))
-                    .child("切回 FilesMate"),
+                    .child(fm_settings::localization::tr("切回 FilesMate")),
             )
             .child(
                 div()

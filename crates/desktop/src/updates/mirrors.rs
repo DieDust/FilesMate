@@ -32,31 +32,31 @@ struct Manifest {
 pub(super) fn select(bytes: &[u8], current: &str, mirror: Option<&'static str>)
     -> Result<Option<Available>, &'static str>
 {
-    let key = STANDARD.decode(PUBLISHER_KEY.trim()).map_err(|_| "FilesMate 发布公钥无效")?;
+    let key = STANDARD.decode(PUBLISHER_KEY.trim()).map_err(|_| fm_settings::localization::tr("FilesMate 发布公钥无效"))?;
     select_with_key(bytes, current, mirror, &key)
 }
 
 fn select_with_key(bytes: &[u8], current: &str, mirror: Option<&'static str>, key: &[u8])
     -> Result<Option<Available>, &'static str>
 {
-    const INVALID: &str = "镜像的版本信息未通过 FilesMate 发布签名校验";
-    if bytes.len() as u64 > LIMIT { return Err(INVALID); }
-    let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-    let payload = STANDARD.decode(envelope.payload).map_err(|_| INVALID)?;
-    let signature = STANDARD.decode(envelope.signature).map_err(|_| INVALID)?;
-    UnparsedPublicKey::new(&ED25519, key).verify(&payload, &signature).map_err(|_| INVALID)?;
+    let invalid = fm_settings::localization::tr("镜像的版本信息未通过 FilesMate 发布签名校验");
+    if bytes.len() as u64 > LIMIT { return Err(invalid); }
+    let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| invalid)?;
+    let payload = STANDARD.decode(envelope.payload).map_err(|_| invalid)?;
+    let signature = STANDARD.decode(envelope.signature).map_err(|_| invalid)?;
+    UnparsedPublicKey::new(&ED25519, key).verify(&payload, &signature).map_err(|_| invalid)?;
 
-    let manifest: Manifest = serde_json::from_slice(&payload).map_err(|_| INVALID)?;
-    let version = release::version(&manifest.tag).ok_or(INVALID)?;
+    let manifest: Manifest = serde_json::from_slice(&payload).map_err(|_| invalid)?;
+    let version = release::version(&manifest.tag).ok_or(invalid)?;
     if manifest.schema != 1 || manifest.repository != release::REPOSITORY
         || manifest.platform != "windows-x64" || !manifest.tag.starts_with('v')
         || !release::installer(&manifest.installer, version)
         || !(1024..=release::MAX_PACKAGE).contains(&manifest.bytes)
         || manifest.sha256.len() != 64 || !manifest.sha256.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return Err(INVALID);
+        return Err(invalid);
     }
-    let current = release::version(current).ok_or("此版本未加入 Rust 测试版更新通道")?;
+    let current = release::version(current).ok_or(fm_settings::localization::tr("此版本未加入 Rust 测试版更新通道"))?;
     if version <= current { return Ok(None); }
     Ok(Some(Available {
         version: manifest.tag[1..].to_owned(),

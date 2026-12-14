@@ -92,7 +92,7 @@ impl SizeEditor {
             },
             None => Self {
                 original: Some(Expression::preserved(value,
-                    "暂不支持在大小双框中编辑此表达式，原条件已保留；修改任一大小框会替换原条件。")),
+                    fm_settings::localization::tr("暂不支持在大小双框中编辑此表达式，原条件已保留；修改任一大小框会替换原条件。"))),
                 ..Self::default()
             },
         }
@@ -104,7 +104,7 @@ impl SizeEditor {
         let maximum = bound(&self.maximum, false, Field::SizeMaximum)?;
         if minimum.zip(maximum).is_some_and(|(a, b)| a > b) {
             return Err(ValidationError::new(Field::SizeRange,
-                "最小大小不能大于最大大小，且该范围内必须至少包含一个整数字节值。"));
+                fm_settings::localization::tr("最小大小不能大于最大大小，且该范围内必须至少包含一个整数字节值。")));
         }
         // Integer bytes avoid both legacy MiB rejection and fractional-byte rounding
         // differences. Display units and raw user input stay in the editor.
@@ -121,8 +121,8 @@ impl SizeEditor {
 // bounded, matching the existing parser's 18 decimal digits and signed i64 bytes.
 fn rational(text: &str, unit: SizeUnit, field: Field) -> Result<(u128, u128), ValidationError> {
     let text = text.trim();
-    let invalid = || ValidationError::new(field, "大小请输入完整的非负数字，可使用小数；单位请在下方选择。");
-    if text.len() > 80 { return Err(ValidationError::new(field, "大小数字过长。")); }
+    let invalid = || ValidationError::new(field, fm_settings::localization::tr("大小请输入完整的非负数字，可使用小数；单位请在下方选择。"));
+    if text.len() > 80 { return Err(ValidationError::new(field, fm_settings::localization::tr("大小数字过长。"))); }
     let mut parts = text.split('.');
     let integer = parts.next().unwrap_or_default();
     let fraction = parts.next();
@@ -133,10 +133,10 @@ fn rational(text: &str, unit: SizeUnit, field: Field) -> Result<(u128, u128), Va
     }
     let fraction = fraction.unwrap_or_default();
     if fraction.len() > 18 {
-        return Err(ValidationError::new(field, "大小最多支持 18 位小数。"));
+        return Err(ValidationError::new(field, fm_settings::localization::tr("大小最多支持 18 位小数。")));
     }
     let denominator = 10u128.pow(fraction.len() as u32);
-    let overflow = || ValidationError::new(field, "大小超出支持范围。最多支持 9223372036854775807 字节。");
+    let overflow = || ValidationError::new(field, fm_settings::localization::tr("大小超出支持范围。最多支持 9223372036854775807 字节。"));
     let numerator = format!("{integer}{fraction}").parse::<u128>().map_err(|_| overflow())?;
     let numerator = numerator.checked_mul(unit.bytes()).ok_or_else(overflow)?;
     // Reject a bound above the supported domain even if flooring would hide it.
@@ -236,9 +236,9 @@ impl DateEditor {
             return Self { mode: DateMode::Single, start: value.trim().into(), end: value.trim().into(), original: Some(Expression::plain(value)) };
         }
         let message = if relative_days(value.trim()).is_some() {
-            "相对日期预置已保留；修改日期框或切换单日／区间会替换该预置。"
+            fm_settings::localization::tr("相对日期预置已保留；修改日期框或切换单日／区间会替换该预置。")
         } else {
-            "暂不支持在日期双框中编辑此表达式，原条件已保留；修改日期框会替换原条件。"
+            fm_settings::localization::tr("暂不支持在日期双框中编辑此表达式，原条件已保留；修改日期框会替换原条件。")
         };
         Self { original: Some(Expression::preserved(value, message)), ..Self::default() }
     }
@@ -274,12 +274,12 @@ impl DateEditor {
         let b = if b.is_empty() { "9999-12-30" } else { b };
         valid_date(a, Field::DateStart)?;
         valid_date(b, Field::DateEnd)?;
-        if a > b { return Err(ValidationError::new(Field::DateRange, "开始日期不能晚于结束日期。")); }
+        if a > b { return Err(ValidationError::new(Field::DateRange, fm_settings::localization::tr("开始日期不能晚于结束日期。"))); }
         Ok(Expression::plain(format!("{a}..{b}")))
     }
 }
 fn valid_date(value: &str, field: Field) -> Result<(i32, u32, u32), ValidationError> {
-    let invalid = || ValidationError::new(field, "日期请输入完整有效的 YYYY-MM-DD，例如 2026-10-21。");
+    let invalid = || ValidationError::new(field, fm_settings::localization::tr("日期请输入完整有效的 YYYY-MM-DD，例如 2026-10-21。"));
     if value.len() != 10 || value.as_bytes()[4] != b'-' || value.as_bytes()[7] != b'-'
         || !value.bytes().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) {
         return Err(invalid());
@@ -291,7 +291,7 @@ fn valid_date(value: &str, field: Field) -> Result<(i32, u32, u32), ValidationEr
     let days = match month { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => if leap { 29 } else { 28 }, _ => 0 };
     if !(1970..=9999).contains(&year) || day == 0 || day > days { return Err(invalid()); }
     if value == "9999-12-31" {
-        return Err(ValidationError::new(field, "日期必须介于 1970-01-01 与 9999-12-30 之间。"));
+        return Err(ValidationError::new(field, fm_settings::localization::tr("日期必须介于 1970-01-01 与 9999-12-30 之间。")));
     }
     Ok((year, month, day))
 }

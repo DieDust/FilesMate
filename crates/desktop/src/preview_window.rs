@@ -3220,7 +3220,7 @@ impl PreviewWindow {
         let search_toggle = floating_capsule::vector_button(
             "preview-pdf-capsule-find",
             floating_capsule::CapsuleIcon::Search,
-            "查找文档内容 · Ctrl+F",
+            fm_settings::localization::tr("查找文档内容 · Ctrl+F"),
             true,
             search_open,
             true,
@@ -3518,7 +3518,7 @@ impl PreviewWindow {
         self.sync_search_hit_input(current, w, cx);
         let index_focused = self.search_hit_input.read(cx).focus.is_focused(w);
         let status_note = if self.pdf_text.search_busy() {
-            "正在查找…".to_owned()
+            fm_settings::localization::tr("正在查找…").to_owned()
         } else if matches!(self.pdf_text.search_status(), pdf_text_host::SearchStatus::Complete) && total == 0 {
             "未找到匹配项".to_owned()
         } else {
@@ -4451,7 +4451,7 @@ impl Render for PreviewWindow {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let target = zip_path.clone();
-                        this.archive_extract_note = Some("正在解压…".to_owned());
+                        this.archive_extract_note = Some(fm_settings::localization::tr("正在解压…").to_owned());
                         cx.notify();
                         let task = cx.background_executor().spawn(async move {
                             crate::archive_extract::extract_zip(
@@ -4464,8 +4464,8 @@ impl Render for PreviewWindow {
                             let res = task.await;
                             let _ = this.update(cx, |this, cx| {
                                 this.archive_extract_note = Some(match res {
-                                    Ok(sum) => format!("已解压 {} 个文件 ✓", sum.files_extracted),
-                                    Err(err) => format!("解压失败：{err}"),
+                                    Ok(sum) => fm_settings::localization::format("已解压 {} 个文件 ✓", &[("0", (sum.files_extracted).to_string())]),
+                                    Err(err) => fm_settings::localization::format("解压失败：{err}", &[("err", err.to_string())]),
                                 });
                                 cx.notify();
                             });
@@ -4810,9 +4810,9 @@ impl Render for PreviewWindow {
                 ]);
                 let left_text = if kind.is_empty() { lines } else { format!("{kind} · {lines}") };
                 let right_text = if self.reader_zoom != 100 {
-                    format!("{char_count} 字符 · {} · {}%", if wrap { "自动换行" } else { "不换行" }, self.reader_zoom)
+                    fm_settings::localization::format("{char_count} 字符 · {} · {}%", &[("char_count", char_count.to_string()), ("0", (if wrap { fm_settings::localization::tr("自动换行") } else { fm_settings::localization::tr("不换行") }).to_string()), ("1", (self.reader_zoom).to_string())])
                 } else {
-                    format!("{char_count} 字符 · {}", if wrap { "自动换行" } else { "不换行" })
+                    fm_settings::localization::format("{char_count} 字符 · {}", &[("char_count", char_count.to_string()), ("0", (if wrap { fm_settings::localization::tr("自动换行") } else { fm_settings::localization::tr("不换行") }).to_string())])
                 };
                 let status = semantic::element(
                     div().id("preview-text-status").flex_none().child(left_text.clone()),
@@ -4860,7 +4860,7 @@ impl Render for PreviewWindow {
                     floating_capsule::vector_button(
                         "preview-image-capsule-prev",
                         floating_capsule::CapsuleIcon::Up,
-                        "上一张图片",
+                        fm_settings::localization::tr("上一张图片"),
                         prev_enabled,
                         false,
                         true,
@@ -4873,7 +4873,7 @@ impl Render for PreviewWindow {
                     floating_capsule::vector_button(
                         "preview-image-capsule-next",
                         floating_capsule::CapsuleIcon::Down,
-                        "下一张图片",
+                        fm_settings::localization::tr("下一张图片"),
                         next_enabled,
                         false,
                         true,
@@ -4891,7 +4891,7 @@ impl Render for PreviewWindow {
                 floating_capsule::vector_button(
                     "preview-archive-capsule-find",
                     floating_capsule::CapsuleIcon::Search,
-                    "搜索压缩包条目 · Ctrl+F",
+                    fm_settings::localization::tr("搜索压缩包条目 · Ctrl+F"),
                     true,
                     self.tree_search_open,
                     true,
@@ -4911,7 +4911,7 @@ impl Render for PreviewWindow {
                     floating_capsule::press_button(
                         "preview-archive-expand",
                         floating_capsule::CapsuleIcon::ExpandAll,
-                        "单击展开一层 · 长按展开全部",
+                        fm_settings::localization::tr("单击展开一层 · 长按展开全部"),
                         true,
                         false,
                         true,
@@ -4925,7 +4925,7 @@ impl Render for PreviewWindow {
                     floating_capsule::press_button(
                         "preview-archive-collapse",
                         floating_capsule::CapsuleIcon::CollapseAll,
-                        "单击收起一层 · 长按收起全部",
+                        fm_settings::localization::tr("单击收起一层 · 长按收起全部"),
                         true,
                         false,
                         true,
@@ -4942,7 +4942,7 @@ impl Render for PreviewWindow {
                 floating_capsule::vector_button(
                     "preview-archive-scroll-top",
                     floating_capsule::CapsuleIcon::ScrollTop,
-                    "回到顶部",
+                    fm_settings::localization::tr("回到顶部"),
                     true,
                     false,
                     true,
@@ -4958,7 +4958,7 @@ impl Render for PreviewWindow {
                 floating_capsule::vector_button(
                     "preview-json-capsule-find",
                     floating_capsule::CapsuleIcon::Search,
-                    "搜索 JSON 键或值 · Ctrl+F",
+                    fm_settings::localization::tr("搜索 JSON 键或值 · Ctrl+F"),
                     true,
                     self.tree_search_open,
                     true,
@@ -4978,7 +4978,7 @@ impl Render for PreviewWindow {
                     floating_capsule::press_button(
                         "preview-json-expand",
                         floating_capsule::CapsuleIcon::ExpandAll,
-                        "单击展开一层 · 长按展开全部",
+                        fm_settings::localization::tr("单击展开一层 · 长按展开全部"),
                         true,
                         false,
                         true,
@@ -4992,7 +4992,7 @@ impl Render for PreviewWindow {
                     floating_capsule::press_button(
                         "preview-json-collapse",
                         floating_capsule::CapsuleIcon::CollapseAll,
-                        "单击收起一层 · 长按收起全部",
+                        fm_settings::localization::tr("单击收起一层 · 长按收起全部"),
                         true,
                         false,
                         true,
@@ -5009,7 +5009,7 @@ impl Render for PreviewWindow {
                 floating_capsule::vector_button(
                     "preview-json-scroll-top",
                     floating_capsule::CapsuleIcon::ScrollTop,
-                    "回到顶部",
+                    fm_settings::localization::tr("回到顶部"),
                     true,
                     false,
                     true,
@@ -5031,7 +5031,7 @@ impl Render for PreviewWindow {
                 floating_capsule::vector_button(
                     "preview-text-capsule-find",
                     floating_capsule::CapsuleIcon::Search,
-                    "查找文本 · Ctrl+F",
+                    fm_settings::localization::tr("查找文本 · Ctrl+F"),
                     true,
                     reader.borrow().find_is_open(),
                     true,
@@ -5046,7 +5046,7 @@ impl Render for PreviewWindow {
                 floating_capsule::vector_button(
                     "preview-text-capsule-wrap",
                     floating_capsule::CapsuleIcon::WordWrap,
-                    if wrap { "自动换行：已开启" } else { "自动换行：已关闭" },
+                    if wrap { fm_settings::localization::tr("自动换行：已开启") } else { fm_settings::localization::tr("自动换行：已关闭") },
                     self.page_disabled_reason(28).is_none(),
                     wrap,
                     true,
@@ -5095,7 +5095,7 @@ impl Render for PreviewWindow {
                 floating_capsule::vector_button(
                     "preview-md-capsule-find",
                     floating_capsule::CapsuleIcon::Search,
-                    "查找文档内容 · Ctrl+F",
+                    fm_settings::localization::tr("查找文档内容 · Ctrl+F"),
                     true,
                     reader.borrow().find_is_open(),
                     true,

@@ -20,11 +20,11 @@ fn probe(file:&LocatedFile)->Availability {
 }
 fn reason(state:&Availability)->Option<String>{Some(match state{
     Availability::Ready{..}=>return None,
-    Availability::Checking=>"正在核验此引用的目标…".into(),
-    Availability::Missing=>"目标已不存在；可复制保存路径或移除引用".into(),
-    Availability::Denied=>"没有权限访问目标；这不表示文件已被删除".into(),
-    Availability::Replaced=>"此路径的文件身份已变化；未对替代文件执行操作".into(),
-    Availability::Failed(message)=>format!("目标暂时无法核验：{message}"),
+    Availability::Checking=>fm_settings::localization::tr("正在核验此引用的目标…").into(),
+    Availability::Missing=>fm_settings::localization::tr("目标已不存在；可复制保存路径或移除引用").into(),
+    Availability::Denied=>fm_settings::localization::tr("没有权限访问目标；这不表示文件已被删除").into(),
+    Availability::Replaced=>fm_settings::localization::tr("此路径的文件身份已变化；未对替代文件执行操作").into(),
+    Availability::Failed(message)=>fm_settings::localization::format("目标暂时无法核验：{message}", &[("message", message.to_string())]),
 })}
 impl Browser {
     fn capture_reference(&mut self, surface: Surface, id: u64, screen: Option<(i32, i32)>, cx: &App) -> Option<Capture> {
@@ -113,7 +113,7 @@ impl Browser {
         let popup=self.current_chrome_menu().expect("reference menu just opened");
         let popup_id=popup.entity_id();
         let Some(permit)=Permit::acquire() else {
-            let (model,icons,commands)=self.reference_context_model(&capture,&Availability::Failed("目标核验繁忙，请稍后重试".into()),cx);
+            let (model,icons,commands)=self.reference_context_model(&capture,&Availability::Failed(fm_settings::localization::tr("目标核验繁忙，请稍后重试").into()),cx);
             self.replace_chrome_menu_data(&popup,model,icons,commands,cx);return true;
         };
         let file=capture.file.clone();let started=Instant::now();
@@ -124,8 +124,8 @@ impl Browser {
             let _=owner.update(cx,|s,cx|{
                 if !s.reference_capture_matches(&timeout_capture,cx)||!s.current_chrome_menu().is_some_and(|p|p.entity_id()==popup_id){return;}
                 // Only replace the loading model, not a result already displayed.
-                if !timeout_popup.read(cx).model.items.iter().any(|item|item.label=="正在核验此引用的目标…"){return;}
-                let (model,icons,commands)=s.reference_context_model(&timeout_capture,&Availability::Failed("目标响应超时，请重试".into()),cx);
+                if !timeout_popup.read(cx).model.items.iter().any(|item|fm_settings::localization::is_text("正在核验此引用的目标…",&item.label)){return;}
+                let (model,icons,commands)=s.reference_context_model(&timeout_capture,&Availability::Failed(fm_settings::localization::tr("目标响应超时，请重试").into()),cx);
                 s.replace_chrome_menu_data(&timeout_popup,model,icons,commands,cx);
             });
         }).detach();
@@ -165,7 +165,7 @@ impl Browser {
         let mut item=|id,label:&str,glyph:Glyph,action:Action|{
             let c=capture.clone();
             let enabled=policy::allowed(action,state) && (action!=Action::Remove||self.preferences.read(cx).sidebar_writable());
-            let disabled=if enabled{None}else{reason(state).or_else(||Some("此目标不适用该操作".into()))};
+            let disabled=if enabled{None}else{reason(state).or_else(||Some(fm_settings::localization::tr("此目标不适用该操作").into()))};
             b.item(id,label,glyph.into(),enabled,None,move|s,cx|s.invoke_reference_context(c.clone(),action,cx)).disabled_reason(disabled)
         };
         let cut=item(78900,"剪切",Glyph::Cut,Action::Cut);
@@ -174,15 +174,15 @@ impl Browser {
         let copy=item(78901,"复制",Glyph::Copy,Action::Copy);
         let open=item(78905,"打开",Glyph::Open,Action::Open);
         let open_tab = item(78920, fm_settings::localization::tr("reference.open_in_tab"), Glyph::Add, Action::OpenInTab);
-        let copy_path=item(78906,if matches!(state,Availability::Ready{..}){"复制路径"}else{"复制保存路径"},Glyph::Link,Action::CopyPath);
+        let copy_path=item(78906,if matches!(state,Availability::Ready{..}){fm_settings::localization::tr("复制路径")}else{fm_settings::localization::tr("复制保存路径")},Glyph::Link,Action::CopyPath);
         let lock=item(78907,"谁在占用",Glyph::Info,Action::LockOwners);
         let terminal=item(78908,"在此处打开终端",Glyph::Open,Action::Terminal);
         let open_with=item(78909,"打开方式",Glyph::OpenWith,Action::OpenWith);
         let properties=item(78911,"属性",Glyph::Info,Action::Properties);
         let full_menu=item(78912,"显示完整 Windows 菜单",Glyph::More,Action::WindowsMenu);
-        let remove=item(78910,if capture.surface==Surface::Bar{"从书签栏移除"}else{"取消固定"},Glyph::Close,Action::Remove);
+        let remove=item(78910,if capture.surface==Surface::Bar{fm_settings::localization::tr("从书签栏移除")}else{fm_settings::localization::tr("取消固定")},Glyph::Close,Action::Remove);
         b.icons.insert(78908,Icon::Terminal);
-        let not_adapted="此引用操作尚未接入安全协调器，请在所在文件夹内操作";
+        let not_adapted=fm_settings::localization::tr("此引用操作尚未接入安全协调器，请在所在文件夹内操作");
         let disabled=|id,label|Item::command(id,label).enabled(false).disabled_reason(Some(not_adapted.into()));
         let edit_or_rename = if capture.surface == Surface::Bar {
             let id = capture.pin.id;
@@ -205,7 +205,7 @@ impl Browser {
             && crate::settings_tab::bookmarks::Folders::read(&self.preferences.read(cx).prefs)
                 .location(capture.pin.id).is_some() {
             let id = capture.pin.id;
-            primary.push(b.item(78919, "移回书签栏", Glyph::Up.into(),
+            primary.push(b.item(78919, fm_settings::localization::tr("移回书签栏"), Glyph::Up.into(),
                 self.preferences.read(cx).sidebar_writable(), None, move |host, cx| {
                     host.place_bookmark(id, None, cx);
                 }));
@@ -231,7 +231,7 @@ impl Browser {
     }
     fn invoke_reference_context_guarded(&mut self,capture:Capture,action:Action,property_generation:Option<u64>,cx:&mut Context<Self>){
         if property_generation.is_some_and(|generation|!self.reference_properties_generation_is_current(generation)){return;}
-        if !self.reference_capture_matches(&capture,cx){self.operation_error("引用已变化，请重新打开菜单".into(),cx);return;}
+        if !self.reference_capture_matches(&capture,cx){self.operation_error(fm_settings::localization::tr("引用已变化，请重新打开菜单").into(),cx);return;}
         match action {
             Action::Remove=>{self.apply_reference(capture.surface,Command::Remove(capture.pin.id),cx);return;},
             Action::CopyPath=>{cx.write_to_clipboard(ClipboardItem::new_string(capture.file.path.to_string_lossy().into_owned()));return;},
@@ -239,11 +239,11 @@ impl Browser {
         }
         if action == Action::WindowsMenu {
             if let Some(screen)=capture.screen {self.open_reference_shell(capture, screen, cx);}
-            else {self.operation_error("系统菜单坐标不可用，请重新打开菜单。".into(), cx);}
+            else {self.operation_error(fm_settings::localization::tr("系统菜单坐标不可用，请重新打开菜单。").into(), cx);}
             return;
         }
         if matches!(action,Action::Rename|Action::Recycle){self.prepare_reference_mutation(capture,action,cx);return;}
-        let Some(permit)=Permit::acquire()else{self.operation_error("目标核验繁忙，请稍后重试".into(),cx);return;};
+        let Some(permit)=Permit::acquire()else{self.operation_error(fm_settings::localization::tr("目标核验繁忙，请稍后重试").into(),cx);return;};
         let file=capture.file.clone();let started=Instant::now();
         let task=cx.background_executor().spawn(async move{
             let _permit=permit;
@@ -260,14 +260,14 @@ impl Browser {
                 let _lease=lease;
                 if property_generation.is_some_and(|generation|!s.reference_properties_generation_is_current(generation)){return;}
                 if !s.reference_capture_matches(&capture,cx){return;}
-                if started.elapsed()>=DEADLINE{s.operation_error("目标核验超时，操作未执行".into(),cx);return;}
-                if !policy::allowed(action,&state){s.operation_error(reason(&state).unwrap_or_else(||"此目标不适用该操作".into()),cx);return;}
+                if started.elapsed()>=DEADLINE{s.operation_error(fm_settings::localization::tr("目标核验超时，操作未执行").into(),cx);return;}
+                if !policy::allowed(action,&state){s.operation_error(reason(&state).unwrap_or_else(||fm_settings::localization::tr("此目标不适用该操作").into()),cx);return;}
                 record(serde_json::json!({"event":"reference_context_dispatch","generation":capture.generation,"preferences_revision":capture.preferences_revision,"action":format!("{action:?}"),"reference_id":capture.pin.id}));
                 let file=capture.file.clone();
                 match action {
                     Action::Copy|Action::Cut=>s.write_captured_clipboard(vec![file],action==Action::Cut,cx),
                     Action::LockOwners=>s.open_lock_owners(vec![file],cx),
-                    Action::Properties=>{if let Err(error)=s.open_reference_properties(capture.clone(),cx){s.operation_error(format!("无法打开属性：{error:?}"),cx);}},
+                    Action::Properties=>{if let Err(error)=s.open_reference_properties(capture.clone(),cx){s.operation_error(fm_settings::localization::format("无法打开属性：{error:?}", &[("error:?", format!("{error:?}"))]),cx);}},
                     Action::OpenInTab => s.open_verified_clicked_tab(capture.session, file, s.clicked_new_tab_destination(cx), cx),
                     Action::Open|Action::OpenWith|Action::Terminal|Action::AdvancedProperties=>{
                         let command=match action{Action::Open=>SystemCommand::Open,Action::OpenWith=>SystemCommand::OpenWith,Action::AdvancedProperties=>SystemCommand::Properties,_=>SystemCommand::Terminal};
@@ -280,16 +280,16 @@ impl Browser {
         }).detach();
     }
     fn prepare_reference_mutation(&mut self,capture:Capture,action:Action,cx:&mut Context<Self>){
-        if self.naming.is_some(){self.operation_error("请先完成当前重命名".into(),cx);return;}
-        let Some(permit)=Permit::acquire()else{self.operation_error("目标核验繁忙，请稍后重试".into(),cx);return;};
+        if self.naming.is_some(){self.operation_error(fm_settings::localization::tr("请先完成当前重命名").into(),cx);return;}
+        let Some(permit)=Permit::acquire()else{self.operation_error(fm_settings::localization::tr("目标核验繁忙，请稍后重试").into(),cx);return;};
         let file=capture.file.clone();let operation=next();let started=Instant::now();
         let task=cx.background_executor().spawn(async move{
             let _permit=permit;
             let _lease=fm_platform_windows::directory_lease(&file.path).map_err(|error|
                 reason(&policy::failure(error.kind(),error.raw_os_error(),error.to_string())).unwrap())?;
             let state=probe(&file);
-            if !policy::allowed(action,&state){return Err(reason(&state).unwrap_or_else(||"目标不可操作".into()));}
-            let parent=file.path.parent().ok_or("磁盘根目录不能重命名或移入回收站")?;
+            if !policy::allowed(action,&state){return Err(reason(&state).unwrap_or_else(||fm_settings::localization::tr("目标不可操作").into()));}
+            let parent=file.path.parent().ok_or(fm_settings::localization::tr("磁盘根目录不能重命名或移入回收站"))?;
             let captured=Runtime::capture(operation,CommandOrigin::Menu,OperationKind::Copy,vec![file.clone()],parent)?;
             let command=if action==Action::Recycle{FileCommand::Recycle}else{FileCommand::Rename{name:String::new()}};
             Ok::<_,String>(FileRequest{schema:OPERATION_SCHEMA,captured,command})
@@ -298,7 +298,7 @@ impl Browser {
             let result=task.await;
             let _=owner.update(cx,|s,cx|{
                 if !s.reference_capture_matches(&capture,cx){return;}
-                if started.elapsed()>=DEADLINE{s.operation_error("目标核验超时，操作未执行".into(),cx);return;}
+                if started.elapsed()>=DEADLINE{s.operation_error(fm_settings::localization::tr("目标核验超时，操作未执行").into(),cx);return;}
                 match result{
                     Ok(request) if action==Action::Rename=>{
                         s.functionality.reference_rename=Some((request.captured.id,capture.clone()));

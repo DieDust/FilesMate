@@ -46,7 +46,7 @@ impl QuickContent {
         if self.mode==Mode::Files || self.term.is_empty(){return;}
         if let Some(session)=&self.session {
             self.folder_pending = session.query(self.ticket, self.term.clone());
-            self.notice=if self.folder_pending {"正在查询正文…"}else{"正文会话已结束"}.into();
+            self.notice=if self.folder_pending {fm_settings::localization::tr("正在查询正文…")}else{fm_settings::localization::tr("正文会话已结束")}.into();
         }
     }
     fn drain(&mut self)->bool {
@@ -54,7 +54,7 @@ impl QuickContent {
         let mut changed=false;
         while let Ok(update)=session.rx.try_recv() {
             match update {
-                Update::Changed=>{self.rows.clear();self.completed=false;self.folder_pending=false;self.notice="目录已变更".into();}
+                Update::Changed=>{self.rows.clear();self.completed=false;self.folder_pending=false;self.notice=fm_settings::localization::tr("目录已变更").into();}
                 Update::Ready(..)=>continue,
                 Update::Rows(ticket,rows) if ticket==self.ticket=>{
                     let epoch=session.epoch.load(Ordering::Acquire);
@@ -110,7 +110,7 @@ impl Browser {
         if saved.query.has_conditions() || saved.category_id!="All" || flags.match_case
             || flags.match_path || flags.regex || flags.extended {
             c.edit();
-            c.notice="全局正文支持词语或短语。请先清除额外的文件筛选条件。".into();
+            c.notice=fm_settings::localization::tr("全局正文支持词语或短语。请先清除额外的文件筛选条件。").into();
             cx.notify();
             return;
         }
@@ -142,7 +142,7 @@ impl Browser {
         query.ticket = ticket;
         let cancel=Cancel::default();
         c.global_cancel=Some(cancel.clone());
-        c.notice="正在查询正文索引…".into();
+        c.notice=fm_settings::localization::tr("正在查询正文索引…").into();
         let started = Instant::now();
         let updates = search_ui::body_progress::start(query, cancel.clone(), cx.background_executor());
         cx.spawn(async move|host,cx|{
@@ -195,7 +195,7 @@ impl Browser {
         let c=&mut self.quick_folder.content;
         c.pending_picker=true;let generation=c.generation;
         let pick=crate::file_dialog::prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,
-            prompt:Some("选择正文检索目录（仅本层）".into())}, cx);
+            prompt:Some(fm_settings::localization::tr("选择正文检索目录（仅本层）").into())}, cx);
         cx.spawn(async move|host,cx|{
             let selected=pick.await;
             let _=host.update(cx,|host,cx|{

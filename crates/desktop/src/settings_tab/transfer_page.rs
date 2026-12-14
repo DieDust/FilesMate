@@ -85,12 +85,9 @@ impl Browser {
             )
             .to_owned()
         } else if snap.running && snap.localsend_port > 0 && !snap.local_ip.is_empty() {
-            format!(
-                "服务运行中 · 本机 {}:{} (LocalSend) · QUIC {}",
-                snap.local_ip, snap.localsend_port, snap.fmlink_port
-            )
+            fm_settings::localization::format("服务运行中 · 本机 {}:{} (LocalSend) · QUIC {}", &[("0", (snap.local_ip).to_string()), ("1", (snap.localsend_port).to_string()), ("2", (snap.fmlink_port).to_string())])
         } else if let Some(notice) = &snap.status_notice {
-            format!("服务状态：{notice}")
+            fm_settings::localization::format("服务状态：{notice}", &[("notice", notice.to_string())])
         } else {
             l10n(
                 "正在启动局域网发现与传输服务…",
@@ -306,7 +303,7 @@ impl Browser {
                                     st.change(|p| p.transfer.device_alias = name, cx);
                                 });
                                 s.sync_transfer_preferences(cx);
-                                s.record_transfer_notice("已更新本机设备名称".into(), cx);
+                                s.record_transfer_notice(fm_settings::localization::tr("已更新本机设备名称").into(), cx);
                             }
                         },
                         cx,
@@ -444,7 +441,7 @@ impl Browser {
                                 st.change(|p| p.transfer.pin = pin, cx);
                             });
                             s.sync_transfer_preferences(cx);
-                            s.record_transfer_notice("已保存 PIN 码".into(), cx);
+                            s.record_transfer_notice(fm_settings::localization::tr("已保存 PIN 码").into(), cx);
                         },
                         cx,
                     )),
@@ -572,7 +569,7 @@ impl Browser {
                 .enumerate()
                 .map(|(idx, path)| {
                     let path_rm = path.clone();
-                    let text = format!("禁止访问：{}", path.display());
+                    let text = fm_settings::localization::format("禁止访问：{}", &[("0", (path.display()).to_string())]);
                     self.transfer_native_item_row(
                         &text,
                         "",
@@ -608,7 +605,7 @@ impl Browser {
                 .enumerate()
                 .map(|(idx, root)| {
                     let id_rm = root.id.clone();
-                    let text = format!("允许访问：{} ({})", root.label, root.path.display());
+                    let text = fm_settings::localization::format("允许访问：{} ({})", &[("0", (root.label).to_string()), ("1", (root.path.display()).to_string())]);
                     self.transfer_native_item_row(
                         &text,
                         "",
@@ -740,7 +737,7 @@ impl Browser {
                 let current_perm = settings_perm_to_transfer(peer.permission);
                 let detail = format!(
                     "{} · {}",
-                    peer.last_ip.as_deref().unwrap_or("局域网设备"),
+                    peer.last_ip.as_deref().unwrap_or(fm_settings::localization::tr("局域网设备")),
                     &peer.fingerprint[..peer.fingerprint.len().min(12)]
                 );
                 self.transfer_native_item_row(
@@ -1025,7 +1022,7 @@ impl Browser {
                         st.change(|p| p.transfer.default_receive_dir = Some(dir.clone()), cx);
                     });
                     s.sync_transfer_preferences(cx);
-                    s.record_transfer_notice(format!("默认接收目录已更新：{}", dir.display()), cx);
+                    s.record_transfer_notice(fm_settings::localization::format("默认接收目录已更新：{}", &[("0", (dir.display()).to_string())]), cx);
                 });
             }
         })
@@ -1092,7 +1089,7 @@ impl Browser {
         }
         let path = std::path::PathBuf::from(&raw);
         if !path.is_absolute() {
-            self.record_transfer_notice("请输入完整绝对路径，例如 D:\\Work".into(), cx);
+            self.record_transfer_notice(fm_settings::localization::tr("请输入完整绝对路径，例如 D:\\Work").into(), cx);
             return;
         }
         self.transfer_ui.settings_custom_path.update(cx, |inp, cx| {

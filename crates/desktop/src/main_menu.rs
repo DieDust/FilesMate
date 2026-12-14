@@ -1,4 +1,5 @@
 //! Live command menus. Frozen chrome components remain presentation-only.
+use fm_settings::localization::tr;
 use crate::*;
 #[path="reference_context.rs"]
 pub(crate) mod reference_context;
@@ -49,7 +50,7 @@ impl Browser {
     fn command_palette_items(&self, builder: &mut Commands, cx: &Context<Self>) -> Vec<Item> {
         use fm_application::context_menu::{implementation, Implementation};
         use fm_contracts::context_menu::{MenuCommand, MENU_COMMANDS};
-        use fm_settings::localization::tr;
+
 
         let mut rows = Vec::new();
         let preferences = &self.preferences.read(cx).prefs;
@@ -127,7 +128,7 @@ impl Browser {
                     files: false,
                     directories: true,
                     multiple: false,
-                    prompt: Some("选择要跳转的文件夹".into()),
+                    prompt: Some(tr("选择要跳转的文件夹").into()),
                 },
                 tab_dir,
                 cx,
@@ -581,7 +582,7 @@ impl Browser {
         let id=pin.id;
         vec![Item::heading(crate::known_folder_labels::pin_caption(&pin).to_owned()),
             b.item(68920,"打开",Glyph::Folder.into(),pin.unavailable.is_none(),None,move|s,cx|s.open_reference(Surface::Bar,id,cx)),
-            b.item(68921,"从书签栏移除",Glyph::Close.into(),true,None,move|s,cx|{s.apply_reference(Surface::Bar,Command::Remove(id),cx);}),
+            b.item(68921,tr("从书签栏移除"),Glyph::Close.into(),true,None,move|s,cx|{s.apply_reference(Surface::Bar,Command::Remove(id),cx);}),
             b.item(68922,"前移",Glyph::SortAscending.into(),index>0,None,move|s,cx|{s.apply_reference(Surface::Bar,Command::Shift{id,down:false},cx);}),
             b.item(68923,"后移",Glyph::SortDescending.into(),index+1<pins.len(),None,move|s,cx|{s.apply_reference(Surface::Bar,Command::Shift{id,down:true},cx);})]
     }
@@ -617,7 +618,7 @@ impl Browser {
                   |host, cx| host.begin_bookmark_folder_editor(crate::settings_tab::bookmarks::FolderAction::Create(None), cx)),
             b.item(68911, "管理书签", Icon::Bookmark, true, None,
                 |host, cx| host.open_bookmark_management(cx)),
-            b.item(68912, "隐藏书签栏", Glyph::Close.into(), writable, None, |host, cx| {
+            b.item(68912, tr("隐藏书签栏"), Glyph::Close.into(), writable, None, |host, cx| {
                 host.preferences.update(cx, |state, cx| state.change(|prefs| prefs.bookmark_bar_visible = false, cx));
             }),
         ]);
@@ -786,14 +787,14 @@ impl Browser {
         {
             if fm_platform_windows::elevation::is_elevated() {
                 rows.push(
-                    Item::command(68670, "当前已以管理员身份运行")
+                    Item::command(68670, tr("当前已以管理员身份运行"))
                         .enabled(false),
                 );
                 b.icons.insert(68670, Glyph::Info.into());
             } else {
                 rows.push(b.item(
                     68670,
-                    "以管理员身份重启",
+                    tr("以管理员身份重启"),
                     Glyph::Info.into(),
                     true,
                     None,
@@ -804,9 +805,9 @@ impl Browser {
         rows.push(b.item(
             68671,
             if crate::debug_console::is_debug_mode() {
-                "诊断与调试台（记录中）"
+                tr("诊断与调试台（记录中）")
             } else {
-                "诊断与调试台"
+                tr("诊断与调试台")
             },
             Glyph::History.into(),
             true,

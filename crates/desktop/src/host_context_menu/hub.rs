@@ -121,7 +121,7 @@ impl OperationHub {
                 crate::debug_console::Category::Shell
             },
             "shell.menu.finished",
-            format!("Windows 完整右键菜单完成：{}", self.message),
+            fm_settings::localization::format("Windows 完整右键菜单完成：{}", &[("0", (self.message).to_string())]),
             format!(
                 "id={id} files_may_have_changed={}",
                 self.shell.controller.effects().files_may_have_changed
@@ -162,7 +162,7 @@ impl OperationHub {
                 crate::debug_console::emit(
                     crate::debug_console::Category::Anomaly,
                     "shell.menu.failed",
-                    format!("Windows 完整右键菜单失败：{message}"),
+                    fm_settings::localization::format("Windows 完整右键菜单失败：{message}", &[("message", message.to_string())]),
                     format!("global_notice={global_notice} reserved={}", self.shell.reservation.is_some()),
                     self.shell.files.first().map(|f| f.path.display().to_string()),
                 );
@@ -195,7 +195,7 @@ impl OperationHub {
                 if requested && self.shell.reservation.is_none()
                     && !effects.files_may_have_changed && !effects.outcome_unknown
                     && *self.shell.controller.phase()==Phase::Closed {
-                    self.message="Windows 菜单已关闭，未执行命令".into();
+                    self.message=fm_settings::localization::tr("Windows 菜单已关闭，未执行命令").into();
                 }
             }
             cx.notify();

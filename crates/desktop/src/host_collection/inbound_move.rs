@@ -73,7 +73,7 @@ impl OperationHub {
             let (_,moved)=self.inbound_receipts.remove(&id).expect("pending source receipt");
             record(serde_json::json!({"event":"incoming_move_terminal","operation":id,"confirmed":moved&&ack,"source_receipt_accepted":ack,"source_cleanup_requested":false}));
             if moved&&!ack {
-                self.message="文件已移动并保留撤销记录，但来源程序未确认系统回执；请核验两端".into();
+                self.message=fm_settings::localization::tr("文件已移动并保留撤销记录，但来源程序未确认系统回执；请核验两端").into();
                 self.terminal_message=None;self.revision=self.revision.wrapping_add(1);cx.notify();
             }
         }

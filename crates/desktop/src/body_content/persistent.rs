@@ -520,7 +520,7 @@ fn index_error(error: rusqlite::Error) -> String {
     if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
         return "正文索引存储空间不足，已保留可用结果".into();
     }
-    format!("本地正文索引暂不可用（{error}）")
+    fm_settings::localization::format("本地正文索引暂不可用（{error}）", &[("error", error.to_string())])
 }
 
 const WARM_PROBE_LIMIT: usize = 6;
@@ -710,7 +710,7 @@ pub(super) fn search(query: Query, cancel: &Cancel, source: u64,
             return Ok(finish(&query, &state, sent.len(), first, started, displayed_warm_scope));
         }
         let message = if state.remaining > 0 {
-            format!("正在同步正文索引 · {}/{}", state.covered + state.skipped, state.total)
+            fm_settings::localization::format("正在同步正文索引 · {}/{}", &[("0", (state.covered + state.skipped).to_string()), ("1", (state.total).to_string())])
         } else if displayed_warm_scope || !sent.is_empty() {
             String::new()
         } else {
@@ -735,7 +735,7 @@ fn finish(query: &Query, state: &State, hits: usize, first: Option<u128>, starte
         "partial": state.partial, "materialized_scope": warm,
     }));
     if state.partial || state.skipped != 0 {
-        format!("已索引 {} 份文档 · 部分文档未收录", state.covered)
+        fm_settings::localization::format("已索引 {} 份文档 · 部分文档未收录", &[("0", (state.covered).to_string())])
     } else {
         String::new()
     }

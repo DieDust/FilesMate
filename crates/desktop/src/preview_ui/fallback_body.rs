@@ -93,7 +93,7 @@ impl PreviewWindow {
         let office=crate::office_native::eligible(&self.file.path);
         let office_detail=office.then(||{
             let ext=self.file.path.extension().and_then(|v|v.to_str()).unwrap_or("").to_ascii_uppercase();
-            let size=self.information.as_ref().and_then(|i|i.size).map_or(String::new(),|n|format!(" · {n} 字节"));
+            let size=self.information.as_ref().and_then(|i|i.size).map_or(String::new(),|n|fm_settings::localization::format(" · {n} 字节", &[("n", n.to_string())]));
             format!("{ext}{size} · {}\n{}",self.file.path.file_name().unwrap_or_default().to_string_lossy(),
                 detail.chars().take(300).collect::<String>())
         });

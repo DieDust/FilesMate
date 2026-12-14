@@ -98,7 +98,7 @@ impl Browser {
         if paths.move_transfer().is_some() {
             match destination {
                 DropDestination::Directory{file,origin,row}=>self.receive_native_move(paths,file,origin,row,cx),
-                DropDestination::References(_)|DropDestination::Tabs|DropDestination::PaneTabs(_)|DropDestination::Recycle{..}=>self.navigation_drop_notice("系统移动只能投放到文件目录；未添加导航引用".into(),cx),
+                DropDestination::References(_)|DropDestination::Tabs|DropDestination::PaneTabs(_)|DropDestination::Recycle{..}=>self.navigation_drop_notice(fm_settings::localization::tr("系统移动只能投放到文件目录；未添加导航引用").into(),cx),
             }
             return;
         }
@@ -106,7 +106,7 @@ impl Browser {
         // A path-only or unnegotiated platform event is still COPY-only.
         if matches!(destination, DropDestination::Directory { .. })
             && (modifiers.shift || modifiers.alt) {
-            self.navigation_drop_notice("系统入站拖放目前只支持复制；未执行移动或链接".into(), cx);
+            self.navigation_drop_notice(fm_settings::localization::tr("系统入站拖放目前只支持复制；未执行移动或链接").into(), cx);
             return;
         }
         self.receive_drop(Incoming::External(paths.paths().to_vec()), destination, modifiers, cx);
@@ -142,14 +142,14 @@ impl Browser {
         modifiers: Modifiers, cx: &mut Context<Self>) {
         self.sync_collection(cx);
         if self.session_closing.is_some() || self.collection_busy(cx) || self.pending_operations.len() >= 4 {
-            self.navigation_drop_notice("当前有操作进行中；未接受拖放".into(), cx); return;
+            self.navigation_drop_notice(fm_settings::localization::tr("当前有操作进行中；未接受拖放").into(), cx); return;
         }
         let source_claim=match &incoming {Incoming::Internal(_,claim)=>Some(claim.clone()),_=>None};
         let reference = match &incoming {
             Incoming::Internal(FileDragSource::Collection(r),_) => Some(r.clone()), _ => None,
         };
         if reference.as_ref().is_some_and(|r| !r.current(cx)) {
-            self.navigation_drop_notice("拖放引用源已变化；未执行操作".into(), cx); return;
+            self.navigation_drop_notice(fm_settings::localization::tr("拖放引用源已变化；未执行操作").into(), cx); return;
         }
         if matches!(destination, DropDestination::Recycle { .. }) && !crate::drag_destination::recycle_allowed(modifiers) {
             self.navigation_drop_notice(fm_settings::localization::tr("drag.destination.invalid").into(), cx);
@@ -158,10 +158,10 @@ impl Browser {
         let original = self.preferences.read(cx).prefs.clone();
         if let DropDestination::References(target) = &destination {
             if !self.preferences.read(cx).sidebar_writable() {
-                self.navigation_drop_notice("当前配置为只读；未添加书签引用".into(), cx); return;
+                self.navigation_drop_notice(fm_settings::localization::tr("当前配置为只读；未添加书签引用").into(), cx); return;
             }
             if !target.exists(&original) {
-                self.navigation_drop_notice("书签目标已移除；未添加引用".into(), cx); return;
+                self.navigation_drop_notice(fm_settings::localization::tr("书签目标已移除；未添加引用").into(), cx); return;
             }
         }
         // Capture the destination before waiting for the source actor.
@@ -205,22 +205,22 @@ impl Browser {
             let files = if let Some((ticket,rx)) = source {
                 match rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|e|e.to_string())? {
                     DirectoryUpdate::Captured {ticket:actual,request:id,result} if actual==ticket && id==request => result?,
-                    _ => return Err("拖放捕获回执不匹配；未执行操作".into()),
+                    _ => return Err(fm_settings::localization::tr("拖放捕获回执不匹配；未执行操作").into()),
                 }
             } else if let Some(paths) = paths {
                 if paths.is_empty() || paths.len() > DIRECTORY_OPERATION_LIMIT {
-                    return Err("拖放需要 1–1024 项；未执行部分操作".to_string());
+                    return Err(fm_settings::localization::tr("拖放需要 1–1024 项；未执行部分操作").to_string());
                 }
                 paths.iter().map(|path| fm_platform_windows::locate(path).map_err(|e|e.to_string()))
                     .collect::<Result<Vec<_>,_>>()?
-            } else { captured.ok_or("拖放源缺失")? };
+            } else { captured.ok_or(fm_settings::localization::tr("拖放源缺失"))? };
             use fm_platform_windows::native_drag as native;
             let kind = match &background_destination {
                 DropDestination::Tabs | DropDestination::PaneTabs(_) => {native::validate_directory_references(&files)?; None},
                 DropDestination::References(_) => {
                     for file in &files {
                         let entry=fm_platform_windows::inspect(&file.path).map_err(|e|e.to_string())?;
-                        if entry.file!=*file || entry.is_link {return Err("引用源已变化或是链接；未添加部分引用".into());}
+                        if entry.file!=*file || entry.is_link {return Err(fm_settings::localization::tr("引用源已变化或是链接；未添加部分引用").into());}
                     }
                     None
                 },
@@ -254,7 +254,7 @@ impl Browser {
                 if source_claim.as_ref().is_some_and(|claim|!claim.valid()) || s.collection.epoch != epoch || s.session_closing.is_some() || s.collection_busy(cx)
                     || s.tabs[s.active].session.id != session
                     || reference.as_ref().is_some_and(|r| !r.current(cx)) {
-                    s.navigation_drop_notice("拖放期间窗口、来源或操作状态已变化；未执行操作".into(),cx); return;
+                    s.navigation_drop_notice(fm_settings::localization::tr("拖放期间窗口、来源或操作状态已变化；未执行操作").into(),cx); return;
                 }
                 let (files,kind) = match result {
                     Ok(Some(PreparedDrop::Files { files, kind })) => (files, kind),
@@ -270,7 +270,7 @@ impl Browser {
                 match destination {
                     DropDestination::Tabs => {
                         if s.tabs[s.active].session.directory != source_directory {
-                            s.navigation_drop_notice("拖放期间目录已变化；未新增标签".into(),cx);return;
+                            s.navigation_drop_notice(fm_settings::localization::tr("拖放期间目录已变化；未新增标签").into(),cx);return;
                         }
                         s.commit_dropped_tabs(&files,cx);
                     },
@@ -288,13 +288,13 @@ impl Browser {
                             || state.prefs.bookmark_next_id != original.bookmark_next_id
                             || target.surface() == fm_settings::bookmarks::Surface::Bar
                                 && state.prefs.extensions.get(FOLDERS) != original.extensions.get(FOLDERS) {
-                            s.navigation_drop_notice("书签列表已变化；未添加引用".into(),cx); return;
+                            s.navigation_drop_notice(fm_settings::localization::tr("书签列表已变化；未添加引用").into(),cx); return;
                         }
                         let result = prepare_reference_drop(&state.prefs, target, &files);
                         match result {
                             Ok((candidate,selected)) => {
                                 if s.commit_dropped_pins(target.surface(), candidate, selected, cx) {
-                                    s.navigation_drop_feedback("已添加快捷入口".into(), cx);
+                                    s.navigation_drop_feedback(fm_settings::localization::tr("已添加快捷入口").into(), cx);
                                     if let ReferenceDropTarget::Folder(folder) = target {
                                         s.refresh_bookmark_drop_folder(folder, cx);
                                     }
@@ -396,7 +396,7 @@ impl Browser {
         self.collection_receive(Incoming::Internal(source.source.clone(),source.claim.clone()),cx);
     }
     pub(crate) fn collection_drop_external(&mut self,paths:&ExternalPaths,cx:&mut Context<Self>) {
-        if paths.move_transfer().is_some(){self.operation_error("系统移动不能加入收纳引用；未执行操作".into(),cx);return;}
+        if paths.move_transfer().is_some(){self.operation_error(fm_settings::localization::tr("系统移动不能加入收纳引用；未执行操作").into(),cx);return;}
         if paths.paths().is_empty() || paths.paths().len()>fm_settings::collection::ITEM_LIMIT {
             self.operation_error(fm_settings::localization::tr("收纳每次最多接收 256 项；未添加部分引用").into(),cx);return;
         }

@@ -87,14 +87,14 @@ pub(crate) fn unavailable_for_root(id: &str, root: &Path) -> Option<&'static str
         return None;
     }
     if root.to_str().is_none() {
-        return Some("当前配置目录的路径不支持标签排序");
+        return Some(fm_settings::localization::tr("当前配置目录的路径不支持标签排序"));
     }
     // This is the tag repository's configured root, not the browsed directory.
     // The reader rejects UNC URI roots; an absent local DB is a known empty store.
     let local = root.has_root()
         && matches!(root.components().next(),Some(Component::Prefix(p))
         if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)));
-    (!local).then_some("当前配置目录不支持标签排序，请使用本地配置目录")
+    (!local).then_some(fm_settings::localization::tr("当前配置目录不支持标签排序，请使用本地配置目录"))
 }
 pub(crate) fn unavailable(id: &str) -> Option<&'static str> {
     unavailable_for_root(id, &fm_application::data_directory())

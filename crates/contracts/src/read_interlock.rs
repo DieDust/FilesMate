@@ -3,7 +3,7 @@ use crate::Cancel;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{Arc, Condvar, Mutex, OnceLock, mpsc::SyncSender},
     time::{Duration, Instant},
 };
 
@@ -57,6 +57,7 @@ struct Active {
     key: String,
     recursive: bool,
     cancel: Cancel,
+    watch_wake: Option<SyncSender<()>>,
 }
 #[derive(Default)]
 struct State {
@@ -116,7 +117,17 @@ impl ReadInterlock {
         recursive: bool,
         parent: &Cancel,
     ) -> Result<ReadGuard, String> {
-        self.enter_impl(path, recursive, parent, false)
+        self.enter_impl(path, recursive, parent, false, None)
+    }
+    /// A directory watch holds an OS handle even when the worker is asleep.
+    /// Wake the owner on both edges of a pause. Only dropping its read guard
+    /// after native close can allow the mutation to proceed.
+    pub fn enter_watch(
+        self: &Arc<Self>,
+        path: &Path,
+        wake: &SyncSender<()>,
+    ) -> Result<ReadGuard, String> {
+        self.enter_impl(path, true, &Cancel::default(), false, Some(wake))
     }
     /// For explicit identity refreshes on a worker. Keep the request queued
     /// through a file operation, while allowing newer navigation to cancel it.
@@ -126,10 +137,11 @@ impl ReadInterlock {
         recursive: bool,
         parent: &Cancel,
     ) -> Result<ReadGuard, String> {
-        self.enter_impl(path, recursive, parent, true)
+        self.enter_impl(path, recursive, parent, true, None)
     }
     fn enter_impl(
         self: &Arc<Self>, path: &Path, recursive: bool, parent: &Cancel, wait: bool,
+        watch_wake: Option<&SyncSender<()>>,
     ) -> Result<ReadGuard, String> {
         let key = path_key(path);
         let mut s = self.state.lock().map_err(|e| e.to_string())?;
@@ -158,6 +170,7 @@ impl ReadInterlock {
                 key,
                 recursive,
                 cancel: cancel.clone(),
+                watch_wake: watch_wake.cloned(),
             },
         );
         Ok(ReadGuard {
@@ -196,18 +209,24 @@ impl ReadInterlock {
         s.next += 1;
         let id = s.next;
         s.pauses.insert(id, keys.clone());
+        let mut watches = Vec::new();
         for r in s.reads.values() {
             if keys
                 .iter()
                 .any(|k| under(&r.key, k) || (r.recursive && under(k, &r.key)))
             {
                 r.cancel.cancel();
+                if let Some(wake) = &r.watch_wake {
+                    let _ = wake.try_send(());
+                    watches.push(wake.clone());
+                }
             }
         }
         let mut guard = PauseGuard {
             owner: self.clone(),
             id,
             remote: None,
+            watches,
         };
         while s.reads.values().any(|r| {
             keys.iter()
@@ -249,6 +268,7 @@ pub struct PauseGuard {
     owner: Arc<ReadInterlock>,
     id: u64,
     remote: Option<Box<dyn Send>>,
+    watches: Vec<SyncSender<()>>,
 }
 impl Drop for PauseGuard {
     fn drop(&mut self) {
@@ -257,11 +277,38 @@ impl Drop for PauseGuard {
             s.pauses.remove(&self.id);
             self.owner.changed.notify_all();
         }
+        for wake in &self.watches {
+            let _ = wake.try_send(());
+        }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn watch_wakes_on_both_edges_and_pause_still_waits_for_close() {
+        let gate = Arc::new(ReadInterlock::default());
+        let path = PathBuf::from(r"Q:\owned\incoming");
+        let (wake, events) = std::sync::mpsc::sync_channel(1);
+        let lease = gate.enter_watch(&path, &wake).unwrap();
+        let (other, unrelated) = std::sync::mpsc::sync_channel(1);
+        let _other = gate.enter_watch(Path::new(r"Q:\owned\incoming2"), &other).unwrap();
+        let worker_gate = gate.clone();
+        let child = path.join("rename.txt");
+        let worker = std::thread::spawn(move || worker_gate.pause(&[child], &Cancel::default()).unwrap());
+        events.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(lease.cancel.is_cancelled());
+        assert!(!worker.is_finished());
+        drop(lease);
+        let pause = worker.join().unwrap();
+        assert!(gate.enter_watch(&path, &wake).is_err());
+        assert!(events.try_recv().is_err());
+        drop(pause);
+        events.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(gate.enter_watch(&path, &wake).is_ok());
+        assert!(unrelated.try_recv().is_err());
+    }
+
     #[test]
     fn refresh_waits_for_mutation_and_a_superseded_refresh_can_cancel() {
         let gate = Arc::new(ReadInterlock::default());

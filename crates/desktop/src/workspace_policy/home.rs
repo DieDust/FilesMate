@@ -111,7 +111,7 @@ impl Browser {
             }
         };
         if !workspace_host::move_layout_to_page(self, source, target, cx) {
-            self.operation_error("无法保留当前分栏布局，暂时无法打开主页。".into(), cx);
+            self.operation_error(fm_settings::localization::tr("无法保留当前分栏布局，暂时无法打开主页。").into(), cx);
             return Reply::TabActivation;
         }
         self.tabs[target].home_pane_return_session = Some(source_session);

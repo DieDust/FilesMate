@@ -452,12 +452,12 @@ impl OperationHub {
             return;
         }
         if self.busy || self.elevation_running.is_some() {
-            self.message = "请等待当前文件操作结束".into();
+            self.message = fm_settings::localization::tr("请等待当前文件操作结束").into();
             cx.notify();
             return;
         }
         let op = pending.op;
-        let label = op.action_label();
+        let label = fm_settings::localization::tr(op.action_label());
         let affected = op.affected_paths();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         match std::thread::Builder::new()
@@ -469,10 +469,10 @@ impl OperationHub {
             Ok(_) => {
                 self.busy = true;
                 self.elevation_running = Some((rx, affected, label));
-                self.message = format!("正在请求管理员权限以{label}…");
+                self.message = fm_settings::localization::format("正在请求管理员权限以{label}…", &[("label", label.to_string())]);
             }
             Err(e) => {
-                self.message = format!("无法启动提权线程：{e}");
+                self.message = fm_settings::localization::format("无法启动提权线程：{e}", &[("e", e.to_string())]);
             }
         }
         self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
@@ -492,7 +492,7 @@ impl OperationHub {
         let result = match rx.try_recv() {
             Ok(res) => res,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err("管理员操作线程意外结束，请检查目标位置".into())
+                Err(fm_settings::localization::tr("管理员操作线程意外结束，请检查目标位置").into())
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
         };
@@ -506,15 +506,11 @@ impl OperationHub {
                     self.revision = self.revision.wrapping_add(1);
                 }
                 if outcome.failed.is_empty() {
-                    self.message = format!("已以管理员权限完成{label}（{} 项）", outcome.succeeded);
+                    self.message = fm_settings::localization::format("已以管理员权限完成{label}（{} 项）", &[("label", label.to_string()), ("0", (outcome.succeeded).to_string())]);
                     self.terminal_message = Some(self.message.clone());
                 } else {
                     let err_preview = outcome.failed.iter().take(2).cloned().collect::<Vec<_>>().join(" · ");
-                    self.message = format!(
-                        "管理员{label}部分失败（成功 {} 项，失败 {} 项）：{err_preview}",
-                        outcome.succeeded,
-                        outcome.failed.len()
-                    );
+                    self.message = fm_settings::localization::format("管理员{label}部分失败（成功 {} 项，失败 {} 项）：{err_preview}", &[("label", label.to_string()), ("0", (outcome.succeeded).to_string()), ("1", (outcome.failed.len()).to_string()), ("err_preview", err_preview.to_string())]);
                     self.terminal_message = None;
                 }
             }
@@ -603,7 +599,7 @@ impl OperationHub {
                                         debug_console::emit(
                                             debug_console::Category::Shell,
                                             "shell.system.open",
-                                            format!("已通过系统执行「{label}」（{} 项）", report.request.files.len()),
+                                            fm_settings::localization::format("已通过系统执行「{label}」（{} 项）", &[("label", label.to_string()), ("0", (report.request.files.len()).to_string())]),
                                             format!("req={} session={}", report.request.id, report.request.session),
                                             first_path,
                                         );
@@ -613,7 +609,7 @@ impl OperationHub {
                                     debug_console::emit(
                                         debug_console::Category::Anomaly,
                                         "anomaly.system_failed",
-                                        format!("系统命令「{label}」失败：{err}"),
+                                        fm_settings::localization::format("系统命令「{label}」失败：{err}", &[("label", label.to_string()), ("err", err.to_string())]),
                                         format!("req={} session={}", report.request.id, report.request.session),
                                         first_path,
                                     );
@@ -733,7 +729,7 @@ impl OperationHub {
             request.files.first().map(|file|(owner,file.clone()))
         }else{None};
         if property.as_ref().is_some_and(|target|self.native_property_sheets.values().any(|current|current==target)){
-            self.message="此项目的 Windows 属性已打开或正在打开".into();cx.notify();return;
+            self.message=fm_settings::localization::tr("此项目的 Windows 属性已打开或正在打开").into();cx.notify();return;
         }
         record(serde_json::json!({"event":"system_command_captured","request":request}));
         let id = request.id;
@@ -2362,7 +2358,7 @@ impl Browser {
             debug_console::emit(
                 debug_console::Category::Action,
                 "user.refresh",
-                format!("手动刷新当前目录：{dir}"),
+                fm_settings::localization::format("手动刷新当前目录：{dir}", &[("dir", dir.to_string())]),
                 format!("rows={} cache={}", self.count(), self.tabs[self.active].cache.len()),
                 Some(dir),
             );
@@ -2635,7 +2631,7 @@ impl Browser {
             debug_console::emit(
                 debug_console::Category::Directory,
                 "dir.rebind.start",
-                format!("开始目录身份复核（{} 项，保留旧行={}）", requests.len(), preserve_refresh_rows),
+                fm_settings::localization::format("开始目录身份复核（{} 项，保留旧行={}）", &[("0", (requests.len()).to_string()), ("1", (preserve_refresh_rows).to_string())]),
                 format!("changes={} active_cache={}", changes.len(), self.tabs.get(self.active).map_or(0, |t| t.cache.len())),
                 self.tabs.get(self.active).map(|t| t.session.directory.display().to_string()),
             );
@@ -2644,7 +2640,7 @@ impl Browser {
             debug_console::emit(
                 debug_console::Category::Anomaly,
                 "anomaly.rebind_dispatch_failed",
-                format!("目录身份复核派发暂忙，已保留当前列表并安排自动重试：{e}"),
+                fm_settings::localization::format("目录身份复核派发暂忙，已保留当前列表并安排自动重试：{e}", &[("e", e.to_string())]),
                 format!("preserve_refresh_rows={preserve_refresh_rows} tabs={}", requested.len()),
                 self.tabs.get(self.active).map(|t| t.session.directory.display().to_string()),
             );
@@ -2780,7 +2776,7 @@ impl Browser {
         debug_console::emit(
             debug_console::Category::Directory,
             "dir.navigate",
-            format!("切换到目录：{}", path.display()),
+            fm_settings::localization::format("切换到目录：{}", &[("0", (path.display()).to_string())]),
             format!("tab={index} session={} remember={remember}", self.tabs[index].session.id),
             Some(path.display().to_string()),
         );
@@ -3021,27 +3017,27 @@ impl Browser {
         let windows = debug_console::collect_workspace_snapshot(cx);
         match debug_console::export_report(false, &windows) {
             Ok(dir) => {
-                self.operation_notice(format!("诊断报告已导出至 {}", dir.display()), cx);
+                self.operation_notice(fm_settings::localization::format("诊断报告已导出至 {}", &[("0", (dir.display()).to_string())]), cx);
                 #[cfg(windows)]
                 {
                     let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
                 }
             }
             Err(err) => {
-                self.operation_error(format!("导出诊断报告失败：{err}"), cx);
+                self.operation_error(fm_settings::localization::format("导出诊断报告失败：{err}", &[("err", err.to_string())]), cx);
             }
         }
     }
 
     pub(crate) fn diagnostic_window_snapshot(&self, cx: &App) -> debug_console::WindowSnapshot {
         let role = if self.picker_session.is_some() {
-            "系统文件框".to_owned()
+            fm_settings::localization::tr("系统文件框").to_owned()
         } else if !self.is_primary {
-            "独立搜索框".to_owned()
+            fm_settings::localization::tr("独立搜索框").to_owned()
         } else if let Some(binding) = &self.workspace {
-            format!("分栏窗格({:?})", binding.panel)
+            fm_settings::localization::format("分栏窗格({:?})", &[("0:?", format!("{:?}", binding.panel))])
         } else {
-            "主窗口".to_owned()
+            fm_settings::localization::tr("主窗口").to_owned()
         };
         let tabs = self
             .tabs
@@ -3128,7 +3124,7 @@ impl Browser {
                 debug_console::emit(
                     debug_console::Category::Directory,
                     "dir.rebind.auto_retry",
-                    format!("自动重试目录身份复核（第 {attempt} 次）"),
+                    fm_settings::localization::format("自动重试目录身份复核（第 {attempt} 次）", &[("attempt", attempt.to_string())]),
                     String::new(),
                     self.tabs
                         .get(self.active)
@@ -3191,7 +3187,7 @@ impl Browser {
                     } else {
                         "anomaly.empty_cache_self_heal"
                     },
-                    format!("检测到可见列表缓存为空（{rows} 项），已自动补拉首屏数据"),
+                    fm_settings::localization::format("检测到可见列表缓存为空（{rows} 项），已自动补拉首屏数据", &[("rows", rows.to_string())]),
                     format!("top={top} range={base}..{end} was_pending={was_pending}"),
                     Some(dir_path),
                 );
@@ -3218,7 +3214,7 @@ impl Browser {
             debug_console::emit(
                 debug_console::Category::Directory,
                 "anomaly.desync_blank_self_heal",
-                format!("检测到目录投影与行缓存失步（{rows} 项为空白行），自动触发恢复同步"),
+                fm_settings::localization::format("检测到目录投影与行缓存失步（{rows} 项为空白行），自动触发恢复同步", &[("rows", rows.to_string())]),
                 format!("top={top} dir_ticket={:?} view_ticket={:?} query_generation={} view_query_generation={} cache_epoch={}",
                     t.directory_ticket, v.ticket, t.query_generation, v.query_generation, v.cache_epoch),
                 Some(dir_path),
@@ -3329,7 +3325,7 @@ impl Browser {
                                 debug_console::emit(
                                     debug_console::Category::Directory,
                                     "dir.rebind.ok",
-                                    format!("目录身份复核成功：{}", file.path.display()),
+                                    fm_settings::localization::format("目录身份复核成功：{}", &[("0", (file.path.display()).to_string())]),
                                     format!("ticket={}:{} cache={}", ticket.session, ticket.generation, t.cache.len()),
                                     Some(file.path.display().to_string()),
                                 );
@@ -3398,7 +3394,7 @@ impl Browser {
                                 debug_console::emit(
                                     debug_console::Category::Anomaly,
                                     "anomaly.root_unavailable",
-                                    format!("目录身份复核失败（已降级不可用）：{e}"),
+                                    fm_settings::localization::format("目录身份复核失败（已降级不可用）：{e}", &[("e", e.to_string())]),
                                     format!("ticket={}:{} prev_cache={}", ticket.session, ticket.generation, t.cache.len()),
                                     Some(t.session.directory.display().to_string()),
                                 );
@@ -3890,7 +3886,7 @@ impl Browser {
                         debug_console::emit(
                             debug_console::Category::Anomaly,
                             "anomaly.view_empty_cache",
-                            format!("目录视图已更新但行缓存为空（{next_rows} 项），将自动补拉首屏"),
+                            fm_settings::localization::format("目录视图已更新但行缓存为空（{next_rows} 项），将自动补拉首屏", &[("next_rows", next_rows.to_string())]),
                             format!(
                                 "rev={next_revision} state={next_state_str} prev_rows={prev_rows} prev_cache={prev_cache} incoming_cached={next_incoming_cached}"
                             ),
@@ -3903,10 +3899,7 @@ impl Browser {
                         debug_console::emit(
                             debug_console::Category::Directory,
                             "dir.view",
-                            format!(
-                                "目录视图更新：{} 项（缓存 {prev_cache}→{after_cache}，{next_state_str}）",
-                                next_rows
-                            ),
+                            fm_settings::localization::format("目录视图更新：{} 项（缓存 {prev_cache}→{after_cache}，{next_state_str}）", &[("0", (next_rows).to_string()), ("prev_cache", prev_cache.to_string()), ("after_cache", after_cache.to_string()), ("next_state_str", next_state_str.to_string())]),
                             format!(
                                 "rev={next_revision} ticket={}:{} qgen={} incoming={next_incoming_cached}",
                                 v.ticket.session, v.ticket.generation, v.query_generation
@@ -4127,7 +4120,7 @@ impl Browser {
                     debug_console::emit(
                         debug_console::Category::Anomaly,
                         "dir.error",
-                        format!("目录读取出错：{message}"),
+                        fm_settings::localization::format("目录读取出错：{message}", &[("message", message.to_string())]),
                         format!("ticket={}:{} dir={}", ticket.session, ticket.generation, t.session.directory.display()),
                         Some(t.session.directory.display().to_string()),
                     );
@@ -5055,7 +5048,7 @@ impl Browser {
             if self.naming.as_ref().is_some_and(|request|request.captured.id==*operation)
                 && !self.reference_capture_matches(capture,cx) {
                 self.naming=None;self.functionality.reference_rename=None;
-                self.operation_error("引用已变化，重命名未执行；请重新打开目标菜单".into(),cx);return;
+                self.operation_error(fm_settings::localization::tr("引用已变化，重命名未执行；请重新打开目标菜单").into(),cx);return;
             }
         }
         if self.workspace_policy.inline_rename.is_some() {
@@ -5075,8 +5068,7 @@ impl Browser {
             let name = self.name_input.read(cx).buffer.text.clone();
             let pending_focus = (self.workspace_policy.inline_create.is_some()
                 || self.workspace_policy.inline_rename.is_some()).then(|| {
-                directory_focus::OperationFocus::capture(&self.tabs[self.active],
-                    request.captured.id, request.captured.target.path.join(&name))
+                directory_focus::OperationFocus::capture(&self.tabs[self.active], &request, &name)
             }).flatten();
             self.workspace_policy.cancel_rename();
             self.workspace_policy.pending_operation_focus = pending_focus;
@@ -5185,7 +5177,7 @@ impl Browser {
                     }
                 });
             }
-            Ok(_) => self.operation_error("目标文件夹已变化，请重新粘贴".into(), cx),
+            Ok(_) => self.operation_error(fm_settings::localization::tr("目标文件夹已变化，请重新粘贴").into(), cx),
             Err(e) => self.operation_error(e, cx),
         }
     }
@@ -5894,6 +5886,16 @@ impl Browser {
                     }
                 }
                 semantic::Route::FileContextCommand { .. } => {}
+                semantic::Route::PickerConfirm if self.is_picker() && action == Action::Click => {
+                    self.picker_trigger_confirm(w, cx);
+                }
+                semantic::Route::PickerCancel if self.is_picker() && action == Action::Click => {
+                    self.picker_cancel(Some(w), cx);
+                }
+                semantic::Route::PickerUseWindows if self.is_picker() && action == Action::Click => {
+                    self.picker_switch_to_system(w, cx);
+                }
+                semantic::Route::PickerConfirm | semantic::Route::PickerCancel | semantic::Route::PickerUseWindows => {}
                 semantic::Route::InlineCreate { session } => {
                     // Selecting the pending item commits its editor, just like activating its icon.
                     if self.inline_create_visible() && self.tabs[self.active].session.id==session
@@ -6818,7 +6820,7 @@ impl Render for Browser {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(if crate::ui_style::color_math::dark_surface(t.canvas) { 0xFCD34D } else { 0xB45309 }))
-                            .child("管理员"),
+                            .child(fm_settings::localization::tr("管理员")),
                     )
                     .child(win_controls)
                     .into_any_element()
@@ -6865,7 +6867,7 @@ impl Render for Browser {
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
         if matches!(self.tags.mode, host_tags::Mode::Results(_)) {
-            let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, w, cx));
+            let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, &frame, w, cx));
             let filtered = self.render_tag_file_browser(tabs, density, viewport_width, content_width, sidebar_width, &frame, w, cx);
             return div().size_full().relative().flex().flex_col()
                 .child(div().flex_1().min_h_0().child(filtered))
@@ -6875,7 +6877,7 @@ impl Render for Browser {
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
         }
         if self.tabs[self.active].kind == TabKind::Home {
-            let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, w, cx));
+            let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, &frame, w, cx));
             let ntfs_banner = self.render_ntfs_first_run_banner(cx);
             let page=div().size_full().relative().flex().flex_col()
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
@@ -6889,7 +6891,7 @@ impl Render for Browser {
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
         if self.tabs[self.active].kind == TabKind::Recycle {
-            let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, w, cx));
+            let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, &frame, w, cx));
             let page=div().size_full().relative().flex().flex_col()
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_recycle_page(top,&frame,w,cx)))
@@ -7648,7 +7650,7 @@ impl Render for Browser {
                 bar.bg(crate::ui_style::surface(&t, t.panel))
             });
         let (bookmarks_slot, status_slot) = if self.is_picker() {
-            (div().into_any_element(), self.render_picker_footer(&t, w, cx))
+            (div().into_any_element(), self.render_picker_footer(&t, &frame, w, cx))
         } else {
             (
                 self.render_bookmark_bar(viewport_width, sidebar_width, w, cx),

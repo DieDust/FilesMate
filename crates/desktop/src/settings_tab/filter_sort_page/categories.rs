@@ -148,7 +148,7 @@ impl Browser {
             ))
             .child(self.settings_toggle_available(
                 base + 3,
-                &format!("显示{label}"),
+                &fm_settings::localization::format("显示{label}", &[("label", label.to_string())]),
                 visible,
                 !blocked,
                 move |host, cx| {
@@ -211,7 +211,7 @@ impl Browser {
             let edit = preset.edit();
             choices = choices.child(self.settings_button(
                 784000 + index as u64,
-                &format!("添加{}", preset.name),
+                &fm_settings::localization::format("添加{}", &[("0", (preset.name).to_string())]),
                 !blocked && categories.len() < 32,
                 move |host, cx| host.filter_sort_edit(&target, edit.clone(), cx),
                 cx,

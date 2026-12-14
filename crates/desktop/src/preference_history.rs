@@ -143,12 +143,12 @@ impl History {
         let Some(change) = self.current(forward) else { return Ok(None); };
         let mut next = current;
         for field in &change.fields {
-            let (name, parents) = field.path.split_last().ok_or("无效的设置撤回记录")?;
+            let (name, parents) = field.path.split_last().ok_or(fm_settings::localization::tr("无效的设置撤回记录"))?;
             let mut at = &mut next;
-            for parent in parents { at = at.get_mut(parent).ok_or("设置已变化，无法应用此记录")?; }
-            let target = at.as_object_mut().ok_or("设置已变化，无法应用此记录")?;
+            for parent in parents { at = at.get_mut(parent).ok_or(fm_settings::localization::tr("设置已变化，无法应用此记录"))?; }
+            let target = at.as_object_mut().ok_or(fm_settings::localization::tr("设置已变化，无法应用此记录"))?;
             let (expected, replacement) = if forward { (&field.before, &field.after) } else { (&field.after, &field.before) };
-            if target.get(name) != expected.as_ref() { return Err("设置已变化，无法应用此记录"); }
+            if target.get(name) != expected.as_ref() { return Err(fm_settings::localization::tr("设置已变化，无法应用此记录")); }
             if let Some(value) = replacement {
                 target.insert(name.clone(), value.clone());
             } else {

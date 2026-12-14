@@ -670,52 +670,42 @@ pub fn infer_dialog_kind_with_button(
     ok_button_text: &str,
     has_browse_tree: bool,
 ) -> ExternalDialogKind {
-    if has_browse_tree {
-        return ExternalDialogKind::SelectFolder;
+    dialog_kind(title, ok_button_text, has_browse_tree, "", false, false)
+}
+
+// A caller can replace both the caption and the OK label. The common item
+// dialog still exposes the name field (stc3) and a plain edt1 for folder
+// selection, versus the file-name combo (cmb13), even without file filters.
+fn dialog_kind(title: &str, ok: &str, browse_tree: bool, label: &str, plain_edit: bool, filename_combo: bool) -> ExternalDialogKind {
+    use ExternalDialogKind::{Open, Save, SelectFolder};
+    if browse_tree { return SelectFolder; }
+    let clean = |s: &str| s.replace('&', "").trim().to_lowercase();
+    let field = clean(label);
+    let field = field.split(['(', '（', ':', '：']).next().unwrap_or("").trim();
+    let file_label = matches!(field, "file name" | "filename" | "文件名" | "檔案名稱" | "檔名" | "ファイル名" | "파일 이름");
+    if matches!(field, "folder" | "directory" | "文件夹" | "資料夾" | "目录" | "目錄" | "フォルダー" | "フォルダ" | "폴더") {
+        return SelectFolder;
     }
-    let btn_clean = ok_button_text.replace('&', "");
-    let btn_lower = btn_clean.to_ascii_lowercase();
-    if btn_clean.contains("选择文件夹")
-        || btn_clean.contains("選擇資料夾")
-        || btn_clean.contains("选择目录")
-        || btn_clean.contains("フォルダーの選択")
-        || btn_clean.contains("폴더 선택")
-        || btn_lower.contains("select folder")
-        || btn_lower.contains("choose folder")
-    {
-        return ExternalDialogKind::SelectFolder;
-    }
-    if btn_clean.contains("保存")
-        || btn_clean.contains("儲存")
-        || btn_clean.contains("저장")
-        || btn_lower == "save"
-        || btn_lower.contains("save ")
-        || btn_lower.contains("export")
-    {
-        return ExternalDialogKind::Save;
-    }
-    let lower = title.to_ascii_lowercase();
-    if title.contains("保存")
-        || title.contains("另存")
-        || title.contains("导出")
-        || title.contains("儲存")
-        || lower.contains("save")
-        || lower.contains("export")
-    {
-        ExternalDialogKind::Save
-    } else if title.contains("选择文件夹")
-        || title.contains("选择目录")
-        || title.contains("浏览文件夹")
-        || title.contains("選擇資料夾")
-        || title.contains("上传文件夹")
-        || lower.contains("select folder")
-        || lower.contains("choose folder")
-        || lower.contains("browse for folder")
-    {
-        ExternalDialogKind::SelectFolder
-    } else {
-        ExternalDialogKind::Open
-    }
+    let save = |s: &str| ["保存", "另存", "儲存", "导出", "匯出", "エクスポート", "저장"]
+        .iter().any(|word| s.contains(word))
+        || s.split(|c: char| !c.is_alphabetic()).any(|word| matches!(word, "save" | "export"));
+    let folder = |s: &str| {
+        ["选择文件夹", "选择目录", "浏览文件夹", "打开文件夹", "上传文件夹", "選擇資料夾", "選擇目錄",
+         "瀏覽資料夾", "開啟資料夾", "フォルダーの選択", "フォルダーを選択", "フォルダの選択", "フォルダを選択",
+         "フォルダーを開く", "フォルダを開く", "폴더 선택"].iter().any(|word| s.contains(word))
+        || {
+            let mut words = s.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty());
+            matches!(words.next_back(), Some("folder" | "directory" | "folders" | "directories"))
+                && !words.any(|w| matches!(w, "file" | "files"))
+        }
+    };
+    let ok = clean(ok);
+    let title = clean(title);
+    let file_input = filename_combo || file_label;
+    if !file_input && folder(&ok) { return SelectFolder; }
+    if save(&ok) { return Save; }
+    if !file_input && (plain_edit || folder(&title)) { return SelectFolder; }
+    if save(&title) { Save } else { Open }
 }
 
 #[derive(Default)]
@@ -743,7 +733,10 @@ unsafe extern "system" fn probe_children(child: HWND, lparam: LPARAM) -> BOOL {
         }
         "ToolbarWindow32" => {
             if probe.address_path.is_none() {
-                let text = window_text(child);
+                let mut text = window_text(child);
+                if text.is_empty() && unsafe { GetDlgCtrlID(child) } == 1001 {
+                    text = control_text_timeout(child).unwrap_or_default();
+                }
                 if let Some(path) = parse_address_bar_path(&text) {
                     probe.address_path = Some(path);
                 }
@@ -795,7 +788,7 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
     if let Ok(ok_btn) = unsafe { GetDlgItem(Some(hwnd), IDOK) } {
         if !ok_btn.0.is_null() {
             probe.has_ok_button = true;
-            probe.ok_button_text = window_text(ok_btn);
+            probe.ok_button_text = control_text_timeout(ok_btn).unwrap_or_default();
         }
     }
     let _ = unsafe {
@@ -824,7 +817,14 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
         dpi: unsafe { GetDpiForWindow(hwnd) }.max(96),
     });
     let title = window_text(hwnd);
-    let kind = infer_dialog_kind_with_button(&title, &probe.ok_button_text, probe.has_browse_tree);
+    const IDC_FILENAME_LABEL: i32 = 1090; // stc3, shared by files and folders
+    let child = |id, class: &str| unsafe { GetDlgItem(Some(hwnd), id) }.ok()
+        .filter(|child| !child.0.is_null() && window_class(*child) == class);
+    let label = child(IDC_FILENAME_LABEL, "Static").and_then(control_text_timeout).unwrap_or_default();
+    let plain_edit = probe.has_dui && child(IDC_EDIT_FILENAME, "Edit").is_some();
+    let filename_combo = child(IDC_COMBO_FILENAME, "ComboBoxEx32").is_some()
+        || child(IDC_COMBO_FILENAME, "ComboBox").is_some();
+    let kind = dialog_kind(&title, &probe.ok_button_text, probe.has_browse_tree, &label, plain_edit, filename_combo);
     let initial_filename = find_filename_edit(hwnd)
         .and_then(control_text_timeout)
         .map(|s| s.trim().to_owned())
@@ -1608,34 +1608,36 @@ pub fn submit_path_to_dialog(raw_hwnd: isize, path: &Path) -> Result<(), String>
         return Err("目标系统对话框已关闭".into());
     }
     let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
-    send_text_to_edit(edit, path)?;
+    // Sending the current folder as text makes the shell navigate to itself.
+    // In that case edt1 can retain the full path indefinitely. Confirm the
+    // existing folder with an empty field, exactly like the native picker.
+    let folder = path.is_dir().then(|| classify_dialog(raw_hwnd)).flatten()
+        .filter(|d| d.kind == ExternalDialogKind::SelectFolder);
+    let already_here = folder.as_ref().is_some_and(|d| d.current_dir.as_deref() == Some(path));
+    if already_here {
+        send_str_to_edit(edit, "")?;
+    } else {
+        send_text_to_edit(edit, path)?;
+    }
     thread::sleep(Duration::from_millis(35));
     trigger_dialog_ok(dialog)?;
-    // On Windows 11 IFileOpenDialog(FOS_PICKFOLDERS), the first IDOK navigates into the folder;
-    // poll until navigation settles (edit box clears or changes) before sending the confirming IDOK.
-    if path.is_dir() {
-        let sent_lower = path.to_string_lossy().to_ascii_lowercase();
-        let nav_deadline = Instant::now() + Duration::from_millis(1200);
-        let mut settled = false;
-        while Instant::now() < nav_deadline {
-            thread::sleep(Duration::from_millis(30));
-            if !is_dialog_alive(raw_hwnd) {
-                break;
+    if let Some(picker) = folder.filter(|_| !already_here) {
+        // The first OK can navigate instead of committing. Never clear a
+        // changed field and confirm a different folder on a timeout.
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(45));
+            if !is_dialog_from_process(raw_hwnd, picker.pid) { break; }
+            let Some(current) = classify_dialog(raw_hwnd) else { continue; };
+            if current.pid != picker.pid || current.kind != ExternalDialogKind::SelectFolder { break; }
+            if current.current_dir.as_deref() != Some(path) { continue; }
+            let Some(edit) = find_filename_edit(dialog) else { break; };
+            send_str_to_edit(edit, "")?;
+            thread::sleep(Duration::from_millis(25));
+            if is_dialog_from_process(raw_hwnd, picker.pid) {
+                trigger_dialog_ok(dialog)?;
             }
-            if let Some(cur_edit) = find_filename_edit(dialog) {
-                let cur = control_text_timeout(cur_edit).unwrap_or_default();
-                if cur.trim().is_empty() || cur.trim().to_ascii_lowercase() != sent_lower {
-                    settled = true;
-                    break;
-                }
-            }
-        }
-        if settled && is_dialog_alive(raw_hwnd) {
-            if let Some(edit2) = find_filename_edit(dialog) {
-                let _ = send_str_to_edit(edit2, "");
-                thread::sleep(Duration::from_millis(25));
-            }
-            let _ = trigger_dialog_ok(dialog);
+            break;
         }
     }
     schedule_uncloak_if_still_open(raw_hwnd);
@@ -2798,6 +2800,21 @@ mod tests {
         assert!(!HandoffProbe::take_if_due(&mut probe, 10, start + Duration::from_millis(300)));
         assert!(HandoffProbe::take_if_due(&mut probe, 11, start + Duration::from_millis(300)));
         assert!(!HandoffProbe::take_if_due(&mut probe, 11, start + Duration::from_millis(335)));
+    }
+
+    #[test]
+    fn folder_picker_uses_native_fields_even_with_custom_titles_and_buttons() {
+        use ExternalDialogKind::{Open, Save, SelectFolder};
+        for label in ["Folder:", "文件夹:", "資料夾(&F)：", "フォルダー:", ""] {
+            assert_eq!(dialog_kind("Add project", "Open", false, label, true, false), SelectFolder);
+        }
+        for text in ["Select a folder", "Choose directory", "Open Folder…", "開啟資料夾", "フォルダーを選択", "打开文件夹"] {
+            assert_eq!(infer_dialog_kind(text, false), SelectFolder);
+        }
+        assert_eq!(dialog_kind("Add project", "Open", false, "", false, true), Open);
+        assert_eq!(dialog_kind("Open folder", "Open", false, "File name:", true, false), Open);
+        assert_eq!(dialog_kind("Save as", "Save", false, "文件名(&N):", false, true), Save);
+        assert_eq!(infer_dialog_kind("Open a file from this folder", false), Open);
     }
 
     #[test]

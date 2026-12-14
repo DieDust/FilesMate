@@ -216,7 +216,7 @@ impl Browser {
                                                 .text_size(px((theme.details_font_size - 0.5).max(11.)))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme.accent))
-                                                .child(format!("将更名 {changed_count} 项")),
+                                                .child(fm_settings::localization::format("将更名 {changed_count} 项", &[("changed_count", changed_count.to_string())])),
                                         )
                                     })
                                     .when(issue_count > 0, |row| {
@@ -231,7 +231,7 @@ impl Browser {
                                                 .text_size(px((theme.details_font_size - 0.5).max(11.)))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme.danger))
-                                                .child(format!("待处理 {issue_count} 项")),
+                                                .child(fm_settings::localization::format("待处理 {issue_count} 项", &[("issue_count", issue_count.to_string())])),
                                         )
                                     }),
                             ),
@@ -469,7 +469,7 @@ impl Browser {
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme.accent))
-                                    .child("已启用"),
+                                    .child(fm_settings::localization::tr("已启用")),
                             )
                         }),
                 )
@@ -483,7 +483,7 @@ impl Browser {
             frame, theme, id, key, tr(label), ButtonStyle::Check(form.number_position == Some(position)), true,
             move |host, cx| host.toggle_batch_numbering(position, cx), cx,
         )));
-        let numbering = rule_card("1", "编号规则", numbering_active)
+        let numbering = rule_card("1", fm_settings::localization::tr("编号规则"), numbering_active)
             .child(numbering)
             .when(numbering_active, |section| section.child(fields()
                 .child(field(5, tr("编号起点"), cx))
@@ -493,7 +493,7 @@ impl Browser {
             || !form.inputs[1].read(cx).buffer.text.is_empty()
             || form.regex
             || form.match_case;
-        let replacement = rule_card("2", "查找与替换", replace_active)
+        let replacement = rule_card("2", fm_settings::localization::tr("查找与替换"), replace_active)
             .child(fields()
                 .child(field(0, tr("查找/正则"), cx))
                 .child(field(1, tr("替换"), cx)))
@@ -509,11 +509,11 @@ impl Browser {
         let name_active = !form.inputs[2].read(cx).buffer.text.is_empty()
             || !form.inputs[3].read(cx).buffer.text.is_empty()
             || !form.inputs[4].read(cx).buffer.text.is_empty();
-        let name = rule_card("3", "统一名称与前后缀", name_active)
+        let name = rule_card("3", fm_settings::localization::tr("统一名称与前后缀"), name_active)
             .child(field(2, tr("统一名称"), cx))
             .child(fields().child(field(3, tr("前缀"), cx)).child(field(4, tr("后缀"), cx)));
         let ext_active = form.extension || form.case != RenameCase::Preserve;
-        let extension = rule_card("4", "扩展名与大小写", ext_active)
+        let extension = rule_card("4", fm_settings::localization::tr("扩展名与大小写"), ext_active)
             .child(fields().flex_wrap()
                 .child(self.batch_button(
                     frame, theme, 7006, "batch-extension", tr("同时处理扩展名"), ButtonStyle::Check(form.extension),

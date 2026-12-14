@@ -25,10 +25,10 @@ pub(super) fn manual_rebind_kind(previous:fm_application::folder_sizes::Binding,
 pub(super) fn measurement(value: &Measurement, format: impl Fn(u64) -> String) -> String {
     match &value.status {
         Status::Complete => format(value.bytes),
-        Status::Partial if value.bytes > 0 => format!("已知 {}（未完整）", format(value.bytes)),
-        Status::Partial => "大小未知（未完整）".into(),
-        Status::Cancelled => "已取消统计".into(),
-        Status::Failed(error) => format!("统计失败 · {error}"),
+        Status::Partial if value.bytes > 0 => fm_settings::localization::format("已知 {}（未完整）", &[("0", (format(value.bytes)).to_string())]),
+        Status::Partial => tr("大小未知（未完整）").into(),
+        Status::Cancelled => tr("已取消统计").into(),
+        Status::Failed(error) => fm_settings::localization::format("统计失败 · {error}", &[("error", error.to_string())]),
     }
 }
 
@@ -44,7 +44,7 @@ pub(super) fn cell(value: Option<&Measurement>, format: impl Fn(u64)->String) ->
     }
 }
 pub(super) fn summary(values: &[Measurement], format: impl Fn(u64) -> String) -> String {
-    if values.is_empty() { return "未统计".into(); }
+    if values.is_empty() { return tr("未统计").into(); }
     let complete = values.iter().filter(|v| v.status == Status::Complete).count();
     let partial = values.iter().filter(|v| v.status == Status::Partial).count();
     let cancelled = values.iter().filter(|v| v.status == Status::Cancelled).count();
@@ -52,13 +52,13 @@ pub(super) fn summary(values: &[Measurement], format: impl Fn(u64) -> String) ->
     let bytes = values.iter().filter_map(Measurement::known_bytes).map(u128::from).sum::<u128>();
     let mut parts = Vec::new();
     if complete == values.len() || bytes > 0 {
-        let prefix = if complete == values.len() { "统计完成" } else { "已知部分" };
+        let prefix = if complete == values.len() { tr("统计完成") } else { tr("已知部分") };
         parts.push(if bytes <= u64::MAX as u128 { format!("{prefix}：{}", format(bytes as u64)) }
             else { format!("{prefix}：{bytes} B") });
-    } else { parts.push("大小未知".into()); }
-    parts.push(format!("完成 {complete}；未完整 {partial}；失败 {failed}；已取消 {cancelled}"));
+    } else { parts.push(tr("大小未知").into()); }
+    parts.push(fm_settings::localization::format("完成 {complete}；未完整 {partial}；失败 {failed}；已取消 {cancelled}", &[("complete", complete.to_string()), ("partial", partial.to_string()), ("failed", failed.to_string()), ("cancelled", cancelled.to_string())]));
     let skipped = values.iter().map(|v| v.skipped_links as u128).sum::<u128>();
-    if skipped > 0 { parts.push(format!("已跳过 {skipped} 个链接")); }
+    if skipped > 0 { parts.push(fm_settings::localization::format("已跳过 {skipped} 个链接", &[("skipped", skipped.to_string())])); }
     if let Some(problem) = values.iter().find_map(|value| match &value.status {
         Status::Failed(error) => Some(error), _ => value.problems.first(),
     }) { parts.push(problem.to_string()); }

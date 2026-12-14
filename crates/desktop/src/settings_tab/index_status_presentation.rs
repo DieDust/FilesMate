@@ -50,10 +50,10 @@ pub(super) fn present(kind: StateKind, paused: bool, pending: bool, state_reason
 }
 pub(super) fn diagnostic(state_reason: &str, root_reason: &str) -> String {
     match (state_reason.is_empty(), root_reason.is_empty(), state_reason == root_reason) {
-        (true, true, _) => "后台未提供额外原因。".into(),
+        (true, true, _) => fm_settings::localization::tr("后台未提供额外原因。").into(),
         (false, _, true) | (false, true, _) => state_reason.into(),
         (true, false, _) => root_reason.into(),
-        _ => format!("状态原因：\n{state_reason}\n\n后台说明：\n{root_reason}"),
+        _ => fm_settings::localization::format("状态原因：\n{state_reason}\n\n后台说明：\n{root_reason}", &[("state_reason", state_reason.to_string()), ("root_reason", root_reason.to_string())]),
     }
 }
 #[cfg(test)] mod tests {
@@ -72,23 +72,25 @@ pub(super) fn diagnostic(state_reason: &str, root_reason: &str) -> String {
 }
 
 // Actual accepted batches only. No percentage, throughput, scan-attempt, or searchability claim.
-pub(super) fn scan_progress_copy(progress: Option<(usize, Option<u64>)>, now_ms: Option<u64>) -> String {
-    let Some((accepted, last_ms)) = progress else { return "本轮扫描进展：未知（后台尚未提供扫描快照）".into(); };
+pub(super) fn scan_progress_copy(progress: Option<(usize, Option<u64>)>, now_ms: Option<u64>, language: fm_settings::localization::Language) -> String {
+    let Some((accepted, last_ms)) = progress else { return fm_settings::localization::text(language, "本轮扫描进展：未知（后台尚未提供扫描快照）").into(); };
     let last = match (last_ms, now_ms) {
-        (None, _) => "尚无实际接收批次时间".to_owned(),
+        (None, _) => fm_settings::localization::text(language, "尚无实际接收批次时间").to_owned(),
         (Some(last), Some(now)) if now >= last => {
             let seconds = (now - last) / 1000;
-            if seconds < 1 { "不足 1 秒前".into() }
-            else if seconds < 60 { format!("{seconds} 秒前") }
-            else if seconds < 3600 { format!("{} 分 {} 秒前", seconds / 60, seconds % 60) }
-            else { format!("{} 小时 {} 分前", seconds / 3600, (seconds % 3600) / 60) }
+            if seconds < 1 { fm_settings::localization::text(language, "不足 1 秒前").into() }
+            else if seconds < 60 { fm_settings::localization::format_at(language, "{seconds} 秒前", &[("seconds", seconds.to_string())]) }
+            else if seconds < 3600 { fm_settings::localization::format_at(language, "{} 分 {} 秒前", &[("0", (seconds / 60).to_string()), ("1", (seconds % 60).to_string())]) }
+            else { fm_settings::localization::format_at(language, "{} 小时 {} 分前", &[("0", (seconds / 3600).to_string()), ("1", ((seconds % 3600) / 60).to_string())]) }
         }
-        _ => "时间待核对（系统时钟不可用或发生变化）".into(),
+        _ => fm_settings::localization::text(language, "时间待核对（系统时钟不可用或发生变化）").into(),
     };
-    format!("本轮扫描已接收 {accepted} 项 · 最近实际进展：{last}\n仅统计当前扫描写入器接受的记录，不含跳过或无法读取的项目；不代表已发布、全部扫描尝试或扫描完成。")
+    fm_settings::localization::format_at(language, "本轮扫描已接收 {accepted} 项 · 最近实际进展：{last}\n仅统计当前扫描写入器接受的记录，不含跳过或无法读取的项目；不代表已发布、全部扫描尝试或扫描完成。", &[("accepted", accepted.to_string()), ("last", last.to_string())])
 }
 #[cfg(test)] mod scan_tests {
-    use super::*;
+    fn scan_progress_copy(progress: Option<(usize, Option<u64>)>, now: Option<u64>) -> String {
+        super::scan_progress_copy(progress, now, fm_settings::localization::Language::ZhCn)
+    }
     #[test] fn absent_snapshot_is_unknown_not_zero() { let s=scan_progress_copy(None,Some(1));assert!(s.contains("未知"));assert!(!s.contains("0 项")); }
     #[test] fn explicit_zero_does_not_invent_progress_time() {let s=scan_progress_copy(Some((0,None)),Some(2));assert!(s.contains("已接收 0 项"));assert!(s.contains("尚无实际"));}
     #[test] fn accepted_is_distinct_from_publication_and_attempts() {let s=scan_progress_copy(Some((120,Some(1000))),Some(62000));assert!(s.contains("120 项"));assert!(s.contains("1 分 1 秒前"));assert!(s.contains("不代表已发布"));assert!(s.contains("全部扫描尝试"));}

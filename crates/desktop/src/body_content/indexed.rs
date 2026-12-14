@@ -326,7 +326,7 @@ fn scan(query: Query, cancel: &Cancel, mut publish: impl FnMut(Vec<Hit>)) -> Res
         "elapsed_ms": started.elapsed().as_millis(), "scanned": scanned,
         "cache_hits": budget.cache_hits, "hits": found, "partial": partial,
     }));
-    Ok(if partial { format!("已检查 {scanned} 份文档 · 有文档未检索，结果可能不完整") }
+    Ok(if partial { fm_settings::localization::format("已检查 {scanned} 份文档 · 有文档未检索，结果可能不完整", &[("scanned", scanned.to_string())]) }
         else { String::new() })
 }
 

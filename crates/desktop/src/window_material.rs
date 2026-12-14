@@ -394,17 +394,17 @@ fn load_wallpaper_pixels(
     // texture survives once the decoder and source bitmap have been dropped.
     let _decode = IMAGE_DECODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut reader = image::ImageReader::open(path)
-        .map_err(|e| format!("无法打开图片: {e}"))?
+        .map_err(|e| fm_settings::localization::format("无法打开图片: {e}", &[("e", e.to_string())]))?
         .with_guessed_format()
-        .map_err(|e| format!("无法识别图片格式: {e}"))?;
+        .map_err(|e| fm_settings::localization::format("无法识别图片格式: {e}", &[("e", e.to_string())]))?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
-    let decoder = reader.into_decoder().map_err(|e| format!("图片解码失败: {e}"))?;
+    let decoder = reader.into_decoder().map_err(|e| fm_settings::localization::format("图片解码失败: {e}", &[("e", e.to_string())]))?;
     if decoder.total_bytes() == 0 || decoder.total_bytes() > MAX_DECODE_BYTES {
         return Err("图片尺寸超出预览限制。".into());
     }
-    let source = image::DynamicImage::from_decoder(decoder).map_err(|e| format!("图片解码失败: {e}"))?;
+    let source = image::DynamicImage::from_decoder(decoder).map_err(|e| fm_settings::localization::format("图片解码失败: {e}", &[("e", e.to_string())]))?;
     let (width, height) = source.dimensions();
     let (x, y, crop_width, crop_height, turns) = source_crop(width, height, crop);
     let longest = crop_width.max(crop_height);

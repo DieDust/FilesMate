@@ -106,8 +106,8 @@ pub(super) fn display_notes(notes: &str, language: Language) -> String {
 }
 
 pub(super) fn select(bytes: &[u8], current: &str) -> Result<Option<Available>, &'static str> {
-    let current = version(current).ok_or("此版本未加入 Rust 测试版更新通道")?;
-    let releases: Vec<Release> = serde_json::from_slice(bytes).map_err(|_| "GitHub 发布信息格式有误")?;
+    let current = version(current).ok_or(fm_settings::localization::tr("此版本未加入 Rust 测试版更新通道"))?;
+    let releases: Vec<Release> = serde_json::from_slice(bytes).map_err(|_| fm_settings::localization::tr("GitHub 发布信息格式有误"))?;
     let selected = releases.into_iter().filter(|r| !r.draft).filter_map(|r| {
         let version = version(&r.tag_name)?;
         (version > current && r.assets.iter().any(|a| installer(&a.name, version)))
@@ -115,13 +115,13 @@ pub(super) fn select(bytes: &[u8], current: &str) -> Result<Option<Available>, &
     }).max_by_key(|(version, _)| *version);
     let Some((version, release)) = selected else { return Ok(None); };
     let mut assets = release.assets.into_iter().filter(|a| installer(&a.name, version));
-    let asset = assets.next().ok_or("发布缺少 Windows x64 安装包")?;
+    let asset = assets.next().ok_or(fm_settings::localization::tr("发布缺少 Windows x64 安装包"))?;
     if assets.next().is_some() || asset.state != "uploaded" || !(1024..=MAX_PACKAGE).contains(&asset.size) {
-        return Err("GitHub 上的安装包尚未就绪");
+        return Err(fm_settings::localization::tr("GitHub 上的安装包尚未就绪"));
     }
     let sha = asset.digest.as_deref().and_then(|digest| digest.strip_prefix("sha256:"))
         .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("GitHub 未提供安装包的 SHA-256 校验值")?.to_ascii_lowercase();
+        .ok_or(fm_settings::localization::tr("GitHub 未提供安装包的 SHA-256 校验值"))?.to_ascii_lowercase();
     Ok(Some(Available {
         version: release.tag_name.trim_start_matches('v').to_owned(),
         notes: update_notes(release.body.as_deref().unwrap_or("")),

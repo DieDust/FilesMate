@@ -90,10 +90,10 @@ pub enum SkipReason { Unsupported, Denied, Busy, Unavailable, Unverified, Moved,
 impl SkipReason {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Unsupported => "不支持的文档格式", Self::Denied => "没有读取权限",
-            Self::Busy => "文件正被占用", Self::Unavailable => "无法读取",
-            Self::Unverified => "无法验证本地文件身份", Self::Moved => "文件位置已变更",
-            Self::TooLarge => "超过读取限额", Self::Decode => "无法解码正文", Self::NoText => "无可检索文本",
+            Self::Unsupported => fm_settings::localization::tr("不支持的文档格式"), Self::Denied => fm_settings::localization::tr("没有读取权限"),
+            Self::Busy => fm_settings::localization::tr("文件正被占用"), Self::Unavailable => fm_settings::localization::tr("无法读取"),
+            Self::Unverified => fm_settings::localization::tr("无法验证本地文件身份"), Self::Moved => fm_settings::localization::tr("文件位置已变更"),
+            Self::TooLarge => fm_settings::localization::tr("超过读取限额"), Self::Decode => fm_settings::localization::tr("无法解码正文"), Self::NoText => fm_settings::localization::tr("无可检索文本"),
         }
     }
     fn io(error: &io::Error, fallback: Self) -> Self {
@@ -182,7 +182,7 @@ fn hold_directory(root: &Path, allow_volume_root: bool) -> Result<Vec<File>, Str
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
-        return Err("请选择本地磁盘上的普通子目录".into());
+        return Err(fm_settings::localization::tr("请选择本地磁盘上的普通子目录").into());
     }
     let mut dirs: Vec<_> = root.ancestors().collect();
     dirs.reverse();
@@ -196,7 +196,7 @@ fn hold_directory(root: &Path, allow_volume_root: bool) -> Result<Vec<File>, Str
             .map_err(|e| e.to_string())?;
         let m = fd.metadata().map_err(|e| e.to_string())?;
         if !m.is_dir() || m.file_attributes() & 0x400 != 0 {
-            return Err("不支持链接或重解析目录".into());
+            return Err(fm_settings::localization::tr("不支持链接或重解析目录").into());
         }
         held.push(fd);
     }
@@ -236,7 +236,7 @@ fn plain_with_information(path: &Path) -> io::Result<(File, BY_HANDLE_FILE_INFOR
         return Err(io::Error::last_os_error());
     }
     if information.dwFileAttributes & (0x400 | 0x10 | 0x1000 | 0x40000 | 0x400000) != 0 || information.nNumberOfLinks != 1 {
-        return Err(io::Error::other("不是单链接的本地常规文件"));
+        return Err(io::Error::other(fm_settings::localization::tr("不是单链接的本地常规文件")));
     }
     Ok((f, information))
 }
@@ -283,11 +283,11 @@ fn build(root: &Path, physical: &Path, active: &AtomicBool, cancel: &Cancel) -> 
     let mut skipped = Vec::new();
     for item in std::fs::read_dir(root).map_err(|e| e.to_string())? {
         if !active.load(Ordering::Acquire) {
-            return Err("目录已撤销".into());
+            return Err(fm_settings::localization::tr("目录已撤销").into());
         }
         items += 1;
         if items > 4096 {
-            return Err("本次范围超过 4096 个目录项".into());
+            return Err(fm_settings::localization::tr("本次范围超过 4096 个目录项").into());
         }
         let item = item.map_err(|e| e.to_string())?;
         if !item.file_type().is_ok_and(|kind| kind.is_file()) {continue;}
@@ -303,7 +303,7 @@ fn build(root: &Path, physical: &Path, active: &AtomicBool, cancel: &Cancel) -> 
             continue;
         }
         candidates += 1;
-        if candidates > MAX_FILES {return Err("超过 256 个候选文档，请选择较小目录".into());}
+        if candidates > MAX_FILES {return Err(fm_settings::localization::tr("超过 256 个候选文档，请选择较小目录").into());}
         let Some(key) = path.file_name().and_then(|x| x.to_str()).map(str::to_owned)
             else {skip(SkipReason::Unverified);continue};
         let mut f=match plain(&path) {Ok(file)=>file,Err(e)=>{skip(SkipReason::io(&e,SkipReason::Unverified));continue}};
@@ -315,7 +315,7 @@ fn build(root: &Path, physical: &Path, active: &AtomicBool, cancel: &Cancel) -> 
         let meta=match f.metadata(){Ok(value)=>value,Err(e)=>{skip(SkipReason::io(&e,SkipReason::Unavailable));continue}};
         if meta.len()>formats::source_limit(&ext) {skip(SkipReason::TooLarge);continue;}
         admitted_bytes += meta.len();
-        if admitted_bytes>32*1024*1024 {return Err("候选文档合计超过 32 MiB，请缩小范围".into());}
+        if admitted_bytes>32*1024*1024 {return Err(fm_settings::localization::tr("候选文档合计超过 32 MiB，请缩小范围").into());}
         let Ok(id)=fm_platform_windows::identity(&f) else {skip(SkipReason::Unverified);continue};
         let located=LocatedFile {id,path};
         let text=match formats::read(&mut f,&located,&ext,cancel,&mut pdf_pages) {
@@ -330,7 +330,7 @@ fn build(root: &Path, physical: &Path, active: &AtomicBool, cancel: &Cancel) -> 
         if text.trim().is_empty(){skip(SkipReason::NoText);continue;}
         if text.chars().any(|c|c.is_control() && !matches!(c,'\t'|'\r'|'\n')){skip(SkipReason::Decode);continue;}
         total+=text.len();
-        if total>MAX_TOTAL {return Err("索引正文超过 8 MiB，请缩小范围".into());}
+        if total>MAX_TOTAL {return Err(fm_settings::localization::tr("索引正文超过 8 MiB，请缩小范围").into());}
         db.execute(
             "INSERT INTO files(path,last_modified,file_size,indexed_at) VALUES(?1,?2,?3,0)",
             params![key, meta.last_write_time() as i64, meta.len() as i64],
@@ -376,7 +376,7 @@ pub fn literal(q: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     if s.chars().count() > 96 || s.chars().any(|c| c.is_control() || (c.is_whitespace() && c != ' ')) {
-        return Err("请输入不超过 96 个字符的词语或短语（普通空格可用）".into());
+        return Err(fm_settings::localization::tr("请输入不超过 96 个字符的词语或短语（普通空格可用）").into());
     }
     Ok(s.to_owned())
 }
@@ -490,13 +490,13 @@ fn run(
     let held = scope(&root)?;
     let admitted = fm_application::input_path::resolve_normalized(&root)?;
     if admitted.selected.is_some()
-        || fm_platform_windows::identity(held.last().ok_or("缺少目录句柄")?)
+        || fm_platform_windows::identity(held.last().ok_or(fm_settings::localization::tr("缺少目录句柄"))?)
             .map_err(|e| e.to_string())?
             != admitted.directory.id
     {
-        return Err("选择的目录身份已改变".into());
+        return Err(fm_settings::localization::tr("选择的目录身份已改变").into());
     }
-    let physical = final_path(held.last().ok_or("缺少目录句柄")?).map_err(|e| e.to_string())?;
+    let physical = final_path(held.last().ok_or(fm_settings::localization::tr("缺少目录句柄"))?).map_err(|e| e.to_string())?;
     let watcher = Watch::new(&root).map_err(|e| e.to_string())?;
     const MAX_CHANGED_RETRIES: u8 = 2;
     let mut retry_pending = false;

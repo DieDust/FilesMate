@@ -23,19 +23,34 @@ pub struct State{
  shared:Option<size_link::Shared>,size_label:String,error:Option<String>,
 }
 impl Drop for State{fn drop(&mut self){self.cancel.cancel();if let Some(job)=&self.size{job.cancel();}}}
-fn size_text(value:&Measurement,terminal:bool)->String{
- if !terminal{return format!("正在统计：已发现 {} 字节 · {} 个文件（非最终结果）",value.bytes,value.files)}
- match &value.status{
-  Status::Complete=>format!("{} 字节 · {} 个文件 · {} 个目录（含根目录）{}",value.bytes,value.files,value.directories,
-   if value.skipped_links>0{format!(" · {} 个链接未跟随",value.skipped_links)}else{String::new()}),
-  Status::Partial=>{
-   let reasons=value.problems.iter().take(3).map(ToString::to_string).collect::<Vec<_>>().join("\n");
-   let mut summary=if value.bytes>0||value.files>0{format!("部分结果：{} 字节 · {} 个问题，未统计完整",value.bytes,value.issues)}else{format!("大小未知 · {} 个问题，未统计完整",value.issues)};if value.skipped_links>0{summary.push_str(&format!(" · {} 个链接未跟随",value.skipped_links));}
-   if reasons.is_empty(){summary}else{format!("{summary}\n{reasons}")}
-  },
-  Status::Cancelled=>"统计已取消，大小未知".into(),
-  Status::Failed(error)=>format!("统计失败，大小未知：{error}"),
- }
+fn size_text(value: &Measurement, terminal: bool, language: fm_settings::localization::Language) -> String {
+    use fm_settings::localization::{format_at, text};
+    if !terminal {
+        return format_at(language, "正在统计：已发现 {} 字节 · {} 个文件（非最终结果）",
+            &[("0", value.bytes.to_string()), ("1", value.files.to_string())]);
+    }
+    let links = || {
+        if value.skipped_links == 0 { return String::new(); }
+        format_at(language, " · {} 个链接未跟随", &[("0", value.skipped_links.to_string())])
+    };
+    match &value.status {
+        Status::Complete => format_at(language, "{} 字节 · {} 个文件 · {} 个目录（含根目录）{}",
+            &[("0", value.bytes.to_string()), ("1", value.files.to_string()),
+              ("2", value.directories.to_string()), ("3", links())]),
+        Status::Partial => {
+            let reasons = value.problems.iter().take(3).map(ToString::to_string).collect::<Vec<_>>().join("\n");
+            let mut summary = if value.bytes > 0 || value.files > 0 {
+                format_at(language, "部分结果：{} 字节 · {} 个问题，未统计完整",
+                    &[("0", value.bytes.to_string()), ("1", value.issues.to_string())])
+            } else {
+                format_at(language, "大小未知 · {} 个问题，未统计完整", &[("0", value.issues.to_string())])
+            };
+            summary.push_str(&links());
+            if reasons.is_empty() { summary } else { format!("{summary}\n{reasons}") }
+        }
+        Status::Cancelled => text(language, "统计已取消，大小未知").into(),
+        Status::Failed(error) => format_at(language, "统计失败，大小未知：{error}", &[("error", error.to_string())]),
+    }
 }
 // Use the allocated header cell, not the intrinsic width of an ellipsizing text node.
 fn properties_name_line(title:String,t:&ThemeSnapshot)->AnyElement{
@@ -73,7 +88,7 @@ fn files_total(entries:&[Entry])->String{
   .try_fold(0u64,|total,entry|total.checked_add(entry.size));
  match bytes{
   Some(bytes)=>plain_size::plain_size(bytes,directories,links),
-  None=>"所选文件合计溢出，大小未知".into(),
+  None=>fm_settings::localization::tr("所选文件合计溢出，大小未知").into(),
  }
 }
 fn capture_is_current(claim_valid:bool,pending:bool,same_context:bool)->bool{claim_valid&&!pending&&same_context}
@@ -104,7 +119,7 @@ impl Browser{
  }
  pub(crate) fn request_properties(&mut self,one:Option<RowId>,cx:&mut Context<Self>){
   if self.selection_intent_pending()||!self.directory_projection_current(){
-   self.operation_error("选择尚未确认，请稍后打开属性".into(),cx);return;
+   self.operation_error(fm_settings::localization::tr("选择尚未确认，请稍后打开属性").into(),cx);return;
   }
   let tab=&self.tabs[self.active];
   if !matches!(tab.kind,TabKind::Directory|TabKind::Search){return}
@@ -113,7 +128,7 @@ impl Browser{
   // Existing normal callers pass None. An explicit row is admitted only when
   // it is already the sole actor-selected row, never silently retargeted.
   if one.is_some_and(|row|view.selected!=1||view.primary.as_ref().is_none_or(|(id,_)|*id!=row)){
-   self.operation_error("属性目标与当前选择不一致".into(),cx);return;
+   self.operation_error(fm_settings::localization::tr("属性目标与当前选择不一致").into(),cx);return;
   }
   let context=MenuContext{
    binding:fm_application::context_menu::Binding{owner:cx.entity_id().as_u64(),ticket:view.ticket,revision:view.revision,
@@ -122,7 +137,7 @@ impl Browser{
    selected_unavailable:false,selection_pending:false,destination_ready:view.root_file.is_some(),clipboard_available:false,mutation_blocked:false,
   };
   let Some(generation)=self.properties_requests.issue()else{
-   self.operation_error("属性请求编号已耗尽，请重新打开窗口".into(),cx);return;
+   self.operation_error(fm_settings::localization::tr("属性请求编号已耗尽，请重新打开窗口").into(),cx);return;
   };
   let capture=PendingCapture{source:Capture{context,claim:self.directory_source_claim()},generation};
   self.properties=None;self.menu=false;
@@ -135,7 +150,7 @@ impl Browser{
  }
  pub(crate) fn captured_properties(&mut self,capture:PendingCapture,files:Vec<LocatedFile>,cx:&mut Context<Self>){
   if !self.properties_requests.finish(capture.generation)||!self.properties_capture_valid(&capture.source,cx){return}
-  if let Err(error)=self.open_properties(capture.source.context,files,cx){self.operation_error(format!("无法打开属性：{error:?}"),cx);}
+  if let Err(error)=self.open_properties(capture.source.context,files,cx){self.operation_error(fm_settings::localization::format("无法打开属性：{error:?}", &[("error:?", format!("{error:?}"))]),cx);}
  }
  pub(crate) fn failed_properties(&mut self,capture:PendingCapture,error:String,cx:&mut Context<Self>){
   if self.properties_requests.finish(capture.generation)&&self.properties_capture_valid(&capture.source,cx){self.operation_error(error,cx);}
@@ -199,15 +214,15 @@ impl Browser{
    let result=(||{
     let mut entries=Vec::new();
     for file in &captured{
-     if worker_cancel.is_cancelled(){return Err("属性读取已取消".into())}
+     if worker_cancel.is_cancelled(){return Err(fm_settings::localization::tr("属性读取已取消").into())}
      entries.push(fm_platform_windows::resolve(file,&worker_cancel).map_err(|error|error.to_string())?);
     }
-    if worker_cancel.is_cancelled(){return Err("属性读取已取消".into())}
+    if worker_cancel.is_cancelled(){return Err(fm_settings::localization::tr("属性读取已取消").into())}
     let mut loaded=Loaded{entries,size:None,size_error:None};
     if !share_job&&loaded.entries.len()==1&&loaded.entries[0].is_dir&&!loaded.entries[0].is_link{
      let key=Key{file:captured[0].clone(),ticket:size_ticket,revision:size_revision};
      match Job::start(generation,key,sizes::protected_paths(&captured[0])){
-      Ok(job)=>loaded.size=Some(job),Err(error)=>loaded.size_error=Some(format!("统计未启动：{error}")),
+      Ok(job)=>loaded.size=Some(job),Err(error)=>loaded.size_error=Some(fm_settings::localization::format("统计未启动：{error}", &[("error", error.to_string())])),
      }
     }
     Ok(loaded)
@@ -216,7 +231,7 @@ impl Browser{
   });
   if spawned.is_err(){return Err(Disabled::HostRejected)}
   self.properties=Some(State{generation,shared,context:current,claim,reference,focus_pending:true,files,cancel,reply:Some(rx),entries:vec![],size:None,
-   size_label:"正在读取属性…".into(),error:None});
+   size_label:fm_settings::localization::tr("正在读取属性…").into(),error:None});
   cx.spawn(async move|host,cx|{loop{
    Timer::after(Duration::from_millis(100)).await;
    let keep=host.update(cx,|s,cx|{
@@ -241,19 +256,19 @@ impl Browser{
    match reply.try_recv(){
     Ok(Ok(loaded))=>{
      state.reply=None;state.entries=loaded.entries;state.size=loaded.size;
-     state.size_label=loaded.size_error.unwrap_or_else(||if state.size.is_some(){"正在统计文件夹大小…".into()}
-      else if state.entries.len()==1&&state.entries[0].is_link{"链接对象：不跟随目标统计".into()}
+     state.size_label=loaded.size_error.unwrap_or_else(||if state.size.is_some(){fm_settings::localization::tr("正在统计文件夹大小…").into()}
+      else if state.entries.len()==1&&state.entries[0].is_link{fm_settings::localization::tr("链接对象：不跟随目标统计").into()}
       else{files_total(&state.entries)});
     },
-    Ok(Err(error))=>{state.reply=None;state.error=Some(format!("无法读取属性：{error}"));state.size_label="未知".into();},
-    Err(TryRecvError::Disconnected)=>{state.reply=None;state.error=Some("属性工作线程已停止，请关闭后重试".into());state.size_label="未知".into();},
+    Ok(Err(error))=>{state.reply=None;state.error=Some(fm_settings::localization::format("无法读取属性：{error}", &[("error", error.to_string())]));state.size_label=fm_settings::localization::tr("未知").into();},
+    Err(TryRecvError::Disconnected)=>{state.reply=None;state.error=Some(fm_settings::localization::tr("属性工作线程已停止，请关闭后重试").into());state.size_label=fm_settings::localization::tr("未知").into();},
     Err(TryRecvError::Empty)=>{},
    }
   }
   if let Some(job)=&mut state.size{
    match job.poll(){
-    Ok(Some(update))=>{state.size_label=size_text(&update.measurement,update.terminal);if update.terminal{state.size=None;}},
-    Err(error)=>{state.size_label=format!("统计失败，大小未知：{error}");state.size=None;},
+    Ok(Some(update))=>{state.size_label=size_text(&update.measurement, update.terminal, fm_settings::localization::current());if update.terminal{state.size=None;}},
+    Err(error)=>{state.size_label=fm_settings::localization::format("统计失败，大小未知：{error}", &[("error", error.to_string())]);state.size=None;},
     Ok(None)=>{},
    }
   }
@@ -315,30 +330,30 @@ impl Browser{
   };
   let ready=state.reply.is_none()&&state.error.is_none()&&action_current;
   let title=if state.files.len()==1{state.files[0].path.file_name().unwrap_or(state.files[0].path.as_os_str()).to_string_lossy().into_owned()}
-   else{format!("{} 个所选项目",state.files.len())};
+   else{fm_settings::localization::format("{} 个所选项目", &[("0", (state.files.len()).to_string())])};
   let t=self.theme.read(cx).clone();let pad=chrome_ui::popup_padding(&t);let rowpad=chrome_ui::popup_row_padding(&t);
   let width=(f32::from(window.viewport_size().width)-32.).clamp(1.,500.);let height=(f32::from(window.viewport_size().height)-32.).max(1.);
   let mut basic=Vec::new();let mut dates=Vec::new();
   if state.files.len()==1 {
    let path=&state.files[0].path;
-   basic.push(("位置".to_owned(),path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(path).to_string_lossy().into_owned()));
+   basic.push((fm_settings::localization::tr("位置").to_owned(),path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(path).to_string_lossy().into_owned()));
    if let Some(entry)=state.entries.first(){
-    let kind=if entry.is_link{"链接".into()}else if entry.is_dir{"文件夹".into()}else{entry.file.path.extension().map(|v|format!("{} 文件",v.to_string_lossy().to_uppercase())).unwrap_or_else(||"文件".into())};
-    basic.push(("类型".into(),kind));
-    dates.push(("修改时间".into(),if entry.modified_ms==0{"未知".into()}else{columns::format_local_timestamp(entry.modified_ms)}));
-    dates.push(("创建时间".into(),entry.details.created_ms.map(columns::format_local_timestamp).unwrap_or_else(||"不可用".into())));
+    let kind=if entry.is_link{fm_settings::localization::tr("链接").into()}else if entry.is_dir{fm_settings::localization::tr("文件夹").into()}else{entry.file.path.extension().map(|v|fm_settings::localization::format("{} 文件", &[("0", (v.to_string_lossy().to_uppercase()).to_string())])).unwrap_or_else(||fm_settings::localization::tr("文件").into())};
+    basic.push((fm_settings::localization::tr("类型").into(),kind));
+    dates.push((fm_settings::localization::tr("修改时间").into(),if entry.modified_ms==0{fm_settings::localization::tr("未知").into()}else{columns::format_local_timestamp(entry.modified_ms)}));
+    dates.push((fm_settings::localization::tr("创建时间").into(),entry.details.created_ms.map(columns::format_local_timestamp).unwrap_or_else(||fm_settings::localization::tr("不可用").into())));
    }
-  }else{basic.push(("所选项目".into(),state.files.iter().map(|file|file.path.to_string_lossy()).collect::<Vec<_>>().join("\n")));}
+  }else{basic.push((fm_settings::localization::tr("所选项目").into(),state.files.iter().map(|file|file.path.to_string_lossy()).collect::<Vec<_>>().join("\n")));}
   let single=state.files.len()==1;
   let is_folder=state.entries.first().is_some_and(|e|e.is_dir);
   let caution=size_busy||state.error.is_some()||state.entries.iter().any(|e|e.is_link||e.is_dir);
-  basic.push((if single{"大小"}else{"文件合计"}.into(),state.size_label.clone()));
+  basic.push((if single{fm_settings::localization::tr("大小")}else{fm_settings::localization::tr("文件合计")}.into(),state.size_label.clone()));
   let mut body=div().id("properties-body").w_full().min_w_0().min_h_0().overflow_y_scroll().flex().flex_col()
    .px(px(rowpad)).py(px(4.)).child(properties_rows(&t,basic,width));
   if !dates.is_empty(){body=body.child(div().flex_none().my(px(5.)).border_t_1().border_color(rgba((t.border<<8)|0x80))).child(properties_rows(&t,dates,width));}
-  if let Some(error)=&state.error {body=body.child(properties_rows(&t,vec![("读取状态".into(),error.clone())],width));}
+  if let Some(error)=&state.error {body=body.child(properties_rows(&t,vec![(fm_settings::localization::tr("读取状态").into(),error.clone())],width));}
   if caution {body=body.child(div().w_full().min_w_0().mt(px(4.)).text_size(px(t.details_font_size)).text_color(rgb(t.muted))
-   .child("显示逻辑大小；不跟随链接或受保护的目录。"));}
+   .child(fm_settings::localization::tr("显示逻辑大小；不跟随链接或受保护的目录。")));}
   let mut focus_ids=vec![71800];if size_busy{focus_ids.push(71801);}if ready{focus_ids.push(71802);if single{focus_ids.push(71803);}}
   let focus_ring=focus_ids.into_iter().map(|id|self.semantic_focus(id,cx)).collect::<Vec<_>>();
   let full_name=if single {state.files[0].path.to_string_lossy().into_owned()}else{title.clone()};
@@ -363,25 +378,25 @@ impl Browser{
      .bg(ui_style::surface(&t,ui_style::blend(t.accent,t.panel,0.11))).flex().items_center().justify_center()
      .child(if single{ui_icons::bundled_file_icon(&title,is_folder,24.).into_any_element()}else{ui_style::glyph(crate::ui_catalog::Glyph::Document,22.,t.accent).into_any_element()}))
     .child(div().min_w_0().flex_1().flex().flex_col()
-     .child(div().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(if single{"快速信息"}else{"多项选择摘要"}))
+     .child(div().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(if single{fm_settings::localization::tr("快速信息")}else{fm_settings::localization::tr("多项选择摘要")}))
      .child(div().id("properties-display-name").w_full().min_w_0().h(px((t.font_size*1.55).ceil())).overflow_hidden().child(properties_name_line(title,&t))
       .tooltip(move|_,cx|cx.new(|_|crate::ui_style::Hint{text:full_name.clone(),theme:name_theme.clone()}).into())))
-    .child(self.properties_action(71800,"关闭",true,move|s,cx|{if s.properties.as_ref().is_some_and(|v|v.generation==generation){s.close_properties(cx);}},cx)))
+    .child(self.properties_action(71800,fm_settings::localization::tr("关闭"),true,move|s,cx|{if s.properties.as_ref().is_some_and(|v|v.generation==generation){s.close_properties(cx);}},cx)))
    .child(div().w_full().min_w_0().min_h_0().flex_1().px(px(pad)).py(px(8.)).child(body))
    .child(div().flex_shrink_0().w_full().flex().flex_wrap().items_center().justify_end().gap(px(8.)).px(px(pad)).py(px(10.)).rounded_b(px((card_r-1.).max(0.))).bg(ui_style::surface(&t,footer_bg)).border_t_1().border_color(rgb(divider))
-    .when(size_busy,|d|d.child(self.properties_action(71801,"取消大小统计",true,move|s,cx|{
-     if let Some(state)=s.properties.as_mut().filter(|v|v.generation==generation){state.size=None;state.shared=None;state.size_label="已停止本次属性统计，大小未知".into();cx.notify();}
+    .when(size_busy,|d|d.child(self.properties_action(71801,fm_settings::localization::tr("取消大小统计"),true,move|s,cx|{
+     if let Some(state)=s.properties.as_mut().filter(|v|v.generation==generation){state.size=None;state.shared=None;state.size_label=fm_settings::localization::tr("已停止本次属性统计，大小未知").into();cx.notify();}
     },cx)))
-    .when(single && !is_folder,|d|d.child(self.properties_action(71804,"计算校验值",ready,move|s,cx|{
+    .when(single && !is_folder,|d|d.child(self.properties_action(71804,fm_settings::localization::tr("计算校验值"),ready,move|s,cx|{
      if let Some(path)=s.properties.as_ref().filter(|v|v.generation==generation).and_then(|v|v.files.first()).map(|f|f.path.clone()) {
       let theme=s.theme.clone();
       cx.defer(move|cx|crate::file_hash::open_dialog(path,theme,cx));
      }
     },cx)))
-    .child(self.properties_action(71802,"复制路径",ready,move|s,cx|{
+    .child(self.properties_action(71802,fm_settings::localization::tr("复制路径"),ready,move|s,cx|{
      if s.properties.as_ref().is_some_and(|v|v.generation==generation){s.properties_system_action(SystemCommand::CopyPath,cx);}
     },cx))
-    .when(single,|d|d.child(self.properties_action(71803,"Windows 属性",ready,move|s,cx|{
+    .when(single,|d|d.child(self.properties_action(71803,fm_settings::localization::tr("Windows 属性"),ready,move|s,cx|{
      if s.properties.as_ref().is_some_and(|v|v.generation==generation){s.properties_system_action(SystemCommand::Properties,cx);}
     },cx))));
   // Block native caption and tab-strip hit testing behind the modal, not just bubbled GPUI clicks.
@@ -400,10 +415,10 @@ impl Browser{
   assert!(!capture_is_current(true,false,false));
  }
  #[test]fn incomplete_sizes_are_not_complete_zero(){
-  assert!(size_text(&measurement(Status::Complete),false).contains("非最终"));
-  assert!(size_text(&measurement(Status::Partial),true).contains("未统计完整"));
-  assert!(size_text(&measurement(Status::Cancelled),true).contains("未知"));
-  assert!(size_text(&measurement(Status::Complete),true).contains("0 字节"));
+  assert!(size_text(&measurement(Status::Complete),false,fm_settings::localization::Language::ZhCn).contains("非最终"));
+  assert!(size_text(&measurement(Status::Partial),true,fm_settings::localization::Language::ZhCn).contains("未统计完整"));
+  assert!(size_text(&measurement(Status::Cancelled),true,fm_settings::localization::Language::ZhCn).contains("未知"));
+  assert!(size_text(&measurement(Status::Complete),true,fm_settings::localization::Language::ZhCn).contains("0 字节"));
  }
 }
 
@@ -441,6 +456,6 @@ impl Browser{
  #[::core::prelude::v1::test]fn partial_reason_preserves_native_code_and_path(){
  let path=PathBuf::from(r"C:\owned\blocked");let problem=fm_application::folder_sizes::Failure::native(fm_application::folder_sizes::Stage::Enumerate,Some(&path),std::io::Error::from_raw_os_error(5));
  let value=Measurement{directory:LocatedFile{id:FileId{volume:1,object:1},path:PathBuf::from(r"C:\owned")},bytes:17,files:1,directories:1,skipped_links:0,issues:1,problems:vec![problem],status:Status::Partial};
- let text=size_text(&value,true);assert!(text.contains("17"));assert!(text.contains("未统计完整"));assert!(text.contains(r"C:\owned\blocked"));assert!(text.contains('5'));
+ let text=size_text(&value,true,fm_settings::localization::Language::ZhCn);assert!(text.contains("17"));assert!(text.contains("未统计完整"));assert!(text.contains(r"C:\owned\blocked"));assert!(text.contains('5'));
  }
 }

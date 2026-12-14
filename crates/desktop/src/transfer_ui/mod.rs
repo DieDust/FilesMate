@@ -959,11 +959,11 @@ impl Browser {
     ) {
         self.init_transfer_runtime(cx);
         if sources.is_empty() {
-            self.record_transfer_notice("请先选择或拖入要上传的文件".into(), cx);
+            self.record_transfer_notice(fm_settings::localization::tr("请先选择或拖入要上传的文件").into(), cx);
             return;
         }
         let Some(svc) = self.transfer_ui.service.clone() else {
-            self.record_transfer_notice("跨设备传输服务尚未就绪".into(), cx);
+            self.record_transfer_notice(fm_settings::localization::tr("跨设备传输服务尚未就绪").into(), cx);
             return;
         };
         let source = RemoteSource::WebDav { server_id };
@@ -996,11 +996,11 @@ impl Browser {
     ) {
         self.init_transfer_runtime(cx);
         if sources.is_empty() {
-            self.record_transfer_notice("请先选择或拖入要上传的文件".into(), cx);
+            self.record_transfer_notice(fm_settings::localization::tr("请先选择或拖入要上传的文件").into(), cx);
             return;
         }
         let Some(svc) = self.transfer_ui.service.clone() else {
-            self.record_transfer_notice("跨设备传输服务尚未就绪".into(), cx);
+            self.record_transfer_notice(fm_settings::localization::tr("跨设备传输服务尚未就绪").into(), cx);
             return;
         };
         let default_dir = self
@@ -1433,7 +1433,7 @@ impl Browser {
                 cx.notify();
             }
             Err(e) => {
-                self.record_transfer_notice(format!("发送失败：{e}"), cx);
+                self.record_transfer_notice(fm_settings::localization::format("发送失败：{e}", &[("e", e.to_string())]), cx);
             }
         }
     }
@@ -1500,13 +1500,13 @@ impl Browser {
                     Ok(Ok(peer)) => {
                         s.transfer_ui.manual_error = None;
                         s.transfer_ui.snapshot = svc.snapshot();
-                        s.record_transfer_notice(format!("已发现并连接设备：{}", peer.alias), cx);
+                        s.record_transfer_notice(fm_settings::localization::format("已发现并连接设备：{}", &[("0", (peer.alias).to_string())]), cx);
                     }
                     Ok(Err(e)) => {
                         s.transfer_ui.manual_error = Some(e);
                     }
                     Err(_) => {
-                        s.transfer_ui.manual_error = Some("探测任务中断".into());
+                        s.transfer_ui.manual_error = Some(fm_settings::localization::tr("探测任务中断").into());
                     }
                 }
                 cx.notify();
@@ -1696,7 +1696,7 @@ impl Browser {
                     }
                     Err(_) => {
                         s.transfer_ui.remote_drawer.pairing_status = None;
-                        s.transfer_ui.remote_drawer.error = Some("配对请求中断".into());
+                        s.transfer_ui.remote_drawer.error = Some(fm_settings::localization::tr("配对请求中断").into());
                     }
                 }
                 cx.notify();
@@ -1776,7 +1776,7 @@ impl Browser {
                     }
                     Err(_) => {
                         s.transfer_ui.remote_drawer.loading = false;
-                        s.transfer_ui.remote_drawer.error = Some("连接中断".into());
+                        s.transfer_ui.remote_drawer.error = Some(fm_settings::localization::tr("连接中断").into());
                     }
                 }
                 cx.notify();
@@ -1846,7 +1846,7 @@ impl Browser {
                         s.transfer_ui.remote_drawer.error = Some(e);
                     }
                     Err(_) => {
-                        s.transfer_ui.remote_drawer.error = Some("读取远端目录超时".into());
+                        s.transfer_ui.remote_drawer.error = Some(fm_settings::localization::tr("读取远端目录超时").into());
                     }
                 }
                 cx.notify();
@@ -2146,7 +2146,7 @@ impl Browser {
         let reference_files = match &drag.source {
             FileDragSource::Collection(reference) if reference.current(cx) => Some(reference.files().to_vec()),
             FileDragSource::Collection(_) => {
-                self.record_transfer_notice("拖入的文件来源已变化，请重新选择后发送".into(), cx);
+                self.record_transfer_notice(fm_settings::localization::tr("拖入的文件来源已变化，请重新选择后发送").into(), cx);
                 return;
             }
             _ => None,
@@ -2170,7 +2170,7 @@ impl Browser {
                 None => reference_files.unwrap_or_default(),
             };
             if files.len() != count || files.is_empty() {
-                return Err("拖入的文件选择已变化，请重新选择后发送".into());
+                return Err(fm_settings::localization::tr("拖入的文件选择已变化，请重新选择后发送").into());
             }
             files.into_iter().map(|file| {
                 fm_platform_windows::verify(&file).map_err(|error| error.to_string())?;
@@ -2184,12 +2184,12 @@ impl Browser {
                 if !claim.valid() || drawer.browse_request != request
                     || drawer.upload_destination_for(folder.as_deref()).ok().as_ref() != Some(&destination)
                 {
-                    host.record_transfer_notice("拖入的文件或目标目录已变化，请重新拖入".into(), cx);
+                    host.record_transfer_notice(fm_settings::localization::tr("拖入的文件或目标目录已变化，请重新拖入").into(), cx);
                     return;
                 }
                 match result {
                     Ok(paths) => host.upload_remote_paths(destination, paths, cx),
-                    Err(error) => host.record_transfer_notice(format!("未能准备拖入的文件：{error}"), cx),
+                    Err(error) => host.record_transfer_notice(fm_settings::localization::format("未能准备拖入的文件：{error}", &[("error", error.to_string())]), cx),
                 }
             });
         }).detach();
@@ -2197,12 +2197,12 @@ impl Browser {
 
     fn upload_remote_paths(&mut self, destination: UploadDestination, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(svc) = self.transfer_ui.service.clone() else {
-            self.record_transfer_notice("文件传输服务未连接".into(), cx);
+            self.record_transfer_notice(fm_settings::localization::tr("文件传输服务未连接").into(), cx);
             return;
         };
         let rx = svc.remote_upload_files(destination.source.clone(), destination.root.clone(), destination.directory.clone(), paths);
         cx.spawn(async move |this, cx| {
-            let result = rx.await.unwrap_or_else(|_| Err("远端传输结果未收到".into()));
+            let result = rx.await.unwrap_or_else(|_| Err(fm_settings::localization::tr("远端传输结果未收到").into()));
             let _ = this.update(cx, |s, cx| {
                 s.transfer_ui.snapshot = svc.snapshot();
                 s.sync_transfer_history(cx);
@@ -2455,7 +2455,7 @@ impl Browser {
         self.transfer_ui.quick_send_open = false;
         self.transfer_ui.server_modal = Some(ServerModalState {
             kind,
-            label: cx.new(|cx| input::Input::new("我的 NAS / 云盘", theme.clone(), cx)),
+            label: cx.new(|cx| input::Input::new(fm_settings::localization::tr("我的 NAS / 云盘"), theme.clone(), cx)),
             url_or_host: cx.new(|cx| {
                 input::Input::new(
                     if kind == ServerModalKind::WebDav {
@@ -2476,9 +2476,9 @@ impl Browser {
             password_or_key: cx.new(|cx| {
                 input::Input::new(
                     if kind == ServerModalKind::WebDav {
-                        "密码（DPAPI 加密保存）"
+                        fm_settings::localization::tr("密码（DPAPI 加密保存）")
                     } else {
-                        "私钥路径（留空走 ssh-agent）"
+                        fm_settings::localization::tr("私钥路径（留空走 ssh-agent）")
                     },
                     theme.clone(),
                     cx,
@@ -2508,7 +2508,7 @@ impl Browser {
 
         if host_or_url.is_empty() {
             if let Some(m) = &mut self.transfer_ui.server_modal {
-                m.error = Some("请输入服务器地址".into());
+                m.error = Some(fm_settings::localization::tr("请输入服务器地址").into());
             }
             cx.notify();
             return;
@@ -2524,7 +2524,7 @@ impl Browser {
             ServerModalKind::WebDav => {
                 if host_or_url.starts_with("http://") && !allow_http {
                     if let Some(m) = &mut self.transfer_ui.server_modal {
-                        m.error = Some("明文 HTTP 存在密码泄露风险，请勾选「允许明文 HTTP」后再保存".into());
+                        m.error = Some(fm_settings::localization::tr("明文 HTTP 存在密码泄露风险，请勾选「允许明文 HTTP」后再保存").into());
                     }
                     cx.notify();
                     return;

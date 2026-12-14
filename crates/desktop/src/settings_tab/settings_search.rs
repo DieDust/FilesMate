@@ -100,8 +100,8 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("显示托盘图标", "隐藏托盘图标 通知区域 系統匣 トレイアイコン 通知領域 hide tray icon notification area", Category::General, "settings-tray", Some(super::general::SHOW_TRAY_ICON_CONTROL)),
     ("侧栏固定文件夹", "桌面 下载 文档 图片 音乐 视频 侧栏 已固定 sidebar pinned folders desktop downloads documents", Category::General, "settings-startup", None),
     ("系统", "开机启动 随系统启动 登录时启动 默认文件管理器 接管资源管理器 硬件渲染 GPU 系统文件对话框助手 system start at sign-in explorer default file manager hardware rendering dialog companion", Category::General, "settings-system-toggles", None),
-    (crate::dialog_companion::SETTING_LABEL, "对话框 助手 接管 打开 保存 另存为 选择文件夹 文件选择器 dialog companion open save file picker", Category::General, crate::dialog_companion::SETTING_ID, Some(crate::dialog_companion::SETTING_CONTROL)),
-    (crate::dialog_companion::AUTO_HANDOFF_LABEL, "自动 切换 接管 浏览器 替换 文件对话框 停靠栏 auto handoff replace dialog", Category::General, crate::dialog_companion::AUTO_HANDOFF_SETTING_ID, Some(crate::dialog_companion::AUTO_HANDOFF_SETTING_CONTROL)),
+    (crate::dialog_companion::SETTING_LABEL, "对话框 助手 接管 打开 保存 另存为 选择文件夹 文件选择器 dialog companion open save file picker folder picker select folder choose directory 資料夾 選擇資料夾 フォルダー選択 ファイル選択 ダイアログ", Category::General, crate::dialog_companion::SETTING_ID, Some(crate::dialog_companion::SETTING_CONTROL)),
+    (crate::dialog_companion::AUTO_HANDOFF_LABEL, "自动 切换 接管 浏览器 替换 文件对话框 停靠栏 auto handoff replace dialog automatic file picker folder picker system dialog 自動切換 系統對話方塊 ダイアログ 自動切り替え", Category::General, crate::dialog_companion::AUTO_HANDOFF_SETTING_ID, Some(crate::dialog_companion::AUTO_HANDOFF_SETTING_CONTROL)),
     ("提醒与语言", "界面语言 简体中文 繁体中文 日语 英语 任务完成提醒 操作完成提示 快速设置 新版功能介绍 language notifications task completed", Category::General, "settings-language", None),
     ("快速设置", "开始设置 首次设置 首次启动 第一次使用 新手引导 quick setup getting started onboarding welcome", Category::General, "settings-language", Some(53514)),
     ("界面", "文件图标 系统图标 统一图标 布局 密度 去除动画 行高 导航 sidebar interface file icons density", Category::Appearance, "settings-interface", None),
@@ -135,9 +135,9 @@ fn results(query: &str) -> Vec<Item> {
             Category::Tags => "管理标签 分类 标签颜色 标签分组 新建标签 标签图标 tags labels",
             Category::History => "操作记录 记录打开历史 访问记录 最近使用 历史记录搜索范围 删除记录 history",
             Category::Shortcuts => "快捷键 键盘 快捷鍵 按鍵 ショートカット keyboard shortcuts hotkeys F1 F2 F3 F4 按键冲突 重置快捷键",
-            Category::Devices => "设备 传输 快传 局域网 LocalSend QUIC 远端 黑名单 白名单 WebDAV SFTP 二维码 共享 devices transfer share lan",
+            Category::Devices => "设备 传输 快传 局域网 LocalSend QUIC 远端 黑名单 白名单 WebDAV SFTP 二维码 共享 devices transfer share lan quick transfer remote server qr code 裝置 傳輸 デバイス 転送 共有",
             Category::Toolbar => "工具栏自定义 显示 隐藏 顺序 toolbar customize commands",
-            Category::Diagnostics => "诊断 恢复 崩溃 日志 重置 默认设置 修复 兼容 配置诊断 diagnostics recovery logs",
+            Category::Diagnostics => "诊断 恢复 崩溃 日志 重置 默认设置 修复 兼容 配置诊断 diagnostics recovery logs debug console crash report restore 診斷 偵錯 診断 デバッグ ログ",
             _ => "",
         },
         destination: Destination { category, card: None, control: None },
@@ -442,6 +442,13 @@ impl Browser {
 mod tests {
     use super::*;
     use std::prelude::v1::test;
+
+    #[test]
+    fn folder_picker_aliases_find_the_real_settings_controls() {
+        for query in ["folder picker", "选择文件夹", "選擇資料夾", "フォルダー選択"] {
+            assert!(results(query).iter().any(|item| item.destination.control == Some(crate::dialog_companion::SETTING_CONTROL)), "{query}");
+        }
+    }
 
     #[test]
     fn result_buttons_have_distinct_ids_from_the_search_input_and_clear_button() {

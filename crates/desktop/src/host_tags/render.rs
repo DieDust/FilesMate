@@ -246,7 +246,7 @@ impl Browser {
                 let drag = match host.tags.mode {
                     Mode::Results(scope) => {
                         let files = host.tag_result_files(&file);
-                        let label = if files.len() == 1 { name.clone() } else { format!("{} 项", files.len()) };
+                        let label = if files.len() == 1 { name.clone() } else { fm_settings::localization::format("{} 项", &[("0", (files.len()).to_string())]) };
                         Some(TaggedFileDrag { owner: cx.entity_id().as_u64(), epoch: host.tags.epoch,
                             scope, revision, files, label, theme: host.theme.clone() })
                     }
@@ -328,7 +328,7 @@ impl Browser {
             .or_else(|| self.tags.capture.as_ref().map(|capture| capture.files.as_slice())).unwrap_or_default();
         let title=if files.len()==1 {
             files[0].path.file_name().unwrap_or(files[0].path.as_os_str()).to_string_lossy().into_owned()
-        } else {format!("已选 {} 项",files.len())};
+        } else {fm_settings::localization::format("已选 {} 项", &[("0", (files.len()).to_string())])};
         let content=self.render_tag_editor(frame,cx);
         let card_border = ui_style::blend(t.border, t.panel, 0.72);
         let panel=div().id("file-tag-card").w(px(width)).max_w_full().max_h(px(height)).min_w_0().min_h_0()

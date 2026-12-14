@@ -285,7 +285,7 @@ impl Browser {
             .bg(ui_style::surface(&t,t.panel)).border_b_1().border_color(rgb(t.border))
             .on_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|{if e.keystroke.key=="escape"{s.close_toolbar_editor(cx);cx.stop_propagation();}}))
             .child(div().flex_none().flex().justify_end().gap(px(t.gap))
-                .child(self.management_action(56530, "关闭工具栏编辑", ui_catalog::Glyph::Close, true,
+                .child(self.management_action(56530, fm_settings::localization::tr("关闭工具栏编辑"), ui_catalog::Glyph::Close, true,
                     |host, cx| host.close_toolbar_editor(cx), cx)))
             .child(div().id("toolbar-inline-editor-scroll").flex_1().min_h_0().overflow_y_scroll()
                 .child(self.render_toolbar_customization((width-t.gap*2.).max(0.),window,cx)))
@@ -383,7 +383,7 @@ impl Browser {
                     s.edit_toolbar_config(|toolbar|*toolbar=Default::default(),cx);
                     if s.preview_toolbar(cx) == Default::default() {
                         s.operations.update(cx, |hub,cx| {
-                            hub.delete_feedback.settings_result("已恢复默认工具栏".into(), String::new(), false);
+                            hub.delete_feedback.settings_result(fm_settings::localization::tr("已恢复默认工具栏").into(), String::new(), false);
                             cx.notify();
                         });
                     }

@@ -12,9 +12,9 @@ const SEARCH_MODES: [(&str, Mode); 3] = [
 
 fn mode_label(mode: Mode) -> &'static str {
     match mode {
-        Mode::Files => "文件",
-        Mode::Text => "正文",
-        Mode::Both => "文件和正文",
+        Mode::Files => fm_settings::localization::tr("文件"),
+        Mode::Text => fm_settings::localization::tr("正文"),
+        Mode::Both => fm_settings::localization::tr("文件和正文"),
     }
 }
 
@@ -97,7 +97,7 @@ pub(super) fn excerpt(hit:&Hit,t:&ThemeSnapshot,limit:usize)->Option<(AnyElement
             let text_cell=div().min_w_0().flex_1().overflow_hidden().whitespace_nowrap()
                 .child(label);
             div().w_full().h(px(line_height)).min_w_0().flex().items_center().gap(px(t.gap))
-                .child(text_cell).when(i+1==n && rest>0,|d|d.child(div().flex_none().child(format!("另有 {rest} 行命中"))))
+                .child(text_cell).when(i+1==n && rest>0,|d|d.child(div().flex_none().child(fm_settings::localization::format("另有 {rest} 行命中", &[("rest", rest.to_string())]))))
         }));
     Some((card.into_any_element(),n))
 }
@@ -190,7 +190,7 @@ impl SearchPanel {
     pub(super) fn mode_popup(&mut self,w:&mut Window,cx:&mut Context<Self>)->AnyElement {
         let t=self.theme.read(cx).clone();let current=self.content_projection.mode;
         let mut labels: Vec<_> = SEARCH_MODES.iter().map(|(_, mode)| mode_label(*mode)).collect();
-        if current!=Mode::Files {labels.push("仅搜索指定目录…");if self.content_projection.root.is_some(){labels.push("恢复全局范围");}}
+        if current!=Mode::Files {labels.push(fm_settings::localization::tr("仅搜索指定目录…"));if self.content_projection.root.is_some(){labels.push(fm_settings::localization::tr("恢复全局范围"));}}
         let width=labels.into_iter().map(|label|{
             let text:SharedString=fm_settings::localization::tr(label).into();
             let run=TextRun{len:text.len(),font:ui_style::font(&t),color:rgb(t.text).into(),background_color:None,underline:None,strikethrough:None};
@@ -218,12 +218,12 @@ impl SearchPanel {
             card=card.child(button);
         }
         if current!=Mode::Files {
-            card=card.child(self.focusable_mode_button("mode-pick-folder",Some("仅搜索指定目录…"),Some((ModeIcon::Action(Glyph::Folder),false)),false,Rc::new(|s,cx|{
+            card=card.child(self.focusable_mode_button("mode-pick-folder",Some(fm_settings::localization::tr("仅搜索指定目录…")),Some((ModeIcon::Action(Glyph::Folder),false)),false,Rc::new(|s,cx|{
                 s.content_menu.open=false;let host=s.host.clone();
                 cx.defer(move|cx|{if let Some(host)=host{let _=host.update(cx,|h,cx|h.pick_quick_content_root(cx));}});cx.notify();
             }),w,cx).h(px(row_height)).flex_none());
             if self.content_projection.root.is_some() {
-                card=card.child(self.focusable_mode_button("mode-revoke",Some("恢复全局范围"),Some((ModeIcon::Action(Glyph::Close),false)),false,Rc::new(|s,cx|{
+                card=card.child(self.focusable_mode_button("mode-revoke",Some(fm_settings::localization::tr("恢复全局范围")),Some((ModeIcon::Action(Glyph::Close),false)),false,Rc::new(|s,cx|{
                     s.content_menu.open=false;let host=s.host.clone();
                     cx.defer(move|cx|{if let Some(host)=host{let _=host.update(cx,|h,cx|h.clear_quick_content_root(cx));}});cx.notify();
                 }),w,cx).h(px(row_height)).flex_none());

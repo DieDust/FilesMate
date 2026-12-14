@@ -344,7 +344,7 @@ impl Browser {
             }
         });
         page.update(cx, |ui, cx| {
-            ui.diagnostic_feedback = result.unwrap_or_else(|error| Some(format!("操作失败：{error}")));
+            ui.diagnostic_feedback = result.unwrap_or_else(|error| Some(fm_settings::localization::format("操作失败：{error}", &[("error", error.to_string())])));
             cx.notify();
         });
     }

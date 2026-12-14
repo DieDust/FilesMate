@@ -18,7 +18,7 @@ pub(super)fn bind(tab:&mut Tab,ticket:Ticket,cx:&mut Context<Browser>){
 pub(crate)fn control(s:&mut Browser,session:u64,id:u64,restart:bool,cx:&mut Context<Browser>){if !live(s,session,id){return;}if restart{let ticket=s.tabs[s.active].inspector_pdf.folder_size.key.as_ref().unwrap().ticket;s.tabs[s.active].inspector_pdf.folder_size.clear();bind(&mut s.tabs[s.active],ticket,cx);}else{s.tabs[s.active].inspector_pdf.folder_size.cancel();}s.accessibility_epoch=s.accessibility_epoch.wrapping_add(1);cx.notify();}
 pub(super)fn footer(s:&mut Browser,frame:&semantic::Frame,cx:&mut Context<Browser>)->Option<AnyElement>{
  let tab=&s.tabs[s.active];let state=&tab.inspector_pdf.folder_size;let session=tab.session.id;let id=state.id;if !live(s,session,id){return None;}
- let label=state.label();let accessible=state.accessible_label();let restart=!state.running;let cancelling=state.cancelling&&state.running;let t=s.theme.read(cx).clone();let focus=s.semantic_focus(360021,cx);let click_focus=focus.clone();let control_label=if restart{"重新统计"}else{"取消统计"};
+ let label=state.label();let accessible=state.accessible_label();let restart=!state.running;let cancelling=state.cancelling&&state.running;let t=s.theme.read(cx).clone();let focus=s.semantic_focus(360021,cx);let click_focus=focus.clone();let control_label=if restart{fm_settings::localization::tr("重新统计")}else{fm_settings::localization::tr("取消统计")};
  let face = ui_style::button::Face::new(&t, ui_style::button::Tone::Quiet, !cancelling);
  let body=preview_window::common_header::footer_bar(&t)
   .child(semantic::element(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label),360020,1,fm_platform_windows::accessibility::Role::Label,accessible,None,None,frame))

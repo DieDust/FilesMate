@@ -65,8 +65,8 @@ impl State {
 }
 fn hits(cells:&[CellHit],rect:Rect)->Result<Vec<usize>,&'static str>{
  input::hits(cells,rect,DIRECTORY_MARQUEE_LIMIT).map_err(|error|match error {
-  input::HitError::Unknown=>"框选区域仍有未读取的项目，请等待后重新选择。",
-  input::HitError::Limit=>"可见项目超过框选上限，请放大视图后重试。",
+  input::HitError::Unknown=>fm_settings::localization::tr("框选区域仍有未读取的项目，请等待后重新选择。"),
+  input::HitError::Limit=>fm_settings::localization::tr("可见项目超过框选上限，请放大视图后重试。"),
  })
 }
 impl Browser {

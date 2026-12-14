@@ -225,14 +225,14 @@ pub(crate) fn render(
     let minus_btn = step_btn(
         "preview-zoom-pill-minus",
         floating_capsule::CapsuleIcon::Minus,
-        "缩小 10%（按住展开滑条）",
+        fm_settings::localization::tr("缩小 10%（按住展开滑条）"),
         -step,
         can_out,
     );
     let plus_btn = step_btn(
         "preview-zoom-pill-plus",
         floating_capsule::CapsuleIcon::Plus,
-        "放大 10%（按住展开滑条）",
+        fm_settings::localization::tr("放大 10%（按住展开滑条）"),
         step,
         can_in,
     );

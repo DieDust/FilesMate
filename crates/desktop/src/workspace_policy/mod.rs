@@ -434,6 +434,29 @@ impl Browser {
         cx.notify();
         true
     }
+    // Commit only on an intentional press in the same directory. General blur,
+    // switching tabs/windows, navigation and Escape keep their cancel semantics.
+    pub(crate) fn finish_name_on_list_press(&mut self, e: &MouseDownEvent, w: &Window, cx: &mut Context<Self>) -> bool {
+        let policy = &self.workspace_policy;
+        let Some(bounds) = policy.inline_name_bounds.get() else { return false; };
+        if bounds.contains(&e.position) || e.first_mouse || e.modifiers.modified()
+            || cx.has_active_drag() || !self.directory_projection_current() { return false; }
+        let tab = &self.tabs[self.active];
+        let creating = self.inline_create_visible() && policy.inline_create.as_ref()
+            .is_some_and(|(session, path)| *session == tab.session.id && path == &tab.session.directory)
+            && self.naming.as_ref().is_some_and(|r| self.new_file_destination() == Some(&r.captured.target));
+        let renaming = policy.inline_rename.as_ref().is_some_and(|edit| edit.session == tab.session.id
+            && self.naming.as_ref().and_then(|r| r.captured.sources.first()) == Some(&edit.file));
+        if !creating && !renaming { return false; }
+        let input = self.name_input.read(cx);
+        if !input.focus.is_focused(w) { return false; }
+        if input.buffer.marked.is_none() {
+            self.submit_name(cx);
+        }
+        // Keep an invalid draft editable and prevent the press from starting
+        // a marquee or changing selection underneath the validation hint.
+        true
+    }
     pub(crate) fn inline_create_visible(&self) -> bool {
         self.workspace_policy.inline_create.is_some() && self.workspace_policy.inline_create_ready
     }

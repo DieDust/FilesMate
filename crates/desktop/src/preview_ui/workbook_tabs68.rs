@@ -86,7 +86,7 @@ impl PreviewWindow {
 
     fn pan_arrow(&mut self,forward:bool,t:&ThemeSnapshot,frame:&semantic::Frame,cx:&mut Context<Self>)->semantic::Semantic {
         let node=if forward {NEXT}else{PREVIOUS};
-        let label=if forward {"向后滚动工作表标签"}else{"向前滚动工作表标签"};
+        let label=if forward {fm_settings::localization::tr("向后滚动工作表标签")}else{fm_settings::localization::tr("向前滚动工作表标签")};
         let focus=self.workbook_tabs.arrows.entry(node).or_insert_with(||cx.focus_handle()).clone();
         let offset=-f32::from(self.workbook_tabs.scroll.offset().x);
         let maximum=f32::from(self.workbook_tabs.scroll.max_offset().width);

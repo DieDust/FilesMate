@@ -170,7 +170,7 @@ fn directory(controller: &Controller, scroll: &ReadingScroll, theme: &ThemeSnaps
     let open = state.directory_open();
     let badge_fill = crate::ui_style::blend(theme.text, surface, 0.065);
     let badge_ink = super::colors::readable(theme.muted, badge_fill, 4.5);
-    let header_hint = if open { "收起文档目录".to_owned() } else { "展开文档目录".to_owned() };
+    let header_hint = if open { fm_settings::localization::tr("收起文档目录").to_owned() } else { fm_settings::localization::tr("展开文档目录").to_owned() };
     let header_hint_theme = theme.clone();
     // Segoe Fluent: OpenPane (\u{e8a0}) arrow points LEFT (collapse left drawer);
     // ClosePane (\u{e89f}) arrow points RIGHT (expand left drawer).

@@ -100,7 +100,7 @@ impl Browser {
         let Some(state)=self.sidebar_state.reorder.take()else{return;};
         let mut next=self.preferences.read(cx).prefs.sidebar.clone();
         if state.original!=next.order||state.source!=drag.source {
-            self.operation_error("侧栏顺序已改变，请重新拖动分组。".into(),cx);return;
+            self.operation_error(fm_settings::localization::tr("侧栏顺序已改变，请重新拖动分组。").into(),cx);return;
         }
         if state.order==state.original{cx.notify();return;}
         next.order=state.order;let source=drag.source;

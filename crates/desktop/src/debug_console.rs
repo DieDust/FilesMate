@@ -8,6 +8,7 @@
 //!   + `live-state.json`) with optional deterministic privacy path masking (ideal when
 //!   sharing logs involving confidential drawings or work folders).
 
+use fm_settings::localization::{format as localize, tr};
 use crate::{Browser, input, ui_catalog::Glyph, ui_style};
 use fm_contracts::ThemeSnapshot;
 use gpui::{prelude::*, *};
@@ -42,11 +43,11 @@ pub(crate) enum Category {
 impl Category {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Action => "用户操作",
-            Self::Directory => "目录状态",
-            Self::Shell => "系统/右键",
-            Self::Window => "窗口/焦点",
-            Self::Anomaly => "异常告警",
+            Self::Action => tr("用户操作"),
+            Self::Directory => tr("目录状态"),
+            Self::Shell => tr("系统/右键"),
+            Self::Window => tr("窗口/焦点"),
+            Self::Anomaly => tr("异常告警"),
         }
     }
 
@@ -205,7 +206,7 @@ pub(crate) fn set_debug_mode(enabled: bool) {
         emit(
             Category::Action,
             "diagnostics.debug_mode",
-            "已开启详细调试模式（实时落盘 JSONL 日志）",
+            tr("已开启详细调试模式（实时落盘 JSONL 日志）"),
             format!("dir={}", diagnostics_dir().display()),
             None,
         );
@@ -601,7 +602,7 @@ pub(crate) fn export_report_to(
 ) -> Result<PathBuf, String> {
     let stamp = format_local_filename_stamp();
     let dir = base_dir.join(format!("report-{stamp}-pid{}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|e| format!("无法创建诊断报告目录：{e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| localize("无法创建诊断报告目录：{e}", &[("e", e.to_string())]))?;
 
     let raw_events = snapshot_events();
     let events: Vec<DiagEvent> = raw_events
@@ -616,12 +617,12 @@ pub(crate) fn export_report_to(
 
     // 1. events.jsonl
     let events_path = dir.join("events.jsonl");
-    let mut ef = File::create(&events_path).map_err(|e| format!("写入 events.jsonl 失败：{e}"))?;
+    let mut ef = File::create(&events_path).map_err(|e| localize("写入 events.jsonl 失败：{e}", &[("e", e.to_string())]))?;
     for ev in &events {
         if let Ok(mut line) = serde_json::to_vec(ev) {
             line.push(b'\n');
             ef.write_all(&line)
-                .map_err(|e| format!("写入事件行失败：{e}"))?;
+                .map_err(|e| localize("写入事件行失败：{e}", &[("e", e.to_string())]))?;
         }
     }
 
@@ -638,35 +639,22 @@ pub(crate) fn export_report_to(
     });
     let state_path = dir.join("live-state.json");
     let state_bytes = serde_json::to_vec_pretty(&state_payload)
-        .map_err(|e| format!("序列化实时状态失败：{e}"))?;
-    fs::write(&state_path, state_bytes).map_err(|e| format!("写入 live-state.json 失败：{e}"))?;
+        .map_err(|e| localize("序列化实时状态失败：{e}", &[("e", e.to_string())]))?;
+    fs::write(&state_path, state_bytes).map_err(|e| localize("写入 live-state.json 失败：{e}", &[("e", e.to_string())]))?;
 
     // 3. SUMMARY.md (human-readable Chinese diagnostic digest)
     let mut md = String::new();
-    md.push_str("# FilesMate 诊断报告\n\n");
-    md.push_str(&format!("- **版本**：`{}`\n", crate::diagnostics::VERSION));
-    md.push_str(&format!("- **进程 PID**：`{}`\n", std::process::id()));
-    md.push_str(&format!(
-        "- **运行权限**：{}\n",
-        if is_elevated_safe() { "管理员" } else { "标准用户" }
-    ));
-    md.push_str(&format!(
-        "- **详细调试落盘**：{}\n",
-        if is_debug_mode() { "已开启" } else { "已关闭" }
-    ));
-    md.push_str(&format!(
-        "- **路径隐私脱敏**：{}\n",
-        if mask_paths { "已脱敏" } else { "保留原始路径" }
-    ));
-    md.push_str(&format!(
-        "- **已记录事件**：{} 条（异常告警 **{}** 条）\n\n",
-        events.len(),
-        anomalies.len()
-    ));
+    md.push_str(tr("# FilesMate 诊断报告\n\n"));
+    md.push_str(&localize("- **版本**：`{}`\n", &[("0", (crate::diagnostics::VERSION).to_string())]));
+    md.push_str(&localize("- **进程 PID**：`{}`\n", &[("0", (std::process::id()).to_string())]));
+    md.push_str(&localize("- **运行权限**：{}\n", &[("0", (if is_elevated_safe() { tr("管理员") } else { tr("标准用户") }).to_string())]));
+    md.push_str(&localize("- **详细调试落盘**：{}\n", &[("0", (if is_debug_mode() { tr("已开启") } else { tr("已关闭") }).to_string())]));
+    md.push_str(&localize("- **路径隐私脱敏**：{}\n", &[("0", (if mask_paths { tr("已脱敏") } else { tr("保留原始路径") }).to_string())]));
+    md.push_str(&localize("- **已记录事件**：{} 条（异常告警 **{}** 条）\n\n", &[("0", (events.len()).to_string()), ("1", (anomalies.len()).to_string())]));
 
-    md.push_str("## 1. 异常告警汇总\n\n");
+    md.push_str(tr("## 1. 异常告警汇总\n\n"));
     if anomalies.is_empty() {
-        md.push_str("（本轮未检测到异常告警）\n\n");
+        md.push_str(tr("（本轮未检测到异常告警）\n\n"));
     } else {
         for a in anomalies.iter().rev().take(30) {
             md.push_str(&format!(
@@ -677,26 +665,20 @@ pub(crate) fn export_report_to(
         md.push('\n');
     }
 
-    md.push_str("## 2. 窗口与标签页实时快照\n\n");
+    md.push_str(tr("## 2. 窗口与标签页实时快照\n\n"));
     if windows.is_empty() {
-        md.push_str("（无活动窗口快照）\n\n");
+        md.push_str(tr("（无活动窗口快照）\n\n"));
     } else {
         for (wi, w) in windows.iter().enumerate() {
-            md.push_str(&format!(
-                "### 窗口 #{}（{}，HWND={}，当前标签={}）\n\n",
-                wi + 1,
-                w.role,
-                w.hwnd,
-                w.active_tab
-            ));
+            md.push_str(&localize("### 窗口 #{}（{}，HWND={}，当前标签={}）\n\n", &[("0", (wi + 1).to_string()), ("1", (w.role).to_string()), ("2", (w.hwnd).to_string()), ("3", (w.active_tab).to_string())]));
             if let Some(reason) = &w.new_item_disabled_reason {
-                md.push_str(&format!("当前目录无法新建 · {reason}\n\n"));
+                md.push_str(&localize("当前目录无法新建 · {reason}\n\n", &[("reason", reason.to_string())]));
             }
-            md.push_str("| 标签 | 类型 | 目录 | 状态 | 视图行数 | 缓存行数 | 待加载页 | 重定位 | 投影一致 | 异常 |\n");
+            md.push_str(tr("debug.report.tab_columns"));
             md.push_str("|---|---|---|---|---:|---:|---|---|---|---|\n");
             for t in &w.tabs {
                 let mark = if t.active { "★" } else { "" };
-                let anomaly_flag = if t.blank_cache_anomaly { "⚠ 空白缓存" } else { "正常" };
+                let anomaly_flag = if t.blank_cache_anomaly { tr("⚠ 空白缓存") } else { tr("正常") };
                 md.push_str(&format!(
                     "| {}{} | {} | `{}` | {} | {} | {} | {:?} | {} | {} | {} |\n",
                     mark,
@@ -716,8 +698,8 @@ pub(crate) fn export_report_to(
         }
     }
 
-    md.push_str("## 3. 最近 80 条关键时间线\n\n");
-    md.push_str("| 时间 | 类别 | 事件 | 摘要 | 详情 |\n");
+    md.push_str(tr("## 3. 最近 80 条关键时间线\n\n"));
+    md.push_str(tr("debug.report.event_columns"));
     md.push_str("|---|---|---|---|---|\n");
     for ev in events.iter().rev().take(80) {
         let det = ev.detail.replace('|', "/").replace('\n', " ");
@@ -731,12 +713,12 @@ pub(crate) fn export_report_to(
             det
         ));
     }
-    fs::write(dir.join("SUMMARY.md"), md).map_err(|e| format!("写入 SUMMARY.md 失败：{e}"))?;
+    fs::write(dir.join("SUMMARY.md"), md).map_err(|e| localize("写入 SUMMARY.md 失败：{e}", &[("e", e.to_string())]))?;
 
     emit(
         Category::Action,
         "diagnostics.export",
-        format!("已导出诊断报告（{} 条事件，{} 条异常）", events.len(), anomalies.len()),
+        localize("已导出诊断报告（{} 条事件，{} 条异常）", &[("0", (events.len()).to_string()), ("1", (anomalies.len()).to_string())]),
         format!("path={} masked={mask_paths}", dir.display()),
         Some(dir.display().to_string()),
     );
@@ -771,7 +753,7 @@ pub(crate) fn open_console(theme: Entity<ThemeSnapshot>, cx: &mut App) {
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("FilesMate · 诊断与调试台".into()),
+                title: Some(tr("FilesMate · 诊断与调试台").into()),
                 appears_transparent: true,
                 ..Default::default()
             }),
@@ -822,7 +804,7 @@ impl DiagnosticsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let filter_input = cx.new(|cx| {
-            let mut i = input::Input::new("筛选关键词（如 异常、右键、rebind、cache、.dwg）…", theme.clone(), cx);
+            let mut i = input::Input::new(tr("筛选关键词（如 异常、右键、rebind、cache、.dwg）…"), theme.clone(), cx);
             i.chrome = false;
             i.role = input::InputRole::ChromeField;
             i
@@ -903,12 +885,7 @@ impl DiagnosticsView {
                 Category::Action
             },
             "user.mark_issue",
-            format!(
-                "★ 用户标记问题时刻（{} 个窗口 / {} 个标签，异常空白标签 {}）",
-                snap.len(),
-                tab_count,
-                blank_tabs
-            ),
+            localize("★ 用户标记问题时刻（{} 个窗口 / {} 个标签，异常空白标签 {}）", &[("0", (snap.len()).to_string()), ("1", (tab_count).to_string()), ("2", (blank_tabs).to_string())]),
             summary_bits.join(" | "),
             None,
         );
@@ -1053,7 +1030,7 @@ impl Render for DiagnosticsView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(t.text))
-                                    .child("FilesMate · 诊断与调试台"),
+                                    .child(tr("FilesMate · 诊断与调试台")),
                             ),
                     )
                     .child(
@@ -1158,7 +1135,7 @@ impl Render for DiagnosticsView {
                                                 div()
                                                     .text_size(px(14.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("诊断与调试台"),
+                                                    .child(tr("诊断与调试台")),
                                             )
                                             .child(
                                                 div()
@@ -1178,9 +1155,9 @@ impl Render for DiagnosticsView {
                                                         t.muted
                                                     }))
                                                     .child(if debug_on {
-                                                        "详细落盘记录中"
+                                                        tr("详细落盘记录中")
                                                     } else {
-                                                        "详细调试已关闭"
+                                                        tr("详细调试已关闭")
                                                     }),
                                             ),
                                     )
@@ -1188,12 +1165,7 @@ impl Render for DiagnosticsView {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(rgb(t.muted))
-                                            .child(format!(
-                                                "版本 {} · 窗口 {} · 标签 {} · 事件 {total_events} · 异常 {total_anomalies}",
-                                                crate::diagnostics::VERSION,
-                                                live_windows.len(),
-                                                live_tab_count
-                                            )),
+                                            .child(localize("版本 {} · 窗口 {} · 标签 {} · 事件 {total_events} · 异常 {total_anomalies}", &[("0", (crate::diagnostics::VERSION).to_string()), ("1", (live_windows.len()).to_string()), ("2", (live_tab_count).to_string()), ("total_events", total_events.to_string()), ("total_anomalies", total_anomalies.to_string())])),
                                     ),
                             ),
                     )
@@ -1235,9 +1207,9 @@ impl Render for DiagnosticsView {
                                         cx.notify();
                                     }))
                                     .child(if debug_on {
-                                        "关闭详细调试"
+                                        tr("关闭详细调试")
                                     } else {
-                                        "开启详细调试"
+                                        tr("开启详细调试")
                                     }),
                             )
                             .child(
@@ -1263,9 +1235,9 @@ impl Render for DiagnosticsView {
                                         cx.notify();
                                     }))
                                     .child(if self.mask_paths {
-                                        "路径脱敏：开"
+                                        tr("路径脱敏：开")
                                     } else {
-                                        "路径脱敏：关"
+                                        tr("路径脱敏：关")
                                     }),
                             )
                             .child(
@@ -1282,7 +1254,7 @@ impl Render for DiagnosticsView {
                                     .hover(|s| s.opacity(0.92))
                                     .flex()
                                     .items_center()
-                                    .child("一键导出诊断报告")
+                                    .child(tr("一键导出诊断报告"))
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.trigger_export(cx);
                                     })),
@@ -1314,10 +1286,7 @@ impl Render for DiagnosticsView {
                                     .truncate()
                                     .text_size(px(12.))
                                     .text_color(rgb(if dark { 0x6ee7b7 } else { 0x065f46 }))
-                                    .child(format!(
-                                        "诊断报告已生成（含 SUMMARY.md + events.jsonl + live-state.json）：{}",
-                                        path.display()
-                                    )),
+                                    .child(localize("诊断报告已生成（含 SUMMARY.md + events.jsonl + live-state.json）：{}", &[("0", (path.display()).to_string())])),
                             )
                             .child(
                                 div()
@@ -1338,7 +1307,7 @@ impl Render for DiagnosticsView {
                                             .on_click(move |_, _, _| {
                                                 reveal_folder_in_explorer(&open_path);
                                             })
-                                            .child("打开报告目录"),
+                                            .child(tr("打开报告目录")),
                                     )
                                     .child(
                                         div()
@@ -1358,7 +1327,7 @@ impl Render for DiagnosticsView {
                                                 view.copied_export = true;
                                                 cx.notify();
                                             }))
-                                            .child(if copied { "已复制路径" } else { "复制路径" }),
+                                            .child(if copied { tr("已复制路径") } else { tr("复制路径") }),
                                     ),
                             )
                     }
@@ -1371,7 +1340,7 @@ impl Render for DiagnosticsView {
                         .border_color(rgba((0xef4444 << 8) | 0x55))
                         .text_size(px(12.))
                         .text_color(rgb(if dark { 0xfca5a5 } else { 0xb91c1c }))
-                        .child(format!("导出失败：{err}")),
+                        .child(localize("导出失败：{err}", &[("err", err.to_string())])),
                 })
             })
             // Live active-tab health bar + quick actions
@@ -1394,32 +1363,32 @@ impl Render for DiagnosticsView {
                             .gap(px(6.))
                             .child(make_filter_pill(
                                 "diag-cat-all",
-                                format!("全部 ({total_events})"),
+                                localize("全部 ({total_events})", &[("total_events", total_events.to_string())]),
                                 None,
                             ))
                             .child(make_filter_pill(
                                 "diag-cat-anom",
-                                format!("异常 ({total_anomalies})"),
+                                localize("异常 ({total_anomalies})", &[("total_anomalies", total_anomalies.to_string())]),
                                 Some(Category::Anomaly),
                             ))
                             .child(make_filter_pill(
                                 "diag-cat-act",
-                                "用户操作".into(),
+                                tr("用户操作").into(),
                                 Some(Category::Action),
                             ))
                             .child(make_filter_pill(
                                 "diag-cat-dir",
-                                "目录状态".into(),
+                                tr("目录状态").into(),
                                 Some(Category::Directory),
                             ))
                             .child(make_filter_pill(
                                 "diag-cat-shell",
-                                "系统/右键".into(),
+                                tr("系统/右键").into(),
                                 Some(Category::Shell),
                             ))
                             .child(make_filter_pill(
                                 "diag-cat-win",
-                                "窗口".into(),
+                                tr("窗口").into(),
                                 Some(Category::Window),
                             )),
                     )
@@ -1437,7 +1406,7 @@ impl Render for DiagnosticsView {
                                         .bg(rgba((0xef4444 << 8) | 0x20))
                                         .text_size(px(11.5))
                                         .text_color(rgb(0xdc2626))
-                                        .child(format!("检测到 {live_blank_count} 个空白缓存标签")),
+                                        .child(localize("检测到 {live_blank_count} 个空白缓存标签", &[("live_blank_count", live_blank_count.to_string())])),
                                 )
                             })
                             .when(debug_on, |row| row.child(
@@ -1458,7 +1427,7 @@ impl Render for DiagnosticsView {
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.trigger_mark_issue(cx);
                                     }))
-                                    .child("★ 标记问题时刻"),
+                                    .child(tr("★ 标记问题时刻")),
                             ))
                             .child(
                                 div()
@@ -1477,7 +1446,7 @@ impl Render for DiagnosticsView {
                                     .on_click(|_, _, _| {
                                         reveal_folder_in_explorer(&diagnostics_dir());
                                     })
-                                    .child("日志目录"),
+                                    .child(tr("日志目录")),
                             )
                             .child(
                                 div()
@@ -1498,7 +1467,7 @@ impl Render for DiagnosticsView {
                                         view.last_revision = revision();
                                         cx.notify();
                                     }))
-                                    .child("清空"),
+                                    .child(tr("清空")),
                             ),
                     ),
             )
@@ -1537,16 +1506,16 @@ impl Render for DiagnosticsView {
                                 cx.notify();
                             }))
                             .child(if self.newest_first {
-                                "排序：最新在前"
+                                tr("排序：最新在前")
                             } else {
-                                "排序：时间正序"
+                                tr("排序：时间正序")
                             }),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(t.muted))
-                            .child(format!("匹配 {filtered_count} 条")),
+                            .child(localize("匹配 {filtered_count} 条", &[("filtered_count", filtered_count.to_string())])),
                     ),
             )
             // Scrollable timeline
@@ -1572,9 +1541,9 @@ impl Render for DiagnosticsView {
                                 .justify_center()
                                 .text_color(rgb(t.muted))
                                 .child(if !debug_on && total_events == 0 {
-                                    "开启详细调试后，这里会显示新记录"
+                                    tr("开启详细调试后，这里会显示新记录")
                                 } else {
-                                    "暂无匹配的诊断事件"
+                                    tr("暂无匹配的诊断事件")
                                 }),
                         )
                     })
@@ -1652,7 +1621,7 @@ impl Render for DiagnosticsView {
                                             .text_size(px(10.5))
                                             .text_color(rgb(if copied_this { t.accent } else { t.muted }))
                                             .child(if copied_this {
-                                                "已复制 JSON".to_owned()
+                                                tr("已复制 JSON").to_owned()
                                             } else {
                                                 ev.event
                                             }),
@@ -1691,7 +1660,7 @@ impl Render for DiagnosticsView {
                         div()
                             .min_w_0()
                             .truncate()
-                            .child("开启详细调试后，复现问题并标记发生时刻，再导出诊断报告。"),
+                            .child(tr("开启详细调试后，复现问题并标记发生时刻，再导出诊断报告。")),
                     )
                     .child(
                         div()
@@ -1699,7 +1668,7 @@ impl Render for DiagnosticsView {
                             .min_w_0()
                             .flex_shrink_0()
                             .truncate()
-                            .child(format!("日志路径：{}", diagnostics_dir().display())),
+                            .child(format!("{} · {}", tr("日志目录"), diagnostics_dir().display())),
                     ),
             )
             .when(frame_radius > 0., |d| {

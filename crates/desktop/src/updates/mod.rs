@@ -285,7 +285,7 @@ pub(super) fn tick(cx: &mut App) {
                     state.phase = Phase::Staged { package: package.reset_handshake(), mode: *mode };
                 } else {
                     package.clean();
-                    state.phase = Phase::Failed("更新未完成。可以重新检查并重试。".into());
+                    state.phase = Phase::Failed(fm_settings::localization::tr("更新未完成。可以重新检查并重试。").into());
                 }
                 true
             }

@@ -20,7 +20,7 @@ pub enum Event {
 }
 pub struct Worker { pub tx: SyncSender<Command>, pub rx: Receiver<(u64, Result<Event,String>)> }
 fn state(root:&std::path::Path,prefs:&Preferences)->Result<compat::State,String> {
-    compat::Repository::new(root.to_owned())?.load(prefs)?.ok_or("没有准备好的旧数据状态".into())
+    compat::Repository::new(root.to_owned())?.load(prefs)?.ok_or(fm_settings::localization::tr("没有准备好的旧数据状态").into())
 }
 impl Worker {
     pub fn start(root:PathBuf)->Result<Self,String> {
@@ -47,9 +47,9 @@ impl Worker {
                         review=Some((epoch,Instant::now(),captured));Ok(Event::Proposal(display))
                     },
                     Command::Confirm(prefs,digest,_,cancel)=>{
-                        if cancel.is_cancelled(){return Err("确认所属页面已关闭".into());}
-                        let (owner,_,captured)=review.take().ok_or("确认已取消或到期，请重新选择目标")?;
-                        if owner!=epoch {return Err("确认所属窗口已改变".into());}
+                        if cancel.is_cancelled(){return Err(fm_settings::localization::tr("确认所属页面已关闭").into());}
+                        let (owner,_,captured)=review.take().ok_or(fm_settings::localization::tr("确认已取消或到期，请重新选择目标"))?;
+                        if owner!=epoch {return Err(fm_settings::localization::tr("确认所属窗口已改变").into());}
                         let current=state(&root,&prefs)?;
                         let kind=captured.summary().get("subject").and_then(|s|s.get("kind")).and_then(|v|v.as_str()).unwrap_or("").to_owned();
                         let confirmed=captured.confirm(&digest,epoch)?;
@@ -57,13 +57,13 @@ impl Worker {
                             let mut tags=fm_application::tag_metadata::Store::open_existing(&root)?;
                             confirmed.apply_tags(&current,&mut tags,epoch,&cancel)?.complete(&current)?
                         }else{confirmed.bind_bookmark(&current,epoch)?};
-                        let expected=compat::Reference::from_preferences(&prefs)?.ok_or("兼容引用已失效")?;
+                        let expected=compat::Reference::from_preferences(&prefs)?.ok_or(fm_settings::localization::tr("兼容引用已失效"))?;
                         let prepared=compat::Repository::new(root.clone())?.prepare_update(&next,&prefs,&expected)?;
                         Ok(Event::Prepared(prepared,next))
                     },
                     Command::Group(prefs,id,_)=>{
                         let current=state(&root,&prefs)?;let next=current.set_collapsed(&id,!current.collapsed_groups.contains(&id))?;
-                        let expected=compat::Reference::from_preferences(&prefs)?.ok_or("兼容引用已失效")?;
+                        let expected=compat::Reference::from_preferences(&prefs)?.ok_or(fm_settings::localization::tr("兼容引用已失效"))?;
                         Ok(Event::Prepared(compat::Repository::new(root.clone())?.prepare_update(&next,&prefs,&expected)?,next))
                     },
                     Command::Open(prefs,id,_)=>{

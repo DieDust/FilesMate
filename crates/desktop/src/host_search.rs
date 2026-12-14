@@ -466,7 +466,7 @@ impl Browser {
                     return;
                 }
                 let result = target.and_then(|target| {
-                    let primary = app_lifecycle::primary_window(cx).ok_or("主窗口不可用")?;
+                    let primary = app_lifecycle::primary_window(cx).ok_or(fm_settings::localization::tr("主窗口不可用"))?;
                     let moved = primary.update(cx, |host, window, cx| {
                         if host.session_closing.is_some() { return false; }
                         host.navigate_input_target(host.active, target, cx);
@@ -489,7 +489,7 @@ impl Browser {
     }
     pub(crate) fn quick_document_search_entry(&mut self, term:String, cx:&mut Context<Self>) {
         if self.search_panel.read(cx).composing(cx) || self.quick_folder.pending.is_some(){return;}
-        if app_lifecycle::primary_window(cx).is_none(){self.operation_error("主窗口不可用".into(),cx);return;}
+        if app_lifecycle::primary_window(cx).is_none(){self.operation_error(fm_settings::localization::tr("主窗口不可用").into(),cx);return;}
         let root=self.quick_folder.active.as_ref().map(|s|s.directory.path.clone());
         self.quick_dismiss(false,cx);
         self.open_document_search_entry(root,term,cx);
@@ -613,7 +613,7 @@ impl Browser {
         });
         let directory = self.quick_folder.active.clone();
         let Some(primary) = app_lifecycle::primary_window(cx) else {
-            self.search_panel.update(cx, |panel,cx| panel.path_error("主窗口暂不可用".into(),cx));
+            self.search_panel.update(cx, |panel,cx| panel.path_error(fm_settings::localization::tr("主窗口暂不可用").into(),cx));
             return;
         };
         let request = search_ui::PageOpenRequest::Results { source, search: search.clone() };
@@ -623,7 +623,7 @@ impl Browser {
             host.open_search_page_with_body(request, None, requested_scope, cx)
         }).ok().flatten();
         let Some(owner) = owner else {
-            self.search_panel.update(cx, |panel,cx| panel.path_error("搜索页无法打开，请检查主窗口后重试".into(),cx));
+            self.search_panel.update(cx, |panel,cx| panel.path_error(fm_settings::localization::tr("搜索页无法打开，请检查主窗口后重试").into(),cx));
             return;
         };
         let attempt = next();

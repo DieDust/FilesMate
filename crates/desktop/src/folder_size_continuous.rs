@@ -586,7 +586,7 @@ impl super::State {
     fn folder_size_operations_paused(&mut self, binding: SizeBinding, request: Option<u64>, paused: bool) -> bool {
         if !paused { return false; }
         if let Some(id)=request {self.sizes.pause_request(binding,id);}
-        self.size_auto_status.insert(binding.ticket.session,"等待文件操作释放读能力".into());
+        self.size_auto_status.insert(binding.ticket.session,fm_settings::localization::tr("等待文件操作释放读能力").into());
         true
     }
     fn folder_size_pump_current(&self, binding: SizeBinding, nonce: u64, current: Option<SizeBinding>) -> bool {
@@ -608,7 +608,7 @@ impl super::State {
         _retries: &mut usize, changed: &mut bool, after_lookup: impl FnOnce(&fm_application::folder_sizes::Controller))
         -> Option<Result<(bool,Option<u64>),fm_application::folder_sizes::Failure>> {
         if !self.folder_size_pump_current(binding,nonce,current) {return None;}
-        if self.sizes.terminal_overflow_paused(binding){self.size_auto_status.insert(binding.ticket.session,"大量项目未能完整统计，自动统计已暂停。可手动重试或重新开启。".into());return None;}
+        if self.sizes.terminal_overflow_paused(binding){self.size_auto_status.insert(binding.ticket.session,fm_settings::localization::tr("大量项目未能完整统计，自动统计已暂停。可手动重试或重新开启。").into());return None;}
         if self.folder_size_operations_paused(binding,request,paused) {
             return Some(Ok((false,None)));
         }
@@ -642,7 +642,7 @@ impl super::State {
         }
         match self.sizes.begin_automatic(binding,file.clone(),root.clone(),Limits::default()) {
             Ok(id) => {
-                self.size_auto_status.insert(binding.ticket.session,format!("自动统计中 · 已提交 {} 次",attempted+1));
+                self.size_auto_status.insert(binding.ticket.session,fm_settings::localization::format("自动统计中 · 已提交 {} 次", &[("0", (attempted+1).to_string())]));
                 Some(Ok((false,Some(id))))
             }
             Err(error) => Some(Err(error)),
@@ -714,11 +714,11 @@ impl super::State {
                 let retry_at=(failures<=3).then(||Instant::now()+Duration::from_millis(250 << (failures-1)));
                 self.size_discovery_retries.insert(session,DiscoveryRetry {binding,failures,nonce,retry_at});
                 self.size_scanned.remove(&session);
-                if retry_at.is_some() {format!("自动统计等待重试 {failures}/3 · {problem}")}
-                else {format!("自动统计暂停 · {problem}；重新开关可重试")}
+                if retry_at.is_some() {fm_settings::localization::format("自动统计等待重试 {failures}/3 · {problem}", &[("failures", failures.to_string()), ("problem", problem.to_string())])}
+                else {fm_settings::localization::format("自动统计暂停 · {problem}；重新开关可重试", &[("problem", problem.to_string())])}
             } else {
                 self.size_discovery_retries.remove(&session);
-                format!("本轮结束 · 自动提交 {attempted} 次；最多保留 8192 项 / 5 分钟，点击可重算")
+                fm_settings::localization::format("本轮结束 · 自动提交 {attempted} 次；最多保留 8192 项 / 5 分钟，点击可重算", &[("attempted", attempted.to_string())])
             };
             self.size_auto_status.insert(session,status);
         }
@@ -886,17 +886,17 @@ impl Browser {
     pub(crate) fn folder_size_toggle_label(&self) -> String {
         let stopping=self.size_binding(self.tabs[self.active].session.id)
             .is_some_and(|b|self.functionality.sizes.cancellation_requested(b));
-        if self.size_binding(self.tabs[self.active].session.id).is_some_and(|b|self.functionality.sizes.terminal_overflow_paused(b)){return "大量项目未能完整统计，自动统计已暂停。可手动重试或重新开启。".into();}
-        if !stopping && self.size_binding(self.tabs[self.active].session.id).is_some_and(|b|self.functionality.sizes.catalog_validation_request(b).is_some()) {return "正在核对目录变化，统计结果待确认…".into();}
-        if stopping {return "正在停止统计，等待当前读取结束…".into();}
-        if !self.functionality.auto_sizes {return "自动统计文件夹大小：关".into();}
+        if self.size_binding(self.tabs[self.active].session.id).is_some_and(|b|self.functionality.sizes.terminal_overflow_paused(b)){return fm_settings::localization::tr("大量项目未能完整统计，自动统计已暂停。可手动重试或重新开启。").into();}
+        if !stopping && self.size_binding(self.tabs[self.active].session.id).is_some_and(|b|self.functionality.sizes.catalog_validation_request(b).is_some()) {return fm_settings::localization::tr("正在核对目录变化，统计结果待确认…").into();}
+        if stopping {return fm_settings::localization::tr("正在停止统计，等待当前读取结束…").into();}
+        if !self.functionality.auto_sizes {return fm_settings::localization::tr("自动统计文件夹大小：关").into();}
         let session = self.tabs[self.active].session.id;
         let bound=self.size_binding(session).is_some();
         let settled=self.tabs[self.active].view.as_ref().is_some_and(|v|
             matches!(v.state,LoadState::Complete|LoadState::Empty|LoadState::Partial(_)));
         let status=request_feedback::automatic_status(bound,settled,
             self.functionality.size_auto_status.get(&session).map(String::as_str));
-        format!("自动统计文件夹大小：开 · {status}")
+        fm_settings::localization::format("自动统计文件夹大小：开 · {status}", &[("status", status.to_string())])
     }
     fn size_pump_current(&self, binding: SizeBinding, nonce: u64) -> bool {
         self.functionality.folder_size_pump_current(binding,nonce,self.size_binding(binding.ticket.session))
@@ -942,7 +942,7 @@ impl Browser {
         if !discover_top && priority.is_empty() { return; }
         let nonce = next();
         if !self.functionality.start_folder_size_pass(binding, nonce, discover_top) {return;}
-        self.functionality.size_auto_status.insert(session,"正在排队".into());
+        self.functionality.size_auto_status.insert(session,fm_settings::localization::tr("正在排队").into());
         cx.spawn(async move |owner,cx| {
             let mut after = 0;
             let mut priority = Some(priority);
@@ -973,16 +973,16 @@ impl Browser {
                         match rx.try_recv() {
                             Ok(Ok(page)) => break page,
                             Ok(Err(error)) => {problem=Some(error);break 'pages;}
-                            Err(TryRecvError::Disconnected) => {problem=Some("目录候选读取已停止".into());break 'pages;}
+                            Err(TryRecvError::Disconnected) => {problem=Some(fm_settings::localization::tr("目录候选读取已停止").into());break 'pages;}
                             Err(TryRecvError::Empty) if Instant::now()<deadline => {Timer::after(Duration::from_millis(50)).await;},
-                            Err(TryRecvError::Empty) => {problem=Some("目录候选读取超时".into());break 'pages;}
+                            Err(TryRecvError::Empty) => {problem=Some(fm_settings::localization::tr("目录候选读取超时").into());break 'pages;}
                         }
                     }
                 } else {
                     fm_application::FolderSizePage { after, done: true, directories: Vec::new() }
                 };
                 if page.directories.len()>64 || (!page.done && page.after<=after) {
-                    problem=Some("目录候选游标无效".into());break;
+                    problem=Some(fm_settings::localization::tr("目录候选游标无效").into());break;
                 }
                 let files = priority.take().unwrap_or_default().into_iter().chain(page.directories);
                 for file in files {

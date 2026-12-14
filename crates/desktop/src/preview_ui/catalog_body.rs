@@ -366,7 +366,7 @@ impl ArchiveTree {
                                 .bg(rgb(badge_fill)).font_family("Consolas")
                                 .text_size(px(10.5)).line_height(relative(1.2))
                                 .text_color(muted)
-                                .child(format!("{child_count} 项"))
+                                .child(fm_settings::localization::format("{child_count} 项", &[("child_count", child_count.to_string())]))
                         ))))
                 .child(div().w(px(size_width)).flex_none().font_family("Consolas")
                     .text_size(px((text - 0.5).max(11.5))).text_color(muted)

@@ -136,7 +136,7 @@ impl SearchPage {
         // Keep the active scope and draft usable if the chooser is cancelled.
         self.picker_generation=self.picker_generation.wrapping_add(1);
         let ticket=self.picker_generation;
-        let pick=crate::file_dialog::prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,prompt:Some("只搜所选文件夹本层：TXT、MD、DOCX、XLSX、PPTX、短文本型 PDF".into())}, cx);
+        let pick=crate::file_dialog::prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,prompt:Some(fm_settings::localization::tr("只搜所选文件夹本层：TXT、MD、DOCX、XLSX、PPTX、短文本型 PDF").into())}, cx);
         cx.spawn(async move|page,cx|{if let Ok(Ok(Some(paths)))=pick.await{if paths.len()==1{let root=paths[0].clone();let _=page.update(cx,|p,cx|{if p.picker_generation==ticket{p.revoke_body(cx);p.activate_body_seed(root,term,mode,cx);}});}}}).detach();
     }
     pub(crate) fn activate_body(&mut self,root:std::path::PathBuf,cx:&mut Context<Self>){
@@ -295,7 +295,7 @@ impl SearchPage {
         if page.read(cx).body.is_some() {
             let layout=div().size_full().min_h_0().flex().flex_col().child(results);
             return semantic::element(layout,55000,1,
-                fm_platform_windows::accessibility::Role::Group,"正文搜索结果",None,None,frame);
+                fm_platform_windows::accessibility::Role::Group,fm_settings::localization::tr("正文搜索结果"),None,None,frame);
         }
         let (owner, panel, theme) = page.update(cx, |page, cx| {
             page.set_active(true, cx);
@@ -376,7 +376,7 @@ impl SearchPage {
         } else {
             // Retain the actual header widths/order, but mount no result body or old selection.
             // The host supplies a read-only header, so an idle sort cannot dispatch directory commands.
-            let title=if failure{"搜索暂不可用"}else if idle{"搜索文件"}else if matches!(status.state,LoadState::Loading){"正在搜索"}else{"没有匹配项"};
+            let title=if failure{fm_settings::localization::tr("搜索暂不可用")}else if idle{fm_settings::localization::tr("搜索文件")}else if matches!(status.state,LoadState::Loading){fm_settings::localization::tr("正在搜索")}else{fm_settings::localization::tr("没有匹配项")};
             let empty=div().flex().flex_col().flex_1().min_h_0().min_w_0()
                 .mx(px(theme.gap)).mb(px(theme.gap)).rounded(px(metrics.card_radius))
                 .overflow_hidden().bg(ui_style::surface(&theme,theme.panel))

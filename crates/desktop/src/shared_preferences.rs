@@ -270,7 +270,7 @@ impl State {
 
     pub(crate) fn preview_history(&self, redo: bool) -> Result<Option<Preferences>, String> {
         if self.compact_closing || !self.sidebar_writable() || self.compatibility_pending.is_some() {
-            return Err("当前设置无法修改".into());
+            return Err(fm_settings::localization::tr("当前设置无法修改").into());
         }
         let current = serde_json::to_value(&self.prefs).map_err(|e| e.to_string())?;
         self.history.preview(current, redo).map_err(str::to_owned)?
@@ -297,11 +297,11 @@ impl State {
     }
 
     pub(crate) fn apply_history(&mut self, prefs: Preferences, redo: bool, cx: &mut Context<Self>) -> Result<(u64, u64), String> {
-        let edit = self.settings_history_target(redo).ok_or("设置记录已变化，请重新选择")?;
+        let edit = self.settings_history_target(redo).ok_or(fm_settings::localization::tr("设置记录已变化，请重新选择"))?;
         prefs.validate()?;
-        let revision = self.revision.checked_add(1).ok_or("设置版本已达上限")?;
+        let revision = self.revision.checked_add(1).ok_or(fm_settings::localization::tr("设置版本已达上限"))?;
         self.tx.try_send(Snapshot { schema: fm_settings::SCHEMA, revision, preferences: prefs.clone() })
-            .map_err(|e| format!("无法保存撤回结果：{e}"))?;
+            .map_err(|e| fm_settings::localization::format("无法保存撤回结果：{e}", &[("e", e.to_string())]))?;
         self.history.applied(redo);
         self.revision = revision;
         fm_settings::localization::apply_preference(prefs.language);
@@ -324,17 +324,17 @@ impl State {
 
     pub(crate) fn remember_preview_window_size(&mut self,file:&fm_contracts::LocatedFile,directory:bool,record:crate::preview_window::size_memory::Record,cx:&mut Context<Self>)->Result<u64,String>{
         if self.compact_closing {return Err("settings closing".into());}
-        if self.compatibility_pending.is_some()||!self.collection_writable{return Err("设置暂不可写，预览尺寸仅在本窗口保留".into());}
+        if self.compatibility_pending.is_some()||!self.collection_writable{return Err(fm_settings::localization::tr("设置暂不可写，预览尺寸仅在本窗口保留").into());}
         if crate::preview_window::size_preferences::read(&self.prefs,file,directory)==Some(record){return Ok(self.revision);}
         let mut preferences=self.prefs.clone();crate::preview_window::size_preferences::put(&mut preferences,file,directory,record)?;preferences.validate()?;
-        let revision=self.revision.checked_add(1).ok_or("设置版本已达上限")?;
+        let revision=self.revision.checked_add(1).ok_or(fm_settings::localization::tr("设置版本已达上限"))?;
         let snapshot=Snapshot{schema:fm_settings::SCHEMA,revision,preferences};
         // Preserve the newest legitimate preference in memory even if the bounded
         // writer queue is full. Existing saved/revision and bounded exit flush
         // retain the unsaved state; never claim persistence before its receipt.
         self.prefs=snapshot.preferences.clone();self.revision=revision;
-        let result=self.tx.try_send(snapshot).map_err(|_|"预览尺寸尚未保存，设置写入队列暂不可用".to_owned());
-        self.notice=if result.is_ok(){"正在保存预览尺寸".into()}else{"预览尺寸尚未保存".into()};cx.notify();result.map(|_|revision)
+        let result=self.tx.try_send(snapshot).map_err(|_|fm_settings::localization::tr("预览尺寸尚未保存，设置写入队列暂不可用").to_owned());
+        self.notice=if result.is_ok(){fm_settings::localization::tr("正在保存预览尺寸").into()}else{fm_settings::localization::tr("预览尺寸尚未保存").into()};cx.notify();result.map(|_|revision)
     }
     /// Save canonical order and compatible raw projection together.
     pub(crate) fn queue_search_type_order(
@@ -344,7 +344,7 @@ impl State {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.compact_closing {return Err("settings closing".into());}
-        if self.compatibility_pending.is_some() { return Err("确认结果正在保存，请稍后再改设置".into()); }
+        if self.compatibility_pending.is_some() { return Err(fm_settings::localization::tr("确认结果正在保存，请稍后再改设置").into()); }
         if !self.collection_writable { return Err("Search preferences are read-only".into()); }
         let update = crate::search_order_bridge::queue_order_edit(
             &self.tx, &self.prefs, self.collection_writable,
@@ -372,7 +372,7 @@ impl State {
         change: impl FnOnce(&mut fm_settings::search_preferences::SearchPreferences) -> Result<(), String>,
         cx: &mut Context<Self>) -> Result<(), String> {
         if self.compact_closing {return Err("settings closing".into());}
-        if self.compatibility_pending.is_some() { return Err("确认结果正在保存，请稍后再改设置".into()); }
+        if self.compatibility_pending.is_some() { return Err(fm_settings::localization::tr("确认结果正在保存，请稍后再改设置").into()); }
         if !self.collection_writable { return Err("Search preferences are read-only".into()); }
         let mut preferences = self.prefs.clone();
         change(&mut preferences.search)?;
@@ -404,7 +404,7 @@ impl State {
     }
     pub fn replace_sidebar(&mut self, next:fm_settings::sidebar::Sidebar, cx:&mut Context<Self>)->Result<(),String> {
         if self.compact_closing {return Err("settings closing".into());}
-        if self.compatibility_pending.is_some() { return Err("确认结果正在保存，请稍后再改设置".into()); }
+        if self.compatibility_pending.is_some() { return Err(fm_settings::localization::tr("确认结果正在保存，请稍后再改设置").into()); }
         if !self.collection_writable { return Err(fm_settings::localization::tr("当前配置为只读，侧栏设置未修改").into()); }
         if self.prefs.sidebar == next { return Ok(()); }
         next.validate()?;
@@ -427,7 +427,7 @@ impl State {
     }
     pub fn replace_collection(&mut self,expected:u64,next:fm_settings::collection::Collection,cx:&mut Context<Self>)->Result<(),String> {
         if self.compact_closing {return Err("settings closing".into());}
-        if self.compatibility_pending.is_some() { return Err("确认结果正在保存，请稍后再改设置".into()); }
+        if self.compatibility_pending.is_some() { return Err(fm_settings::localization::tr("确认结果正在保存，请稍后再改设置").into()); }
         if !self.collection_writable {
             self.notice=fm_settings::localization::tr("Collection references cannot be saved to this read-only profile").into();cx.notify();return Err(self.notice.clone());
         }
@@ -448,12 +448,12 @@ impl State {
     }
     pub(crate) fn queue_compatibility(&mut self,prepared:&fm_application::profile_compat::Prepared,cx:&mut Context<Self>)->Result<u64,String> {
         if self.compact_closing {return Err("settings closing".into());}
-        if !self.collection_writable || self.compatibility_pending.is_some() || self.saved < self.revision { return Err("设置尚未保存或当前为只读，请稍后重新确认".into()); }
+        if !self.collection_writable || self.compatibility_pending.is_some() || self.saved < self.revision { return Err(fm_settings::localization::tr("设置尚未保存或当前为只读，请稍后重新确认").into()); }
         let preferences=prepared.apply_to(&self.prefs)?;
         let revision=self.revision.checked_add(1).ok_or("设置版本已用尽")?;
         let snapshot=Snapshot{schema:fm_settings::SCHEMA,revision,preferences};
-        self.tx.try_send(snapshot.clone()).map_err(|e|format!("确认结果未排队：{e}"))?;
-        self.last_save_failure=None;self.compatibility_pending=Some(snapshot);self.notice="正在保存确认结果".into();cx.notify();Ok(revision)
+        self.tx.try_send(snapshot.clone()).map_err(|e|fm_settings::localization::format("确认结果未排队：{e}", &[("e", e.to_string())]))?;
+        self.last_save_failure=None;self.compatibility_pending=Some(snapshot);self.notice=fm_settings::localization::tr("正在保存确认结果").into();cx.notify();Ok(revision)
     }
     fn compatibility_ack(&mut self,written:&Snapshot,result:&Result<Option<String>,String>) {
         let key=fm_application::profile_compat::PREFERENCE_KEY;

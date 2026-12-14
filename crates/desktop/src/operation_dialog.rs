@@ -289,7 +289,7 @@ impl Browser {
         #[cfg(windows)]
         {
             if fm_platform_windows::elevation::is_elevated() {
-                self.operation_notice("当前已经以管理员身份运行".into(), cx);
+                self.operation_notice(fm_settings::localization::tr("当前已经以管理员身份运行").into(), cx);
                 return;
             }
             let current_dir = self
@@ -329,17 +329,17 @@ impl Browser {
             .clone();
         let theme = self.theme.read(cx).clone();
         let dialog_w = width(window, 468.);
-        let action_label = pending.op.action_label();
+        let action_label = fm_settings::localization::tr(pending.op.action_label());
         let count = pending.op.item_count();
         let target_hint = pending.op.target_hint();
-        let summary = format!("「{action_label}」操作（共 {count} 项）被系统权限拒绝访问。");
+        let summary = fm_settings::localization::format("「{action_label}」操作（共 {count} 项）被系统权限拒绝访问。", &[("action_label", action_label.to_string()), ("count", count.to_string())]);
         let reason_short: String = pending.reason.chars().take(160).collect();
 
         let header = div()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(heading("需要管理员权限才能继续", Glyph::Info, &theme))
+            .child(heading(fm_settings::localization::tr("需要管理员权限才能继续"), Glyph::Info, &theme))
             .child(subtitle(summary, &theme));
 
         let body = div()
@@ -365,7 +365,7 @@ impl Browser {
                     .text_size(px(theme.details_font_size))
                     .text_color(rgb(theme.muted))
                     .whitespace_normal()
-                    .child("点击下方按钮后将弹出 Windows UAC 确认框，仅对本次文件操作临时提权，主窗口继续保持普通权限运行（不影响拖放与网络映射盘）。"),
+                    .child(fm_settings::localization::tr("点击下方按钮后将弹出 Windows UAC 确认框，仅对本次文件操作临时提权，主窗口继续保持普通权限运行（不影响拖放与网络映射盘）。")),
             );
 
         let cancel_btn = button(
@@ -381,7 +381,7 @@ impl Browser {
         let confirm_btn = button(
             self,
             CONFIRM_ELEVATION,
-            "以管理员权限重试",
+            fm_settings::localization::tr("以管理员权限重试"),
             Tone::Primary,
             true,
             move |host, cx| host.confirm_elevation_retry(id, cx),

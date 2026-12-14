@@ -687,7 +687,7 @@ pub(crate) fn vertical_scrubber_items(
     let up_btn = press_button(
         (id_prefix, 1u64),
         CapsuleIcon::Up,
-        "向上滚动（长按回到顶部）",
+        fm_settings::localization::tr("向上滚动（长按回到顶部）"),
         scrollable && clamped > 0.001,
         false,
         true,
@@ -711,7 +711,7 @@ pub(crate) fn vertical_scrubber_items(
     let down_btn = press_button(
         (id_prefix, 2u64),
         CapsuleIcon::Down,
-        "向下滚动（长按跳到底部）",
+        fm_settings::localization::tr("向下滚动（长按跳到底部）"),
         scrollable && clamped < 0.999,
         false,
         true,
@@ -769,7 +769,7 @@ pub(crate) fn vertical_scrubber_items(
         .when(scrollable, |d| d.cursor_pointer())
         .tooltip(move |_, cx| {
             cx.new(|_| ui_style::Hint {
-                text: "拖动或滚轮定位文档进度".into(),
+                text: fm_settings::localization::tr("拖动或滚轮定位文档进度").into(),
                 theme: hint_theme.clone(),
             })
             .into()
@@ -1049,7 +1049,7 @@ fn build_fused_search_wing(
         .cursor_pointer()
         .tooltip(move |_, cx| {
             cx.new(|_| ui_style::Hint {
-                text: "收起查找栏 · Esc".into(),
+                text: fm_settings::localization::tr("收起查找栏 · Esc").into(),
                 theme: cap_hint_theme.clone(),
             })
             .into()
@@ -1092,12 +1092,12 @@ fn build_fused_search_wing(
                     .text_color(rgb(muted))
                     .child(format!("/{}", props.total_hits)),
             )
-            .child(mini_btn(20, CapsuleIcon::Up, "上一个匹配 · Shift+F3", props.can_navigate, props.on_prev))
-            .child(mini_btn(21, CapsuleIcon::Down, "下一个匹配 · F3", props.can_navigate, props.on_next))
+            .child(mini_btn(20, CapsuleIcon::Up, fm_settings::localization::tr("上一个匹配 · Shift+F3"), props.can_navigate, props.on_prev))
+            .child(mini_btn(21, CapsuleIcon::Down, fm_settings::localization::tr("下一个匹配 · F3"), props.can_navigate, props.on_next))
             .child(div().w(px(1.)).h(px(13.)).mx(px(1.)).bg(rgba((theme.border << 8) | 0x62)))
     });
 
-    let close_btn = mini_btn(22, CapsuleIcon::Close, "关闭查找 · Esc", true, props.on_close);
+    let close_btn = mini_btn(22, CapsuleIcon::Close, fm_settings::localization::tr("关闭查找 · Esc"), true, props.on_close);
     let input_slot = div()
         .flex_1()
         .min_w(px(46.))
@@ -1292,7 +1292,7 @@ pub(crate) fn vertical_overlay_with_flyout(
         .hover(move |s| s.bg(grip_hover_bg))
         .tooltip(move |_, cx| {
             cx.new(|_| ui_style::Hint {
-                text: "按住拖动工具栏（双击复位）".into(),
+                text: fm_settings::localization::tr("按住拖动工具栏（双击复位）").into(),
                 theme: hint_theme.clone(),
             })
             .into()

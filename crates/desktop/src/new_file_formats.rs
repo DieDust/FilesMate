@@ -48,7 +48,7 @@ impl Browser {
             self.operation_error(reason, cx);
             return;
         };
-        let inline=true;
+        let directory = matches!(&format, NewFileFormat::Folder);
         let name = default_template_name(&format);
         let extension_len = format.extension().map_or(0, |extension| extension.len() + 1);
         let command = match self
@@ -74,7 +74,8 @@ impl Browser {
             Ok(captured) if captured.target == expected => {
                 self.menu = false;
                 self.workspace_policy.cancel_rename();
-                if inline {
+                {
+                    self.selection_intent_started();
                     self.workspace_policy.inline_create=Some((self.tabs[self.active].session.id,target.clone()));
                     let tab=&mut self.tabs[self.active];
                     let Some(view)=tab.view.as_ref() else {return;};
@@ -88,25 +89,47 @@ impl Browser {
                     }
                     tab.note_memory_selection_queued();tab.selection_fresh.clear();
                 }
+                let operation = captured.id;
+                let parent = target.clone();
+                let suggested = name.clone();
+                let cancel = self.tabs[self.active].source_intent.clone();
+                let probe = cx.background_executor().spawn(async move {
+                    fm_operations::coordinator::numbered_default_name(&parent, &suggested, directory, &cancel)
+                });
                 self.naming = Some(FileRequest {
                     schema: OPERATION_SCHEMA,
                     captured,
                     command,
                 });
                 self.name_input.update(cx, |input, cx| {
-                    input.role = if inline {crate::input::InputRole::InlineName}else{crate::input::InputRole::Standard};
-                    input.inline_name_size=inline.then_some(self.tabs[self.active].geometry.name_size);
-                    input.buffer.text = name;
+                    input.role = crate::input::InputRole::InlineName;
+                    input.inline_name_size = Some(self.tabs[self.active].geometry.name_size);
+                    input.buffer.text = name.clone();
                     let end = input.buffer.text.len() - extension_len;
                     input.buffer.selection = 0..end;
                     input.buffer.anchor = 0;
                     input.buffer.marked = None;
                     cx.notify();
                 });
-                if inline {
-                    // sync_inline_rename focuses the editor after the selection clear is acknowledged.
-                    crate::record(serde_json::json!({"event":"inline_create_begin","session":self.tabs[self.active].session.id,"directory":target}));
-                }
+                // Never delay first paint or replace an edit, IME composition or newer draft.
+                cx.spawn(async move |weak, cx| {
+                    let Some(candidate) = probe.await else { return; };
+                    let _ = weak.update(cx, |s, cx| {
+                        if s.workspace_policy.inline_create.is_none()
+                            || s.naming.as_ref().is_none_or(|req| req.captured.id != operation) { return; }
+                        s.name_input.update(cx, |input, cx| {
+                            let buffer = &mut input.buffer;
+                            if buffer.marked.is_none() && buffer.text == name
+                                && buffer.selection == (0..name.len() - extension_len) {
+                                buffer.selection = 0..candidate.len() - extension_len;
+                                buffer.text = candidate;
+                                cx.notify();
+                            }
+                        });
+                        cx.notify();
+                    });
+                }).detach();
+                crate::record(serde_json::json!({"event":"inline_create_begin","session":self.tabs[self.active].session.id,"directory":target}));
                 cx.notify();
             }
             Ok(_) => self.operation_error(fm_settings::localization::tr("目录身份已变化，请刷新后再新建").into(), cx),

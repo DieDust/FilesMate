@@ -10,7 +10,7 @@ fn message(stage: &str, detail: &str, executable: &Path) -> String {
 
 /// Preserve the exact selected generation path and unmodified refusal reason.
 pub(super) fn directory_runtime_detail(index_directory: &Path, detail: &str) -> String {
-    format!("索引目录：{}\n{detail}", index_directory.display())
+    fm_settings::localization::format("索引目录：{}\n{detail}", &[("0", (index_directory.display()).to_string()), ("detail", detail.to_string())])
 }
 
 pub fn exit(stage: &str, detail: &str, executable: &Path) -> ! {

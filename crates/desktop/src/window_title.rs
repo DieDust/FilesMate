@@ -63,7 +63,7 @@ impl Browser {
         let title = format_title(&visible_page_label(self.profile_compat.open, tag_page.as_deref(), &page));
         #[cfg(windows)]
         if fm_platform_windows::elevation::is_elevated() {
-            return format!("{title} [管理员]");
+            return fm_settings::localization::format("{title} [管理员]", &[("title", title.to_string())]);
         }
         title
     }

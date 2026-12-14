@@ -68,14 +68,11 @@ impl Browser {
             )
             .to_owned()
         } else if sources.len() == 1 {
-            format!(
-                "准备发送：{}",
-                sources[0]
+            fm_settings::localization::format("准备发送：{}", &[("0", (sources[0]
                     .file_name()
-                    .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
-            )
+                    .map_or_else(String::new, |s| s.to_string_lossy().into_owned())).to_string())])
         } else {
-            format!("准备发送 {} 个文件 / 文件夹（默认复制）", sources.len())
+            fm_settings::localization::format("准备发送 {} 个文件 / 文件夹（默认复制）", &[("0", (sources.len()).to_string())])
         };
 
         let peer_cards: Vec<AnyElement> = snap
@@ -615,18 +612,13 @@ impl Browser {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(t.text))
-                                            .child(format!("{} 请求发送文件", prompt.sender_alias)),
+                                            .child(fm_settings::localization::format("{} 请求发送文件", &[("0", (prompt.sender_alias).to_string())])),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.))
                                             .text_color(rgb(t.muted))
-                                            .child(format!(
-                                                "{} · {} 个文件 · {}",
-                                                prompt.sender_ip,
-                                                prompt.files.len(),
-                                                format_bytes(prompt.total_bytes)
-                                            )),
+                                            .child(fm_settings::localization::format("{} · {} 个文件 · {}", &[("0", (prompt.sender_ip).to_string()), ("1", (prompt.files.len()).to_string()), ("2", (format_bytes(prompt.total_bytes)).to_string())])),
                                     ),
                             ),
                     )
@@ -754,7 +746,7 @@ impl Browser {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.text))
-                                    .child(format!("{} 请求配对实时浏览", prompt.peer_alias)),
+                                    .child(fm_settings::localization::format("{} 请求配对实时浏览", &[("0", (prompt.peer_alias).to_string())])),
                             ),
                     )
                     .child(
@@ -866,14 +858,9 @@ impl Browser {
         let url_text = wd
             .as_ref()
             .map(|s| s.url.clone())
-            .unwrap_or_else(|| "正在启动本地网页服务...".into());
+            .unwrap_or_else(|| fm_settings::localization::tr("正在启动本地网页服务...").into());
         let stats_text = wd.as_ref().map(|s| {
-            format!(
-                "已分享 {} 个文件 · 网页已下载 {} 次 · 已接收手机上传 {} 个文件",
-                s.shared_files.len(),
-                s.downloaded_count,
-                s.uploaded_count
-            )
+            fm_settings::localization::format("已分享 {} 个文件 · 网页已下载 {} 次 · 已接收手机上传 {} 个文件", &[("0", (s.shared_files.len()).to_string()), ("1", (s.downloaded_count).to_string()), ("2", (s.uploaded_count).to_string())])
         });
         let url_copy = url_text.clone();
 
@@ -1132,7 +1119,7 @@ impl Browser {
                                         s.open_add_server_modal(ServerModalKind::WebDav, cx);
                                         cx.stop_propagation();
                                     }))
-                                    .child("WebDAV (NAS / Alist / 网盘)"),
+                                    .child(fm_settings::localization::tr("WebDAV (NAS / Alist / 网盘)")),
                             )
                             .child(
                                 div()
@@ -1153,27 +1140,27 @@ impl Browser {
                                         s.open_add_server_modal(ServerModalKind::Sftp, cx);
                                         cx.stop_propagation();
                                     }))
-                                    .child("SFTP (SSH 服务器)"),
+                                    .child(fm_settings::localization::tr("SFTP (SSH 服务器)")),
                             ),
                     )
-                    .child(self.modal_field("名称", label_inp, &t))
+                    .child(self.modal_field(fm_settings::localization::tr("名称"), label_inp, &t))
                     .child(self.modal_field(
-                        if is_dav { "WebDAV 地址 (URL)" } else { "主机名 / IP" },
+                        if is_dav { fm_settings::localization::tr("WebDAV 地址 (URL)") } else { fm_settings::localization::tr("主机名 / IP") },
                         host_inp,
                         &t,
                     ))
-                    .when(!is_dav, |d| d.child(self.modal_field("端口", port_inp, &t)))
-                    .child(self.modal_field("用户名", user_inp, &t))
+                    .when(!is_dav, |d| d.child(self.modal_field(fm_settings::localization::tr("端口"), port_inp, &t)))
+                    .child(self.modal_field(fm_settings::localization::tr("用户名"), user_inp, &t))
                     .child(self.modal_field(
                         if is_dav {
-                            "密码（使用 Windows DPAPI 加密存储）"
+                            fm_settings::localization::tr("密码（使用 Windows DPAPI 加密存储）")
                         } else {
-                            "SSH 私钥路径（可选，留空走 ssh-agent）"
+                            fm_settings::localization::tr("SSH 私钥路径（可选，留空走 ssh-agent）")
                         },
                         secret_inp,
                         &t,
                     ))
-                    .when(!is_dav, |d| d.child(self.modal_field("默认远端目录", dir_inp, &t)))
+                    .when(!is_dav, |d| d.child(self.modal_field(fm_settings::localization::tr("默认远端目录"), dir_inp, &t)))
                     .when(is_dav, |d| {
                         d.child(
                             div()
@@ -1197,7 +1184,7 @@ impl Browser {
                                             cx.stop_propagation();
                                         }))
                                         .child(if allow_http { "☑" } else { "☐" })
-                                        .child("允许明文 HTTP 连接（仅建议在受信任局域网使用）"),
+                                        .child(fm_settings::localization::tr("允许明文 HTTP 连接（仅建议在受信任局域网使用）")),
                                 )
                                 .child(
                                     div()
@@ -1216,7 +1203,7 @@ impl Browser {
                                             cx.stop_propagation();
                                         }))
                                         .child(if allow_self { "☑" } else { "☐" })
-                                        .child("信任自签名 HTTPS 证书（适用于家庭 NAS）"),
+                                        .child(fm_settings::localization::tr("信任自签名 HTTPS 证书（适用于家庭 NAS）")),
                                 ),
                         )
                     })

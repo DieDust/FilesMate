@@ -6,7 +6,7 @@ use crate::*;
 pub(crate) enum TabTarget { Existing(u64), New(LocatedFile) }
 pub(crate) fn tab_plan(files:&[LocatedFile],existing:&[(u64,Option<LocatedFile>)])->Result<Vec<TabTarget>,String> {
     if files.is_empty() || files.len()>DIRECTORY_OPERATION_LIMIT {
-        return Err("拖放需要 1–1024 项；未新增标签".into());
+        return Err(fm_settings::localization::tr("拖放需要 1–1024 项；未新增标签").into());
     }
     let mut seen=Vec::new();let mut plan=Vec::new();let mut added=0;
     for file in files {
@@ -18,7 +18,7 @@ pub(crate) fn tab_plan(files:&[LocatedFile],existing:&[(u64,Option<LocatedFile>)
         } else {added+=1;plan.push(TabTarget::New(file.clone()));}
     }
     if existing.len().saturating_add(added)>fm_settings::TAB_LIMIT {
-        return Err("标签数量将超过上限；未新增部分标签".into());
+        return Err(fm_settings::localization::tr("标签数量将超过上限；未新增部分标签").into());
     }
     Ok(plan)
 }
@@ -64,7 +64,7 @@ impl ReferenceDropTarget {
 pub(crate) fn prepare_reference_drop(original: &fm_settings::Preferences, target: ReferenceDropTarget,
     files: &[LocatedFile]) -> Result<(fm_settings::Preferences, Option<u64>), String> {
     if !target.exists(original) {
-        return Err("书签目标已移除；未添加引用".into());
+        return Err(fm_settings::localization::tr("书签目标已移除；未添加引用").into());
     }
     let before = match target { ReferenceDropTarget::Sidebar(before) => before, _ => None };
     let (mut candidate, ids) = prepare_reference_batch(original, target.surface(), files, before)?;
@@ -74,7 +74,7 @@ pub(crate) fn prepare_reference_drop(original: &fm_settings::Preferences, target
             let sources = ids.iter().copied().filter(|id| folders.location(*id).is_none())
                 .map(BookmarkKey::Bookmark).collect::<Vec<_>>();
             if !folders.place_items(None, candidate.navigation.references(Surface::Bar), &sources, Some(anchor)) {
-                return Err("书签目标已移除；未添加引用".into());
+                return Err(fm_settings::localization::tr("书签目标已移除；未添加引用").into());
             }
             folders.write(&mut candidate);
         }
@@ -119,10 +119,10 @@ pub(crate) fn prepare_references(original:&fm_settings::Preferences,surface:fm_s
 fn prepare_reference_batch(original: &fm_settings::Preferences, surface: Surface, files: &[LocatedFile],
     before: Option<u64>) -> Result<(fm_settings::Preferences, Vec<u64>), String> {
     if files.is_empty() || files.len()>DIRECTORY_OPERATION_LIMIT {
-        return Err("拖放需要 1–1024 项；未添加引用".into());
+        return Err(fm_settings::localization::tr("拖放需要 1–1024 项；未添加引用").into());
     }
     if before.is_some_and(|id|!original.navigation.references(surface).iter().any(|pin|pin.id==id)) {
-        return Err("书签目标已移除；未添加引用".into());
+        return Err(fm_settings::localization::tr("书签目标已移除；未添加引用").into());
     }
     let mut candidate = original.clone();
     let mut ids = Vec::new();
@@ -150,7 +150,7 @@ fn reference_reorder(original:&fm_settings::Preferences,surface:fm_settings::boo
     ->Result<fm_settings::Preferences,String> {
     if !fm_settings::bookmarks::reorder_allowed(surface, surface, expected,
         original.navigation.references(surface), id, before) {
-        return Err("固定项已变化；未应用旧拖放顺序".into());
+        return Err(fm_settings::localization::tr("固定项已变化；未应用旧拖放顺序").into());
     }
     let mut candidate=original.clone();
     if let Some(before)=before {candidate.reference_command(surface,fm_settings::bookmarks::Command::MoveBefore {id,before})?;}
@@ -197,7 +197,7 @@ impl Browser {
     }
     pub(crate) fn commit_dropped_pins(&mut self,surface:fm_settings::bookmarks::Surface,candidate:fm_settings::Preferences,selected:Option<u64>,cx:&mut Context<Self>)->bool {
         if !self.preferences.read(cx).sidebar_writable() {
-            self.navigation_drop_notice("当前配置为只读；未应用固定项".into(),cx);return false;
+            self.navigation_drop_notice(fm_settings::localization::tr("当前配置为只读；未应用固定项").into(),cx);return false;
         }
         let before=self.preferences.read(cx).prefs.navigation.pins.iter().map(|pin|pin.id).collect::<Vec<_>>();
         use crate::settings_tab::bookmarks::FOLDERS;
@@ -210,7 +210,7 @@ impl Browser {
         let actual=self.preferences.read(cx);
         if actual.prefs.navigation!=expected || actual.prefs.bookmark_next_id!=next_id
             || actual.prefs.extensions.get(FOLDERS) != membership.as_ref() {
-            self.navigation_drop_notice("固定项未应用：设置正在处理其他保存事务，请稍后重试".into(),cx);return false;
+            self.navigation_drop_notice(fm_settings::localization::tr("固定项未应用：设置正在处理其他保存事务，请稍后重试").into(),cx);return false;
         }
         self.functionality.bookmark_save_revision=Some(actual.revision);
         let after=actual.prefs.navigation.pins.iter().map(|pin|pin.id).collect::<Vec<_>>();
@@ -256,7 +256,7 @@ impl Browser {
         if before == Some(drag.id) { return; }
         let original=self.preferences.read(cx).prefs.clone();
         if !fm_settings::bookmarks::reorder_allowed(surface,drag.surface,&drag.original,original.navigation.references(surface),drag.id,before) {
-            self.navigation_drop_notice("排序来源或目标已失效；跨栏/自身目标不会移动或删除条目".into(),cx);return;
+            self.navigation_drop_notice(fm_settings::localization::tr("排序来源或目标已失效；跨栏/自身目标不会移动或删除条目").into(),cx);return;
         }
         match reference_reorder(&original,surface,&drag.original,drag.id,before) {
             Ok(mut candidate) => {
@@ -273,7 +273,7 @@ impl Browser {
                     folders.write(&mut candidate);
                 }
                 if self.commit_dropped_pins(surface,candidate,Some(drag.id),cx) {
-                    self.navigation_drop_feedback("已调整顺序".into(),cx);
+                    self.navigation_drop_feedback(fm_settings::localization::tr("已调整顺序").into(),cx);
                 }
             },
             Err(error)=>self.navigation_drop_notice(error,cx),
@@ -303,7 +303,7 @@ impl Browser {
     }
     pub(crate) fn commit_dropped_tabs(&mut self,files:&[LocatedFile],cx:&mut Context<Self>) {
         if self.approved_chrome.batch_closing_tabs || self.pending_tab_close.is_some() || self.session_closing.is_some() {
-            self.navigation_drop_notice("标签正在关闭；未新增标签".into(),cx);return;
+            self.navigation_drop_notice(fm_settings::localization::tr("标签正在关闭；未新增标签").into(),cx);return;
         }
         let existing=self.tabs.iter().map(|t|(t.session.id,
             (t.kind==TabKind::Directory).then(||t.root_file.clone()).flatten())).collect::<Vec<_>>();
@@ -338,7 +338,7 @@ impl Browser {
         }
         if let Some(session)=selected {self.activate_page_host(session,cx);}
         self.persist_workspace(cx);
-        self.navigation_drop_feedback("已打开文件夹标签；原文件保持原位".into(),cx);
+        self.navigation_drop_feedback(fm_settings::localization::tr("已打开文件夹标签；原文件保持原位").into(),cx);
         cx.notify();
     }
 }

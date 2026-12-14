@@ -15,11 +15,11 @@ impl Selection{
 }
 pub fn incomplete(report:&DirectoryDiagnostics)->usize{report.metadata.pending.saturating_add(report.metadata.failed)}
 pub fn headline(report:&DirectoryDiagnostics)->&'static str{
-    if report.enumeration_failures>0{"部分文件夹内容读取失败"}
-    else if report.metadata.failed>0&&report.files.saturating_add(report.folders)>0{"部分文件信息缺失，已列出的项目仍可浏览"}
-    else if report.metadata.failed>0{"部分文件信息读取失败"}
-    else if report.metadata.pending>0{"未发现读取错误，部分信息会按需读取"}
-    else{"已读取的内容未发现问题"}
+    if report.enumeration_failures>0{fm_settings::localization::tr("部分文件夹内容读取失败")}
+    else if report.metadata.failed>0&&report.files.saturating_add(report.folders)>0{fm_settings::localization::tr("部分文件信息缺失，已列出的项目仍可浏览")}
+    else if report.metadata.failed>0{fm_settings::localization::tr("部分文件信息读取失败")}
+    else if report.metadata.pending>0{fm_settings::localization::tr("未发现读取错误，部分信息会按需读取")}
+    else{fm_settings::localization::tr("已读取的内容未发现问题")}
 }
 pub fn missing_native_detail(problem:&DirectoryProblem)->bool{
     let prefix=format!("metadata.resolve: {}",problem.path.display());
@@ -34,36 +34,36 @@ fn problem_code(problem:&DirectoryProblem)->Option<i32>{
 pub fn technical_text(problem:&DirectoryProblem)->String{
     let text=crate::directory_read_status::native_message(&problem.reason);
     if text.chars().count()<=4096{return text;}
-    format!("{}\n（界面已截短，复制详情含完整原始诊断）",text.chars().take(4096).collect::<String>())
+    fm_settings::localization::format("{}\n（界面已截短，复制详情含完整原始诊断）", &[("0", (text.chars().take(4096).collect::<String>()).to_string())])
 }
 pub fn label(problem:&DirectoryProblem)->&'static str{
-    if missing_native_detail(problem){return "诊断信息不完整";}
+    if missing_native_detail(problem){return fm_settings::localization::tr("诊断信息不完整");}
     match (problem.kind,problem_code(problem)){
-        (DirectoryProblemKind::Metadata,Some(5))=>"补充信息受限",
-        (DirectoryProblemKind::Metadata,Some(32))=>"补充信息被占用",
-        (DirectoryProblemKind::Metadata,_)=>"补充信息读取失败",
-        (DirectoryProblemKind::Enumeration,Some(5))=>"目录访问受限",
-        (DirectoryProblemKind::Enumeration,Some(32))=>"目录读取遇到占用",
-        (DirectoryProblemKind::Enumeration,Some(2|3))=>"目录路径不可用",
-        (DirectoryProblemKind::Enumeration,_)=>"目录读取问题",
+        (DirectoryProblemKind::Metadata,Some(5))=>fm_settings::localization::tr("补充信息受限"),
+        (DirectoryProblemKind::Metadata,Some(32))=>fm_settings::localization::tr("补充信息被占用"),
+        (DirectoryProblemKind::Metadata,_)=>fm_settings::localization::tr("补充信息读取失败"),
+        (DirectoryProblemKind::Enumeration,Some(5))=>fm_settings::localization::tr("目录访问受限"),
+        (DirectoryProblemKind::Enumeration,Some(32))=>fm_settings::localization::tr("目录读取遇到占用"),
+        (DirectoryProblemKind::Enumeration,Some(2|3))=>fm_settings::localization::tr("目录路径不可用"),
+        (DirectoryProblemKind::Enumeration,_)=>fm_settings::localization::tr("目录读取问题"),
     }
 }
 pub fn cause(problem:&DirectoryProblem)->&'static str{
-    if missing_native_detail(problem){return "此条诊断只提供了长路径前缀，原始错误原因尚不完整，暂不能判断具体类型。";}
+    if missing_native_detail(problem){return fm_settings::localization::tr("此条诊断只提供了长路径前缀，原始错误原因尚不完整，暂不能判断具体类型。");}
     match (problem.kind,problem_code(problem)){
-        (DirectoryProblemKind::Metadata,Some(5))=>"系统拒绝了此项的补充信息请求；这不等同于目录内容无法列出。",
-        (DirectoryProblemKind::Metadata,Some(32))=>"补充信息读取遇到文件共享冲突；已取得的字段仍按原有来源保留。",
-        (DirectoryProblemKind::Metadata,_)=>"此项补充信息未能读取；具体原因以原始技术详情为准。",
-        (DirectoryProblemKind::Enumeration,Some(5))=>"系统拒绝了此目录内容的读取请求；不影响其他已读取目录的诊断结论。",
-        (DirectoryProblemKind::Enumeration,Some(32))=>"读取此目录内容时遇到共享冲突。",
-        (DirectoryProblemKind::Enumeration,Some(2|3))=>"读取目录时路径不存在或已变化；请核对原始路径。",
-        (DirectoryProblemKind::Enumeration,_)=>"此目录内容的读取报告了问题；不能仅凭提示文字判定权限原因。",
+        (DirectoryProblemKind::Metadata,Some(5))=>fm_settings::localization::tr("系统拒绝了此项的补充信息请求；这不等同于目录内容无法列出。"),
+        (DirectoryProblemKind::Metadata,Some(32))=>fm_settings::localization::tr("补充信息读取遇到文件共享冲突；已取得的字段仍按原有来源保留。"),
+        (DirectoryProblemKind::Metadata,_)=>fm_settings::localization::tr("此项补充信息未能读取；具体原因以原始技术详情为准。"),
+        (DirectoryProblemKind::Enumeration,Some(5))=>fm_settings::localization::tr("系统拒绝了此目录内容的读取请求；不影响其他已读取目录的诊断结论。"),
+        (DirectoryProblemKind::Enumeration,Some(32))=>fm_settings::localization::tr("读取此目录内容时遇到共享冲突。"),
+        (DirectoryProblemKind::Enumeration,Some(2|3))=>fm_settings::localization::tr("读取目录时路径不存在或已变化；请核对原始路径。"),
+        (DirectoryProblemKind::Enumeration,_)=>fm_settings::localization::tr("此目录内容的读取报告了问题；不能仅凭提示文字判定权限原因。"),
     }
 }
 pub fn copy_text(report:&DirectoryDiagnostics)->String{
-    let mut text=format!("读取详情 · {}\n{}\n当前展开范围：{} 个文件，{} 个文件夹\n信息未完整 {} 项（未读取 {}，失败 {}）\n目录内容读取问题 {} 条\n",report.scope.display(),headline(report),report.files,report.folders,incomplete(report),report.metadata.pending,report.metadata.failed,report.enumeration_failures);
-    for p in report.problems.iter().take(64){text.push_str(&format!("\n{} · {}\n原因：{}\n技术详情：{}\n",p.path.display(),label(p),cause(p),crate::directory_read_status::native_message(&p.reason)));}
-    if report.truncated||report.problems.len()>64{text.push_str("\n此处最多展示 64 条；计数包含其余问题。\n");}text
+    let mut text=fm_settings::localization::format("读取详情 · {}\n{}\n当前展开范围：{} 个文件，{} 个文件夹\n信息未完整 {} 项（未读取 {}，失败 {}）\n目录内容读取问题 {} 条\n", &[("0", (report.scope.display()).to_string()), ("1", (headline(report)).to_string()), ("2", (report.files).to_string()), ("3", (report.folders).to_string()), ("4", (incomplete(report)).to_string()), ("5", (report.metadata.pending).to_string()), ("6", (report.metadata.failed).to_string()), ("7", (report.enumeration_failures).to_string())]);
+    for p in report.problems.iter().take(64){text.push_str(&fm_settings::localization::format("\n{} · {}\n原因：{}\n技术详情：{}\n", &[("0", (p.path.display()).to_string()), ("1", (label(p)).to_string()), ("2", (cause(p)).to_string()), ("3", (crate::directory_read_status::native_message(&p.reason)).to_string())]));}
+    if report.truncated||report.problems.len()>64{text.push_str(fm_settings::localization::tr("\n此处最多展示 64 条；计数包含其余问题。\n"));}text
 }
 #[cfg(test)]mod tests{
     use super::*;use fm_contracts::MetadataStatus;

@@ -12,13 +12,13 @@ impl PreviewWindow{
   }else{
    if !self.failed_preview(){return None;}
    let bytes=self.information.as_ref().filter(|i|i.file==self.file&&!i.is_dir&&!matches!(i.verification,EntryVerification::Failed(_))).and_then(|i|i.size);
-   ("条目未读取".to_owned(),bytes,true)
+   (fm_settings::localization::tr("条目未读取").to_owned(),bytes,true)
   };
   if let Some(bytes) = bytes {
    status.push_str(" · ");
    status.push_str(&crate::columns::format_size(bytes));
   }
-  let accessible=match bytes{Some(bytes)=>format!("{status} · {bytes} B{}",if metadata_only{" · 元数据"}else{""}),None=>status.clone()};
+  let accessible=match bytes{Some(bytes)=>format!("{status} · {bytes} B{}",if metadata_only{fm_settings::localization::tr(" · 元数据")}else{""}),None=>status.clone()};
   Some((status,accessible))
  }
 }

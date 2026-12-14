@@ -19,7 +19,7 @@ impl Host{
  pub fn clear(&mut self,cx:&mut App){self.cancel();let old=self.layer.borrow_mut().ready.take();if let Some(old)=old{cx.drop_image(old.image,None);}*self.layer.borrow_mut()=Layer::default();self.source=None;self.fit=true;self.last_failure=None;self.force=false;}
  pub fn bytes(&self)->usize{self.layer.borrow().ready.as_ref().map_or(0,|r|r.bytes)}
  pub fn current(&self)->bool{let layer=self.layer.borrow();layer.base_covers_view || layer.wanted.as_ref().is_some_and(|view|layer.ready.as_ref().is_some_and(|r|&r.view==view))}
- pub fn status(&self)->Option<String>{if let Some(error)=self.layer.borrow().plan_error.clone(){Some(error)}else if let Some((_,error))=&self.last_failure{Some(format!("细节读取失败：{error}"))}else if self.pending.is_some(){Some("正在读取细节".into())}else{None}}
+ pub fn status(&self)->Option<String>{if let Some(error)=self.layer.borrow().plan_error.clone(){Some(error)}else if let Some((_,error))=&self.last_failure{Some(fm_settings::localization::format("细节读取失败：{error}", &[("error", error.to_string())]))}else if self.pending.is_some(){Some(fm_settings::localization::tr("正在读取细节").into())}else{None}}
 }
 impl Drop for Host{fn drop(&mut self){self.cancel_pending();}}
 impl PreviewWindow{
@@ -92,7 +92,7 @@ impl PreviewWindow{
      Ok(frame)=>{
       let bytes=frame.pixels.bgra.len();let base=s.image.as_ref().map_or(0,|image|{let size=image.size(0);(size.width.0 as usize).saturating_mul(size.height.0 as usize).saturating_mul(4)});let text=s.text.clone();
       if !s.retain_content(&text,None,base.saturating_add(bytes).saturating_add(view.source.file.path.as_os_str().len()*4)){
-       s.image_detail.last_failure=Some((view.clone(),"细节缓存预算不足".into()));super::record(serde_json::json!({"event":"image_region_result","file":file,"generation":generation,"request":id,"accepted":false,"reason":"retention budget","bytes":bytes}));cx.notify();return;
+       s.image_detail.last_failure=Some((view.clone(),fm_settings::localization::tr("细节缓存预算不足").into()));super::record(serde_json::json!({"event":"image_region_result","file":file,"generation":generation,"request":id,"accepted":false,"reason":"retention budget","bytes":bytes}));cx.notify();return;
       }
       let image=super::render_image(frame.pixels);let cached=Cached{view:view.clone(),image,bytes};let old=s.image_detail.layer.borrow_mut().ready.replace(cached);if let Some(old)=old{cx.drop_image(old.image,None);}
       super::record(serde_json::json!({"event":"image_region_result","file":file,"generation":generation,"request":id,"accepted":true,"view":view,"retained_pixel_bytes":bytes,"base_pixel_bytes":base,"transient_pixel_byte_bound":service::model::MAX_OUTPUT_BYTES*2+base,"process_read_bytes_delta":frame.process_read_bytes}));

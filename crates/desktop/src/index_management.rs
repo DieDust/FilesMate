@@ -76,15 +76,15 @@ impl Browser {
         let full = state.pending.keys().any(|id| !state.quiet.contains(id)) || !state.queue.is_empty();
         let reason = match key {
             "index-reset" if policy::reset_unavailable(self.directories.client.uses_product_index(),state.pid).is_some() => policy::reset_unavailable(self.directories.client.uses_product_index(),state.pid).map(fm_settings::localization::tr),
-            "index-budget" if self.directories.client.uses_product_index() => Some("新索引按实际数据自动管理空间，无旧版固定容量上限".into()),
+            "index-budget" if self.directories.client.uses_product_index() => Some(fm_settings::localization::tr("新索引按实际数据自动管理空间，无旧版固定容量上限").into()),
             _ if policy::recovery_blocks_command(self.directories.client.uses_product_index(),status.is_some_and(|s|s.startup_recovery.is_some()),key) => Some(fm_settings::localization::tr("请先完成索引容量确认与升级")),
             "index-budget" if !state.flow.can_write() || full || state.picker.is_some() => Some(fm_settings::localization::tr("请先读取状态并等待当前索引操作完成")),
             "index-budget" if status.is_none_or(|s|s.storage.is_none()&&s.startup_recovery.is_none()) => Some(fm_settings::localization::tr("磁盘用量尚不可用，请读取状态后重试")),
             "index-pick" | "index-disks" | "index-change" | "index-resume" | "index-register" | "index-rebuild" | "index-remove" | "index-cancel"
                 if !state.flow.can_write() => Some(fm_settings::localization::tr("请先读取状态 / 重试，核对上次请求结果")),
-            "index-disks" | "index-change" if state.picker.is_some() || full => Some("请等待当前索引操作完成".into()),
-            "index-change" | "index-resume" if selected.is_none() => Some("请先选择索引位置".into()),
-            "index-resume" if !selected.is_some_and(|root| root.paused) => Some("此位置未暂停".into()),
+            "index-disks" | "index-change" if state.picker.is_some() || full => Some(fm_settings::localization::tr("请等待当前索引操作完成").into()),
+            "index-change" | "index-resume" if selected.is_none() => Some(fm_settings::localization::tr("请先选择索引位置").into()),
+            "index-resume" if !selected.is_some_and(|root| root.paused) => Some(fm_settings::localization::tr("此位置未暂停").into()),
             "index-pick" if state.picker.is_some() => Some(fm_settings::localization::tr("请完成当前文件夹选择")),
             "index-pick" if full => Some(fm_settings::localization::tr("请等待当前索引请求结束")),
             "index-pick" if status.is_some_and(|s| s.roots.len() >= 64) => Some(fm_settings::localization::tr("登记位置已达到上限")),
@@ -377,13 +377,13 @@ UiText::message("索引管理超时，操作结果尚未确认；读取状态核
                 Ok(Ok(Some(paths))) if paths.len() == 1 => {
                     let path = paths[0].clone();
                     executor.spawn(async move {
-                        fm_platform_windows::locate(&path).map(Some).map_err(|e| format!("无法访问所选文件夹：{e}"))
+                        fm_platform_windows::locate(&path).map(Some).map_err(|e| fm_settings::localization::format("无法访问所选文件夹：{e}", &[("e", e.to_string())]))
                     }).await
                 }
                 Ok(Ok(None)) => Ok(None),
-                Ok(Err(e)) => Err(format!("文件夹选择失败：{e}")),
-                Err(e) => Err(format!("文件夹选择未完成：{e}")),
-                _ => Err("请选择一个文件夹".into()),
+                Ok(Err(e)) => Err(fm_settings::localization::format("文件夹选择失败：{e}", &[("e", e.to_string())])),
+                Err(e) => Err(fm_settings::localization::format("文件夹选择未完成：{e}", &[("e", e.to_string())])),
+                _ => Err(fm_settings::localization::tr("请选择一个文件夹").into()),
             };
             let _ = host.update(cx, |host, cx| {
                 host.index_management.picker = None;

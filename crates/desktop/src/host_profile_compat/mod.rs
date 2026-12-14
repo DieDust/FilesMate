@@ -24,7 +24,7 @@ impl Browser {
         }
         match self.profile_compat.worker.as_ref().unwrap().tx.try_send(command) {
             Ok(())=>{self.profile_compat.busy=true;self.profile_compat.error.clear();cx.notify();true},
-            Err(e)=>{self.profile_compat.error=format!("旧数据任务未排队：{e}");cx.notify();false}
+            Err(e)=>{self.profile_compat.error=fm_settings::localization::format("旧数据任务未排队：{e}", &[("e", e.to_string())]);cx.notify();false}
         }
     }
     pub(crate) fn open_compat_manager(&mut self,cx:&mut Context<Self>) {
@@ -49,7 +49,7 @@ impl Browser {
         self.profile_compat.cancel.cancel();self.profile_compat.cancel=Cancel::default();
         self.profile_compat.review=None;self.profile_compat.epoch=next();self.profile_compat.busy=false;
         if let Some(w)=&self.profile_compat.worker{let _=w.tx.try_send(Command::Cancel);}
-        self.profile_compat.notice="已取消确认，待确认记录保留".into();cx.notify();
+        self.profile_compat.notice=fm_settings::localization::tr("已取消确认，待确认记录保留").into();cx.notify();
     }
     pub(crate) fn compat_browse(&mut self,parent:Option<String>,cx:&mut Context<Self>) {
         self.compat_cancel_review(cx);self.profile_compat.parent=parent;self.profile_compat.bookmark_offset=0;cx.notify();
@@ -74,7 +74,7 @@ impl Browser {
         if self.profile_compat.busy||self.profile_compat.picker.is_some(){return;}
         self.compat_cancel_review(cx);let epoch=self.profile_compat.epoch;
         let directory=match &subject {compat::Subject::Bookmark(id)=>self.profile_compat.state.as_ref().and_then(|s|s.bookmarks.iter().find(|b|b.legacy_id==*id)).map(|b|b.is_directory),_=>Some(folder)};
-        let response=crate::file_dialog::prompt_for_paths(PathPromptOptions{files:directory!=Some(true),directories:directory!=Some(false),multiple:false,prompt:Some("明确选择旧记录要关联的当前文件或文件夹".into())}, cx);
+        let response=crate::file_dialog::prompt_for_paths(PathPromptOptions{files:directory!=Some(true),directories:directory!=Some(false),multiple:false,prompt:Some(fm_settings::localization::tr("明确选择旧记录要关联的当前文件或文件夹").into())}, cx);
         self.profile_compat.picker=Some(cx.spawn(async move|host,cx| {
             let response=response.await;
             let _=host.update(cx,|host,cx| {
@@ -86,7 +86,7 @@ impl Browser {
                         host.compat_send(Command::Begin(prefs,subject,paths[0].clone(),epoch),cx);
                     },
                     Ok(Ok(None))=>host.compat_cancel_review(cx),
-                    _=>{host.profile_compat.error="未能选择单个目标，原记录保持待确认".into();cx.notify();}
+                    _=>{host.profile_compat.error=fm_settings::localization::tr("未能选择单个目标，原记录保持待确认").into();cx.notify();}
                 }
             });
         }));cx.notify();
@@ -103,12 +103,12 @@ impl Browser {
             let shared=self.preferences.read(cx);
             if shared.compatibility_receipt.as_ref().is_some_and(|(saved,k)|*saved>=revision&&k==&key) {
                 let (_,_,state)=self.profile_compat.awaiting.take().unwrap();
-                self.profile_compat.state=Some(state);self.profile_compat.busy=false;self.profile_compat.notice="已确认并保存，重启后继续保留".into();
+                self.profile_compat.state=Some(state);self.profile_compat.busy=false;self.profile_compat.notice=fm_settings::localization::tr("已确认并保存，重启后继续保留").into();
                 self.profile_compat.seen=shared.prefs.extensions.get(compat::PREFERENCE_KEY).cloned();
                 record(serde_json::json!({"event":"legacy_compat_saved","reference":key}));cx.notify();
             }else if shared.last_save_failure.as_ref().is_some_and(|(failed,_)|*failed>=revision) {
                 self.profile_compat.awaiting=None;self.profile_compat.busy=false;
-                self.profile_compat.error="设置保存未完成，原待确认记录保留；标签可能已追加，可重新明确确认".into();cx.notify();
+                self.profile_compat.error=fm_settings::localization::tr("设置保存未完成，原待确认记录保留；标签可能已追加，可重新明确确认").into();cx.notify();
             }
         }
         let current=self.preferences.read(cx).prefs.extensions.get(compat::PREFERENCE_KEY).cloned();
@@ -126,7 +126,7 @@ impl Browser {
                 Ok(Event::Prepared(prepared,state))=>{
                     let key=prepared.reference.key.clone();
                     match self.preferences.update(cx,|s,cx|s.queue_compatibility(&prepared,cx)) {
-                        Ok(revision)=>{self.profile_compat.awaiting=Some((revision,key,state));self.profile_compat.busy=true;self.profile_compat.notice="正在保存确认结果".into();},
+                        Ok(revision)=>{self.profile_compat.awaiting=Some((revision,key,state));self.profile_compat.busy=true;self.profile_compat.notice=fm_settings::localization::tr("正在保存确认结果").into();},
                         Err(e)=>self.profile_compat.error=e,
                     }
                 },
@@ -134,7 +134,7 @@ impl Browser {
                     let request=SystemRequest{schema:SYSTEM_COMMAND_SCHEMA,id:next(),origin:CommandOrigin::Sidebar,session:self.tabs[self.active].session.id,command:SystemCommand::Open,files:vec![witness.file]};
                     self.operations.update(cx,|h,cx|h.system(request,self.native_handle,cx));
                 },
-                Ok(Event::Expired)=>{self.accessibility_epoch+=1;self.profile_compat.review=None;self.profile_compat.notice="确认已到期，原记录保留；请重新选择目标".into();},
+                Ok(Event::Expired)=>{self.accessibility_epoch+=1;self.profile_compat.review=None;self.profile_compat.notice=fm_settings::localization::tr("确认已到期，原记录保留；请重新选择目标").into();},
                 Err(e)=>{self.profile_compat.review=None;self.profile_compat.error=e;}
             }cx.notify();
         }

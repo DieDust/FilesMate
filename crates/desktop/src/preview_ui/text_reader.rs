@@ -440,7 +440,7 @@ pub(crate) fn rail(state:Shared,id:u64,route:crate::semantic::Route,focus:FocusH
             s.set(value as f64);key_notify(cx);cx.stop_propagation();
         });
     crate::semantic::element(rail,id,1,fm_platform_windows::accessibility::Role::Slider,
-        "文本水平滚动条",Some(route),Some(focus),frame).numeric(value as f64,0.,maximum as f64)
+        fm_settings::localization::tr("文本水平滚动条"),Some(route),Some(focus),frame).numeric(value as f64,0.,maximum as f64)
 }
 
 pub(crate) const NODE_BASE:u64=6_000_000;

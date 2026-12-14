@@ -32,9 +32,9 @@ struct ReadFailure { stage:Option<ReadStage>, os_code:Option<i32>, message:&'sta
 impl ReadFailure {
  fn io(stage:ReadStage,error:std::io::Error)->Self{
   let message=match error.kind(){
-   std::io::ErrorKind::PermissionDenied=>"无法读取此文件夹，请检查访问权限。",
-   std::io::ErrorKind::NotFound=>"此文件夹已不存在或暂时不可用。",
-   _=>"暂时无法读取此文件夹，请稍后重试。",
+   std::io::ErrorKind::PermissionDenied=>fm_settings::localization::tr("无法读取此文件夹，请检查访问权限。"),
+   std::io::ErrorKind::NotFound=>fm_settings::localization::tr("此文件夹已不存在或暂时不可用。"),
+   _=>fm_settings::localization::tr("暂时无法读取此文件夹，请稍后重试。"),
   };
   Self{stage:Some(stage),os_code:error.raw_os_error(),message}
  }
@@ -52,11 +52,11 @@ fn read_children(path: &Path) -> Result<(Vec<Entry>, bool), ReadFailure> {
 fn read_children_with(path: &Path, mut inspect_child: impl FnMut(&Path) -> std::io::Result<Entry>) -> Result<(Vec<Entry>, bool), ReadFailure> {
     let started = Instant::now();
     let root = fm_platform_windows::inspect(path).map_err(|e| ReadFailure::io(ReadStage::RootInspect,e))?;
-    if !root.is_dir { return Err(ReadFailure {stage:Some(ReadStage::RootInspect),os_code:None,message:"此位置不是可用的文件夹。"}); }
+    if !root.is_dir { return Err(ReadFailure {stage:Some(ReadStage::RootInspect),os_code:None,message:fm_settings::localization::tr("此位置不是可用的文件夹。")}); }
     let mut entries = Vec::new();
     let mut truncated = false;
     for (index, child) in std::fs::read_dir(path).map_err(|e| ReadFailure::io(ReadStage::RootEnumerate,e))?.enumerate() {
-        if started.elapsed() >= DEADLINE { return Err(ReadFailure::plain("读取文件夹超时，请稍后重试。")); }
+        if started.elapsed() >= DEADLINE { return Err(ReadFailure::plain(fm_settings::localization::tr("读取文件夹超时，请稍后重试。"))); }
         if index >= MAX_RECORDS { truncated = true; break; }
         let child = match child { Ok(child) => child, Err(_) => { truncated = true; continue; } };
         let kind = match child.file_type() { Ok(kind) => kind, Err(_) => { truncated = true; continue; } };
@@ -67,7 +67,7 @@ fn read_children_with(path: &Path, mut inspect_child: impl FnMut(&Path) -> std::
         entries.push(entry);
     }
     if fm_platform_windows::locate(path).map_err(|e| ReadFailure::io(ReadStage::RootRevalidate,e))?.id != root.file.id {
-        return Err(ReadFailure {stage:Some(ReadStage::RootRevalidate),os_code:None,message:"文件夹已发生变化，请重新打开列表。"});
+        return Err(ReadFailure {stage:Some(ReadStage::RootRevalidate),os_code:None,message:fm_settings::localization::tr("文件夹已发生变化，请重新打开列表。")});
     }
     entries.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.name.clone()));
     Ok((entries, truncated))

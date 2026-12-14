@@ -18,7 +18,7 @@ unsafe extern "system" { fn BCryptGenRandom(algorithm: *mut std::ffi::c_void, by
 fn stage_id() -> Result<String, String> {
     let mut id = [0; 16];
     if unsafe { BCryptGenRandom(std::ptr::null_mut(), id.as_mut_ptr(), id.len() as u32, 2) } < 0 {
-        return Err("无法创建更新暂存目录".into());
+        return Err(fm_settings::localization::tr("无法创建更新暂存目录").into());
     }
     Ok(id.iter().map(|byte| format!("{byte:02x}")).collect())
 }
@@ -27,7 +27,7 @@ fn fetch(url: &str, maximum: u64, connect: &str, timeout: &str, json: bool) -> R
     // local curl profile is irrelevant to code downloads, so disable it.
     let mut system = [0u16; 32768];
     let len = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
-    if len == 0 || len >= system.len() { return Err("系统下载组件不可用".into()); }
+    if len == 0 || len >= system.len() { return Err(fm_settings::localization::tr("系统下载组件不可用").into()); }
     use std::os::windows::ffi::OsStringExt;
     let curl = PathBuf::from(std::ffi::OsString::from_wide(&system[..len])).join("curl.exe");
     let mut command = Command::new(curl);
@@ -39,7 +39,7 @@ fn fetch(url: &str, maximum: u64, connect: &str, timeout: &str, json: bool) -> R
     if timeout == "900" { command.args(["--speed-limit", "16384", "--speed-time", "20"]); }
     windows_proxy::apply(&mut command);
     command.arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .creation_flags(0x08000000).spawn().map_err(|_| "无法启动系统下载组件".into())
+        .creation_flags(0x08000000).spawn().map_err(|_| fm_settings::localization::tr("无法启动系统下载组件").into())
 }
 
 fn manifest(url: &str, limit: u64, connect: &str, timeout: &str, github_api: bool) -> Result<Vec<u8>, String> {
@@ -49,9 +49,9 @@ fn manifest(url: &str, limit: u64, connect: &str, timeout: &str, github_api: boo
     if result.is_err() || bytes.len() as u64 > limit {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("读取发布信息失败".into());
+        return Err(fm_settings::localization::tr("读取发布信息失败").into());
     }
-    if !child.wait().is_ok_and(|exit| exit.success()) { return Err("暂时无法连接更新源".into()); }
+    if !child.wait().is_ok_and(|exit| exit.success()) { return Err(fm_settings::localization::tr("暂时无法连接更新源").into()); }
     Ok(bytes)
 }
 
@@ -62,7 +62,7 @@ pub(super) fn check(current: &str) -> Result<Option<Available>, String> {
 pub(super) fn check_using(current: &str,
     mut read: impl FnMut(&str, u64, &str, &str, bool) -> Result<Vec<u8>, String>,
 ) -> Result<Option<Available>, String> {
-    release::version(current).ok_or("此版本未加入 Rust 测试版更新通道")?;
+    release::version(current).ok_or(fm_settings::localization::tr("此版本未加入 Rust 测试版更新通道"))?;
     let origin = read(release::RELEASES, 2 * 1024 * 1024, "7", "12", true)
         .and_then(|bytes| release::select(&bytes, current).map_err(str::to_owned));
     let origin_error = match origin { Ok(result) => return Ok(result), Err(error) => error };
@@ -79,14 +79,14 @@ pub(super) fn check_using(current: &str,
         }
     }
     if signed_current { return Ok(None); }
-    Err(invalid.map_or_else(|| format!("{origin_error}，备用更新镜像暂时不可用"), str::to_owned))
+    Err(invalid.map_or_else(|| fm_settings::localization::format("{origin_error}，备用更新镜像暂时不可用", &[("origin_error", origin_error.to_string())]), str::to_owned))
 }
 
 pub(super) fn ensure_regular_path(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() { return Err("更新目录无效".into()); }
+    if !path.is_absolute() { return Err(fm_settings::localization::tr("更新目录无效").into()); }
     for ancestor in path.ancestors() {
         match fs::symlink_metadata(ancestor) {
-            Ok(m) if m.file_attributes() & 0x400 != 0 => return Err("更新目录包含重解析点".into()),
+            Ok(m) if m.file_attributes() & 0x400 != 0 => return Err(fm_settings::localization::tr("更新目录包含重解析点").into()),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.to_string()),
@@ -184,13 +184,13 @@ impl Downloaded {
         let mut hash = Sha256::new();
         if std::io::copy(&mut reader, &mut hash_writer(&mut hash)).is_err()
             || format!("{:x}", hash.finalize()) != self.available.sha {
-            return Err("安装启动前的校验失败，请重新下载".into());
+            return Err(fm_settings::localization::tr("安装启动前的校验失败，请重新下载").into());
         }
         // Keeping the read-only handle open prevents replacement up to CreateProcess.
         let child = Command::new(&self.installer).arg("--filesmate-update").arg(&self.request)
             .current_dir(self.installer.parent().unwrap())
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .creation_flags(0x08000000).spawn().map_err(|e| format!("无法启动更新安装器：{e}"));
+            .creation_flags(0x08000000).spawn().map_err(|e| fm_settings::localization::format("无法启动更新安装器：{e}", &[("e", e.to_string())]));
         drop(file);
         child
     }
@@ -212,11 +212,11 @@ fn download_from(url: &str, partial: &Path, available: &Available, progress: &At
         let mut chunk = [0; 65536];
         let mut total = 0;
         loop {
-            let n = source.read(&mut chunk).map_err(|_| "下载中断，请重试")?;
+            let n = source.read(&mut chunk).map_err(|_| fm_settings::localization::tr("下载中断，请重试"))?;
             if n == 0 { break; }
             total += n as u64;
-            if total > available.bytes { return Err("下载超出发布记录中的大小"); }
-            file.write_all(&chunk[..n]).map_err(|_| "安装包写入失败")?;
+            if total > available.bytes { return Err(fm_settings::localization::tr("下载超出发布记录中的大小")); }
+            file.write_all(&chunk[..n]).map_err(|_| fm_settings::localization::tr("安装包写入失败"))?;
             hash.update(&chunk[..n]);
             progress.store(total, Ordering::Release);
         }
@@ -226,7 +226,7 @@ fn download_from(url: &str, partial: &Path, available: &Available, progress: &At
     if stream.is_err() { let _ = child.kill(); }
     let completed = child.wait().is_ok_and(|exit| exit.success());
     if stream? != available.bytes || !completed || format!("{:x}", hash.finalize()) != available.sha {
-        return Err("下载的安装包未通过校验".into());
+        return Err(fm_settings::localization::tr("下载的安装包未通过校验").into());
     }
     file.sync_all().map_err(|e| e.to_string())
 }
@@ -245,12 +245,12 @@ fn download_verified(partial: &Path, available: &Available, progress: &AtomicU64
             Err(e) => return Err(e.to_string()),
         }
     }
-    Err(format!("更新源及备用镜像都未提供可用安装包：{last_error}"))
+    Err(fm_settings::localization::format("更新源及备用镜像都未提供可用安装包：{last_error}", &[("last_error", last_error.to_string())]))
 }
 
 pub(super) fn download(owner: Owner, available: Available, progress: Arc<AtomicU64>) -> Result<Downloaded, String> {
     ensure_regular_path(&owner.updates)?;
-    fs::create_dir_all(&owner.updates).map_err(|e| format!("无法准备更新目录：{e}"))?;
+    fs::create_dir_all(&owner.updates).map_err(|e| fm_settings::localization::format("无法准备更新目录：{e}", &[("e", e.to_string())]))?;
     ensure_regular_path(&owner.updates)?;
     let stage = owner.updates.join(format!("stage-{}", stage_id()?));
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
@@ -264,7 +264,7 @@ pub(super) fn download(owner: Owner, available: Available, progress: Arc<AtomicU
         serde_json::to_writer(&mut file, &Request {
             schema: 1, client_pid: std::process::id(), product: super::PRODUCT, from_version: crate::diagnostics::VERSION,
             to_version: &available.version, target: &owner.target, setup_sha256: &available.sha, notes: &available.notes,
-        }).map_err(|_| "无法保存更新请求")?;
+        }).map_err(|_| fm_settings::localization::tr("无法保存更新请求"))?;
         file.sync_all().map_err(|e| e.to_string())?;
         Ok(Downloaded { available, installer: installer.clone(), request: request.clone() })
     })();

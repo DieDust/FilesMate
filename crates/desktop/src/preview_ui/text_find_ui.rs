@@ -30,9 +30,9 @@ impl FindView {
   let query=edit.prefix.clone();let composing=edit.composing;self.task=None;self.worker.cancel();
   let repaint_body=!shared.borrow().find.hits.is_empty();
   let request={let mut s=shared.borrow_mut();if let Some(token)=s.find.token.take(){token.store(true,Ordering::Release);}s.find.revision=s.find.revision.wrapping_add(1);s.find.hits=Default::default();s.find.active=None;s.find.jump=None;s.find.busy=false;s.find.needs_restart=false;s.find.status.clear();
-   if !s.active||!s.find.open{return;}if composing{s.find.status="输入中".into();None}
-   else if edit.bytes>model::MAX_QUERY_BYTES||query.chars().take(257).count()>256{s.find.status="查询过长，最多256字".into();None}
-   else if query.is_empty(){None}else{let token=Arc::new(AtomicBool::new(false));s.find.token=Some(token.clone());s.find.busy=true;s.find.status="正在查找…".into();Some(model::Request{document:s.document,revision:s.find.revision,text:s.source.clone(),query:query.clone(),cancel:token})}
+   if !s.active||!s.find.open{return;}if composing{s.find.status=fm_settings::localization::tr("输入中").into();None}
+   else if edit.bytes>model::MAX_QUERY_BYTES||query.chars().take(257).count()>256{s.find.status=fm_settings::localization::tr("查询过长，最多256字").into();None}
+   else if query.is_empty(){None}else{let token=Arc::new(AtomicBool::new(false));s.find.token=Some(token.clone());s.find.busy=true;s.find.status=fm_settings::localization::tr("正在查找…").into();Some(model::Request{document:s.document,revision:s.find.revision,text:s.source.clone(),query:query.clone(),cancel:token})}
   };
   cx.notify();if repaint_body{cx.refresh_windows();}let Some(request)=request else{return;};
   let document=request.document;let revision=request.revision;
@@ -46,14 +46,14 @@ impl FindView {
  fn start(&mut self,request:model::Request,cx:&mut Context<Self>)->bool{
   if !self.edit_current(cx){if let Some(s)=self.shared(){s.borrow_mut().find.needs_restart=true;}return false;}
   let Some(shared)=self.shared()else{return false;};let mut s=shared.borrow_mut();if !s.active||!s.find.open||s.find.revision!=request.revision{if s.find.revision==request.revision{s.find.busy=false;s.find.needs_restart=s.find.open;}return false;}
-  if self.worker.submit(request).is_err(){s.find.busy=false;s.find.status="无法启动查找".into();cx.notify();cx.refresh_windows();return false;}true
+  if self.worker.submit(request).is_err(){s.find.busy=false;s.find.status=fm_settings::localization::tr("无法启动查找").into();cx.notify();cx.refresh_windows();return false;}true
  }
  fn poll(&mut self,document:u64,revision:u64,cx:&mut Context<Self>)->bool{
   if !self.edit_current(cx){self.worker.cancel();if let Some(s)=self.shared(){s.borrow_mut().find.needs_restart=true;}return true;}
   let Some(shared)=self.shared()else{self.worker.cancel();return true;};let mut s=shared.borrow_mut();
   if !s.active||!s.find.open||s.document!=document||s.find.revision!=revision{if s.find.revision==revision{s.find.busy=false;s.find.needs_restart=s.find.open;}self.worker.cancel();return true;}
-  let Some(result)=self.worker.take()else{if self.worker.finished(){s.find.busy=false;s.find.status="查找已停止，请重新查找".into();cx.notify();cx.refresh_windows();return true;}return false;};if !model::accepts(&result,document,revision){return false;}
-  s.find.busy=false;s.find.status=match result.limited {None=>String::new(),Some(model::Limit::Bytes)=>format!("仅查找前{} MiB",model::MAX_BYTES/1024/1024),Some(model::Limit::Matches)=>format!("最多显示{}处",model::MAX_MATCHES),Some(model::Limit::Time)=>format!("部分结果，已查找{} KiB",result.scanned/1024)};
+  let Some(result)=self.worker.take()else{if self.worker.finished(){s.find.busy=false;s.find.status=fm_settings::localization::tr("查找已停止，请重新查找").into();cx.notify();cx.refresh_windows();return true;}return false;};if !model::accepts(&result,document,revision){return false;}
+  s.find.busy=false;s.find.status=match result.limited {None=>String::new(),Some(model::Limit::Bytes)=>fm_settings::localization::format("仅查找前{} MiB", &[("0", (model::MAX_BYTES/1024/1024).to_string())]),Some(model::Limit::Matches)=>fm_settings::localization::format("最多显示{}处", &[("0", (model::MAX_MATCHES).to_string())]),Some(model::Limit::Time)=>fm_settings::localization::format("部分结果，已查找{} KiB", &[("0", (result.scanned/1024).to_string())])};
   s.find.hits=result.hits.into();s.find.active=(!s.find.hits.is_empty()).then_some(0);s.find.jump=s.find.hits.first().map(|r|r.start);drop(s);cx.notify();cx.refresh_windows();true
  }
  pub(super) fn open(&mut self,w:&mut Window,cx:&mut Context<Self>){let Some(s)=self.shared()else{return;};if !s.borrow().active{return;}s.borrow_mut().find.open=true;self.observed=None;self.changed(cx);let focus=self.input.read(cx).focus.clone();w.focus(&focus);cx.notify();cx.refresh_windows();}

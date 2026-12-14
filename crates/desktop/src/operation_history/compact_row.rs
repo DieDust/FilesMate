@@ -326,7 +326,7 @@ impl HistoryPanel{
         }else{row.into_any_element()}
     }
     fn detail_line(&self,index:usize,row:usize,label:&str,icon:Glyph,value:String,location:card_summary::Endpoint<'_>,t:&ThemeSnapshot,cx:&mut Context<Self>)->AnyElement{
-        let accessible=format!("{label}：{value}");let hint=value.clone();let theme=t.clone();
+        let accessible=fm_settings::localization::format("history.detail.readout", &[("label", label.to_owned()), ("value", value.clone())]);let hint=value.clone();let theme=t.clone();
         let label_width = t.details_font_size * if label.is_ascii() { 6. } else { 4. };
         let mut line=div().w_full().min_w_0().flex().items_center().gap(px(6.)).min_h(px(27.))
             .child(crate::ui_style::glyph(icon,12.,t.muted))
@@ -385,10 +385,10 @@ impl HistoryPanel{
                     .child(crate::ui_style::glyph(Glyph::Document,16.,t.accent))
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(view.name)))
                 .when(!matches!(view.source, card_summary::Endpoint::Missing), |detail| detail
-                    .child(self.detail_line(index,0,fm_settings::localization::tr("来源"),Glyph::Folder,view.source.text(),view.source,t,cx)))
+                    .child(self.detail_line(index,0,fm_settings::localization::tr("history.detail.source"),Glyph::Folder,view.source.text(),view.source,t,cx)))
                 .when(!matches!(view.destination, card_summary::Endpoint::Missing), |detail| detail
-                    .child(self.detail_line(index,1,fm_settings::localization::tr("目标"),Glyph::Folder,view.destination.text(),view.destination,t,cx)))
-                .child(self.detail_line(index,2,fm_settings::localization::tr("结果"),Glyph::Info,result,card_summary::Endpoint::Missing,t,cx));
+                    .child(self.detail_line(index,1,fm_settings::localization::tr("history.detail.destination"),Glyph::Folder,view.destination.text(),view.destination,t,cx)))
+                .child(self.detail_line(index,2,fm_settings::localization::tr("history.detail.result"),Glyph::Info,result,card_summary::Endpoint::Missing,t,cx));
             details=details.child(detail);
         }
         if entry.report.items.is_empty(){details=details.child(div().text_color(rgb(t.muted)).child(tr("history.card.no_details")));}
@@ -410,5 +410,32 @@ impl HistoryPanel{
                     .child(self.row_action(9_201_412,tr("history.card.hide_confirm"),HistoryAction::ConfirmHide(k,self.receipt_selection.revision),true,t,cx))));
         }
         details.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod localization_tests {
+    use fm_settings::localization::{Language, format_at, lookup};
+
+    #[::core::prelude::v1::test]
+    fn localized_details_keep_paths_and_placeholder_like_filenames_verbatim() {
+        const PATH: &str = r"C:\使用者\{label}\結果.txt";
+        for language in Language::ALL {
+            for key in ["history.detail.source", "history.detail.destination", "history.detail.result"] {
+                let label = lookup(language, key).expect("history field label");
+                let readout = format_at(language, "history.detail.readout",
+                    &[("label", label.into()), ("value", PATH.into())]);
+                assert!(readout.starts_with(label) && readout.ends_with(PATH));
+            }
+        }
+        for (key, expected) in [
+            ("history.detail.source", "Source"),
+            ("history.detail.destination", "Destination"),
+            ("history.detail.result", "Result"),
+            ("以管理员身份重启", "Restart as administrator"),
+            ("诊断与调试台", "Diagnostics and debugging"),
+        ] {
+            assert_eq!(lookup(Language::En, key), Some(expected));
+        }
     }
 }

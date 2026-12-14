@@ -900,7 +900,7 @@ impl Browser {
         self.functionality.pin_picker = true;
         cx.notify();
         let picker = crate::file_dialog::prompt_for_paths(PathPromptOptions {
-            files: false, directories: true, multiple: false, prompt: Some("选择要固定的文件夹".into()),
+            files: false, directories: true, multiple: false, prompt: Some(fm_settings::localization::tr("选择要固定的文件夹").into()),
         }, cx);
         let worker = cx.background_executor().clone();
         cx.spawn(async move |host, cx| {
@@ -911,7 +911,7 @@ impl Browser {
             let command = if let Some(path) = picked {
                 Some(worker.spawn(async move {
                     fm_platform_windows::inspect(&path).map_err(|error| error.to_string()).and_then(|entry| {
-                        if !entry.is_dir { return Err("请选择一个文件夹".into()); }
+                        if !entry.is_dir { return Err(fm_settings::localization::tr("请选择一个文件夹").into()); }
                         let label = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
                             .chars().filter(|c| !c.is_control()).take(64).collect();
                         Ok(fm_settings::bookmarks::Command::Add { directory: entry.file, label })

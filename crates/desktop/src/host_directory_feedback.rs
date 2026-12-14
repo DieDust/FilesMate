@@ -97,7 +97,7 @@ impl Browser{
         if was_open {
             self.directory_feedback.open=true;
             self.directory_feedback.request=next();
-             self.directory_feedback.report=Some(Err("文件夹已切换，请刷新检查结果。".into()));
+             self.directory_feedback.report=Some(Err(fm_settings::localization::tr("文件夹已切换，请刷新检查结果。").into()));
             self.history_diagnostic_source(cx);
         }
         self.accessibility_epoch=self.accessibility_epoch.wrapping_add(1);cx.notify();
@@ -180,9 +180,9 @@ impl Browser{
         let result=match source{
             Some(source)=>source.update(cx,move|source,cx|{
                 if !popup_owner.is_some_and(|owner|workspace_host::diagnostic_source_visible(source,owner,host_session))
-                    ||Binding::current(source)!=Some(binding){return Err("读取诊断所属窗格已隐藏或转移，请重新打开设置中的目录诊断".into());}
+                    ||Binding::current(source)!=Some(binding){return Err(fm_settings::localization::tr("读取诊断所属窗格已隐藏或转移，请重新打开设置中的目录诊断").into());}
                 source.send_directory_command(command,cx)
-            }).map_err(|_|"读取诊断所属窗格已关闭".to_owned()).and_then(|result|result),
+            }).map_err(|_|fm_settings::localization::tr("读取诊断所属窗格已关闭").to_owned()).and_then(|result|result),
             None=>self.send_directory_command(command,cx),
         };
         if let Err(reason)=result{self.directory_feedback.report=Some(Err(reason));}cx.notify();
@@ -208,7 +208,7 @@ impl Browser{
     }
     fn diagnostic_copy(&mut self,request:u64,cx:&mut Context<Self>){
         if !self.diagnostic_current(request,cx){return;}
-        let text=match self.directory_feedback.report.as_ref(){Some(Ok(report))=>model::copy_text(report),Some(Err(reason))=>format!("读取详情\n{reason}"),None=>return};
+        let text=match self.directory_feedback.report.as_ref(){Some(Ok(report))=>model::copy_text(report),Some(Err(reason))=>fm_settings::localization::format("读取详情\n{reason}", &[("reason", reason.to_string())]),None=>return};
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
     pub(crate) fn set_diagnostic_scroll(&self,request:u64,value:f64,cx:&mut Context<Self>){
@@ -230,7 +230,7 @@ impl Browser{
             Some(source)=>source.update(cx,|source,cx|{
                 let visible=popup_owner.is_some_and(|owner|workspace_host::diagnostic_source_visible(source,owner,host_session));
                 fm_application::directory_diagnostics_route::retry(scope(binding),Binding::current(source).map(scope),visible,request,|command|source.send_directory_command(command,cx))
-            }).map_err(|_|"原目录所属窗口已关闭，请重新打开目录诊断".to_owned()).and_then(|r|r),
+            }).map_err(|_|fm_settings::localization::tr("原目录所属窗口已关闭，请重新打开目录诊断").to_owned()).and_then(|r|r),
             None=>fm_application::directory_diagnostics_route::retry(scope(binding),Binding::current(self).map(scope),
                 self.tabs.get(self.active).is_some_and(|t|t.session.id==host_session),request,|command|self.send_directory_command(command,cx)),
         };
@@ -246,7 +246,7 @@ impl Browser{
             .child(ui_style::glyph(if expanded{ui_catalog::Glyph::ChevronDown}else{ui_catalog::Glyph::ChevronRight},12.,t.muted))
             .on_click(cx.listener(move|s,e:&ClickEvent,_,cx|{if !e.is_keyboard(){s.diagnostic_toggle(request,mouse.clone(),cx);}cx.stop_propagation();}))
             .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if key_focus.is_focused(w)&&matches!(e.keystroke.key.as_str(),"enter"|"space"){if !e.is_held{s.diagnostic_toggle(request,keyboard.clone(),cx);}cx.stop_propagation();}}));
-        semantic::element(body,node,69611,fm_platform_windows::accessibility::Role::Button,format!("{}读取问题：{}",if expanded{"收起"}else{"展开"},problem.path.display()),Some(semantic::Route::Button{key:"diagnostic-disclosure",run}),Some(focus),frame).expanded(expanded).into_any_element()
+        semantic::element(body,node,69611,fm_platform_windows::accessibility::Role::Button,fm_settings::localization::format("{}读取问题：{}", &[("0", (if expanded{fm_settings::localization::tr("收起")}else{fm_settings::localization::tr("展开")}).to_string()), ("1", (problem.path.display()).to_string())]),Some(semantic::Route::Button{key:"diagnostic-disclosure",run}),Some(focus),frame).expanded(expanded).into_any_element()
     }
     fn diagnostic_problem(&self,index:usize,p:&DirectoryProblem,request:u64,t:&ThemeSnapshot,frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement{
         let path=p.path.display().to_string();let expanded=self.directory_feedback.selection.key.as_ref()==Some(&model::key(p));let status=model::label(p);let dark=((t.canvas>>16)&255)*299+((t.canvas>>8)&255)*587+(t.canvas&255)*114<128000;let accent=if dark{t.accent}else{0x3d739f};
@@ -259,7 +259,7 @@ impl Browser{
                 .child(self.diagnostic_disclosure(index,p,expanded,request,t,frame,cx)));
         if expanded{
             let mut detail=div().w_full().min_w_0().px(px(10.)).pt(px(7.)).pb(px(8.)).border_t_1().border_color(rgba((t.border<<8)|0x65)).flex().flex_col().gap(px(7.));
-            for(n,(label,value))in [("原因",model::cause(p).to_owned()),("技术详情",model::technical_text(p))].into_iter().enumerate(){
+            for(n,(label,value))in [(fm_settings::localization::tr("原因"),model::cause(p).to_owned()),(fm_settings::localization::tr("技术详情"),model::technical_text(p))].into_iter().enumerate(){
                 detail=detail.child(div().w_full().min_w_0().flex().items_start().gap(px(8.))
                     .child(div().w(px(52.)).flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(label))
                     .child(self.diagnostic_label(69_622_000+index as u64*2+n as u64,format!("{label}：{value}"),div().flex_1().min_w_0().whitespace_normal().text_size(px(t.details_font_size)).child(value),frame)));
@@ -309,8 +309,7 @@ impl Browser{
                     .child(self.diagnostic_label(69621, path, path_body, frame))
                     .child(self.settings_subtitle(tr(model::headline(report)), cx));
                 if report.enumeration_failures > 0 || report.metadata.failed > 0 {
-                    contents = contents.child(self.settings_note(&format!("{} 处内容读取失败 · {} 项文件信息缺失",
-                        report.enumeration_failures, report.metadata.failed), cx));
+                    contents = contents.child(self.settings_note(&fm_settings::localization::format("{} 处内容读取失败 · {} 项文件信息缺失", &[("0", (report.enumeration_failures).to_string()), ("1", (report.metadata.failed).to_string())]), cx));
                 }
                 if !report.problems.is_empty() {
                     let mut list = div().id("directory-diagnostics-body").w_full().min_w_0().pr(px(13.))

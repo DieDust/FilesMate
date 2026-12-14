@@ -233,7 +233,7 @@ pub(crate) fn open_or_focus_hub(
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("FilesMate · 快传".into()),
+                title: Some(fm_settings::localization::tr("FilesMate · 快传").into()),
                 appears_transparent: true,
                 ..Default::default()
             }),
@@ -349,8 +349,8 @@ impl TransferHubView {
         let focus = cx.focus_handle();
         window.focus(&focus);
 
-        let manual_ip_input = new_hub_input("例如 192.168.1.20 或 192.168.1.20:53317", theme.clone(), cx);
-        let srv_label = new_hub_input("例如 家里群晖 NAS / 办公服务器", theme.clone(), cx);
+        let manual_ip_input = new_hub_input(fm_settings::localization::tr("例如 192.168.1.20 或 192.168.1.20:53317"), theme.clone(), cx);
+        let srv_label = new_hub_input(fm_settings::localization::tr("例如 家里群晖 NAS / 办公服务器"), theme.clone(), cx);
         let srv_host = new_hub_input("https://nas.example.com:5006/dav", theme.clone(), cx);
         let srv_port = cx.new(|cx| {
             let mut i = input::Input::preview_find("22", theme.clone(), cx);
@@ -358,9 +358,9 @@ impl TransferHubView {
             i
         });
         let srv_user = new_hub_input("admin", theme.clone(), cx);
-        let srv_secret = new_hub_input("登录密码（本机加密存储）", theme.clone(), cx);
-        let srv_dir = new_hub_input("/ 或 /home/user", theme.clone(), cx);
-        let qr_text_input = new_hub_input("输入网址、验证码或文字发给手机…", theme.clone(), cx);
+        let srv_secret = new_hub_input(fm_settings::localization::tr("登录密码（本机加密存储）"), theme.clone(), cx);
+        let srv_dir = new_hub_input(fm_settings::localization::tr("/ 或 /home/user"), theme.clone(), cx);
+        let qr_text_input = new_hub_input(fm_settings::localization::tr("输入网址、验证码或文字发给手机…"), theme.clone(), cx);
 
         let subs = vec![
             cx.observe(&theme, |_, _, cx| cx.notify()),
@@ -673,7 +673,7 @@ impl TransferHubView {
             });
         });
         self.folder_picker = None;
-        self.set_notice(format!("目标目录已设为「{label}」"), false, cx);
+        self.set_notice(fm_settings::localization::format("目标目录已设为「{label}」", &[("label", label.to_string())]), false, cx);
         cx.notify();
     }
 
@@ -682,11 +682,11 @@ impl TransferHubView {
     fn open_folder_picker(&mut self, target: &UnifiedTarget, cx: &mut Context<Self>) {
         self.refresh_service_handle(cx);
         let Some(svc) = self.service.clone() else {
-            self.set_notice("请先启用传输服务".into(), true, cx);
+            self.set_notice(fm_settings::localization::tr("请先启用传输服务").into(), true, cx);
             return;
         };
         let Some(source) = target.remote_source() else {
-            self.set_notice("该设备仅支持发送至默认接收目录".into(), false, cx);
+            self.set_notice(fm_settings::localization::tr("该设备仅支持发送至默认接收目录").into(), false, cx);
             return;
         };
         let tkey = target.key();
@@ -757,7 +757,7 @@ impl TransferHubView {
                     }
                     Err(_) => {
                         fp.loading = false;
-                        fp.error = Some("读取远端目录中断".into());
+                        fp.error = Some(fm_settings::localization::tr("读取远端目录中断").into());
                     }
                 }
                 cx.notify();
@@ -810,7 +810,7 @@ impl TransferHubView {
                         fp.error = Some(e);
                     }
                     Err(_) => {
-                        fp.error = Some("目录列表请求中断".into());
+                        fp.error = Some(fm_settings::localization::tr("目录列表请求中断").into());
                     }
                 }
                 cx.notify();
@@ -913,8 +913,8 @@ impl TransferHubView {
                 v.qr_starting = false;
                 match res {
                     Ok(Ok(_)) => v.snapshot = svc.snapshot(),
-                    Ok(Err(e)) => v.set_notice(format!("启动扫码服务失败：{e}"), true, cx),
-                    Err(_) => v.set_notice("扫码网页服务启动中断".into(), true, cx),
+                    Ok(Err(e)) => v.set_notice(fm_settings::localization::format("启动扫码服务失败：{e}", &[("e", e.to_string())]), true, cx),
+                    Err(_) => v.set_notice(fm_settings::localization::tr("扫码网页服务启动中断").into(), true, cx),
                 }
                 cx.notify();
             });
@@ -925,7 +925,7 @@ impl TransferHubView {
     fn sync_qr_shared_files(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
         self.refresh_service_handle(cx);
         let Some(svc) = self.service.clone() else {
-            self.set_notice("请先启用跨设备传输服务".into(), true, cx);
+            self.set_notice(fm_settings::localization::tr("请先启用跨设备传输服务").into(), true, cx);
             return;
         };
         svc.set_web_drop_theme(self.theme.read(cx));
@@ -945,7 +945,7 @@ impl TransferHubView {
                             v.set_notice(msg, false, cx);
                         }
                     }
-                    Ok(Err(e)) => v.set_notice(format!("同步扫码清单失败：{e}"), true, cx),
+                    Ok(Err(e)) => v.set_notice(fm_settings::localization::format("同步扫码清单失败：{e}", &[("e", e.to_string())]), true, cx),
                     Err(_) => {}
                 }
                 cx.notify();
@@ -963,11 +963,11 @@ impl TransferHubView {
             }
         }
         if added == 0 {
-            self.set_notice("这些项目已在扫码分享清单中".into(), false, cx);
+            self.set_notice(fm_settings::localization::tr("这些项目已在扫码分享清单中").into(), false, cx);
             return;
         }
         self.sync_qr_shared_files(
-            Some(format!("已添加 {added} 项到手机网页（无需重扫二维码）")),
+            Some(fm_settings::localization::format("已添加 {added} 项到手机网页（无需重扫二维码）", &[("added", added.to_string())])),
             cx,
         );
     }
@@ -975,7 +975,7 @@ impl TransferHubView {
     fn remove_qr_share_path(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.qr_shared_paths.len() {
             self.qr_shared_paths.remove(idx);
-            self.sync_qr_shared_files(Some("已移除分享项，手机网页将自动更新".into()), cx);
+            self.sync_qr_shared_files(Some(fm_settings::localization::tr("已移除分享项，手机网页将自动更新").into()), cx);
         }
     }
 
@@ -984,7 +984,7 @@ impl TransferHubView {
             return;
         }
         self.qr_shared_paths.clear();
-        self.sync_qr_shared_files(Some("已清空发给手机的文件清单".into()), cx);
+        self.sync_qr_shared_files(Some(fm_settings::localization::tr("已清空发给手机的文件清单").into()), cx);
     }
 
     fn import_staged_into_qr(&mut self, cx: &mut Context<Self>) {
@@ -1019,9 +1019,9 @@ impl TransferHubView {
                 match res {
                     Ok(Ok(_)) => {
                         v.snapshot = svc.snapshot();
-                        v.set_notice("已刷新二维码与访问口令，旧链接已失效".into(), false, cx);
+                        v.set_notice(fm_settings::localization::tr("已刷新二维码与访问口令，旧链接已失效").into(), false, cx);
                     }
-                    Ok(Err(e)) => v.set_notice(format!("刷新口令失败：{e}"), true, cx),
+                    Ok(Err(e)) => v.set_notice(fm_settings::localization::format("刷新口令失败：{e}", &[("e", e.to_string())]), true, cx),
                     Err(_) => {}
                 }
                 cx.notify();
@@ -1034,18 +1034,18 @@ impl TransferHubView {
         self.refresh_service_handle(cx);
         let text = self.qr_text_input.read(cx).buffer.text.trim().to_owned();
         if text.is_empty() {
-            self.set_notice("请先输入要发送到手机的文字或链接".into(), false, cx);
+            self.set_notice(fm_settings::localization::tr("请先输入要发送到手机的文字或链接").into(), false, cx);
             return;
         }
         let Some(svc) = self.service.clone() else {
-            self.set_notice("请先启用跨设备传输服务".into(), true, cx);
+            self.set_notice(fm_settings::localization::tr("请先启用跨设备传输服务").into(), true, cx);
             return;
         };
         match svc.push_web_drop_text(text) {
             Ok(_) => {
                 self.snapshot = svc.snapshot();
                 set_input_text(&self.qr_text_input, "", cx);
-                self.set_notice("已推送文字到手机网页".into(), false, cx);
+                self.set_notice(fm_settings::localization::tr("已推送文字到手机网页").into(), false, cx);
             }
             Err(e) => self.set_notice(e, true, cx),
         }
@@ -1059,7 +1059,7 @@ impl TransferHubView {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
         else {
-            self.set_notice("剪贴板里没有可发送的文字".into(), false, cx);
+            self.set_notice(fm_settings::localization::tr("剪贴板里没有可发送的文字").into(), false, cx);
             return;
         };
         self.refresh_service_handle(cx);
@@ -1069,7 +1069,7 @@ impl TransferHubView {
         match svc.push_web_drop_text(text) {
             Ok(_) => {
                 self.snapshot = svc.snapshot();
-                self.set_notice("已将剪贴板文字发送到手机".into(), false, cx);
+                self.set_notice(fm_settings::localization::tr("已将剪贴板文字发送到手机").into(), false, cx);
             }
             Err(e) => self.set_notice(e, true, cx),
         }
@@ -1117,9 +1117,9 @@ impl TransferHubView {
                 }
             }
             if targets.is_empty() {
-                self.set_notice("已暂存；添加设备或切换「扫码」即可发送".into(), false, cx);
+                self.set_notice(fm_settings::localization::tr("已暂存；添加设备或切换「扫码」即可发送").into(), false, cx);
             } else {
-                self.set_notice("请确认目标目录后点击「立即发送」".into(), false, cx);
+                self.set_notice(fm_settings::localization::tr("请确认目标目录后点击「立即发送」").into(), false, cx);
             }
             cx.notify();
         }
@@ -1133,15 +1133,15 @@ impl TransferHubView {
     ) {
         self.refresh_service_handle(cx);
         let Some(svc) = self.service.clone() else {
-            self.set_notice("跨设备传输服务尚未启动".into(), true, cx);
+            self.set_notice(fm_settings::localization::tr("跨设备传输服务尚未启动").into(), true, cx);
             return;
         };
         if paths.is_empty() {
-            self.set_notice("请先拖入或选择要发送的文件".into(), true, cx);
+            self.set_notice(fm_settings::localization::tr("请先拖入或选择要发送的文件").into(), true, cx);
             return;
         }
         if targets.is_empty() {
-            self.set_notice("暂无在线设备或已保存服务器".into(), true, cx);
+            self.set_notice(fm_settings::localization::tr("暂无在线设备或已保存服务器").into(), true, cx);
             return;
         }
         let pin = {
@@ -1198,12 +1198,12 @@ impl TransferHubView {
         if !ok_names.is_empty() {
             self.staged_paths.clear();
             self.set_notice(
-                format!("已向 {} 发送 {} 项", ok_names.join("、"), paths.len()),
+                fm_settings::localization::format("已向 {} 发送 {} 项", &[("0", (ok_names.join("、")).to_string()), ("1", (paths.len()).to_string())]),
                 false,
                 cx,
             );
         } else if let Some(err) = last_err {
-            self.set_notice(format!("发送失败：{err}"), true, cx);
+            self.set_notice(fm_settings::localization::format("发送失败：{err}", &[("err", err.to_string())]), true, cx);
         }
     }
 
@@ -1274,7 +1274,7 @@ impl TransferHubView {
         self.add_panel_open = true;
         self.set_add_kind(AddDeviceKind::WebDav, cx);
         self.srv_secret.update(cx, |inp, cx| {
-            inp.set_placeholder("留空保留原密码");
+            inp.set_placeholder(fm_settings::localization::tr("留空保留原密码"));
             cx.notify();
         });
     }
@@ -1354,9 +1354,9 @@ impl TransferHubView {
         if kind != AddDeviceKind::FixedIp {
             self.srv_label.update(cx, |inp, cx| {
                 inp.set_placeholder(if kind == AddDeviceKind::WebDav {
-                    "例如 家里群晖 NAS / Alist 网盘"
+                    fm_settings::localization::tr("例如 家里群晖 NAS / Alist 网盘")
                 } else {
-                    "例如 Ubuntu 服务器 / 工作室主机"
+                    fm_settings::localization::tr("例如 Ubuntu 服务器 / 工作室主机")
                 });
                 cx.notify();
             });
@@ -1364,7 +1364,7 @@ impl TransferHubView {
                 inp.set_placeholder(if kind == AddDeviceKind::WebDav {
                     "https://nas.example.com:5006/dav"
                 } else {
-                    "192.168.1.10 或 server.example.com"
+                    fm_settings::localization::tr("192.168.1.10 或 server.example.com")
                 });
                 cx.notify();
             });
@@ -1372,12 +1372,12 @@ impl TransferHubView {
             self.srv_secret.update(cx, |inp, cx| {
                 inp.set_placeholder(if kind == AddDeviceKind::WebDav {
                     if editing {
-                        "留空保留原密码"
+                        fm_settings::localization::tr("留空保留原密码")
                     } else {
-                        "登录密码（本机加密存储）"
+                        fm_settings::localization::tr("登录密码（本机加密存储）")
                     }
                 } else {
-                    "私钥文件路径（留空使用 ssh-agent）"
+                    fm_settings::localization::tr("私钥文件路径（留空使用 ssh-agent）")
                 });
                 cx.notify();
             });
@@ -1388,7 +1388,7 @@ impl TransferHubView {
     fn test_inline_server(&mut self, cx: &mut Context<Self>) {
         self.refresh_service_handle(cx);
         let Some(svc) = self.service.clone() else {
-            self.srv_test_result = Some((false, "请先启用跨设备传输服务".into()));
+            self.srv_test_result = Some((false, fm_settings::localization::tr("请先启用跨设备传输服务").into()));
             cx.notify();
             return;
         };
@@ -1400,7 +1400,7 @@ impl TransferHubView {
         let rdir = self.srv_dir.read(cx).buffer.text.trim().to_owned();
 
         if host.is_empty() {
-            self.srv_test_result = Some((false, "请先填写服务器地址".into()));
+            self.srv_test_result = Some((false, fm_settings::localization::tr("请先填写服务器地址").into()));
             cx.notify();
             return;
         }
@@ -1417,7 +1417,7 @@ impl TransferHubView {
                 {
                     self.srv_test_busy = false;
                     self.srv_test_result =
-                        Some((false, "请使用 https://，或打开下方「允许局域网 HTTP」".into()));
+                        Some((false, fm_settings::localization::tr("请使用 https://，或打开下方「允许局域网 HTTP」").into()));
                     cx.notify();
                     return;
                 }
@@ -1449,9 +1449,9 @@ impl TransferHubView {
                     let _ = this.update(cx, |v, cx| {
                         v.srv_test_busy = false;
                         v.srv_test_result = Some(match res {
-                            Ok(Ok(count)) => (true, format!("连接成功 · 根目录读取到 {count} 个项目")),
+                            Ok(Ok(count)) => (true, fm_settings::localization::format("连接成功 · 根目录读取到 {count} 个项目", &[("count", count.to_string())])),
                             Ok(Err(e)) => (false, e),
-                            Err(_) => (false, "连接测试中断".into()),
+                            Err(_) => (false, fm_settings::localization::tr("连接测试中断").into()),
                         });
                         cx.notify();
                     });
@@ -1475,9 +1475,9 @@ impl TransferHubView {
                     let _ = this.update(cx, |v, cx| {
                         v.srv_test_busy = false;
                         v.srv_test_result = Some(match res {
-                            Ok(Ok(count)) => (true, format!("连接成功 · 目录读取到 {count} 个项目")),
+                            Ok(Ok(count)) => (true, fm_settings::localization::format("连接成功 · 目录读取到 {count} 个项目", &[("count", count.to_string())])),
                             Ok(Err(e)) => (false, e),
-                            Err(_) => (false, "连接测试中断".into()),
+                            Err(_) => (false, fm_settings::localization::tr("连接测试中断").into()),
                         });
                         cx.notify();
                     });
@@ -1500,7 +1500,7 @@ impl TransferHubView {
             .trim()
             .to_owned();
         if addr.is_empty() {
-            self.manual_error = Some("请输入 IP 或 IP:端口（如 192.168.1.20:53317）".into());
+            self.manual_error = Some(fm_settings::localization::tr("请输入 IP 或 IP:端口（如 192.168.1.20:53317）").into());
             cx.notify();
             return;
         }
@@ -1523,7 +1523,7 @@ impl TransferHubView {
             browser.sync_transfer_preferences(cx);
         });
         let Some(svc) = self.service.clone() else {
-            self.manual_error = Some("已记住该 IP，开启传输服务后将自动探测".into());
+            self.manual_error = Some(fm_settings::localization::tr("已记住该 IP，开启传输服务后将自动探测").into());
             cx.notify();
             return;
         };
@@ -1545,13 +1545,13 @@ impl TransferHubView {
                             cx.notify();
                         });
                         v.add_panel_open = false;
-                        v.set_notice(format!("已连接并记住设备：{}", peer.alias), false, cx);
+                        v.set_notice(fm_settings::localization::format("已连接并记住设备：{}", &[("0", (peer.alias).to_string())]), false, cx);
                     }
                     Ok(Err(e)) => {
-                        v.manual_error = Some(format!("已记住 {addr}（当前离线：{e}）"));
+                        v.manual_error = Some(fm_settings::localization::format("已记住 {addr}（当前离线：{e}）", &[("addr", addr.to_string()), ("e", e.to_string())]));
                     }
                     Err(_) => {
-                        v.manual_error = Some("探测中断".into());
+                        v.manual_error = Some(fm_settings::localization::tr("探测中断").into());
                     }
                 }
                 cx.notify();
@@ -1569,7 +1569,7 @@ impl TransferHubView {
         let rdir = self.srv_dir.read(cx).buffer.text.trim().to_owned();
 
         if label.is_empty() || host.is_empty() {
-            self.srv_error = Some("请填写名称与服务器地址".into());
+            self.srv_error = Some(fm_settings::localization::tr("请填写名称与服务器地址").into());
             cx.notify();
             return;
         }
@@ -1582,7 +1582,7 @@ impl TransferHubView {
                 if !host.starts_with("https://")
                     && !(self.srv_allow_http && host.starts_with("http://"))
                 {
-                    self.srv_error = Some("请使用 https://，或打开下方「允许局域网 HTTP」".into());
+                    self.srv_error = Some(fm_settings::localization::tr("请使用 https://，或打开下方「允许局域网 HTTP」").into());
                     cx.notify();
                     return;
                 }
@@ -1642,9 +1642,9 @@ impl TransferHubView {
                 self.close_add_form(cx);
                 self.set_notice(
                     if is_edit {
-                        format!("已更新 WebDAV 设备：{label}")
+                        fm_settings::localization::format("已更新 WebDAV 设备：{label}", &[("label", label.to_string())])
                     } else {
-                        format!("已添加 WebDAV 设备：{label}")
+                        fm_settings::localization::format("已添加 WebDAV 设备：{label}", &[("label", label.to_string())])
                     },
                     false,
                     cx,
@@ -1685,9 +1685,9 @@ impl TransferHubView {
                 self.close_add_form(cx);
                 self.set_notice(
                     if is_edit {
-                        format!("已更新 SFTP 设备：{label}")
+                        fm_settings::localization::format("已更新 SFTP 设备：{label}", &[("label", label.to_string())])
                     } else {
-                        format!("已添加 SFTP 设备：{label}")
+                        fm_settings::localization::format("已添加 SFTP 设备：{label}", &[("label", label.to_string())])
                     },
                     false,
                     cx,
@@ -1796,17 +1796,14 @@ impl Render for TransferHubView {
 
         // ── Quick-Preview Style Draggable Titlebar (Icon-Only Actions + Compact 2-Tab Pill) ──
         let status_tip = if !tp.enabled {
-            "跨设备传输服务未开启".to_owned()
+            fm_settings::localization::tr("跨设备传输服务未开启").to_owned()
         } else if self.snapshot.running
             && self.snapshot.localsend_port > 0
             && !self.snapshot.local_ip.is_empty()
         {
-            format!(
-                "本机在线 · {}:{} (QUIC {})",
-                self.snapshot.local_ip, self.snapshot.localsend_port, self.snapshot.fmlink_port
-            )
+            fm_settings::localization::format("本机在线 · {}:{} (QUIC {})", &[("0", (self.snapshot.local_ip).to_string()), ("1", (self.snapshot.localsend_port).to_string()), ("2", (self.snapshot.fmlink_port).to_string())])
         } else {
-            "正在准备局域网传输服务…".to_owned()
+            fm_settings::localization::tr("正在准备局域网传输服务…").to_owned()
         };
         let status_dot_color = if !tp.enabled {
             t.muted
@@ -2112,14 +2109,14 @@ impl TransferHubView {
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(t.text))
-                        .child("跨设备传输未开启"),
+                        .child(fm_settings::localization::tr("跨设备传输未开启")),
                 )
                 .child(
                     div()
                         .text_center()
                         .text_size(px(12.))
                         .text_color(rgb(t.muted))
-                        .child("开启后即可自动发现局域网设备，支持拖入发送、手机扫码与 WebDAV / SFTP。"),
+                        .child(fm_settings::localization::tr("开启后即可自动发现局域网设备，支持拖入发送、手机扫码与 WebDAV / SFTP。")),
                 )
                 .child(
                     div()
@@ -2136,7 +2133,7 @@ impl TransferHubView {
                             v.enable_transfer_from_hub(cx);
                             cx.stop_propagation();
                         }))
-                        .child("立即启用"),
+                        .child(fm_settings::localization::tr("立即启用")),
                 )
                 .into_any_element();
         }
@@ -2152,15 +2149,15 @@ impl TransferHubView {
         let staged_count = self.staged_paths.len();
 
         let target_summary = if effective_targets.is_empty() {
-            "暂无在线设备（可先拖入暂存或点右上角 + 添加）".to_owned()
+            fm_settings::localization::tr("暂无在线设备（可先拖入暂存或点右上角 + 添加）").to_owned()
         } else if let Some(target) = &single_target {
             let folder = self
                 .active_chosen_for(&target.key())
                 .map(|(_, _, l)| l)
-                .unwrap_or_else(|| "默认接收目录".to_owned());
+                .unwrap_or_else(|| fm_settings::localization::tr("默认接收目录").to_owned());
             format!("{} → {}", target.display_name(), folder)
         } else {
-            format!("已选 {} 台设备 → 各自默认目录", effective_targets.len())
+            fm_settings::localization::format("已选 {} 台设备 → 各自默认目录", &[("0", (effective_targets.len()).to_string())])
         };
 
         // ── 3-Slot Target Folder Selector: [默认接收目录] + [up to 2 recent custom slots] + [自定义…] ──
@@ -2232,7 +2229,7 @@ impl TransferHubView {
                                 cx.notify();
                                 cx.stop_propagation();
                             }))
-                            .child("默认接收目录"),
+                            .child(fm_settings::localization::tr("默认接收目录")),
                     )
                     // Slots 2 & 3: Up to 2 recent temporary custom folders (FIFO/LRU replaced on new choice)
                     .children(recent_slots.into_iter().enumerate().map(|(i, slot)| {
@@ -2316,7 +2313,7 @@ impl TransferHubView {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(if picker_open { t.accent } else { t.muted }))
-                                    .child("自定义…"),
+                                    .child(fm_settings::localization::tr("自定义…")),
                             )
                     })
                     .into_any_element()
@@ -2326,7 +2323,7 @@ impl TransferHubView {
         let inline_folder_picker = self.folder_picker.as_ref().map(|fp| {
             let in_root_list = fp.current_root_id.is_empty();
             let current_crumb = if in_root_list {
-                "选择对方共享位置".to_owned()
+                fm_settings::localization::tr("选择对方共享位置").to_owned()
             } else if fp.current_rel_path.is_empty() {
                 fp.current_root_label.clone()
             } else {
@@ -2415,7 +2412,7 @@ impl TransferHubView {
                                         );
                                         cx.stop_propagation();
                                     }))
-                                    .child("选定此目录"),
+                                    .child(fm_settings::localization::tr("选定此目录")),
                             )
                         })
                         .child(
@@ -2443,7 +2440,7 @@ impl TransferHubView {
                         .text_center()
                         .text_size(px(11.))
                         .text_color(rgb(t.muted))
-                        .child("正在读取远端目录…")
+                        .child(fm_settings::localization::tr("正在读取远端目录…"))
                         .into_any_element()
                 } else if fp.needs_pairing {
                     div()
@@ -2457,7 +2454,7 @@ impl TransferHubView {
                                 .flex_1()
                                 .text_size(px(11.))
                                 .text_color(rgb(t.muted))
-                                .child("浏览对方自定义目录需要先完成一次安全配对"),
+                                .child(fm_settings::localization::tr("浏览对方自定义目录需要先完成一次安全配对")),
                         )
                         .child(
                             div()
@@ -2475,7 +2472,7 @@ impl TransferHubView {
                                     v.picker_request_pairing(cx);
                                     cx.stop_propagation();
                                 }))
-                                .child(if fp.pairing_busy { "等待确认…" } else { "发起配对" }),
+                                .child(if fp.pairing_busy { fm_settings::localization::tr("等待确认…") } else { fm_settings::localization::tr("发起配对") }),
                         )
                         .into_any_element()
                 } else if let Some(err) = &fp.error {
@@ -2500,7 +2497,7 @@ impl TransferHubView {
                                     .text_center()
                                     .text_size(px(11.))
                                     .text_color(rgb(t.muted))
-                                    .child("对方未开放其他自定义目录"),
+                                    .child(fm_settings::localization::tr("对方未开放其他自定义目录")),
                             )
                         })
                         .children(fp.roots.iter().enumerate().map(|(i, root)| {
@@ -2558,7 +2555,7 @@ impl TransferHubView {
                                     .text_center()
                                     .text_size(px(11.))
                                     .text_color(rgb(t.muted))
-                                    .child("当前目录无子文件夹，可直接点右上角「选定此目录」"),
+                                    .child(fm_settings::localization::tr("当前目录无子文件夹，可直接点右上角「选定此目录」")),
                             )
                         })
                         .children(fp.entries.iter().enumerate().map(|(i, entry)| {
@@ -2710,7 +2707,7 @@ impl TransferHubView {
                                 cx.notify();
                                 cx.stop_propagation();
                             }))
-                            .child(if ask_mode { "每次询问" } else { "直发默认" }),
+                            .child(if ask_mode { fm_settings::localization::tr("每次询问") } else { fm_settings::localization::tr("直发默认") }),
                     ),
             )
             // Row 2: 3-slot destination selector (only when a single browsable device is active)
@@ -2743,11 +2740,11 @@ impl TransferHubView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(t.text))
                                     .child(if staged_count > 0 {
-                                        format!("已暂存 {staged_count} 项，可继续拖入或立即发送")
+                                        fm_settings::localization::format("已暂存 {staged_count} 项，可继续拖入或立即发送", &[("staged_count", staged_count.to_string())])
                                     } else if ask_mode {
-                                        "拖入文件或文件夹（确认目录后发送）".into()
+                                        fm_settings::localization::tr("拖入文件或文件夹（确认目录后发送）").into()
                                     } else {
-                                        "把文件或文件夹直接拖到此处发送".into()
+                                        fm_settings::localization::tr("把文件或文件夹直接拖到此处发送").into()
                                     }),
                             ),
                     )
@@ -2768,7 +2765,7 @@ impl TransferHubView {
                                         .map(|s| s.to_string_lossy().into_owned())
                                         .unwrap_or_else(|| p.to_string_lossy().into_owned());
                                     let meta_lbl = if is_dir {
-                                        "文件夹".to_owned()
+                                        fm_settings::localization::tr("文件夹").to_owned()
                                     } else {
                                         std::fs::metadata(p)
                                             .map(|m| format_bytes(m.len()))
@@ -2851,7 +2848,7 @@ impl TransferHubView {
                                         v.pick_files_to_send(false, cx);
                                         cx.stop_propagation();
                                     }))
-                                    .child("选择文件"),
+                                    .child(fm_settings::localization::tr("选择文件")),
                             )
                             .child(
                                 div()
@@ -2872,7 +2869,7 @@ impl TransferHubView {
                                         v.pick_files_to_send(true, cx);
                                         cx.stop_propagation();
                                     }))
-                                    .child("选择文件夹"),
+                                    .child(fm_settings::localization::tr("选择文件夹")),
                             )
                             .when(staged_count > 0, |d| {
                                 let staged_send = self.staged_paths.clone();
@@ -2897,7 +2894,7 @@ impl TransferHubView {
                                             );
                                             cx.stop_propagation();
                                         }))
-                                        .child("立即发送"),
+                                        .child(fm_settings::localization::tr("立即发送")),
                                 )
                                 .child(
                                     div()
@@ -2916,7 +2913,7 @@ impl TransferHubView {
                                             cx.notify();
                                             cx.stop_propagation();
                                         }))
-                                        .child("清空"),
+                                        .child(fm_settings::localization::tr("清空")),
                                 )
                             }),
                     ),
@@ -2978,7 +2975,7 @@ impl TransferHubView {
                                 v.set_default_target(key_def.clone(), cx);
                                 cx.stop_propagation();
                             }))
-                            .child("设为默认")
+                            .child(fm_settings::localization::tr("设为默认"))
                             .into_any_element()
                     }),
                     (is_fm && peer.online).then(|| {
@@ -2993,7 +2990,7 @@ impl TransferHubView {
                             .justify_center()
                             .tooltip(move |_, cx| {
                                 cx.new(|_| ui_style::Hint {
-                                    text: "在右侧远端面板中浏览文件".into(),
+                                    text: fm_settings::localization::tr("在右侧远端面板中浏览文件").into(),
                                     theme: t_tip.clone(),
                                 })
                                 .into()
@@ -3058,7 +3055,7 @@ impl TransferHubView {
                                 v.set_default_target(key_def.clone(), cx);
                                 cx.stop_propagation();
                             }))
-                            .child("设为默认")
+                            .child(fm_settings::localization::tr("设为默认"))
                             .into_any_element()
                     }),
                     Some(
@@ -3078,7 +3075,7 @@ impl TransferHubView {
                                     .justify_center()
                                     .tooltip(move |_, cx| {
                                         cx.new(|_| ui_style::Hint {
-                                            text: "编辑 WebDAV 配置".into(),
+                                            text: fm_settings::localization::tr("编辑 WebDAV 配置").into(),
                                             theme: t_tip_edit.clone(),
                                         })
                                         .into()
@@ -3101,7 +3098,7 @@ impl TransferHubView {
                                     .justify_center()
                                     .tooltip(move |_, cx| {
                                         cx.new(|_| ui_style::Hint {
-                                            text: "在右侧远端面板中浏览 WebDAV".into(),
+                                            text: fm_settings::localization::tr("在右侧远端面板中浏览 WebDAV").into(),
                                             theme: t_tip.clone(),
                                         })
                                         .into()
@@ -3191,7 +3188,7 @@ impl TransferHubView {
                                 v.set_default_target(key_def.clone(), cx);
                                 cx.stop_propagation();
                             }))
-                            .child("设为默认")
+                            .child(fm_settings::localization::tr("设为默认"))
                             .into_any_element()
                     }),
                     Some(
@@ -3211,7 +3208,7 @@ impl TransferHubView {
                                     .justify_center()
                                     .tooltip(move |_, cx| {
                                         cx.new(|_| ui_style::Hint {
-                                            text: "编辑 SFTP 配置".into(),
+                                            text: fm_settings::localization::tr("编辑 SFTP 配置").into(),
                                             theme: t_tip_edit.clone(),
                                         })
                                         .into()
@@ -3234,7 +3231,7 @@ impl TransferHubView {
                                     .justify_center()
                                     .tooltip(move |_, cx| {
                                         cx.new(|_| ui_style::Hint {
-                                            text: "在右侧远端面板中浏览 SFTP".into(),
+                                            text: fm_settings::localization::tr("在右侧远端面板中浏览 SFTP").into(),
                                             theme: t_tip.clone(),
                                         })
                                         .into()
@@ -3309,7 +3306,7 @@ impl TransferHubView {
                             .truncate()
                             .text_size(px(11.5))
                             .text_color(rgb(t.muted))
-                            .child(format!("{addr} · 等待上线")),
+                            .child(fm_settings::localization::format("{addr} · 等待上线", &[("addr", addr.to_string())])),
                     )
                     .child(
                         div()
@@ -3376,7 +3373,7 @@ impl TransferHubView {
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.muted))
-                                    .child(format!("设备与服务器 · {}", device_rows.len())),
+                                    .child(fm_settings::localization::format("设备与服务器 · {}", &[("0", (device_rows.len()).to_string())])),
                             )
                             .child(
                                 div()
@@ -3396,7 +3393,7 @@ impl TransferHubView {
                                         cx.stop_propagation();
                                     }))
                                     .child(ui_style::glyph(Glyph::Add, 10., t.accent))
-                                    .child("添加 IP / 服务器"),
+                                    .child(fm_settings::localization::tr("添加 IP / 服务器")),
                             ),
                     )
                     .when(device_rows.is_empty(), |d| {
@@ -3412,7 +3409,7 @@ impl TransferHubView {
                                 .text_center()
                                 .text_size(px(11.5))
                                 .text_color(rgb(t.muted))
-                                .child("未发现附近设备 · 可点右上角「+」添加固定 IP、WebDAV 或 SFTP，或切换「扫码」发给手机"),
+                                .child(fm_settings::localization::tr("未发现附近设备 · 可点右上角「+」添加固定 IP、WebDAV 或 SFTP，或切换「扫码」发给手机")),
                         )
                     })
                     .children(device_rows),
@@ -3420,7 +3417,7 @@ impl TransferHubView {
             .child(div().w_full().flex().flex_col().gap(px(5.))
                 .child(div().w_full().flex().items_center().justify_end()
                     .when(!task_cards.is_empty(), |row| row.child(div().flex_1()
-                        .text_size(px(11.)).text_color(rgb(t.muted)).child("正在传输")))
+                        .text_size(px(11.)).text_color(rgb(t.muted)).child(fm_settings::localization::tr("正在传输"))))
                     .child(div().id("hub-open-history").px(px(6.)).py(px(1.5)).rounded(px(4.))
                         .cursor_pointer().hover(|style| style.bg(ui_style::surface(t, t.hover)))
                         .text_size(px(10.5)).text_color(rgb(t.accent))
@@ -3449,7 +3446,7 @@ impl TransferHubView {
                 st.change(|p| p.transfer.default_target_peer_id = Some(key.clone()), cx);
             });
         });
-        self.set_notice("已设为默认目标".into(), false, cx);
+        self.set_notice(fm_settings::localization::tr("已设为默认目标").into(), false, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3573,7 +3570,7 @@ impl TransferHubView {
                                         .text_size(px(9.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(t.accent))
-                                        .child("默认"),
+                                        .child(fm_settings::localization::tr("默认")),
                                 )
                             }),
                     )
@@ -3603,12 +3600,12 @@ impl TransferHubView {
         let is_edit = self.editing_server_id.is_some();
         let page_title = if is_edit {
             match self.add_kind {
-                AddDeviceKind::WebDav => "编辑 WebDAV 服务器",
-                AddDeviceKind::Sftp => "编辑 SFTP 服务器",
-                AddDeviceKind::FixedIp => "添加固定 IP 设备",
+                AddDeviceKind::WebDav => fm_settings::localization::tr("编辑 WebDAV 服务器"),
+                AddDeviceKind::Sftp => fm_settings::localization::tr("编辑 SFTP 服务器"),
+                AddDeviceKind::FixedIp => fm_settings::localization::tr("添加固定 IP 设备"),
             }
         } else {
-            "添加设备或服务器"
+            fm_settings::localization::tr("添加设备或服务器")
         };
 
         let field_box = |label: &'static str, hint: Option<&'static str>, control: AnyElement| {
@@ -3686,8 +3683,8 @@ impl TransferHubView {
                     .flex_col()
                     .gap(px(12.))
                     .child(field_box(
-                        "目标设备 IP 地址",
-                        Some("默认端口 53317"),
+                        fm_settings::localization::tr("目标设备 IP 地址"),
+                        Some(fm_settings::localization::tr("默认端口 53317")),
                         div()
                             .w_full()
                             .flex()
@@ -3720,9 +3717,9 @@ impl TransferHubView {
                                             }))
                                     })
                                     .child(if self.manual_busy {
-                                        "探测中…"
+                                        fm_settings::localization::tr("探测中…")
                                     } else {
-                                        "探测并添加"
+                                        fm_settings::localization::tr("探测并添加")
                                     }),
                             )
                             .into_any_element(),
@@ -3758,7 +3755,7 @@ impl TransferHubView {
                                     .min_w_0()
                                     .text_size(px(11.))
                                     .text_color(rgb(t.muted))
-                                    .child("适用于公司内网、跨网段或 Tailscale / ZeroTier 等拦截局域网广播的场景，保存后会自动记忆并持续探测。"),
+                                    .child(fm_settings::localization::tr("适用于公司内网、跨网段或 Tailscale / ZeroTier 等拦截局域网广播的场景，保存后会自动记忆并持续探测。")),
                             ),
                     )
                     .when(!saved_ips.is_empty(), |d| {
@@ -3773,7 +3770,7 @@ impl TransferHubView {
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(t.muted))
-                                        .child(format!("已记忆的固定 IP · {}", saved_ips.len())),
+                                        .child(fm_settings::localization::format("已记忆的固定 IP · {}", &[("0", (saved_ips.len()).to_string())])),
                                 )
                                 .children(saved_ips.into_iter().enumerate().map(|(i, addr)| {
                                     let addr_rm = addr.clone();
@@ -3846,13 +3843,13 @@ impl TransferHubView {
                     .flex_col()
                     .gap(px(11.))
                     .child(field_box(
-                        "显示名称",
-                        Some("自定义备注"),
+                        fm_settings::localization::tr("显示名称"),
+                        Some(fm_settings::localization::tr("自定义备注")),
                         self.srv_label.clone().into_any_element(),
                     ))
                     .child(field_box(
-                        "WebDAV 地址",
-                        Some("群晖 / 飞牛 / Alist / Nextcloud"),
+                        fm_settings::localization::tr("WebDAV 地址"),
+                        Some(fm_settings::localization::tr("群晖 / 飞牛 / Alist / Nextcloud")),
                         self.srv_host.clone().into_any_element(),
                     ))
                     .child(
@@ -3862,13 +3859,13 @@ impl TransferHubView {
                             .items_start()
                             .gap(px(8.))
                             .child(div().flex_1().min_w_0().child(field_box(
-                                "用户名",
-                                Some("选填"),
+                                fm_settings::localization::tr("用户名"),
+                                Some(fm_settings::localization::tr("选填")),
                                 self.srv_user.clone().into_any_element(),
                             )))
                             .child(div().flex_1().min_w_0().child(field_box(
-                                "密码",
-                                Some("DPAPI 加密"),
+                                fm_settings::localization::tr("密码"),
+                                Some(fm_settings::localization::tr("DPAPI 加密")),
                                 self.srv_secret.clone().into_any_element(),
                             ))),
                     )
@@ -3910,13 +3907,13 @@ impl TransferHubView {
                                                     .text_size(px(11.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(t.text))
-                                                    .child("允许局域网 HTTP"),
+                                                    .child(fm_settings::localization::tr("允许局域网 HTTP")),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(10.))
                                                     .text_color(rgb(t.muted))
-                                                    .child("适用于内网未启用 HTTPS 的 NAS / Alist"),
+                                                    .child(fm_settings::localization::tr("适用于内网未启用 HTTPS 的 NAS / Alist")),
                                             ),
                                     )
                                     .child(ui_style::toggle::track(
@@ -3956,13 +3953,13 @@ impl TransferHubView {
                                                     .text_size(px(11.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(t.text))
-                                                    .child("信任自签名证书"),
+                                                    .child(fm_settings::localization::tr("信任自签名证书")),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(10.))
                                                     .text_color(rgb(t.muted))
-                                                    .child("允许自建 HTTPS 服务使用自签 TLS 证书"),
+                                                    .child(fm_settings::localization::tr("允许自建 HTTPS 服务使用自签 TLS 证书")),
                                             ),
                                     )
                                     .child(ui_style::toggle::track(
@@ -3982,8 +3979,8 @@ impl TransferHubView {
                 .flex_col()
                 .gap(px(11.))
                 .child(field_box(
-                    "显示名称",
-                    Some("自定义备注"),
+                    fm_settings::localization::tr("显示名称"),
+                    Some(fm_settings::localization::tr("自定义备注")),
                     self.srv_label.clone().into_any_element(),
                 ))
                 .child(
@@ -3993,12 +3990,12 @@ impl TransferHubView {
                         .items_start()
                         .gap(px(8.))
                         .child(div().flex_1().min_w_0().child(field_box(
-                            "主机地址",
-                            Some("IP 或域名"),
+                            fm_settings::localization::tr("主机地址"),
+                            Some(fm_settings::localization::tr("IP 或域名")),
                             self.srv_host.clone().into_any_element(),
                         )))
                         .child(div().w(px(76.)).flex_none().child(field_box(
-                            "端口",
+                            fm_settings::localization::tr("端口"),
                             None,
                             self.srv_port.clone().into_any_element(),
                         ))),
@@ -4010,19 +4007,19 @@ impl TransferHubView {
                         .items_start()
                         .gap(px(8.))
                         .child(div().flex_1().min_w_0().child(field_box(
-                            "用户名",
+                            fm_settings::localization::tr("用户名"),
                             None,
                             self.srv_user.clone().into_any_element(),
                         )))
                         .child(div().flex_1().min_w_0().child(field_box(
-                            "默认远程目录",
+                            fm_settings::localization::tr("默认远程目录"),
                             None,
                             self.srv_dir.clone().into_any_element(),
                         ))),
                 )
                 .child(field_box(
-                    "SSH 私钥文件",
-                    Some("选填 · 留空使用 ssh-agent"),
+                    fm_settings::localization::tr("SSH 私钥文件"),
+                    Some(fm_settings::localization::tr("选填 · 留空使用 ssh-agent")),
                     div()
                         .w_full()
                         .flex()
@@ -4048,7 +4045,7 @@ impl TransferHubView {
                                     v.pick_sftp_key_file(cx);
                                     cx.stop_propagation();
                                 }))
-                                .child("浏览…"),
+                                .child(fm_settings::localization::tr("浏览…")),
                         )
                         .into_any_element(),
                 ))
@@ -4069,7 +4066,7 @@ impl TransferHubView {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(rgb(t.muted))
-                                .child("调用 Windows 内置 OpenSSH 客户端，免密密钥直连"),
+                                .child(fm_settings::localization::tr("调用 Windows 内置 OpenSSH 客户端，免密密钥直连")),
                         ),
                 )
                 .into_any_element(),
@@ -4158,7 +4155,7 @@ impl TransferHubView {
                                     11.5,
                                     if testing { t.muted } else { t.accent },
                                 ))
-                                .child(if testing { "测试中…" } else { "测试连接" }),
+                                .child(if testing { fm_settings::localization::tr("测试中…") } else { fm_settings::localization::tr("测试连接") }),
                         )
                         .child(
                             div()
@@ -4183,7 +4180,7 @@ impl TransferHubView {
                                             v.close_add_form(cx);
                                             cx.stop_propagation();
                                         }))
-                                        .child("取消"),
+                                        .child(fm_settings::localization::tr("取消")),
                                 )
                                 .child(
                                     div()
@@ -4203,7 +4200,7 @@ impl TransferHubView {
                                             v.save_inline_server(cx);
                                             cx.stop_propagation();
                                         }))
-                                        .child(if is_edit { "保存修改" } else { "保存设备" }),
+                                        .child(if is_edit { fm_settings::localization::tr("保存修改") } else { fm_settings::localization::tr("保存设备") }),
                                 ),
                         ),
                 )
@@ -4247,7 +4244,7 @@ impl TransferHubView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(t.text))
-                                    .child("返回"),
+                                    .child(fm_settings::localization::tr("返回")),
                             ),
                     )
                     .child(
@@ -4286,7 +4283,7 @@ impl TransferHubView {
                                 .child(mode_pill(
                                     "hub-add-kind-ip",
                                     AddDeviceKind::FixedIp,
-                                    "固定 IP",
+                                    fm_settings::localization::tr("固定 IP"),
                                     cx,
                                 ))
                                 .child(mode_pill(
@@ -4356,7 +4353,7 @@ impl TransferHubView {
                         task.total_files
                     ),
                     TransferStatus::Paused => fm_settings::localization::tr("已暂停").into(),
-                    _ => "等待对方确认…".into(),
+                    _ => fm_settings::localization::tr("等待对方确认…").into(),
                 };
                 div()
                     .id(("hub-task-card", idx))
@@ -4419,7 +4416,7 @@ impl TransferHubView {
                                             }
                                             cx.stop_propagation();
                                         }))
-                                        .child("取消"),
+                                        .child(fm_settings::localization::tr("取消")),
                                 )
                             })
                     )
@@ -4467,14 +4464,14 @@ impl TransferHubView {
                     div()
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("手机扫码免装 App 互传"),
+                        .child(fm_settings::localization::tr("手机扫码免装 App 互传")),
                 )
                 .child(
                     div()
                         .text_center()
                         .text_size(px(11.5))
                         .text_color(rgb(t.muted))
-                        .child("开启传输服务后自动生成局域网二维码，手机扫码即可收发文件。"),
+                        .child(fm_settings::localization::tr("开启传输服务后自动生成局域网二维码，手机扫码即可收发文件。")),
                 )
                 .child(
                     div()
@@ -4491,7 +4488,7 @@ impl TransferHubView {
                             v.enable_transfer_from_hub(cx);
                             cx.stop_propagation();
                         }))
-                        .child("开启并生成二维码"),
+                        .child(fm_settings::localization::tr("开启并生成二维码")),
                 )
                 .into_any_element();
         }
@@ -4504,7 +4501,7 @@ impl TransferHubView {
         let url_text = wd
             .as_ref()
             .map(|s| s.url.clone())
-            .unwrap_or_else(|| "正在生成局域网链接…".into());
+            .unwrap_or_else(|| fm_settings::localization::tr("正在生成局域网链接…").into());
         let url_copy = url_text.clone();
         let url_tip = url_text.clone();
         let copied = self.qr_copied;
@@ -4640,7 +4637,7 @@ impl TransferHubView {
                                                     .text_size(px(12.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(t.text))
-                                                    .child("手机扫码免装互传"),
+                                                    .child(fm_settings::localization::tr("手机扫码免装互传")),
                                             ),
                                     )
                                     .child(
@@ -4664,17 +4661,15 @@ impl TransferHubView {
                                                 cx.notify();
                                                 cx.stop_propagation();
                                             }))
-                                            .child("停止"),
+                                            .child(fm_settings::localization::tr("停止")),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(rgb(t.muted))
-                                    .child(format!("已下载 {dl_count} · 已接收 {ul_count}"))
-                                    .when_some(receiving, |row, task| row.child(div().truncate().child(format!(
-                                        "正在接收 {} · {}", task.current_file, format_bytes(task.transferred_bytes)
-                                    )))),
+                                    .child(fm_settings::localization::format("已下载 {dl_count} · 已接收 {ul_count}", &[("dl_count", dl_count.to_string()), ("ul_count", ul_count.to_string())]))
+                                    .when_some(receiving, |row, task| row.child(div().truncate().child(fm_settings::localization::format("正在接收 {} · {}", &[("0", (task.current_file).to_string()), ("1", (format_bytes(task.transferred_bytes)).to_string())])))),
                             )
                             .child(
                                 div()
@@ -4691,7 +4686,7 @@ impl TransferHubView {
                                     .items_center()
                                     .tooltip(move |_, cx| {
                                         cx.new(|_| ui_style::Hint {
-                                            text: format!("点击复制：{url_tip}"),
+                                            text: fm_settings::localization::format("点击复制：{url_tip}", &[("url_tip", url_tip.to_string())]),
                                             theme: t_url_tip.clone(),
                                         })
                                         .into()
@@ -4703,7 +4698,7 @@ impl TransferHubView {
                                                 u.clone(),
                                             ));
                                             v.qr_copied = true;
-                                            v.set_notice("已复制局域网访问链接".into(), false, cx);
+                                            v.set_notice(fm_settings::localization::tr("已复制局域网访问链接").into(), false, cx);
                                             cx.stop_propagation();
                                         }
                                     }))
@@ -4746,18 +4741,18 @@ impl TransferHubView {
                                                 ));
                                                 v.qr_copied = true;
                                                 v.set_notice(
-                                                    "已复制局域网访问链接".into(),
+                                                    fm_settings::localization::tr("已复制局域网访问链接").into(),
                                                     false,
                                                     cx,
                                                 );
                                                 cx.stop_propagation();
                                             }))
-                                            .child(if copied { "已复制 ✓" } else { "复制链接" }),
+                                            .child(if copied { fm_settings::localization::tr("已复制 ✓") } else { fm_settings::localization::tr("复制链接") }),
                                     )
                                     .child(
                                         small_chip(
                                             "hub-qr-rotate",
-                                            if rotating { "刷新中…" } else { "换新码" },
+                                            if rotating { fm_settings::localization::tr("刷新中…") } else { fm_settings::localization::tr("换新码") },
                                             Some(Glyph::Refresh),
                                             t.muted,
                                         )
@@ -4775,7 +4770,7 @@ impl TransferHubView {
                                         d.child(
                                             small_chip(
                                                 "hub-qr-open-recv",
-                                                "接收目录",
+                                                fm_settings::localization::tr("接收目录"),
                                                 Some(Glyph::Folder),
                                                 0xd97706,
                                             )
@@ -4805,7 +4800,7 @@ impl TransferHubView {
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(t.muted))
-                            .child("扫码服务已停止，点击下方重新开启二维码共享"),
+                            .child(fm_settings::localization::tr("扫码服务已停止，点击下方重新开启二维码共享")),
                     )
                     .child(
                         div()
@@ -4825,9 +4820,9 @@ impl TransferHubView {
                                 cx.stop_propagation();
                             }))
                             .child(if self.qr_starting {
-                                "正在生成二维码…"
+                                fm_settings::localization::tr("正在生成二维码…")
                             } else {
-                                "启动扫码网页"
+                                fm_settings::localization::tr("启动扫码网页")
                             }),
                     )
                     .into_any_element()
@@ -4835,9 +4830,9 @@ impl TransferHubView {
             // ── Card 2: Independently Editable Shared File List (PC -> Phone) ────
             .when(wd.is_some(), |d| {
                 let file_summary = if expanded_count > 0 {
-                    format!("{expanded_count} 个文件 · {}", format_bytes(expanded_bytes))
+                    fm_settings::localization::format("{expanded_count} 个文件 · {}", &[("expanded_count", expanded_count.to_string()), ("0", (format_bytes(expanded_bytes)).to_string())])
                 } else {
-                    "独立于快传暂存".into()
+                    fm_settings::localization::tr("独立于快传暂存").into()
                 };
                 d.child(
                     div()
@@ -4867,7 +4862,7 @@ impl TransferHubView {
                                                 .text_size(px(12.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(t.text))
-                                                .child("发给手机的文件"),
+                                                .child(fm_settings::localization::tr("发给手机的文件")),
                                         )
                                         .child(
                                             div()
@@ -4891,7 +4886,7 @@ impl TransferHubView {
                                                 v.clear_qr_share_paths(cx);
                                                 cx.stop_propagation();
                                             }))
-                                            .child("清空"),
+                                            .child(fm_settings::localization::tr("清空")),
                                     )
                                 }),
                         )
@@ -4904,14 +4899,14 @@ impl TransferHubView {
                                 .items_center()
                                 .gap(px(6.))
                                 .child(
-                                    small_chip("hub-qr-add-files", "添加文件", Some(Glyph::Add), t.accent)
+                                    small_chip("hub-qr-add-files", fm_settings::localization::tr("添加文件"), Some(Glyph::Add), t.accent)
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.pick_files_to_send(false, cx);
                                             cx.stop_propagation();
                                         })),
                                 )
                                 .child(
-                                    small_chip("hub-qr-add-folders", "添加文件夹", Some(Glyph::Folder), 0xd97706)
+                                    small_chip("hub-qr-add-folders", fm_settings::localization::tr("添加文件夹"), Some(Glyph::Folder), 0xd97706)
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.pick_files_to_send(true, cx);
                                             cx.stop_propagation();
@@ -4939,7 +4934,7 @@ impl TransferHubView {
                                                 v.import_staged_into_qr(cx);
                                                 cx.stop_propagation();
                                             }))
-                                            .child(format!("导入快传暂存 ({importable_count})")),
+                                            .child(fm_settings::localization::format("导入快传暂存 ({importable_count})", &[("importable_count", importable_count.to_string())])),
                                     )
                                 }),
                         )
@@ -4962,7 +4957,7 @@ impl TransferHubView {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(rgb(t.muted))
-                                        .child("拖入或添加文件 / 文件夹，手机网页自动实时出现"),
+                                        .child(fm_settings::localization::tr("拖入或添加文件 / 文件夹，手机网页自动实时出现")),
                                 )
                                 .into_any_element()
                         } else {
@@ -4981,7 +4976,7 @@ impl TransferHubView {
                                         .map(|s| s.to_string_lossy().into_owned())
                                         .unwrap_or_else(|| p.to_string_lossy().into_owned());
                                     let size_lbl = if is_dir {
-                                        "文件夹".to_owned()
+                                        fm_settings::localization::tr("文件夹").to_owned()
                                     } else {
                                         std::fs::metadata(p)
                                             .map(|m| format_bytes(m.len()))
@@ -5061,16 +5056,16 @@ impl TransferHubView {
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(t.text))
-                                        .child("文字与链接互传"),
+                                        .child(fm_settings::localization::tr("文字与链接互传")),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(rgb(t.muted))
                                         .child(if shared_texts.is_empty() {
-                                            "电脑 ↔ 手机实时同步".into()
+                                            fm_settings::localization::tr("电脑 ↔ 手机实时同步").into()
                                         } else {
-                                            format!("{} 条消息", shared_texts.len())
+                                            fm_settings::localization::format("{} 条消息", &[("0", (shared_texts.len()).to_string())])
                                         }),
                                 ),
                         )
@@ -5096,7 +5091,7 @@ impl TransferHubView {
                                         .justify_center()
                                         .tooltip(move |_, cx| {
                                             cx.new(|_| ui_style::Hint {
-                                                text: "直接发送剪贴板文字到手机".into(),
+                                                text: fm_settings::localization::tr("直接发送剪贴板文字到手机").into(),
                                                 theme: t_paste_tip.clone(),
                                             })
                                             .into()
@@ -5125,7 +5120,7 @@ impl TransferHubView {
                                             v.send_qr_text(cx);
                                             cx.stop_propagation();
                                         }))
-                                        .child("发送"),
+                                        .child(fm_settings::localization::tr("发送")),
                                 ),
                         )
                         .when(!shared_texts.is_empty(), |box_d| {
@@ -5164,7 +5159,7 @@ impl TransferHubView {
                                                     .text_size(px(9.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(tag_tint))
-                                                    .child(if item.from_phone { "手机" } else { "本机" }),
+                                                    .child(if item.from_phone { fm_settings::localization::tr("手机") } else { fm_settings::localization::tr("本机") }),
                                             )
                                             .child(
                                                 div()
@@ -5189,10 +5184,10 @@ impl TransferHubView {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(copy_val.clone()),
                                                         );
-                                                        v.set_notice("已复制文字到剪贴板".into(), false, cx);
+                                                        v.set_notice(fm_settings::localization::tr("已复制文字到剪贴板").into(), false, cx);
                                                         cx.stop_propagation();
                                                     }))
-                                                    .child("复制"),
+                                                    .child(fm_settings::localization::tr("复制")),
                                             )
                                             .child(
                                                 div()

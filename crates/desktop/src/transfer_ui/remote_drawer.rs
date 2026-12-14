@@ -1779,14 +1779,14 @@ impl Browser {
                     .text_size(px(t.font_size))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(t.text))
-                    .child("选择要实时浏览的远端设备"),
+                    .child(fm_settings::localization::tr("选择要实时浏览的远端设备")),
             )
             .child(
                 div()
                     .text_center()
                     .text_size(px(t.details_font_size))
                     .text_color(rgb(t.muted))
-                    .child("远端目录直接以 FilesMate 原生双栏呈现，共享顶部工具栏与拖拽互传。"),
+                    .child(fm_settings::localization::tr("远端目录直接以 FilesMate 原生双栏呈现，共享顶部工具栏与拖拽互传。")),
             )
             .children(choices)
             .child(
@@ -1798,7 +1798,7 @@ impl Browser {
                     .child(
                         chrome::action_with_emphasis(
                             "drawer-launch-hub",
-                            "打开快传添加设备",
+                            fm_settings::localization::tr("打开快传添加设备"),
                             Glyph::Share.into(),
                             true,
                             true,
@@ -1814,7 +1814,7 @@ impl Browser {
                     .child(
                         chrome::action(
                             "drawer-launch-srv",
-                            "连接 WebDAV / SFTP",
+                            fm_settings::localization::tr("连接 WebDAV / SFTP"),
                             Glyph::Files.into(),
                             true,
                             true,

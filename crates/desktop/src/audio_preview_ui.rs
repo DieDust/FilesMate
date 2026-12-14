@@ -9,12 +9,12 @@ struct Supervisor;
 impl Drop for Supervisor { fn drop(&mut self) { SUPERVISORS.fetch_sub(1, Ordering::AcqRel); } }
 
 fn waveform_error(error:&str)->String {
-    let label=if error.starts_with("[unsupported]") { "此格式的波形尚未支持" }
-        else if error.starts_with("[budget]") { "波形读取已达到资源上限" }
-        else if error.starts_with("[changed]") { "文件已变化，请重新打开预览" }
-        else if error.starts_with("[cancelled]") { "波形读取已取消" }
-        else if error.starts_with("[busy]") { "波形读取繁忙，请稍后重新打开" }
-        else { "无法读取此文件的波形" };
+    let label=if error.starts_with("[unsupported]") { fm_settings::localization::tr("此格式的波形尚未支持") }
+        else if error.starts_with("[budget]") { fm_settings::localization::tr("波形读取已达到资源上限") }
+        else if error.starts_with("[changed]") { fm_settings::localization::tr("文件已变化，请重新打开预览") }
+        else if error.starts_with("[cancelled]") { fm_settings::localization::tr("波形读取已取消") }
+        else if error.starts_with("[busy]") { fm_settings::localization::tr("波形读取繁忙，请稍后重新打开") }
+        else { fm_settings::localization::tr("无法读取此文件的波形") };
     if error.starts_with("[read]") {
         let detail=error.split_once(']').map_or(error,|(_,detail)|detail.trim());
         format!("{label} · {}",detail.chars().take(240).collect::<String>())
@@ -86,7 +86,7 @@ impl MediaView {
                                 if changed {
                                     // Revoke admission before clearing the displayed signal.
                                     view.cancel_waveform();view.waveform=None;view.stop(cx);
-                                    view.waveform_message="文件已变化，正在重新读取…".into();
+                                    view.waveform_message=fm_settings::localization::tr("文件已变化，正在重新读取…").into();
                                     record(serde_json::json!({"event":"audio_source_probe_changed","file":view.file,
                                         "source_stamp":stamp.json(),
                                         "generation":view.waveform_generation,"old_result_withdrawn":true}));
@@ -124,14 +124,14 @@ impl MediaView {
         self.waveform=None;
         if SUPERVISORS.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<4).then_some(n+1)).is_err() {
             self.source_poll_needs_reload=true;
-            self.waveform_message="波形后台任务繁忙，请稍后重新打开".into();return;
+            self.waveform_message=fm_settings::localization::tr("波形后台任务繁忙，请稍后重新打开").into();return;
         }
         let permit=Supervisor;
         self.waveform_cancel=Cancel::default();
         let cancel=self.waveform_cancel.clone();
         let file=self.file.clone();let generation=self.waveform_generation;
         let (send,receive)=mpsc::sync_channel(1);
-        self.waveform_message="正在读取真实波形…".into();
+        self.waveform_message=fm_settings::localization::tr("正在读取真实波形…").into();
         record(serde_json::json!({"event":"audio_waveform_requested","file":file,"generation":generation}));
         let spawn=std::thread::Builder::new().name("audio-waveform-supervisor".into()).stack_size(256*1024).spawn(move|| {
             let _permit=permit;
@@ -144,7 +144,7 @@ impl MediaView {
             }
             let _=send.send(result);
         });
-        if let Err(error)=spawn {self.source_poll_needs_reload=true;self.waveform_message=format!("无法启动波形后台读取 · {error}");return;}
+        if let Err(error)=spawn {self.source_poll_needs_reload=true;self.waveform_message=fm_settings::localization::format("无法启动波形后台读取 · {error}", &[("error", error.to_string())]);return;}
         self.waveform_task=Some(cx.spawn(async move |entity,cx| {
             loop {
                 Timer::after(Duration::from_millis(25)).await;
@@ -167,7 +167,7 @@ impl MediaView {
                                 "bins":wave.bins.len(),"bytes_read":wave.bytes_read,"complete":wave.complete}));
                             view.waveform=Some(Arc::new(wave));view.waveform_message.clear();
                         }
-                        Ok(_)=>view.waveform_message="波形未完整读取".into(),
+                        Ok(_)=>view.waveform_message=fm_settings::localization::tr("波形未完整读取").into(),
                         Err(error)=> {
                             if error.starts_with("[busy]") {view.source_poll_needs_reload=true;}
                             record(serde_json::json!({"event":"audio_waveform_unavailable","file":view.file,"generation":generation,"reason":error}));
@@ -303,7 +303,7 @@ impl MediaView {
         };
         let wave=self.waveform.clone();let color=t.accent;let unplayed=rgba((t.muted<<8)|0x55);
         let graph=if let Some(wave)=wave {
-            let label=format!("真实 PCM16 波形 · {} 帧 · {} 声道 · {} bins",wave.metadata.frame_count,wave.metadata.channels,wave.bins.len());
+            let label=fm_settings::localization::format("真实 PCM16 波形 · {} 帧 · {} 声道 · {} bins", &[("0", (wave.metadata.frame_count).to_string()), ("1", (wave.metadata.channels).to_string()), ("2", (wave.bins.len()).to_string())]);
             semantic::element(div().w_full().flex_1().min_h_0().overflow_hidden().child(canvas(|_,_,_|(),move|b,_,window,_| {
                 let width=f32::from(b.size.width);let height=f32::from(b.size.height);
                 let count=(width/6.).floor().max(1.)as usize;let count=count.min(wave.bins.len());

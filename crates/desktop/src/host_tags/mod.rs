@@ -315,9 +315,9 @@ impl Browser {
         } else if error == "Tag deletion is no longer undoable" {
             tr("history.workspace.tag_unavailable").into()
         } else if error.contains("UNIQUE constraint failed: tag.name_key") {
-            "已有同名标签。刷新后可直接选择它。".into()
+            fm_settings::localization::tr("已有同名标签。刷新后可直接选择它。").into()
         } else if error.contains("UNIQUE constraint failed: tag_type.name_key") {
-            "已有同名类型。".into()
+            fm_settings::localization::tr("已有同名类型。").into()
         } else {
             fm_settings::localization::format("标签操作未完成：{error}", &[("error", error.clone())])
         };
@@ -385,7 +385,7 @@ impl Browser {
             // A stale selection dismisses its editor; it must not turn into
             // a full management page or retain authority over another file.
             self.close_tag_page(cx);
-            self.operation_error("文件选择或目录已变化，请重新打开标签卡片".into(), cx);
+            self.operation_error(fm_settings::localization::tr("文件选择或目录已变化，请重新打开标签卡片").into(), cx);
         }
         self.reconcile_tag_rows(cx);
         let context = self.tag_context(cx);
@@ -502,7 +502,7 @@ impl Browser {
                     match self.tags.controller.as_mut().unwrap().assign(vec![tag.id], metadata::Assignment::Add) {
                         Ok(()) => {
                             self.tags.mutation = Some("assignment");
-                            self.tags.notice = "正在添加标签…".into();
+                            self.tags.notice = fm_settings::localization::tr("正在添加标签…").into();
                         }
                         Err(error) => { self.tag_failure(error, cx); return; },
                     }
@@ -572,14 +572,14 @@ impl Browser {
         if input.buffer.marked.is_some() { return; }
         let name = input.buffer.text.trim().to_owned();
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-            self.tags.notice = "请输入 1–64 个字符的标签名称。".into();
+            self.tags.notice = fm_settings::localization::tr("请输入 1–64 个字符的标签名称。").into();
             cx.notify();
             return;
         }
         let key = name.to_lowercase();
         if self.tags.catalog.as_ref().is_some_and(|catalog| catalog.tags.iter().any(|tag|
             Some(tag.id) != self.tags.editing && tag.name.trim().to_lowercase() == key)) {
-            self.tags.notice = "已有同名标签，可以直接选择它。".into();
+            self.tags.notice = fm_settings::localization::tr("已有同名标签，可以直接选择它。").into();
             cx.notify();
             return;
         }
@@ -591,7 +591,7 @@ impl Browser {
             id: self.tags.editing, name, color, type_id: self.tags.definition_type,
         };
         match self.tags.controller.as_mut().unwrap().edit_catalog(command) {
-            Ok(()) => { self.tags.mutation = Some("definition"); self.tags.assign_created_tag = created; self.tags.notice = "正在保存…".into(); }
+            Ok(()) => { self.tags.mutation = Some("definition"); self.tags.assign_created_tag = created; self.tags.notice = fm_settings::localization::tr("正在保存…").into(); }
             Err(error) => self.tag_failure(error, cx),
         }
         cx.notify();
@@ -695,9 +695,9 @@ impl Browser {
         if buffer.marked.is_some() { return; }
         let name = buffer.text.trim();
         let error = if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-            Some("请输入 1–64 个字符的类型名称。")
+            Some(fm_settings::localization::tr("请输入 1–64 个字符的类型名称。"))
         } else if name == "未分类" || catalog.types.iter().any(|item| Some(item.id) != editor.id && item.name.to_lowercase() == name.to_lowercase()) {
-            Some("已有同名类型。")
+            Some(fm_settings::localization::tr("已有同名类型。"))
         } else { None };
         if let Some(error) = error {
             self.tags.notice = error.into();

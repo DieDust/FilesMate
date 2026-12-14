@@ -30,24 +30,24 @@ impl State{
 
  pub fn label(&self)->String{
   if self.key.is_none(){return String::new();}
-  if self.error.is_some(){return "大小统计未完成".into();}
-  let Some(m)=&self.measurement else{return if self.cancelling{"正在取消统计…"}else{"大小：等待后台统计…"}.into();};
-  let size=crate::columns::format_size(m.bytes);let counts=format!("{} 个文件 · {} 个子文件夹",m.files,m.directories.saturating_sub(1));
-  if self.running{return format!("{}：已统计 {size} · {counts}",if self.cancelling{"正在取消统计"}else{"正在统计"});}
+  if self.error.is_some(){return fm_settings::localization::tr("大小统计未完成").into();}
+  let Some(m)=&self.measurement else{return if self.cancelling{fm_settings::localization::tr("正在取消统计…")}else{fm_settings::localization::tr("大小：等待后台统计…")}.into();};
+  let size=crate::columns::format_size(m.bytes);let counts=fm_settings::localization::format("{} 个文件 · {} 个子文件夹", &[("0", (m.files).to_string()), ("1", (m.directories.saturating_sub(1)).to_string())]);
+  if self.running{return fm_settings::localization::format("{}：已统计 {size} · {counts}", &[("0", (if self.cancelling{fm_settings::localization::tr("正在取消统计")}else{fm_settings::localization::tr("正在统计")}).to_string()), ("size", size.to_string()), ("counts", counts.to_string())]);}
   match &m.status{
-   Status::Complete if m.issues==0&&m.skipped_links==0=>format!("总大小（含子目录）：{size} · {counts}"),
-   Status::Cancelled if m.files>0||m.bytes>0=>format!("统计已取消：已统计 {size}（未完成） · {counts}"),
-   Status::Cancelled=>"统计已取消（未完成）".into(),
-   Status::Failed(e) if e.os_code.is_some_and(|code|matches!(code,5|32))=>"大小：无法访问".into(),
-   Status::Failed(_)=>"大小统计未完成".into(),
-   _ if m.files>0||m.bytes>0=>format!("已统计 {size}（不完整） · {counts}"),
-   _=>"大小未完整统计".into(),
+   Status::Complete if m.issues==0&&m.skipped_links==0=>fm_settings::localization::format("总大小（含子目录）：{size} · {counts}", &[("size", size.to_string()), ("counts", counts.to_string())]),
+   Status::Cancelled if m.files>0||m.bytes>0=>fm_settings::localization::format("统计已取消：已统计 {size}（未完成） · {counts}", &[("size", size.to_string()), ("counts", counts.to_string())]),
+   Status::Cancelled=>fm_settings::localization::tr("统计已取消（未完成）").into(),
+   Status::Failed(e) if e.os_code.is_some_and(|code|matches!(code,5|32))=>fm_settings::localization::tr("大小：无法访问").into(),
+   Status::Failed(_)=>fm_settings::localization::tr("大小统计未完成").into(),
+   _ if m.files>0||m.bytes>0=>fm_settings::localization::format("已统计 {size}（不完整） · {counts}", &[("size", size.to_string()), ("counts", counts.to_string())]),
+   _=>fm_settings::localization::tr("大小未完整统计").into(),
   }
  }
  pub fn accessible_label(&self)->String{
   let label=self.label();self.measurement.as_ref().filter(|m|
    m.files>0||m.bytes>0||(matches!(m.status,Status::Complete)&&m.issues==0&&m.skipped_links==0))
-   .map_or(label.clone(),|m|format!("{label} · 原始字节 {} B",m.bytes))
+   .map_or(label.clone(),|m|fm_settings::localization::format("{label} · 原始字节 {} B", &[("label", label.to_string()), ("0", (m.bytes).to_string())]))
  }
 
 }

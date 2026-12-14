@@ -237,7 +237,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> Result<bool, String> {
         if !self.preferences.read(cx).sidebar_writable() {
-            return Err("当前配置为只读，书签未修改".into());
+            return Err(fm_settings::localization::tr("当前配置为只读，书签未修改").into());
         }
         let mut preferences = self.preferences.read(cx).prefs.clone();
         let mut applied = None;
@@ -887,7 +887,7 @@ impl Browser {
         self.functionality.size_intents.insert(session, next());
         let Some(binding) = self.size_binding(session) else {
             self.folder_size_failure(SizeFailure::product(SizeStage::Session,
-                Some(&self.tabs[self.active].session.directory), "目录会话尚未就绪，请等待目录读取完成后重试"), cx);
+                Some(&self.tabs[self.active].session.directory), fm_settings::localization::tr("目录会话尚未就绪，请等待目录读取完成后重试")), cx);
             return;
         };
         let Some(directory) = self.tabs[self.active]
@@ -896,7 +896,7 @@ impl Browser {
             .and_then(|view| view.root_file.clone())
         else {
             self.folder_size_failure(SizeFailure::product(SizeStage::Identity,
-                Some(&self.tabs[self.active].session.directory), "尚未取得当前目录身份，请刷新后重新统计"), cx);
+                Some(&self.tabs[self.active].session.directory), fm_settings::localization::tr("尚未取得当前目录身份，请刷新后重新统计")), cx);
             return;
         };
         self.begin_folder_sizes(binding, Mode::Single, vec![directory], cx);
@@ -909,7 +909,7 @@ impl Browser {
         let session = self.tabs[self.active].session.id;
         let Some(binding) = self.size_binding(session) else {
             self.folder_size_failure(SizeFailure::product(SizeStage::Session,
-                Some(&self.tabs[self.active].session.directory), "目录会话尚未就绪，请等待目录读取完成后重试"), cx);
+                Some(&self.tabs[self.active].session.directory), fm_settings::localization::tr("目录会话尚未就绪，请等待目录读取完成后重试")), cx);
             return;
         };
         let Some(directory) = self.tabs[self.active]
@@ -920,7 +920,7 @@ impl Browser {
             .map(|(_, entry)| entry.file.clone())
         else {
             self.folder_size_failure(SizeFailure::product(SizeStage::Request, None,
-                "请选择一个普通文件夹；链接不跟随统计"), cx);
+                fm_settings::localization::tr("请选择一个普通文件夹；链接不跟随统计")), cx);
             return;
         };
         self.functionality.size_intents.insert(session, next());
@@ -934,7 +934,7 @@ impl Browser {
         let session = self.tabs[self.active].session.id;
         let Some(binding) = self.size_binding(session) else {
             self.folder_size_failure(SizeFailure::product(SizeStage::Session,
-                Some(&self.tabs[self.active].session.directory), "目录会话尚未就绪，请等待目录读取完成后重试"), cx);
+                Some(&self.tabs[self.active].session.directory), fm_settings::localization::tr("目录会话尚未就绪，请等待目录读取完成后重试")), cx);
             return;
         };
         if self.tabs[self.active]
@@ -1024,7 +1024,7 @@ impl Browser {
             if !hub.busy && hub.system_pending == 0 && hub.conflict.is_none()
                 && hub.operation_policy.pending_delete().is_none() && hub.history_pending.is_none()
                 && !hub.history.as_ref().is_some_and(|history| history.outcome_unknown) {
-                hub.message = format!("文件夹大小 · {message}");
+                hub.message = fm_settings::localization::format("文件夹大小 · {message}", &[("message", message.to_string())]);
                 hub.terminal_message = None;
                 cx.notify();
             }
@@ -1081,7 +1081,7 @@ impl Browser {
         }
         let recovery_root=self.tabs.iter().find(|t|t.session.id==binding.ticket.session)
             .and_then(|t|t.view.as_ref()).and_then(|v|v.root_file.clone());
-        let Some(manual_root)=recovery_root.clone() else {self.folder_size_failure(SizeFailure::product(SizeStage::Identity,None,"当前目录身份尚未就绪，请刷新后重试"),cx);return;};
+        let Some(manual_root)=recovery_root.clone() else {self.folder_size_failure(SizeFailure::product(SizeStage::Identity,None,fm_settings::localization::tr("当前目录身份尚未就绪，请刷新后重试")),cx);return;};
         if let Some(root)=recovery_root.as_ref() {
             // Register recursive invalidation for retained explicit values as well.
             let _=self.directories.client.size_candidates(binding,root.clone(),0);
@@ -1096,7 +1096,7 @@ impl Browser {
             Err(error) => self.folder_size_failure(error, cx),
             Ok(id) => {
                 
-                self.folder_size_notice("已开始统计".into(), cx);
+                self.folder_size_notice(fm_settings::localization::tr("已开始统计").into(), cx);
                 cx.notify();
                 cx.spawn(async move |owner, cx| {
                     let mut binding=binding;
@@ -1141,12 +1141,12 @@ impl Browser {
                                         let since=awaiting_view_since.get_or_insert_with(Instant::now);
                                         if since.elapsed()<Duration::from_secs(5) {return true;}
                                         s.folder_size_failure(SizeFailure::product(SizeStage::Session,None,
-                                            "目录视图尚未就绪，请稍后重试统计"),cx);return false;
+                                            fm_settings::localization::tr("目录视图尚未就绪，请稍后重试统计")),cx);return false;
                                     }
                                     awaiting_view_since=None;
                                     if !presentation_only && (restarts>=2 || Instant::now()>=recovery_deadline) {
                                         s.folder_size_failure(SizeFailure::product(SizeStage::Session,None,
-                                            "目录内容持续变化，统计未完成；请在目录稳定后重试"),cx);
+                                            fm_settings::localization::tr("目录内容持续变化，统计未完成；请在目录稳定后重试")),cx);
                                         
                                         return false;
                                     }
@@ -1231,11 +1231,11 @@ impl Browser {
         let mut text=displayed.map(|(m,stale)| {
             let value=folder_size_status::measurement(m,columns::format_size);
             if stale {fm_settings::localization::format("上次统计 {}", &[("0",value)])} else {value}
-        }).unwrap_or_else(||"尚未统计".into());
+        }).unwrap_or_else(||fm_settings::localization::tr("尚未统计").into());
         if let Some(retry)=self.functionality.sizes.terminal_retry_hint(binding,&entry.file){text.push_str(" · ");text.push_str(&retry);}
-        if !waiting && self.functionality.sizes.display_pending(binding,&entry.file){text.push_str(" · 统计中");}
-        if waiting {text.push_str(" · 正在刷新列表，完成后可重新统计");}
-        else {text.push_str(" · 点击统计此文件夹大小");}Some(text)
+        if !waiting && self.functionality.sizes.display_pending(binding,&entry.file){text.push_str(fm_settings::localization::tr(" · 统计中"));}
+        if waiting {text.push_str(fm_settings::localization::tr(" · 正在刷新列表，完成后可重新统计"));}
+        else {text.push_str(fm_settings::localization::tr(" · 点击统计此文件夹大小"));}Some(text)
     }
     pub(super) fn render_folder_size_commands(&self, cx: &mut Context<Self>) -> AnyElement {
         let bound = self.size_binding(self.tabs[self.active].session.id);
@@ -1256,7 +1256,7 @@ impl Browser {
             .is_some_and(|(_, entry)| entry.is_dir && !entry.is_link);
         let status = bound.and_then(|b| self.functionality.sizes.snapshot(b)).map(|s| match s {
             Snapshot::Ready { measurements, .. } => folder_size_status::summary(measurements, columns::format_size),
-            Snapshot::Measuring { .. } if bound.is_some_and(|b|self.functionality.sizes.cancellation_requested(b)) => "正在停止统计，等待当前读取结束…".into(),
+            Snapshot::Measuring { .. } if bound.is_some_and(|b|self.functionality.sizes.cancellation_requested(b)) => fm_settings::localization::tr("正在停止统计，等待当前读取结束…").into(),
             Snapshot::Measuring { .. } => fm_settings::localization::tr("\u{7edf}\u{8ba1}\u{4e2d}\u{2026}").into(),
             Snapshot::Failed(error) => error.to_string(), Snapshot::Idle => String::new(),
         }).unwrap_or_default();

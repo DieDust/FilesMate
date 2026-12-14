@@ -65,7 +65,7 @@ impl Browser {
             let id = self.index_management.root_nodes[&file.id];
             let detail = fm_settings::localization::format("{} · 已发布 {} 条记录", &[("0", format!("{}", settings_index_state(&root.state, root.paused, root.work_pending, &root.reason))), ("1", format!("{}", root.entries))]);
             let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_millis()).ok());
-            let scan_detail = status_copy::scan_progress_copy(root.scan_progress.as_ref().map(|p| (p.accepted_entries, p.last_progress_unix_ms)), now_ms);
+            let scan_detail = status_copy::scan_progress_copy(root.scan_progress.as_ref().map(|p| (p.accepted_entries, p.last_progress_unix_ms)), now_ms, fm_settings::localization::current());
             let preview = div()
                 .w_full()
                 .min_w_0()
@@ -120,7 +120,7 @@ impl Browser {
                 !self.index_management.drive_draft.is_empty()&&self.index_command_state("index-disks",cx).enabled,
                 |s,cx|s.index_add_selected_disks(cx),cx))
             .child(self.settings_button(53775,fm_settings::localization::tr("自定义文件夹…"),self.index_command_state("index-pick",cx).enabled,|s,cx|s.index_pick_directory(cx),cx))
-            .child(self.settings_search_command("index-refresh","刷新状态",|s,cx|s.submit_index(IndexAction::Inspect,cx),cx));
+            .child(self.settings_search_command("index-refresh",fm_settings::localization::tr("刷新状态"),|s,cx|s.submit_index(IndexAction::Inspect,cx),cx));
         let picker_reason = self.index_command_state("index-pick", cx).disabled_reason;
         let exclusion_summary = self
             .index_management
@@ -263,7 +263,7 @@ impl Browser {
             });
         let selected_phase = status.and_then(|status| self.index_management.selected.as_ref().and_then(|file| status.roots.iter().find(|root| root.root == *file))).and_then(|root| status_copy::phase(&root.reason).map(|(_,phase)|phase.to_owned()));
         let selected_diagnostic = status.and_then(|status| self.index_management.selected.as_ref().and_then(|file| status.roots.iter().find(|root| root.root == *file)))
-            .map(|root| format!("位置：{}\n后台状态：{:?} · paused={} · work_pending={}\n{}", root.root.path.display(), root.state, root.paused, root.work_pending, format!("{}\n\n扫描批次快照：{:?}", status_copy::diagnostic(index_state_reason(&root.state), &root.reason), root.scan_progress)));
+            .map(|root| fm_settings::localization::format("位置：{}\n后台状态：{:?} · paused={} · work_pending={}\n{}", &[("0", (root.root.path.display()).to_string()), ("1:?", format!("{:?}", root.state)), ("2", (root.paused).to_string()), ("3", (root.work_pending).to_string()), ("4", (fm_settings::localization::format("{}\n\n扫描批次快照：{:?}", &[("0", status_copy::diagnostic(index_state_reason(&root.state), &root.reason)), ("1:?", format!("{:?}", root.scan_progress))])).to_string())]));
         let selected_detail = selected
             .as_ref()
             .map(|(file, state, _)| format!("{} · {state}", file.path.display()))
@@ -272,7 +272,7 @@ impl Browser {
         let incomplete = status.is_some_and(|status| status.roots.is_empty() || status.roots.iter().any(|root|
             policy::incomplete(matches!(root.state, LoadState::Complete), matches!(root.state, LoadState::Empty))));
         let notice = if self.index_management.read_phase == ReadPhase::Failed {
-            format!("读取或请求失败；下方数据可能已过期。请读取状态 / 重试。{}", fm_settings::localization::render(&self.index_management.notice))
+            fm_settings::localization::format("读取或请求失败；下方数据可能已过期。请读取状态 / 重试。{}", &[("0", (fm_settings::localization::render(&self.index_management.notice)).to_string())])
         } else { fm_settings::localization::render(&self.index_management.notice) };
         let notice = semantic::element(
             self.settings_note(&notice, cx),
@@ -288,11 +288,11 @@ impl Browser {
         let paused=selected.as_ref().is_some_and(|(file,_,_)|status.is_some_and(|s|s.roots.iter().any(|r|r.root==*file&&r.paused)));
         let actions=div().w_full().min_w_0().flex().flex_wrap().gap(px(d.card_gap/2.))
             .when(selected.is_some(),|body|body
-                .child(self.settings_search_command("index-change","修改位置…",|s,cx|s.index_change_selected(cx),cx))
+                .child(self.settings_search_command("index-change",fm_settings::localization::tr("修改位置…"),|s,cx|s.index_change_selected(cx),cx))
                 .child(if paused {
-                    self.settings_search_command("index-resume","恢复构建",|s,cx|s.index_target(3,cx),cx)
+                    self.settings_search_command("index-resume",fm_settings::localization::tr("恢复构建"),|s,cx|s.index_target(3,cx),cx)
                 } else {
-                    self.settings_search_command("index-cancel","暂停构建",|s,cx|s.index_target(2,cx),cx)
+                    self.settings_search_command("index-cancel",fm_settings::localization::tr("暂停构建"),|s,cx|s.index_target(2,cx),cx)
                 }));
         let mut body = vec![stats.into_any_element(),
             self.settings_note(&snapshot_detail,cx).into_any_element(),
@@ -302,9 +302,9 @@ impl Browser {
 
         if let Some(phase) = selected_phase { body.push(self.settings_note(&phase,cx).into_any_element()); }
         if let Some(mut detail) = selected_diagnostic {
-            if let Some(raw) = status.and_then(|s| s.startup_recovery.as_ref()) { detail.push_str("\n\n后台补充诊断：\n"); detail.push_str(raw); }
+            if let Some(raw) = status.and_then(|s| s.startup_recovery.as_ref()) { detail.push_str(fm_settings::localization::tr("\n\n后台补充诊断：\n")); detail.push_str(raw); }
             body.push(self.settings_button(crate::button_ids::node("index-diagnostics"),
-                if presentation.diagnostics_open { "收起诊断详情" } else { "展开诊断详情" }, true,
+                if presentation.diagnostics_open { fm_settings::localization::tr("收起诊断详情") } else { fm_settings::localization::tr("展开诊断详情") }, true,
                 |s,cx| s.settings_search_index_update(|ui| ui.diagnostics_open = !ui.diagnostics_open, cx), cx));
             if presentation.diagnostics_open { body.push(self.settings_note(&detail, cx).into_any_element()); }
         }
@@ -318,7 +318,7 @@ impl Browser {
                 body.push(self.settings_note(&detail,cx).into_any_element());
             }
             body.push(self.settings_note(fm_settings::localization::tr("后台提供了恢复或存储诊断。请选中位置并展开诊断详情核对；不会因此推断为容量上限或实际正在扫描。"),cx).into_any_element());
-            let label=if recovery.automatic_capacity {"重试索引升级"} else {"改为自动增长并继续升级"};
+            let label=if recovery.automatic_capacity {fm_settings::localization::tr("重试索引升级")} else {fm_settings::localization::tr("改为自动增长并继续升级")};
             body.push(self.settings_search_command("index-budget",fm_settings::localization::tr(label),move|s,cx|s.index_use_automatic_capacity(expected,cx),cx));
             if recovery.configured_budget_bytes.is_some() {
                 body.push(self.settings_button(crate::button_ids::node("index-quota-keep"),fm_settings::localization::tr("保留自定义上限并尝试升级"),self.index_command_state("index-budget",cx).enabled,move|s,cx|s.index_keep_quota_and_retry(expected,cx),cx));

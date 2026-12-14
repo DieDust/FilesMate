@@ -729,7 +729,7 @@ impl MediaView {
             self.cancel_waveform();
             self.waveform=None;
             self.stop(cx);
-            self.waveform_message="文件已变化，正在重新读取…".into();
+            self.waveform_message=fm_settings::localization::tr("文件已变化，正在重新读取…").into();
             record(serde_json::json!({"event":"audio_source_version_changed","file":self.file,"version":version,"old_result_withdrawn":true}));
         }
         self.source_version=Some(version);

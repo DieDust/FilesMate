@@ -160,7 +160,7 @@ impl Browser {
         for (index, (name, input)) in presets::EXTENSION_GROUPS.iter().enumerate() {
             let target = page.clone();
             let input = input.to_string();
-            let label = format!("添加{name}");
+            let label = fm_settings::localization::format("添加{name}", &[("name", name.to_string())]);
             let body = extension_preset_surface(&t, !blocked)
                 .w(px(tile_width)).max_w_full().min_w_0().flex_none()
                 .p(px(d.card_gap / 2.)).flex().flex_col().gap(px(3.))

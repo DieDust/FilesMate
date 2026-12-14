@@ -310,7 +310,7 @@ impl Reader {
             tree.nodes.len() - 1
         } else { 1 };
         let status = fm_settings::localization::format("preview.catalog.total", &[("total", total.to_string())]);
-        let counts = format!("{line_count} 行 · {char_count} 字符");
+        let counts = fm_settings::localization::format("{line_count} 行 · {char_count} 字符", &[("line_count", line_count.to_string()), ("char_count", char_count.to_string())]);
         let digits = rows.len().max(1).to_string().len();
         let gutter_width = (digits as f32 * (text - 1.).max(11.5) * 0.65 + 18.).max(38.);
         let gutter_divider = rgba((theme.border << 8) | 0x66);

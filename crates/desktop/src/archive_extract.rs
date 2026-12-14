@@ -33,11 +33,11 @@ pub(crate) fn is_zip(path: &Path) -> bool {
 /// Validate a ZIP internal entry path against Zip-Slip traversal, drive prefixes, and NUL bytes.
 pub(crate) fn safe_relative_entry_path(raw: &str) -> Result<PathBuf, String> {
     if raw.is_empty() || raw.contains('\0') {
-        return Err("压缩包包含空路径或非法字符".into());
+        return Err(fm_settings::localization::tr("压缩包包含空路径或非法字符").into());
     }
     let normalized = raw.replace('\\', "/");
     if normalized.starts_with('/') || normalized.contains(':') {
-        return Err(format!("拒绝提取越界绝对路径：{raw}"));
+        return Err(fm_settings::localization::format("拒绝提取越界绝对路径：{raw}", &[("raw", raw.to_string())]));
     }
     let mut out = PathBuf::new();
     for segment in normalized.split('/') {
@@ -45,21 +45,21 @@ pub(crate) fn safe_relative_entry_path(raw: &str) -> Result<PathBuf, String> {
             continue;
         }
         if segment == ".." {
-            return Err(format!("拒绝提取越界相对路径：{raw}"));
+            return Err(fm_settings::localization::format("拒绝提取越界相对路径：{raw}", &[("raw", raw.to_string())]));
         }
         if segment.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
-            return Err(format!("拒绝提取含非法 Windows 字符的路径：{raw}"));
+            return Err(fm_settings::localization::format("拒绝提取含非法 Windows 字符的路径：{raw}", &[("raw", raw.to_string())]));
         }
         out.push(segment);
     }
     if out.components().any(|c| !matches!(c, Component::Normal(_))) {
-        return Err(format!("拒绝提取不安全路径：{raw}"));
+        return Err(fm_settings::localization::format("拒绝提取不安全路径：{raw}", &[("raw", raw.to_string())]));
     }
     Ok(out)
 }
 
 fn unique_directory(parent: &Path, stem: &str) -> PathBuf {
-    let base = if stem.trim().is_empty() { "解压结果" } else { stem.trim() };
+    let base = if stem.trim().is_empty() { fm_settings::localization::tr("解压结果") } else { stem.trim() };
     let candidate = parent.join(base);
     if !candidate.exists() {
         return candidate;
@@ -113,9 +113,9 @@ fn read_u32_le(slice: &[u8], off: usize) -> u32 {
 }
 
 fn parse_central_directory(file: &mut File) -> Result<Vec<CdEntry>, String> {
-    let file_len = file.metadata().map_err(|e| format!("无法读取压缩包大小：{e}"))?.len();
+    let file_len = file.metadata().map_err(|e| fm_settings::localization::format("无法读取压缩包大小：{e}", &[("e", e.to_string())]))?.len();
     if file_len < 22 {
-        return Err("无效的 ZIP 文件（文件过小）".into());
+        return Err(fm_settings::localization::tr("无效的 ZIP 文件（文件过小）").into());
     }
     let tail_len = file_len.min(65_535 + 22) as usize;
     file.seek(SeekFrom::Start(file_len - tail_len as u64))
@@ -133,18 +133,18 @@ fn parse_central_directory(file: &mut File) -> Result<Vec<CdEntry>, String> {
             }
         }
     }
-    let eocd = eocd_pos.ok_or_else(|| "未找到 ZIP 目录结束标记，文件可能已损坏".to_owned())?;
+    let eocd = eocd_pos.ok_or_else(|| fm_settings::localization::tr("未找到 ZIP 目录结束标记，文件可能已损坏").to_owned())?;
     let total_entries = read_u16_le(&tail, eocd + 10) as usize;
     let cd_size = read_u32_le(&tail, eocd + 12) as u64;
     let cd_offset = read_u32_le(&tail, eocd + 16) as u64;
     if total_entries == 0xFFFF || cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
-        return Err("暂不支持 ZIP64 超大归档的内置一键解压".into());
+        return Err(fm_settings::localization::tr("暂不支持 ZIP64 超大归档的内置一键解压").into());
     }
     if total_entries > MAX_ENTRIES {
-        return Err(format!("压缩包内条目超过安全上限（{MAX_ENTRIES}）"));
+        return Err(fm_settings::localization::format("压缩包内条目超过安全上限（{MAX_ENTRIES}）", &[("MAX_ENTRIES", MAX_ENTRIES.to_string())]));
     }
     if cd_offset + cd_size > file_len || cd_size > 64 * 1024 * 1024 {
-        return Err("ZIP 中央目录偏移越界".into());
+        return Err(fm_settings::localization::tr("ZIP 中央目录偏移越界").into());
     }
 
     file.seek(SeekFrom::Start(cd_offset)).map_err(|e| e.to_string())?;
@@ -155,11 +155,11 @@ fn parse_central_directory(file: &mut File) -> Result<Vec<CdEntry>, String> {
     let mut entries = Vec::with_capacity(total_entries);
     for _ in 0..total_entries {
         if pos + 46 > cd.len() || cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
-            return Err("ZIP 中央目录记录损坏".into());
+            return Err(fm_settings::localization::tr("ZIP 中央目录记录损坏").into());
         }
         let flags = read_u16_le(&cd, pos + 8);
         if flags & 0x0001 != 0 {
-            return Err("暂不支持加密 ZIP 的内置解压，请使用密码解压工具".into());
+            return Err(fm_settings::localization::tr("暂不支持加密 ZIP 的内置解压，请使用密码解压工具").into());
         }
         let method = read_u16_le(&cd, pos + 10);
         let crc32 = read_u32_le(&cd, pos + 16);
@@ -171,7 +171,7 @@ fn parse_central_directory(file: &mut File) -> Result<Vec<CdEntry>, String> {
         let local_offset = read_u32_le(&cd, pos + 42) as u64;
         let end = pos + 46 + name_len + extra_len + comment_len;
         if end > cd.len() {
-            return Err("ZIP 条目头部截断".into());
+            return Err(fm_settings::localization::tr("ZIP 条目头部截断").into());
         }
         let raw_name = &cd[pos + 46..pos + 46 + name_len];
         let extra_field = &cd[pos + 46 + name_len..pos + 46 + name_len + extra_len];
@@ -199,13 +199,13 @@ pub(crate) fn extract_zip(
     cancel: &Cancel,
 ) -> Result<ExtractSummary, String> {
     if !is_zip(zip_path) {
-        return Err("仅支持 .zip 格式的内置一键解压".into());
+        return Err(fm_settings::localization::tr("仅支持 .zip 格式的内置一键解压").into());
     }
     let parent = zip_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "无法确定解压目标父目录".to_owned())?;
-    let mut file = File::open(zip_path).map_err(|e| format!("无法打开压缩包：{e}"))?;
+        .ok_or_else(|| fm_settings::localization::tr("无法确定解压目标父目录").to_owned())?;
+    let mut file = File::open(zip_path).map_err(|e| fm_settings::localization::format("无法打开压缩包：{e}", &[("e", e.to_string())]))?;
     let entries = parse_central_directory(&mut file)?;
 
     let destination = match mode {
@@ -213,9 +213,9 @@ pub(crate) fn extract_zip(
             let stem = zip_path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "解压结果".into());
+                .unwrap_or_else(|| fm_settings::localization::tr("解压结果").into());
             let dir = unique_directory(parent, &stem);
-            fs::create_dir_all(&dir).map_err(|e| format!("无法创建目标目录：{e}"))?;
+            fs::create_dir_all(&dir).map_err(|e| fm_settings::localization::format("无法创建目标目录：{e}", &[("e", e.to_string())]))?;
             dir
         }
         ExtractMode::IntoCurrent => parent.to_path_buf(),
@@ -228,7 +228,7 @@ pub(crate) fn extract_zip(
 
     for entry in &entries {
         if cancel.is_cancelled() {
-            return Err("解压已取消".into());
+            return Err(fm_settings::localization::tr("解压已取消").into());
         }
         let rel = safe_relative_entry_path(&entry.name)?;
         if rel.as_os_str().is_empty() {
@@ -237,7 +237,7 @@ pub(crate) fn extract_zip(
         let target_raw = destination.join(&rel);
         if entry.is_dir {
             if !target_raw.exists() {
-                fs::create_dir_all(&target_raw).map_err(|e| format!("创建目录失败：{e}"))?;
+                fs::create_dir_all(&target_raw).map_err(|e| fm_settings::localization::format("创建目录失败：{e}", &[("e", e.to_string())]))?;
                 dirs_created += 1;
             }
             continue;
@@ -245,7 +245,7 @@ pub(crate) fn extract_zip(
 
         if let Some(dir_parent) = target_raw.parent() {
             if !dir_parent.exists() {
-                fs::create_dir_all(dir_parent).map_err(|e| format!("创建目录失败：{e}"))?;
+                fs::create_dir_all(dir_parent).map_err(|e| fm_settings::localization::format("创建目录失败：{e}", &[("e", e.to_string())]))?;
                 dirs_created += 1;
             }
         }
@@ -261,7 +261,7 @@ pub(crate) fn extract_zip(
         let mut lfh = [0u8; 30];
         file.read_exact(&mut lfh).map_err(|e| e.to_string())?;
         if lfh[0..4] != [0x50, 0x4b, 0x03, 0x04] {
-            return Err(format!("压缩包本地头损坏：{}", entry.name));
+            return Err(fm_settings::localization::format("压缩包本地头损坏：{}", &[("0", (entry.name).to_string())]));
         }
         let lfh_name_len = read_u16_le(&lfh, 26) as u64;
         let lfh_extra_len = read_u16_le(&lfh, 28) as u64;
@@ -269,7 +269,7 @@ pub(crate) fn extract_zip(
         file.seek(SeekFrom::Start(data_offset))
             .map_err(|e| e.to_string())?;
 
-        let mut out_file = File::create(&target).map_err(|e| format!("创建文件失败：{e}"))?;
+        let mut out_file = File::create(&target).map_err(|e| fm_settings::localization::format("创建文件失败：{e}", &[("e", e.to_string())]))?;
         let mut crc = Crc::new();
         let mut written_for_entry = 0u64;
 
@@ -280,7 +280,7 @@ pub(crate) fn extract_zip(
             other => {
                 drop(out_file);
                 let _ = fs::remove_file(&target);
-                return Err(format!("压缩包条目 {} 使用了不支持的压缩算法 ({other})", entry.name));
+                return Err(fm_settings::localization::format("压缩包条目 {} 使用了不支持的压缩算法 ({other})", &[("0", (entry.name).to_string()), ("other", other.to_string())]));
             }
         };
 
@@ -288,11 +288,11 @@ pub(crate) fn extract_zip(
             if cancel.is_cancelled() {
                 drop(out_file);
                 let _ = fs::remove_file(&target);
-                return Err("解压已取消".into());
+                return Err(fm_settings::localization::tr("解压已取消").into());
             }
             let n = reader
                 .read(&mut copy_buf)
-                .map_err(|e| format!("解压条目 {} 失败：{e}", entry.name))?;
+                .map_err(|e| fm_settings::localization::format("解压条目 {} 失败：{e}", &[("0", (entry.name).to_string()), ("e", e.to_string())]))?;
             if n == 0 {
                 break;
             }
@@ -301,18 +301,18 @@ pub(crate) fn extract_zip(
             if total_bytes > MAX_TOTAL_BYTES {
                 drop(out_file);
                 let _ = fs::remove_file(&target);
-                return Err("解压总大小超出安全上限（4 GiB）".into());
+                return Err(fm_settings::localization::tr("解压总大小超出安全上限（4 GiB）").into());
             }
             crc.update(&copy_buf[..n]);
             out_file
                 .write_all(&copy_buf[..n])
-                .map_err(|e| format!("写入文件失败：{e}"))?;
+                .map_err(|e| fm_settings::localization::format("写入文件失败：{e}", &[("e", e.to_string())]))?;
         }
 
         if crc.sum() != entry.crc32 || written_for_entry != entry.uncomp_size {
             drop(out_file);
             let _ = fs::remove_file(&target);
-            return Err(format!("条目 {} CRC-32 校验失败，压缩包可能损坏", entry.name));
+            return Err(fm_settings::localization::format("条目 {} CRC-32 校验失败，压缩包可能损坏", &[("0", (entry.name).to_string())]));
         }
         files_extracted += 1;
     }

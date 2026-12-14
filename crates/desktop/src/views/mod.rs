@@ -925,7 +925,7 @@ impl Browser {
     fn render_view_row(
         &mut self,
         index: usize,
-        row: DirectoryRow,
+        mut row: DirectoryRow,
         g: Geometry,
         layout: &columns::Layout,
         frame: &semantic::Frame,
@@ -941,6 +941,10 @@ impl Browser {
                 .child(content).into_any_element();
         }
         let e = row.entry.clone();
+        if row.available && let Some(name) = self.submitted_rename(&e.file, cx) {
+            row.entry.name.clear();
+            row.entry.name.push_str(name);
+        }
         let drop_directory = self.directory_projection_current() && e.is_dir && !e.is_link && row.available;
         let selected = row.selected;
         let id = row.id;
@@ -1149,7 +1153,7 @@ impl Browser {
             node_id,
             2,
             fm_platform_windows::accessibility::Role::ListBoxOption,
-            crate::known_folder_labels::entry_name(&e).to_owned(),
+            crate::known_folder_labels::entry_name(&row.entry).to_owned(),
             Some(semantic::Route::Row { session, file: id }),
             Some(focus),
             frame,
@@ -1189,7 +1193,7 @@ impl Browser {
                 ..(((area.x + area.w) / stride).ceil() as usize).min(columns) };
         let candidates = end_band.saturating_sub(first_band).saturating_mul(column_range.len());
         if candidates > fm_contracts::DIRECTORY_MARQUEE_LIMIT * 4 {
-            return Err("可见项目超过框选上限，请放大视图后重试。");
+            return Err(fm_settings::localization::tr("可见项目超过框选上限，请放大视图后重试。"));
         }
         let mut hits = Vec::new();
         let cache = &self.tabs[self.active].cache;
@@ -1205,7 +1209,7 @@ impl Browser {
                 let depth = match cache.get(&index) {
                     Some(row) => row.available.then_some(row.depth),
                     None => depths.get(&index).copied(),
-                }.ok_or("框选区域仍有未读取的项目，请等待后重新选择。")?;
+                }.ok_or(fm_settings::localization::tr("框选区域仍有未读取的项目，请等待后重新选择。"))?;
                 let spec = presentation::item_regions(geometry, &layout, &theme, &details, depth);
                 if item_region::regions(geometry, row, clip, spec, layout.right, theme.gap * 0.75)
                     .iter().any(|region| region.intersects(area)) {
@@ -1214,7 +1218,7 @@ impl Browser {
             }
         }
         if hits.len() > fm_contracts::DIRECTORY_MARQUEE_LIMIT {
-            return Err("可见项目超过框选上限，请放大视图后重试。");
+            return Err(fm_settings::localization::tr("可见项目超过框选上限，请放大视图后重试。"));
         }
         hits.sort_unstable();
         Ok(hits)
@@ -1283,7 +1287,7 @@ impl Browser {
                                         .on_click(cx.listener(|s, _, _, cx| {
                                             s.relaunch_as_administrator(cx);
                                         }))
-                                        .child("以管理员身份重启并打开此文件夹"),
+                                        .child(fm_settings::localization::tr("以管理员身份重启并打开此文件夹")),
                                 ),
                         )
                     });
@@ -1408,7 +1412,16 @@ impl Browser {
                     window.request_animation_frame();
                 }
             }).absolute().size_full())
-            .capture_any_mouse_down(cx.listener(|s,e:&MouseDownEvent,_,cx|{if e.button==MouseButton::Left{s.tabs[s.active].take_viewport_control("viewport-pointer");s.directory_pointer_down(e,cx);}}))
+            .capture_any_mouse_down(cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                if e.button != MouseButton::Left { return; }
+                if s.directory_marquee.viewport.get().is_some_and(|b| b.contains(&e.position))
+                    && s.finish_name_on_list_press(e, w, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                s.tabs[s.active].take_viewport_control("viewport-pointer");
+                s.directory_pointer_down(e,cx);
+            }))
             .on_mouse_down(MouseButton::Left,cx.listener(|s,e:&MouseDownEvent,w,cx|{if s.directory_marquee_begin(e,w,cx){cx.stop_propagation();}}))
             .capture_any_mouse_up(cx.listener(|s,e:&MouseUpEvent,w,cx|s.directory_pointer_up(e,w,cx)))
             .on_mouse_up_out(MouseButton::Left,cx.listener(|s,e:&MouseUpEvent,w,cx|{if s.directory_marquee_finish(e,w,cx){cx.stop_propagation();}}))

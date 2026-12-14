@@ -203,6 +203,14 @@ fn reparse(meta: &fs::Metadata) -> bool {
 fn is_surrogate_reparse(path: &Path, meta: &fs::Metadata) -> bool {
     reparse(meta) && fm_platform_windows::shell_commands::is_name_surrogate_reparse_point(path)
 }
+/// Advisory only. Creation still checks identity and conflicts at commit.
+pub fn numbered_default_name(parent: &Path, name: &str, directory: bool, cancel: &fm_contracts::Cancel) -> Option<String> {
+    check(cancel).ok()?;
+    fs::symlink_metadata(parent.join(name)).ok()?;
+    let candidate = copy_name::numbered(parent, name.as_ref(), directory, 1, cancel).ok()?;
+    Some(candidate.path.file_name()?.to_str()?.to_owned())
+}
+
 pub fn validate_name(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name == "."

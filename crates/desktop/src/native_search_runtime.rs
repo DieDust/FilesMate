@@ -386,7 +386,7 @@ fn run_ntfs_service_control(owner_hwnd: isize, enable: bool) -> Result<(), Strin
         })
         .map_err(|e| {
             NTFS_CTL_BUSY.store(false, Ordering::Release);
-            format!("无法启动 NTFS 服务控制线程：{e}")
+            fm_settings::localization::format("无法启动 NTFS 服务控制线程：{e}", &[("e", e.to_string())])
         })?;
     Ok(())
 }
@@ -493,7 +493,7 @@ pub(super) fn normalize_network_path(raw: &str) -> Result<PathBuf, String> {
     use std::path::{Component, Prefix};
     let trimmed = raw.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
-        return Err("请输入 NAS 共享路径（如 \\\\192.168.1.88\\Media 或 Z:\\）".into());
+        return Err(fm_settings::localization::tr("请输入 NAS 共享路径（如 \\\\192.168.1.88\\Media 或 Z:\\）").into());
     }
     let normalized = trimmed.replace('/', "\\");
     let path = PathBuf::from(&normalized);
@@ -502,14 +502,14 @@ pub(super) fn normalize_network_path(raw: &str) -> Result<PathBuf, String> {
             .components()
             .any(|part| matches!(part, Component::ParentDir))
     {
-        return Err("请输入完整的网络路径（如 \\\\NAS\\共享名 或映射盘符 Z:\\）".into());
+        return Err(fm_settings::localization::tr("请输入完整的网络路径（如 \\\\NAS\\共享名 或映射盘符 Z:\\）").into());
     }
     let mut parts = path.components();
     match parts.next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
             Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
                 if server.is_empty() || share.is_empty() {
-                    return Err("UNC 路径需包含主机名与共享名（如 \\\\192.168.1.88\\Media）".into());
+                    return Err(fm_settings::localization::tr("UNC 路径需包含主机名与共享名（如 \\\\192.168.1.88\\Media）").into());
                 }
                 let clean = normalized.trim_end_matches('\\');
                 Ok(PathBuf::from(clean))
@@ -522,9 +522,9 @@ pub(super) fn normalize_network_path(raw: &str) -> Result<PathBuf, String> {
                     Ok(PathBuf::from(format!("{}:\\", (letter as char).to_ascii_uppercase())))
                 }
             }
-            _ => Err("不支持的路径前缀，请使用 \\\\主机\\共享 或映射盘符".into()),
+            _ => Err(fm_settings::localization::tr("不支持的路径前缀，请使用 \\\\主机\\共享 或映射盘符").into()),
         },
-        _ => Err("请输入完整的网络路径（如 \\\\NAS\\共享名 或映射盘符 Z:\\）".into()),
+        _ => Err(fm_settings::localization::tr("请输入完整的网络路径（如 \\\\NAS\\共享名 或映射盘符 Z:\\）").into()),
     }
 }
 
@@ -989,7 +989,7 @@ fn prepare_network_sources(
     location: &Path,
 ) -> Result<(Vec<LiveRoot>, Vec<Source>), String> {
     if existing_count + configs.len() > MAX_TOTAL_ROOTS {
-        return Err(format!("最多选择 {MAX_TOTAL_ROOTS} 个索引位置"));
+        return Err(fm_settings::localization::format("最多选择 {MAX_TOTAL_ROOTS} 个索引位置", &[("MAX_TOTAL_ROOTS", MAX_TOTAL_ROOTS.to_string())]));
     }
     let system_excluded = vec![settings.to_owned(), data.to_owned(), location.to_owned()];
     let mut seen_keys = BTreeSet::new();
@@ -1086,11 +1086,11 @@ fn check_storage(path: &Path) -> Result<(), String> {
                     && fs::canonicalize(ancestor).is_ok_and(|physical| path_key(&physical) == path_key(ancestor)) {
                     return Ok(());
                 }
-                return Err(format!("索引数据目录无效：{}", ancestor.display()));
+                return Err(fm_settings::localization::format("索引数据目录无效：{}", &[("0", (ancestor.display()).to_string())]));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.to_string()),
         }
     }
-    Err(format!("索引数据目录无效：{}", path.display()))
+    Err(fm_settings::localization::format("索引数据目录无效：{}", &[("0", (path.display()).to_string())]))
 }

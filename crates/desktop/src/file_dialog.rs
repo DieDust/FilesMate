@@ -5,6 +5,8 @@
 //! live Windows file-type filter matching (always keeping folders visible), and bottom main-window tab teleport.
 use crate::{Browser, CapturedAction, DirectoryCommand, input, semantic, ui_catalog::Glyph, ui_icons, ui_style};
 use fm_contracts::{LocatedFile, ThemeSnapshot};
+use fm_platform_windows::accessibility::Role;
+use fm_settings::localization::{format as localize, tr};
 use fm_platform_windows::dialog_companion as win_companion;
 use fm_platform_windows::dialog_companion::DialogFileFilter;
 use gpui::{prelude::*, *};
@@ -87,7 +89,7 @@ pub(crate) struct Canceled;
 
 impl std::fmt::Display for Canceled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("已取消选择")
+        f.write_str(tr("已取消选择"))
     }
 }
 
@@ -190,6 +192,15 @@ pub(crate) enum DialogMode {
     PickFolder,
     OpenFiles { multiple: bool, allow_directories: bool },
     SaveFile { suggested_name: String },
+}
+
+impl DialogMode {
+    fn file_patterns(&self, filter: Option<&DialogFileFilter>) -> Vec<String> {
+        // A separator cannot match a basename. Both the SQL and native search
+        // projections retain directories regardless of the filename glob.
+        if matches!(self, Self::PickFolder) { return vec!["/".into()]; }
+        filter.map(|f| f.patterns.clone()).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -306,7 +317,7 @@ impl PickerSession {
         };
         let is_save = matches!(init.mode, DialogMode::SaveFile { .. });
         let save_input = cx.new(|cx| {
-            let mut inp = input::Input::new(fm_settings::localization::tr("输入保存文件名…"), theme, cx);
+            let mut inp = input::Input::new(tr("输入保存文件名…"), theme, cx);
             inp.chrome = false;
             inp.role = input::InputRole::ChromeField;
             if !suggested.is_empty() {
@@ -355,10 +366,7 @@ impl PickerSession {
     }
 
     pub(crate) fn active_patterns(&self) -> Vec<String> {
-        self.filters
-            .get(self.active_filter)
-            .map(|f| f.patterns.clone())
-            .unwrap_or_default()
+        self.mode.file_patterns(self.filters.get(self.active_filter))
     }
 
     fn resolve_paths(&mut self, paths: Vec<PathBuf>) {
@@ -458,9 +466,9 @@ pub(crate) fn prompt_for_paths_with_dir(
         .map(|s| s.to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| match mode {
-            DialogMode::PickFolder => "选择文件夹".to_owned(),
-            DialogMode::OpenFiles { .. } => "打开文件".to_owned(),
-            DialogMode::SaveFile { .. } => fm_settings::localization::tr("另存为").to_owned(),
+            DialogMode::PickFolder => tr("选择文件夹").to_owned(),
+            DialogMode::OpenFiles { .. } => tr("打开文件").to_owned(),
+            DialogMode::SaveFile { .. } => tr("另存为").to_owned(),
         });
     open_dialog_window(title, mode, initial_dir, Vec::new(), 0, ReplySlot::Paths(Some(tx)), None, cx);
     rx
@@ -472,14 +480,14 @@ pub(crate) fn prompt_for_new_path(
     cx: &mut App,
 ) -> DialogReply<PathBuf> {
     let (tx, rx) = reply_pair::<PathBuf>();
-    let suggested = suggested_name.unwrap_or("未命名文件").to_owned();
+    let suggested = suggested_name.unwrap_or(tr("未命名文件")).to_owned();
     let initial = if directory.is_dir() {
         Some(directory.to_path_buf())
     } else {
         None
     };
     open_dialog_window(
-        fm_settings::localization::tr("另存为").to_owned(),
+        tr("另存为").to_owned(),
         DialogMode::SaveFile {
             suggested_name: suggested,
         },
@@ -537,7 +545,7 @@ pub(crate) fn prompt_handoff_save(
     let (tx, rx) = reply_pair::<HandoffOutcome>();
     let suggested = suggested_name
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "未命名文件".to_owned());
+        .unwrap_or_else(|| tr("未命名文件").to_owned());
     let handle = open_dialog_window(
         title,
         DialogMode::SaveFile {
@@ -707,16 +715,20 @@ impl Browser {
         }
     }
 
-    fn picker_current_dir(&self) -> PathBuf {
-        self.tabs
-            .get(self.active)
-            .map(|t| t.session.directory.clone())
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("C:\\"))
-            })
+    // Never return a fallback (such as the user profile) for an empty,
+    // virtual or stale view. Avoid synchronous directory probes during paint.
+    fn picker_current_dir(&self) -> Option<&Path> {
+        let tab = self.tabs.get(self.active)?;
+        (tab.kind == crate::TabKind::Directory && tab.directory_projection_current()
+            && !matches!(self.tags.mode, crate::host_tags::Mode::Results(_))
+            && tab.session.directory.is_absolute()).then_some(tab.session.directory.as_path())
+    }
+
+    fn picker_notice(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        if let Some(session) = self.picker_session.as_mut() {
+            session.notice = Some(tr(message).to_owned());
+        }
+        cx.notify();
     }
 
     fn picker_close_preview(&mut self, cx: &mut Context<Self>) {
@@ -803,7 +815,7 @@ impl Browser {
                     let first_parent = picked[0].parent();
                     if !picked.iter().all(|p| p.parent() == first_parent) {
                         if let Some(session) = self.picker_session.as_mut() {
-                            session.notice = Some(fm_settings::localization::tr("系统文件框一次仅支持多选同一文件夹内的文件，请取消跨目录选择").into());
+                            session.notice = Some(tr("系统文件框一次仅支持多选同一文件夹内的文件，请取消跨目录选择").into());
                         }
                         cx.notify();
                         return;
@@ -843,13 +855,16 @@ impl Browser {
         };
         match mode {
             DialogMode::PickFolder => {
-                let chosen = if files.len() == 1 && files[0].path.is_dir() {
-                    files[0].path.clone()
-                } else {
-                    self.picker_current_dir()
+                let [chosen] = files.as_slice() else {
+                    self.picker_notice("请选择一个文件夹", cx);
+                    return;
                 };
+                if !chosen.path.is_dir() {
+                    self.picker_notice("请选择一个可用的文件夹", cx);
+                    return;
+                }
                 if let Some(session) = self.picker_session.as_mut() {
-                    session.resolve_paths(vec![chosen]);
+                    session.resolve_paths(vec![chosen.path.clone()]);
                 }
                 self.picker_close_self(None, cx);
             }
@@ -869,7 +884,7 @@ impl Browser {
                     .collect();
                 if picked.is_empty() {
                     if let Some(session) = self.picker_session.as_mut() {
-                        session.notice = Some("当前仅选中了文件夹，请双击进入或勾选具体文件".into());
+                        session.notice = Some(tr("当前仅选中了文件夹，请双击进入或勾选具体文件").into());
                     }
                     cx.notify();
                     return;
@@ -882,7 +897,7 @@ impl Browser {
                     let first_parent = picked[0].parent();
                     if !picked.iter().all(|p| p.parent() == first_parent) {
                         if let Some(session) = self.picker_session.as_mut() {
-                            session.notice = Some(fm_settings::localization::tr("系统文件框一次仅支持多选同一文件夹内的文件，请取消跨目录选择").into());
+                            session.notice = Some(tr("系统文件框一次仅支持多选同一文件夹内的文件，请取消跨目录选择").into());
                         }
                         cx.notify();
                         return;
@@ -900,13 +915,16 @@ impl Browser {
     }
 
     fn picker_submit_save(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let dir = self.picker_current_dir();
+        let Some(dir) = self.picker_current_dir().filter(|p| p.is_dir()).map(Path::to_owned) else {
+            self.picker_notice("请选择一个可用的文件夹", cx);
+            return;
+        };
         let Some(session) = self.picker_session.as_mut() else {
             return;
         };
         let name = save_filename(&session.save_input.read(cx).buffer.text);
         if name.is_empty() {
-            session.notice = Some(fm_settings::localization::tr("请输入有效的文件名").into());
+            session.notice = Some(tr("请输入有效的文件名").into());
             if let Some(window) = window {
                 window.focus(&session.save_input.read(cx).focus);
             }
@@ -930,20 +948,24 @@ impl Browser {
                 self.picker_submit_save(Some(window), cx);
             }
             DialogMode::PickFolder => {
-                let selected_count = self
-                    .tabs
-                    .get(self.active)
-                    .and_then(|t| t.view.as_ref())
-                    .map(|v| v.selected)
-                    .unwrap_or(0);
-                if selected_count == 1 {
-                    self.capture_action(CapturedAction::PickerConfirm, cx);
-                } else {
-                    let dir = self.picker_current_dir();
-                    if let Some(session) = self.picker_session.as_mut() {
-                        session.resolve_paths(vec![dir]);
+                if matches!(self.tags.mode, crate::host_tags::Mode::Results(_)) {
+                    self.picker_confirm_captured(self.tags.selected_result_files(), cx);
+                    return;
+                }
+                let tab = &self.tabs[self.active];
+                match tab.view.as_ref().filter(|_| tab.directory_projection_current()).map(|v| v.selected) {
+                    Some(1) => self.capture_action(CapturedAction::PickerConfirm, cx),
+                    Some(0) if !self.selection_intent_pending() => {
+                        let Some(dir) = self.picker_current_dir().filter(|p| p.is_dir()).map(Path::to_owned) else {
+                            self.picker_notice("请选择一个可用的文件夹", cx);
+                            return;
+                        };
+                        if let Some(session) = self.picker_session.as_mut() {
+                            session.resolve_paths(vec![dir]);
+                        }
+                        self.picker_close_self(Some(window), cx);
                     }
-                    self.picker_close_self(Some(window), cx);
+                    _ => self.picker_notice("请选择一个文件夹", cx),
                 }
             }
             DialogMode::OpenFiles { .. } => {
@@ -951,7 +973,7 @@ impl Browser {
                     let tag_files = self.tags.selected_result_files();
                     if tag_files.is_empty() {
                         if let Some(session) = self.picker_session.as_mut() {
-                            session.notice = Some(fm_settings::localization::tr("请先点击选择要打开的文件").into());
+                            session.notice = Some(tr("请先点击选择要打开的文件").into());
                         }
                         cx.notify();
                         return;
@@ -967,7 +989,7 @@ impl Browser {
                     .unwrap_or(0);
                 if selected_count == 0 {
                     if let Some(session) = self.picker_session.as_mut() {
-                        session.notice = Some("请先点击或框选要打开的文件".into());
+                        session.notice = Some(tr("请先点击或框选要打开的文件").into());
                     }
                     cx.notify();
                     return;
@@ -1076,7 +1098,7 @@ impl Browser {
                     .gap(px(6.))
                     .when(has_handoff, |d| {
                         let tip_theme = t.clone();
-                        d.child(
+                        d.child(semantic::element(
                             div()
                                 .id("picker-switch-system")
                                 .occlude()
@@ -1097,7 +1119,7 @@ impl Browser {
                                 .hover(move |s| s.bg(rgb(switch_hover)))
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| ui_style::Hint {
-                                        text: "切换回 Windows 原生系统对话框（并停靠目录快跳条）".into(),
+                                        text: tr("切换回 Windows 原生系统对话框（并停靠目录快跳条）").into(),
                                         theme: tip_theme.clone(),
                                     })
                                     .into()
@@ -1106,8 +1128,10 @@ impl Browser {
                                     browser.picker_switch_to_system(window, cx);
                                 }))
                                 .child(ui_style::glyph(Glyph::Refresh, 11.5, t.muted))
-                                .child("切回系统框"),
-                        )
+                                .child(tr("切回系统框")),
+                            9_410_003, 1, Role::Button, tr("切回系统框"),
+                            Some(semantic::Route::PickerUseWindows), None, frame,
+                        ))
                     })
                     .child(controls),
             )
@@ -1165,7 +1189,7 @@ impl Browser {
                 .unwrap_or_else(|| dir.display().to_string());
             let tip_text = format!(
                 "{}\n{}",
-                fm_settings::localization::tr("转到主窗口标签的文件夹"),
+                tr("转到主窗口标签的文件夹"),
                 dir.display()
             );
             let tip_theme = t.clone();
@@ -1235,7 +1259,7 @@ impl Browser {
                     .flex_none()
                     .text_size(px(11.5))
                     .text_color(rgb(t.muted))
-                    .child(fm_settings::localization::tr("主窗口标签")),
+                    .child(tr("主窗口标签")),
             )
             .child(track)
             .into_any_element()
@@ -1259,10 +1283,10 @@ impl Browser {
         let active_label = filters
             .get(active_filter)
             .map(|f| f.label.clone())
-            .unwrap_or_else(|| "所有文件 (*.*)".to_owned());
+            .unwrap_or_else(|| tr("所有文件 (*.*)").to_owned());
         let tip_label = active_label.clone();
         let tip_theme = t.clone();
-        let control_label = fm_settings::localization::tr(if is_save { "保存类型" } else { "文件筛选" });
+        let control_label = tr(if is_save { "保存类型" } else { "文件筛选" });
 
         let trigger = div()
             .id("picker-filter-trigger")
@@ -1395,6 +1419,7 @@ impl Browser {
     pub(crate) fn render_picker_footer(
         &mut self,
         t: &ThemeSnapshot,
+        frame: &semantic::Frame,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1414,7 +1439,9 @@ impl Browser {
         let filter_menu_open = session.filter_menu_open;
         let tabs_scroll = session.tabs_scroll.clone();
         let open_tabs = open_tab_directories(cx);
-        let current_dir = self.picker_current_dir();
+        let current = self.picker_current_dir().map(Path::to_owned);
+        let current_dir = current.as_deref().unwrap_or_else(|| Path::new(""));
+        let can_use_current = current.is_some() && !self.selection_intent_pending();
         let current_key = current_dir.to_string_lossy().to_ascii_lowercase();
         let view = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref());
         let view_revision = view.map_or(0, |view| view.revision);
@@ -1438,7 +1465,7 @@ impl Browser {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(
+                .child(semantic::element(
                     div()
                         .id("picker-cancel-btn")
                         .h(px(32.))
@@ -1457,9 +1484,11 @@ impl Browser {
                         .on_click(cx.listener(|browser, _, window, cx| {
                             browser.picker_cancel(Some(window), cx);
                         }))
-                        .child(fm_settings::localization::tr("取消")),
-                )
-                .child(
+                        .child(tr("取消")),
+                    9_410_001, 1, Role::Button, tr("取消"),
+                    Some(semantic::Route::PickerCancel), None, frame,
+                ))
+                .child(semantic::element(
                     div()
                         .id("picker-confirm-btn")
                         .h(px(32.))
@@ -1479,11 +1508,13 @@ impl Browser {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(cx.listener(|browser, _, window, cx| {
+                        .when(confirm_enabled, |d| d.on_click(cx.listener(|browser, _, window, cx| {
                             browser.picker_trigger_confirm(window, cx);
-                        }))
-                        .child(confirm_label),
-                )
+                        })))
+                        .child(confirm_label.clone()),
+                    9_410_002, 1, Role::Button, confirm_label,
+                    Some(semantic::Route::PickerConfirm), None, frame,
+                ).disabled(!confirm_enabled))
         };
 
         match mode {
@@ -1504,7 +1535,7 @@ impl Browser {
                 let tab_strip = has_tabs.then(|| {
                     self.render_picker_tab_strip(t, tabs_scroll, open_tabs, &current_key, cx)
                 });
-                let buttons = action_buttons("保存".to_owned(), !clean.is_empty(), cx);
+                let buttons = action_buttons(tr("保存").to_owned(), current.is_some() && !clean.is_empty(), cx);
 
                 div()
                     .id("filesmate-picker-footer")
@@ -1537,7 +1568,7 @@ impl Browser {
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(t.text))
-                                            .child(fm_settings::localization::tr("文件名")),
+                                            .child(tr("文件名")),
                                     )
                                     .child(
                                         div()
@@ -1567,7 +1598,7 @@ impl Browser {
                                                 .bg(rgba((0xd97706 << 8) | 0x1a))
                                                 .text_size(px(11.5))
                                                 .text_color(rgb(0xb45309))
-                                                .child(fm_settings::localization::tr("将覆盖同名文件")),
+                                                .child(tr("将覆盖同名文件")),
                                         )
                                     })
                                     .when_some(notice, |d, msg| {
@@ -1596,10 +1627,10 @@ impl Browser {
                     let summary = if selected_count == 1 {
                         primary_name
                             .as_ref()
-                            .map(|n| format!("已选目录：{n}"))
-                            .unwrap_or_else(|| format!("当前目录：{}", current_dir.display()))
+                            .map(|n| localize("已选目录：{name}", &[("name", n.clone())]))
+                            .unwrap_or_else(|| localize("当前目录：{path}", &[("path", current_dir.display().to_string())]))
                     } else {
-                        format!("当前目录：{}", current_dir.display())
+                        localize("当前目录：{path}", &[("path", current_dir.display().to_string())])
                     };
                     div()
                         .flex_1()
@@ -1618,7 +1649,15 @@ impl Browser {
                         )
                         .into_any_element()
                 };
-                let buttons = action_buttons("选择此文件夹".to_owned(), true, cx);
+                let enabled = match selected_count {
+                    0 => can_use_current,
+                    1 if matches!(self.tags.mode, crate::host_tags::Mode::Results(_)) => true,
+                    1 => view.is_some_and(|v| v.primary.as_ref().is_none_or(|(_, entry)| entry.is_dir))
+                        && self.directory_projection_current(),
+                    _ => false,
+                };
+                let notice = notice.or_else(|| (selected_count > 1).then(|| tr("请选择一个文件夹").to_owned()));
+                let buttons = action_buttons(tr("选择此文件夹").to_owned(), enabled, cx);
 
                 div()
                     .id("filesmate-picker-footer")
@@ -1655,7 +1694,7 @@ impl Browser {
                     .into_any_element()
             }
             DialogMode::OpenFiles { multiple, .. } => {
-                let open = fm_settings::localization::tr("打开");
+                let open = tr("打开");
                 let label = if selected_count > 1 && multiple {
                     format!("{open} ({selected_count})")
                 } else {
@@ -1714,6 +1753,20 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn folder_mode_ignores_file_filters_and_keeps_dotted_folders() {
+        use fm_contracts::matches_allowed_file_patterns as matches;
+        let filter = win_companion::parse_dialog_filter_label("Images (*.png)", None);
+        let patterns = DialogMode::PickFolder.file_patterns(Some(&filter));
+        assert!(matches(true, "folder.png", &patterns));
+        for name in ["notes", "file.png", ".hidden", "資料.txt"] {
+            assert!(!matches(false, name, &patterns));
+        }
+        let open = DialogMode::OpenFiles { multiple: false, allow_directories: false };
+        assert!(open.file_patterns(None).is_empty());
+        assert_eq!(open.file_patterns(Some(&filter)), filter.patterns);
+    }
 
     #[::core::prelude::v1::test]
     fn sanitize_filename_strips_invalid_chars() {

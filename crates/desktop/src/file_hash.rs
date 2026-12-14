@@ -205,7 +205,7 @@ pub(crate) fn compute_file_checksums(
     cancel: &Cancel,
     progress_bytes: Option<&AtomicU64>,
 ) -> Result<FileChecksums, String> {
-    let mut file = File::open(path).map_err(|e| format!("无法读取文件：{e}"))?;
+    let mut file = File::open(path).map_err(|e| fm_settings::localization::format("无法读取文件：{e}", &[("e", e.to_string())]))?;
     let mut md5 = Md5::new();
     let mut sha1 = ring_digest::Context::new(&ring_digest::SHA1_FOR_LEGACY_USE_ONLY);
     let mut sha256 = Sha256::new();
@@ -214,9 +214,9 @@ pub(crate) fn compute_file_checksums(
     let mut total = 0u64;
     loop {
         if cancel.is_cancelled() {
-            return Err("校验值计算已取消".into());
+            return Err(fm_settings::localization::tr("校验值计算已取消").into());
         }
-        let read = file.read(&mut buf).map_err(|e| format!("读取文件出错：{e}"))?;
+        let read = file.read(&mut buf).map_err(|e| fm_settings::localization::format("读取文件出错：{e}", &[("e", e.to_string())]))?;
         if read == 0 {
             break;
         }
@@ -245,7 +245,7 @@ pub(crate) fn open_dialog(path: PathBuf, theme: Entity<ThemeSnapshot>, cx: &mut 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let window_title = format!("FilesMate · 文件校验值 - {name}");
+    let window_title = fm_settings::localization::format("FilesMate · 文件校验值 - {name}", &[("name", name.to_string())]);
     let _ = cx.open_window(
         WindowOptions {
             #[cfg(windows)]
@@ -297,7 +297,7 @@ impl HashVerifierView {
         let progress_bytes = Arc::new(AtomicU64::new(0));
         let cancel = Cancel::default();
         let compare_input = cx.new(|cx| {
-            input::Input::new("粘贴期望的 MD5 / SHA-1 / SHA-256 / SHA-512 自动比对...", theme.clone(), cx)
+            input::Input::new(fm_settings::localization::tr("粘贴期望的 MD5 / SHA-1 / SHA-256 / SHA-512 自动比对..."), theme.clone(), cx)
         });
         let sub = cx.observe(&compare_input, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
@@ -411,10 +411,7 @@ impl Render for HashVerifierView {
                         div()
                             .text_color(rgb(t.text))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(format!(
-                                "正在单遍流式计算 MD5 / SHA-1 / SHA-256 / SHA-512… ({:.0}%)",
-                                ratio * 100.0
-                            )),
+                            .child(fm_settings::localization::format("正在单遍流式计算 MD5 / SHA-1 / SHA-256 / SHA-512… ({:.0}%)", &[("0:.0", format!("{:.0}", ratio * 100.0))])),
                     )
                     .child(
                         div()
@@ -512,7 +509,7 @@ impl Render for HashVerifierView {
                                                 11.,
                                                 if copied { ui_style::status::success(&t, t.panel) } else { t.muted },
                                             ))
-                                            .child(if copied { "已复制" } else { "复制" }),
+                                            .child(if copied { fm_settings::localization::tr("已复制") } else { fm_settings::localization::tr("复制") }),
                                     ),
                             )
                             .child(
@@ -530,7 +527,7 @@ impl Render for HashVerifierView {
                     MatchStatus::Empty => None,
                     MatchStatus::InvalidFormat => Some((
                         ui_style::status::warning(&t, header_bg),
-                        "格式未识别（请粘贴完整的 MD5 / SHA-1 / SHA-256 / SHA-512 十六进制值）".to_owned(),
+                        fm_settings::localization::tr("格式未识别（请粘贴完整的 MD5 / SHA-1 / SHA-256 / SHA-512 十六进制值）").to_owned(),
                     )),
                     MatchStatus::Matched(alg) => {
                         Some((ui_style::status::success(&t, header_bg), fm_settings::localization::format("校验一致 · 与 {algorithm} 完全匹配", &[("algorithm", alg.to_string())])))
@@ -557,7 +554,7 @@ impl Render for HashVerifierView {
                                 .text_size(px((t.font_size - 1.0).max(11.5)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(t.text))
-                                .child("快速比对校验值"),
+                                .child(fm_settings::localization::tr("快速比对校验值")),
                         )
                         .child(div().w_full().h(px(32.)).child(self.compare_input.clone()))
                         .when_some(badge, |d, (color, text)| {
@@ -633,7 +630,7 @@ impl Render for HashVerifierView {
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .truncate()
-                                    .child(format!("校验值 · {name}")),
+                                    .child(fm_settings::localization::format("校验值 · {name}", &[("name", name.to_string())])),
                             )
                             .child(
                                 div()
@@ -675,7 +672,7 @@ impl Render for HashVerifierView {
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(t.muted))
-                            .child(format!("文件大小：{} 字节 · 单遍流式读取（低内存）", self.total_bytes)),
+                            .child(fm_settings::localization::format("文件大小：{} 字节 · 单遍流式读取（低内存）", &[("0", (self.total_bytes).to_string())])),
                     )
                     .child(
                         div()
@@ -691,7 +688,7 @@ impl Render for HashVerifierView {
                             .items_center()
                             .hover(move |s| s.bg(rgb(hover_bg)))
                             .on_click(|_, window, _| window.remove_window())
-                            .child("关闭"),
+                            .child(fm_settings::localization::tr("关闭")),
                     ),
             )
             .child(

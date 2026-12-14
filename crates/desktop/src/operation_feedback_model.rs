@@ -87,20 +87,47 @@ fn collection_feedback_distinguishes_confirmation_from_failure_in_all_languages(
 }
 
 // Clipboard publication acknowledges readiness only; Paste starts the transfer.
-pub(crate) fn clipboard_prepared(count:usize,cut:bool)->String {
-    let template=if cut {"已准备剪切 {count} 项 · 粘贴后移动"} else {"已准备复制 {count} 项 · 粘贴后传输"};
-    fm_settings::localization::format(template,&[("count",count.to_string())])
+fn clipboard_template(cut: bool) -> &'static str {
+    if cut { "已准备剪切 {count} 项 · 粘贴后移动" } else { "已准备复制 {count} 项 · 粘贴后传输" }
 }
-fn is_clipboard_prepared(message:&str)->bool {
-    [false,true].into_iter().any(|cut| {
-        let template=clipboard_prepared(0,cut);
-        let Some((prefix,suffix))=template.split_once('0') else{return false;};
-        message.strip_prefix(prefix).and_then(|rest|rest.strip_suffix(suffix))
-            .is_some_and(|count|!count.is_empty()&&count.bytes().all(|b|b.is_ascii_digit())&&count.parse::<usize>().is_ok_and(|n|n>0))
+
+pub(crate) fn clipboard_prepared(count: usize, cut: bool) -> String {
+    fm_settings::localization::format(clipboard_template(cut), &[("count", count.to_string())])
+}
+
+fn is_clipboard_prepared(message: &str) -> bool {
+    use fm_settings::localization::{Language, text};
+    // A notice can outlive the language in which it was generated.
+    Language::ALL.into_iter().any(|language| {
+        [false, true].into_iter().any(|cut| {
+            let template = text(language, clipboard_template(cut));
+            let Some((prefix, suffix)) = template.split_once("{count}") else { return false };
+            message.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix))
+                .is_some_and(|count| count.bytes().all(|b| b.is_ascii_digit())
+                    && count.parse::<usize>().is_ok_and(|n| n > 0))
+        })
     })
 }
+
 #[cfg(test)] mod clipboard_tests {
     use super::*;
+
+    #[test]
+    fn localized_clipboard_notices_survive_language_changes_without_hiding_errors() {
+        use fm_settings::localization::{Language, format_at, lookup};
+        for language in Language::ALL {
+            for cut in [false, true] {
+                let key = clipboard_template(cut);
+                assert!(lookup(language, key).is_some());
+                let actual = format_at(language, key, &[("count", "37".into())]);
+                assert!(actual.contains("37") && !actual.contains("{count}"));
+                assert!(is_clipboard_prepared(&actual));
+                assert!(!is_clipboard_prepared(&format!("{actual}: Access denied")));
+                assert!(!is_clipboard_prepared(&actual.replace("37", "0")));
+            }
+        }
+    }
+
     #[test] fn clipboard_preparation_is_visible_but_not_a_file_receipt_or_error() {
         for cut in [false,true] {
             let message=clipboard_prepared(23,cut);

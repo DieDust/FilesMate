@@ -38,7 +38,7 @@ impl State {
         if let Some(value) = queued {
             self.prefs = value.snapshot.preferences;
             self.revision = value.snapshot.revision;
-            self.notice = "筛选与排序设置正在保存".into();
+            self.notice = fm_settings::localization::tr("筛选与排序设置正在保存").into();
         }
         cx.notify();
         Ok(())

@@ -629,8 +629,7 @@ impl Browser {
         let value = edit.input.read(cx).buffer.text.clone();
         let title = match edit.action {
             FolderAction::Create(None) => tr("在书签栏新建文件夹").to_owned(),
-            FolderAction::Create(Some(id)) => format!("在「{}」中新建文件夹",
-                folders.names.get(&id).map_or(tr("书签文件夹"), String::as_str)),
+            FolderAction::Create(Some(id)) => fm_settings::localization::format("在「{}」中新建文件夹", &[("0", (folders.names.get(&id).map_or(tr("书签文件夹"), String::as_str)).to_string())]),
             FolderAction::Rename(_) => tr("重命名书签文件夹").to_owned(),
         };
         let d = self.settings_design(cx);

@@ -413,7 +413,7 @@ impl HistoryPanel {
             hidden.insert(*pick, content);
         }
         if hidden.len() > 1024 || hidden.values().map(Vec::len).sum::<usize>() > 1024 * 1024 {
-            self.feedback = Some("已隐藏的记录过多，请先恢复部分记录。".into());
+            self.feedback = Some(fm_settings::localization::tr("已隐藏的记录过多，请先恢复部分记录。").into());
             return;
         }
         self.hidden_records = hidden;

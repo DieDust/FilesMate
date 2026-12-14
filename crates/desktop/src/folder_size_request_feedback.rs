@@ -6,14 +6,14 @@ pub(super) fn cell_binding(rendered:Binding,current:Option<Binding>,projection_c
 }
 // Pure feedback policy; no stale click may target a replacement row.
 pub(super) fn cell_rejection(binding_current:bool,row_current:bool)->Option<&'static str> {
-    if !binding_current {Some("目录列表已更新，本次未开始统计，请在当前列表重新点击。")}
-    else if !row_current {Some("文件夹状态已更新，本次未开始统计，请重新选择后重试。")}
+    if !binding_current {Some(fm_settings::localization::tr("目录列表已更新，本次未开始统计，请在当前列表重新点击。"))}
+    else if !row_current {Some(fm_settings::localization::tr("文件夹状态已更新，本次未开始统计，请重新选择后重试。"))}
     else {None}
 }
 pub(super) fn automatic_status<'a>(binding_ready:bool,view_settled:bool,previous:Option<&'a str>)->&'a str {
-    if !binding_ready {"等待目录就绪，尚未开始统计"}
-    else if !view_settled {"等待目录列表读取完成，尚未开始统计"}
-    else {previous.unwrap_or("等待统计排队")}
+    if !binding_ready {fm_settings::localization::tr("等待目录就绪，尚未开始统计")}
+    else if !view_settled {fm_settings::localization::tr("等待目录列表读取完成，尚未开始统计")}
+    else {previous.unwrap_or(fm_settings::localization::tr("等待统计排队"))}
 }
 #[cfg(test)] mod tests {
  use super::*;

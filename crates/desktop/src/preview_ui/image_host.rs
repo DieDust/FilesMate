@@ -285,7 +285,7 @@ impl PreviewWindow {
         let edge_arrow = |forward: bool, theme: &ThemeSnapshot, cx: &mut Context<Self>| {
             let group_name: SharedString = if forward { "image-nav-next".into() } else { "image-nav-prev".into() };
             let icon = if forward { super::floating_capsule::CapsuleIcon::Right } else { super::floating_capsule::CapsuleIcon::Left };
-            let tip = if forward { "下一张图片 (→ / ↓ / 滚轮)" } else { "上一张图片 (← / ↑ / 滚轮)" };
+            let tip = if forward { fm_settings::localization::tr("下一张图片 (→ / ↓ / 滚轮)") } else { fm_settings::localization::tr("上一张图片 (← / ↑ / 滚轮)") };
             let hint_theme = theme.clone();
             let hover_border = rgba((theme.accent << 8) | 0x88);
             let btn = div()
@@ -326,7 +326,7 @@ impl PreviewWindow {
         let viewport = viewport
             .when(can_prev, |d| d.child(edge_arrow(false, &theme, cx)))
             .when(can_next, |d| d.child(edge_arrow(true, &theme, cx)));
-        let label=if native_source.is_some(){format!("图片预览画布 · {:.2}% · {}",self.image_actual_zoom()*100.,if self.image_detail.current(){"细节已就绪"}else{"细节读取中"})}else{"图片预览画布，可按住左键或中键平移".into()};
+        let label=if native_source.is_some(){fm_settings::localization::format("图片预览画布 · {:.2}% · {}", &[("0:.2", format!("{:.2}", self.image_actual_zoom()*100.)), ("1", (if self.image_detail.current(){fm_settings::localization::tr("细节已就绪")}else{fm_settings::localization::tr("细节读取中")}).to_string())])}else{fm_settings::localization::tr("图片预览画布，可按住左键或中键平移").into()};
         body_style::workspace(&theme).w(px(width)).h(px(height)).flex_shrink_0().p(px(inset))
             .child(semantic::element(viewport,170,1,fm_platform_windows::accessibility::Role::Image,label,None,None,frame))
             .into_any_element()

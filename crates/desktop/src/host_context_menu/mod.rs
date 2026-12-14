@@ -741,7 +741,7 @@ impl Browser {
     pub(crate) fn open_reference_shell(&mut self, capture: crate::main_menu::reference_context::Capture,
         screen: (i32,i32), cx: &mut Context<Self>) {
         if !self.reference_capture_matches(&capture, cx) || !self.operations.read(cx).shell_available() {
-            self.operation_error("引用已变化或文件操作正在进行。".into(),cx);
+            self.operation_error(fm_settings::localization::tr("引用已变化或文件操作正在进行。").into(),cx);
             return;
         }
         self.open_location_shell(LocationMenuTarget::Reference(capture), screen, cx);
@@ -847,7 +847,7 @@ impl Browser {
         }
         let result=match phase {
             Phase::Ready=>self.operations.update(cx,|hub,cx|{
-                if !hub.shell_available(){return Err("文件操作正在进行，未打开系统菜单。".into());}
+                if !hub.shell_available(){return Err(fm_settings::localization::tr("文件操作正在进行，未打开系统菜单。").into());}
                 hub.shell.controller.show(binding,screen.0,screen.1)?;
                 hub.shell.requested();cx.notify();Ok(())
             }),
@@ -1288,7 +1288,7 @@ impl Browser {
                     if current.selection_pending || current.selected_unavailable || current.mutation_blocked {
                         self.close_file_context(cx);
                         if current.mutation_blocked {
-                            let reason = self.operations.read(cx).shell_block_reason().unwrap_or("请等待当前文件操作结束");
+                            let reason = self.operations.read(cx).shell_block_reason().unwrap_or(fm_settings::localization::tr("请等待当前文件操作结束"));
                             self.operation_error(fm_settings::localization::tr(reason).into(), cx);
                         }
                     } else if self.file_context.authorization_capture.is_none() && self.file_context.authorization_verified.is_none() {
@@ -1297,7 +1297,7 @@ impl Browser {
                         self.file_context.authorization_capture=Some(current.binding);
                         self.capture_action(CapturedAction::ContextMenuAuthorize{original,current:current.binding},cx);
                         if !self.pending_operations.values().any(|a|matches!(a,CapturedAction::ContextMenuAuthorize{original:o,current:c} if *o==original&&*c==current.binding)) {
-                            self.close_file_context(cx);self.operation_error("未能核实菜单对象，操作未执行".into(),cx);
+                            self.close_file_context(cx);self.operation_error(fm_settings::localization::tr("未能核实菜单对象，操作未执行").into(),cx);
                         }
                     }
                 }
@@ -1568,7 +1568,7 @@ impl Browser {
         let target_ready=self.context_single_target(cx).is_some();
         for (id,label) in [(REVEAL_ID,"在文件夹中定位"),(PREVIEW_ID,"预览")] {
             captured_model.items.push(Item::command(id,label).enabled(target_ready)
-                .disabled_reason((!target_ready).then(||"请选择一个可访问的文件或文件夹".into())));
+                .disabled_reason((!target_ready).then(||fm_settings::localization::tr("请选择一个可访问的文件或文件夹").into())));
         }
         if current.selected > 0 {
             captured_model.items.push(Item::command(SEARCH_MENU_ID, fm_settings::localization::tr("commands.find_in_menu")));
@@ -1632,7 +1632,7 @@ impl Browser {
                     crate::transfer_ui::device_glyph(peer.device_kind, peer.protocol).into();
                 let is_def = tp.default_target_peer_id.as_deref() == Some(peer.id.as_str());
                 let title = if is_def {
-                    format!("{}（默认）", peer.alias)
+                    fm_settings::localization::format("{}（默认）", &[("0", (peer.alias).to_string())])
                 } else {
                     peer.alias.clone()
                 };
@@ -1767,16 +1767,16 @@ impl Browser {
         if self.file_context.full_menu_failed && let Some(last) = view_model.items.len().checked_sub(1) {
             let reason_heading = match self.file_context.native_error.as_deref() {
                 Some(err) if err.contains("Reparse") || err.contains("重解析") || err.contains("链接") => {
-                    "无法打开 Windows 完整菜单（目标位于链接目录）".to_string()
+                    fm_settings::localization::tr("无法打开 Windows 完整菜单（目标位于链接目录）").to_string()
                 }
                 Some(err) if err.contains("Mixed-parent") => {
-                    "无法打开 Windows 完整菜单（跨目录多选不支持）".to_string()
+                    fm_settings::localization::tr("无法打开 Windows 完整菜单（跨目录多选不支持）").to_string()
                 }
                 Some(err) if err.contains("timeout") || err.contains("timed out") || err.contains("超时") => {
-                    "无法打开 Windows 完整菜单（系统响应超时）".to_string()
+                    fm_settings::localization::tr("无法打开 Windows 完整菜单（系统响应超时）").to_string()
                 }
                 Some(err) if err.contains("Access") || err.contains("拒绝访问") || err.contains("os error 5") => {
-                    "无法打开 Windows 完整菜单（权限受限）".to_string()
+                    fm_settings::localization::tr("无法打开 Windows 完整菜单（权限受限）").to_string()
                 }
                 Some(err) if !err.trim().is_empty() => {
                     let short: String = err.trim().chars().take(28).collect();
@@ -2081,7 +2081,7 @@ impl Browser {
             if !allowed {
                 if !submenu {
                     self.close_file_context(cx);
-                    self.operation_error("菜单对象已变化，操作未执行，请重新打开菜单".into(), cx);
+                    self.operation_error(fm_settings::localization::tr("菜单对象已变化，操作未执行，请重新打开菜单").into(), cx);
                 }
                 return;
             }
@@ -2113,7 +2113,7 @@ impl Browser {
                 &&self.operations.read(cx).shell.controller.snapshot().and_then(|s|s.items.get(index as usize))
                     .is_some_and(|entry|self.preferences.read(cx).prefs.context_menu.visible(&entry.label));
             if !allowed {self.close_file_context(cx);return}
-            let result=self.operations.update(cx,|h,cx|{let result=h.shell.controller.choose(self.file_context.binding.unwrap(),index,x,y);if result.is_ok(){h.shell.requested();h.message="正在打开 Windows 菜单扩展…".into();}cx.notify();result});
+            let result=self.operations.update(cx,|h,cx|{let result=h.shell.controller.choose(self.file_context.binding.unwrap(),index,x,y);if result.is_ok(){h.shell.requested();h.message=fm_settings::localization::tr("正在打开 Windows 菜单扩展…").into();}cx.notify();result});
             record(serde_json::json!({"event":"file_context_native_choice","index":index,"accepted":result.is_ok()}));
             match result {Ok(())=>{self.file_context.menu=None;self.file_context.model=None;cx.notify();},Err(e)=>{self.close_file_context(cx);self.operation_error(e,cx);}}
             return;
