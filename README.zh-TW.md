@@ -2,21 +2,38 @@
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <strong>繁體中文</strong> · <a href="README.ja.md">日本語</a></p>
 
-<p align="center">適用於 Windows 11 x64 的開放原始碼檔案管理員，支援分割窗格、全文搜尋、快速預覽與跨裝置檔案傳輸。</p>
+<p align="center">以 Rust 開發的 Windows 11 x64 開放原始碼檔案管理員</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">下載安裝版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">可攜版 ZIP</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">安裝版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">可攜版</a> ·
   <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#繁體中文">更新紀錄</a> ·
-  <a href="https://github.com/DieDust/FilesMate/releases">所有版本</a>
+  <a href="https://github.com/DieDust/FilesMate/releases">所有版本</a> ·
+  <a href="#下載與建置">建置指南</a>
 </p>
+
+<table align="center">
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#分割窗格與資料夾分頁">分割窗格</a></strong><br>雙欄、三欄各有獨立分頁</td>
+    <td width="340" align="center" valign="top"><strong><a href="#全域搜尋與啟動器">全域搜尋</a></strong><br>Alt+空白鍵找檔案、內文和程式</td>
+    <td width="340" align="center" valign="top"><strong><a href="#檔案工具">檔案工具</a></strong><br>空白鍵預覽、批次改名、查佔用</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#檔案傳輸">跨裝置快傳</a></strong><br>區網互傳，手機掃碼收發</td>
+    <td width="340" align="center" valign="top"><strong><a href="#收納與遠端傳輸">收納與遠端</a></strong><br>收納檔案、WebDAV 與 SFTP</td>
+    <td width="340" align="center" valign="top"><strong><a href="#同名檔案比對與復原">比對與復原</a></strong><br>比對同名檔案，還原舊版</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#選單書籤與標籤">選單與書籤</a></strong><br>自訂工具列和檔案標籤</td>
+    <td width="340" align="center" valign="top"><strong><a href="#內建佈景主題">佈景主題</a></strong><br>四款主題，隨時切換深淺色</td>
+    <td width="340" align="center" valign="top"><strong><a href="#設定與移轉">設定移轉</a></strong><br>換電腦時還原書籤和工作階段</td>
+  </tr>
+</table>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/zh-TW/advanced-tabs-dark.png">
   <img src="docs/screenshots/zh-TW/advanced-tabs.png" width="100%" alt="專案和資料庫並排顯示，各欄都有獨立的資料夾分頁">
 </picture>
-
-<p align="center"><a href="#分割窗格與資料夾分頁">分割與分頁</a> · <a href="#全域搜尋與啟動器">搜尋與啟動器</a> · <a href="#檔案傳輸">檔案傳輸</a> · <a href="#內建佈景主題">佈景主題</a> · <a href="#檔案工具">檔案工具</a> · <a href="#收納與遠端傳輸">收納與遠端</a> · <a href="#選單書籤與標籤">選單與書籤</a> · <a href="#設定與移轉">設定與移轉</a> · <a href="#下載與建置">下載</a></p>
 
 ## 分割窗格與資料夾分頁
 

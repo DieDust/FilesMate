@@ -2,21 +2,38 @@
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <strong>日本語</strong></p>
 
-<p align="center">Windows 11 x64 用のオープンソースファイルマネージャー。分割ペイン、全文検索、クイックプレビュー、PC とスマートフォン間のファイル転送に対応しています。</p>
+<p align="center">Rust で開発した Windows 11 x64 向けのオープンソースファイルマネージャー</p>
 
 <p align="center">
   <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">インストーラー</a></strong> ·
   <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">ZIP 版</a> ·
   <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#日本語">更新履歴</a> ·
-  <a href="https://github.com/DieDust/FilesMate/releases">全リリース</a>
+  <a href="https://github.com/DieDust/FilesMate/releases">全リリース</a> ·
+  <a href="#ダウンロードとビルド">ビルド手順</a>
 </p>
+
+<table align="center">
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#分割ペインとフォルダータブ">分割とタブ</a></strong><br>最大 3 ペインでタブを管理</td>
+    <td width="340" align="center" valign="top"><strong><a href="#全体検索とランチャー">検索と起動</a></strong><br>ランチャーで本文やアプリを検索</td>
+    <td width="340" align="center" valign="top"><strong><a href="#ファイル操作">ファイル操作</a></strong><br>プレビューと名前の一括変更</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#ファイル転送">ファイル転送</a></strong><br>LAN 転送とスマホの QR 共有</td>
+    <td width="340" align="center" valign="top"><strong><a href="#コレクションとリモート転送">収集と転送</a></strong><br>ファイルの収集と SFTP 接続</td>
+    <td width="340" align="center" valign="top"><strong><a href="#同名ファイルの比較と取り消し">同名ファイル</a></strong><br>差分表示と置き換えの取り消し</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#メニューとブックマークとタグ">メニューとタグ</a></strong><br>ツールバーの編集と色分け</td>
+    <td width="340" align="center" valign="top"><strong><a href="#テーマ">テーマ</a></strong><br>4 種類のテーマとダークモード</td>
+    <td width="340" align="center" valign="top"><strong><a href="#設定と移行">設定の移行</a></strong><br>設定とタブを新しい PC に移行</td>
+  </tr>
+</table>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/ja-JP/advanced-tabs-dark.png">
   <img src="docs/screenshots/ja-JP/advanced-tabs.png" width="100%" alt="企画と資料室を左右に並べ、各ペインにフォルダータブを固定した画面">
 </picture>
-
-<p align="center"><a href="#分割ペインとフォルダータブ">ペインとタブ</a> · <a href="#全体検索とランチャー">検索</a> · <a href="#ファイル転送">ファイル転送</a> · <a href="#テーマ">テーマ</a> · <a href="#ファイル操作">ファイル操作</a> · <a href="#コレクションとリモート転送">コレクション</a> · <a href="#メニューとブックマークとタグ">カスタマイズ</a> · <a href="#設定と移行">設定の移行</a> · <a href="#ダウンロードとビルド">ダウンロード</a></p>
 
 ## 分割ペインとフォルダータブ
 

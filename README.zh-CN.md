@@ -2,21 +2,38 @@
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a></p>
 
-<p align="center">面向 Windows 11 x64 的开源文件管理器，支持独立分栏、全文搜索、快速预览和跨设备文件传输。</p>
+<p align="center">用 Rust 编写的 Windows 11 x64 开源文件管理器</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">下载安装版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">便携版 ZIP</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">安装版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">便携版</a> ·
   <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#简体中文">更新日志</a> ·
-  <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a>
+  <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a> ·
+  <a href="#下载与构建">构建指南</a>
 </p>
+
+<table align="center">
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#分栏与文件夹标签页">分栏标签页</a></strong><br>双栏、三栏各有独立标签页</td>
+    <td width="340" align="center" valign="top"><strong><a href="#全局搜索与启动器">全局搜索</a></strong><br>Alt+空格搜文件、正文和应用</td>
+    <td width="340" align="center" valign="top"><strong><a href="#文件工具">文件工具</a></strong><br>空格预览、批量改名、查占用</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#文件传输">跨设备快传</a></strong><br>局域网互传，手机扫码收发</td>
+    <td width="340" align="center" valign="top"><strong><a href="#收纳与远程传输">收纳与远端</a></strong><br>跨目录收纳、WebDAV 和 SFTP</td>
+    <td width="340" align="center" valign="top"><strong><a href="#同名文件对比与撤销">对比与撤销</a></strong><br>对比同名文件，撤销替换</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#菜单书签与标签">菜单与书签</a></strong><br>调整工具栏，用标签整理文件</td>
+    <td width="340" align="center" valign="top"><strong><a href="#内置皮肤">内置皮肤</a></strong><br>四款皮肤，深浅色随时切换</td>
+    <td width="340" align="center" valign="top"><strong><a href="#设置与配置迁移">配置迁移</a></strong><br>换电脑时带上书签和标签页</td>
+  </tr>
+</table>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/zh-CN/advanced-tabs-dark.png">
   <img src="docs/screenshots/zh-CN/advanced-tabs.png" width="100%" alt="项目与资料库并排显示，每栏都有独立的文件夹标签页">
 </picture>
-
-<p align="center"><a href="#分栏与文件夹标签页">分栏与标签页</a> · <a href="#全局搜索与启动器">搜索与启动器</a> · <a href="#文件传输">文件传输</a> · <a href="#内置皮肤">皮肤</a> · <a href="#文件工具">文件工具</a> · <a href="#收纳与远程传输">收纳与远端</a> · <a href="#菜单书签与标签">菜单与书签</a> · <a href="#设置与配置迁移">设置与迁移</a> · <a href="#下载与构建">下载</a></p>
 
 ## 分栏与文件夹标签页
 

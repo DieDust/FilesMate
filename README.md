@@ -2,21 +2,38 @@
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a></p>
 
-<p align="center">An open-source file manager for Windows 11 x64 with split panes, full-text search, Quick Preview and file transfers between PCs and phones.</p>
+<p align="center">An open-source file manager for Windows 11 x64, built with Rust.</p>
 
 <p align="center">
   <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">Installer</a></strong> ·
   <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">Portable ZIP</a> ·
   <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#english">What’s new</a> ·
-  <a href="https://github.com/DieDust/FilesMate/releases">All releases</a>
+  <a href="https://github.com/DieDust/FilesMate/releases">Releases</a> ·
+  <a href="#download-and-build">Build</a>
 </p>
+
+<table align="center">
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#folder-tabs-and-split-panes">Tabs &amp; panes</a></strong><br>Keep tabs in up to three panes</td>
+    <td width="340" align="center" valign="top"><strong><a href="#global-search-and-launcher">Search &amp; launcher</a></strong><br>Find files, apps and text</td>
+    <td width="340" align="center" valign="top"><strong><a href="#work-with-files">Preview &amp; tools</a></strong><br>Preview media, rename in bulk</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#file-transfer">File transfer</a></strong><br>Share over LAN or by QR code</td>
+    <td width="340" align="center" valign="top"><strong><a href="#collection-and-remote-transfers">Collection &amp; remote files</a></strong><br>Group files or browse via SFTP</td>
+    <td width="340" align="center" valign="top"><strong><a href="#compare-files-and-undo-replacements">Compare &amp; undo</a></strong><br>View text changes side by side</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#menus-bookmarks-and-tags">Menus &amp; tags</a></strong><br>Arrange tools and tag files</td>
+    <td width="340" align="center" valign="top"><strong><a href="#skins">Built-in skins</a></strong><br>Four skins in light and dark</td>
+    <td width="340" align="center" valign="top"><strong><a href="#settings-and-migration">Settings &amp; backup</a></strong><br>Move your setup to a new PC</td>
+  </tr>
+</table>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en-US/advanced-tabs-dark.png">
   <img src="docs/screenshots/en-US/advanced-tabs.png" width="100%" alt="Projects and Library side by side, each with its own pinned folder tab">
 </picture>
-
-<p align="center"><a href="#folder-tabs-and-split-panes">Tabs &amp; panes</a> · <a href="#global-search-and-launcher">Search</a> · <a href="#file-transfer">File transfer</a> · <a href="#skins">Skins</a> · <a href="#work-with-files">File tools</a> · <a href="#collection-and-remote-transfers">Collection</a> · <a href="#menus-bookmarks-and-tags">Customization</a> · <a href="#settings-and-migration">Settings</a> · <a href="#download-and-build">Download</a></p>
 
 ## Folder tabs and split panes
 
