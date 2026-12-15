@@ -82,7 +82,11 @@ pub(crate) fn current_notes() -> String {
     display_notes(EMBEDDED_NOTES, current())
 }
 
-pub(super) fn display_notes(notes: &str, language: Language) -> String {
+pub(crate) fn current_raw_section() -> String {
+    raw_section(EMBEDDED_NOTES, current())
+}
+
+pub(super) fn raw_section(notes: &str, language: Language) -> String {
     let preferred = match language {
         Language::ZhCn => "简体中文",
         Language::ZhTw => "繁體中文",
@@ -96,13 +100,24 @@ pub(super) fn display_notes(notes: &str, language: Language) -> String {
         let end = tail.iter().position(|line| line.trim().starts_with("## ")).unwrap_or(tail.len());
         Some(&tail[..end])
     }).unwrap_or(&lines);
-    section.iter().filter_map(|line| {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('|') { return None; }
-        let text = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "))
-            .unwrap_or_else(|| line.trim_start_matches('#').trim());
-        Some(text.replace("**", "").replace('`', ""))
-    }).collect::<Vec<_>>().join("\n")
+    section.join("\n").trim().to_owned()
+}
+
+pub(super) fn display_notes(notes: &str, language: Language) -> String {
+    raw_section(notes, language)
+        .lines()
+        .filter_map(|line| {
+            let line = super::showcase::strip_html_comments(line);
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('|') { return None; }
+            let text = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "))
+                .or_else(|| line.strip_prefix("> "))
+                .unwrap_or_else(|| line.trim_start_matches('#').trim());
+            let clean = text.replace("**", "").replace('`', "").trim().to_owned();
+            (!clean.is_empty()).then_some(clean)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(super) fn select(bytes: &[u8], current: &str) -> Result<Option<Available>, &'static str> {
@@ -188,6 +203,42 @@ mod tests {
             section
         }).collect();
         assert_eq!(sections.len(), Language::ALL.len());
+    }
+
+    #[test]
+    fn polish397_showcase_parses_cleanly_in_all_four_languages() {
+        let source = include_str!("../../../../release-notes/0.1.0-test-beta.20261215.polish397.md");
+        let notes = update_notes(source);
+        let mut summaries = std::collections::BTreeSet::new();
+        for language in Language::ALL {
+            let plain = display_notes(&notes, language);
+            assert!(!plain.contains("<!--"), "raw directive leaked in {}", language.tag());
+            let section = raw_section(&notes, language);
+            let sc = super::super::showcase::parse_showcase(&section);
+            assert!(sc.summary.is_some(), "missing summary in {}", language.tag());
+            summaries.insert(sc.summary.clone().unwrap());
+            assert_eq!(sc.highlights.len(), 4, "expected 4 highlights in {}", language.tag());
+            assert_eq!(sc.more_items.len(), 7, "expected 7 more items in {}", language.tag());
+            assert!(plain.contains("Kivio") && plain.contains("DeepSeek Harness"),
+                "missing MCP client names in {}", language.tag());
+            let opt_in = match language.tag() {
+                "zh-CN" => "默认关闭",
+                "zh-TW" => "預設關閉",
+                "en-US" => "off by default",
+                "ja-JP" => "既定でオフ",
+                tag => panic!("missing Git note check for {tag}"),
+            };
+            assert!(plain.contains(opt_in), "missing Git setting in {}", language.tag());
+            let git = &sc.highlights[3];
+            assert_eq!(git.visual, super::super::showcase::VisualScene::Git);
+            assert_eq!(git.try_action, Some(super::super::showcase::TryAction::SettingsGit));
+            assert!(git.title.contains("Git") && git.description.contains(opt_in),
+                "Git opt-in missing from the showcase in {}", language.tag());
+            assert_eq!(sc.highlights[0].visual, super::super::showcase::VisualScene::SpaceMap);
+            assert_eq!(sc.highlights[1].visual, super::super::showcase::VisualScene::AiMcp);
+            assert_eq!(sc.highlights[2].visual, super::super::showcase::VisualScene::Updates);
+        }
+        assert_eq!(summaries.len(), Language::ALL.len());
     }
 
     #[test]

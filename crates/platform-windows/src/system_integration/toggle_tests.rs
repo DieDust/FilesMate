@@ -12,12 +12,13 @@ impl Backend for Fixture {
   if self.fail==Some((self.writes,true)){return Err("primary after write".into());}Ok(())
  }
  fn startup_gate(&mut self)->Result<Gate,String>{Ok(self.gate)}
+ fn installed_target_missing(&mut self, exe: &Path) -> Result<bool,String> { self.portable_target_missing(exe) }
  fn portable_target_missing(&mut self, exe: &Path) -> Result<bool,String> {
     Ok(self.missing_portable.as_deref() == Some(exe))
  }
- fn folder_contract(&mut self)->Result<bool,String>{
+ fn folder_contract(&mut self,verb_name:&str)->Result<bool,String>{
   Ok(self.values.keys().all(|(key,name)|[DIRECTORY,FOLDER].iter().all(|root|{
-   let verb=format!("{root}\\{DEFAULT_VERB}");
+   let verb=format!("{root}\\{verb_name}");
    if key==&verb {matches!(name.as_str(),""|"FilesMate.Owner")}else if key==&format!("{verb}\\command"){name.is_empty()}else{!key.starts_with(&(verb+"\\"))}
   })))
  }
@@ -98,7 +99,7 @@ impl Backend for Racing {
  }
  fn checked_write(&mut self,k:&str,n:&str,e:Option<&Raw>,v:Option<&Raw>)->Result<(),String>{self.inner.checked_write(k,n,e,v)}
  fn startup_gate(&mut self)->Result<Gate,String>{Ok(Gate::Enabled)}
- fn folder_contract(&mut self)->Result<bool,String>{self.inner.folder_contract()}
+ fn folder_contract(&mut self,verb_name:&str)->Result<bool,String>{self.inner.folder_contract(verb_name)}
 }
 #[test] fn concurrent_startup_registration_is_not_adopted_as_our_before_image(){
  let p=plan(Toggle::Startup);let mut b=Racing{inner:Fixture::default(),run_reads:0};
@@ -200,4 +201,100 @@ fn other_installation_uninstall_keeps_the_active_default() {
  let other=Plan::new(r"C:\Other\FilesMate.exe",Toggle::DefaultFolders).unwrap();
  other.restore_owned_folders(&mut b).unwrap();
  assert_eq!(b.values,current);
+}
+
+#[test]
+fn unowned_conflict_does_not_offer_an_impossible_restore() {
+    use crate::system_integration::toggle_controls::Controls;
+    for kind in [Toggle::Startup, Toggle::DefaultFolders, Toggle::RecycleBin] {
+        let plan = plan(kind);
+        let mut b = Fixture::default();
+        let entry = &plan.entries[0];
+        b.values.insert((entry.key.clone(),entry.name.clone()), Raw::sz("another installation"));
+        let state = plan.control_status(&mut b);
+        assert_eq!(state, Ok(State::Unowned));
+        let mut controls = Controls::default();
+        controls.finish(state.clone(), state.clone(), None);
+        controls.recycle = Some(state);
+        assert_eq!(controls.request(kind), None);
+        assert!(!controls.busy);
+        assert_eq!(b.writes, 0);
+    }
+}
+
+#[test]
+fn only_owned_conflicts_offer_restore_and_only_registered_defaults_are_checked() {
+    use crate::system_integration::toggle_controls::{Controls, presentation};
+    let mut b = Fixture::default();
+    let kind = Toggle::DefaultFolders;
+    let p = plan(kind);
+    p.set(&mut b,true).unwrap();
+    b.values.insert((FOLDER.into(),String::new()),Raw::sz("external"));
+    let state = p.control_status(&mut b);
+    assert_eq!(state,Ok(State::Conflict));
+    let mut c = Controls::default();
+    c.finish(Ok(State::Off),state,None);
+    assert_eq!(c.request(kind),Some(false));
+    for (value,checked) in [(State::Off,false),(State::DefaultOnly,true),(State::Unowned,false)] {
+        c.finish(Ok(State::Off),Ok(value),None);
+        assert_eq!(presentation(kind,c.state(kind),false,|s|s).checked,checked);
+    }
+}
+
+#[test]
+fn leftover_handler_uses_a_separate_reversible_verb_without_claiming_it() {
+    let p = plan(Toggle::DefaultFolders);
+    let mut b = Fixture::default();
+    for e in &p.entries {
+        b.values.insert((e.key.clone(), e.name.clone()), e.value.clone());
+    }
+    b.values.insert((p.entries[2].key.clone(), "DelegateExecute".into()), Raw::sz("other"));
+    let original = b.values.clone();
+    let choice = p.clone().resolve_folder(&mut b).unwrap();
+    assert_eq!(choice.verb, SECONDARY_VERB);
+    assert_eq!(choice.control_status(&mut b), Ok(State::Off));
+    assert_eq!(choice.set(&mut b, true), Ok(State::DefaultOnly));
+    assert_eq!(b.read(DIRECTORY, "").unwrap(), Some(Raw::sz(SECONDARY_VERB)));
+    assert_eq!(b.read(DIRECTORY_OPEN_COMMAND, "").unwrap(), Some(p.entries[8].value.clone()));
+    let reopened = p.clone().resolve_folder(&mut b).unwrap();
+    assert_eq!(reopened.status(&mut b), Ok(State::DefaultOnly));
+    assert!(!reopened.upgrade_default_folders(&mut b).unwrap());
+    reopened.restore_owned_folders(&mut b).unwrap();
+    assert_eq!(b.values, original);
+    b.values.insert((choice.entries[0].key.clone(),"FilesMate.Owner".into()),Raw::sz("unknown"));
+    let both = b.values.clone();
+    let blocked = p.resolve_folder(&mut b).unwrap();
+    assert_eq!(blocked.control_status(&mut b),Ok(State::Unowned));
+    assert!(blocked.set(&mut b,true).is_err());
+    assert_eq!(b.values,both);
+}
+
+#[test]
+fn a_removed_install_can_be_relinked_only_on_explicit_request_with_intact_receipt() {
+    use crate::system_integration::toggle_controls::Controls;
+    let p = plan(Toggle::DefaultFolders);
+    let mut b = Fixture::default();
+    b.values.insert((DIRECTORY.into(),"".into()), Raw::sz("existing"));
+    let initial = b.values.clone();
+    p.set(&mut b,true).unwrap();
+    let old = b.values.clone();
+    let new = Plan::new(r"C:\New\FilesMate.exe",Toggle::DefaultFolders).unwrap();
+    assert!(new.control_status(&mut b).is_err());
+    b.missing_portable=Some(p.owner.clone().into());
+    assert_eq!(new.control_status(&mut b),Ok(State::MovedInstalled));
+    assert!(!new.upgrade_default_folders(&mut b).unwrap());
+    new.restore_owned_folders(&mut b).unwrap();
+    assert_eq!(b.values,old);
+    let mut c=Controls::default();
+    c.finish(Ok(State::Off),new.control_status(&mut b),None);
+    assert_eq!(c.request(Toggle::DefaultFolders),Some(true));
+    b.values.insert((FOLDER.into(),"".into()),Raw::sz("modified"));
+    let changed=b.values.clone();
+    assert!(new.set(&mut b,true).is_err());
+    assert_eq!(b.values,changed);
+    b.values=old;
+    assert_eq!(new.set(&mut b,true),Ok(State::On));
+    assert_eq!(b.read(DIRECTORY_OPEN_COMMAND,"").unwrap(),Some(new.entries[8].value.clone()));
+    new.restore_owned_folders(&mut b).unwrap();
+    assert_eq!(b.values,initial);
 }

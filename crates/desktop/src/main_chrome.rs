@@ -179,14 +179,14 @@ impl Browser {
             TabKind::Directory => window.focus(&self.query_input.read(cx).focus),
             TabKind::Search => self.focus_address(window, cx),
             TabKind::Settings => self.focus_settings_search(window, cx),
-            TabKind::Home | TabKind::Recycle => self.focus_page_global_search(window, cx),
+            TabKind::Home | TabKind::Recycle | TabKind::Space => self.focus_page_global_search(window, cx),
         }
     }
 
     pub(crate) fn workspace_split_enabled(&self)->bool {
         self.is_primary && self.session_closing.is_none() && (workspace_host::panel_mode(self)
             || self.workspace_tools_enabled()
-            || matches!(self.tabs[self.active].kind, TabKind::Home | TabKind::Search | TabKind::Recycle))
+            || matches!(self.tabs[self.active].kind, TabKind::Home | TabKind::Search | TabKind::Recycle | TabKind::Space))
     }
     pub(crate) fn workspace_tools_enabled(&self)->bool {
         self.session_closing.is_none() && self.tabs.get(self.active).is_some_and(|tab|
@@ -212,7 +212,7 @@ impl Browser {
         let tab = &self.tabs[self.active];
         let owner = tab.session.id;
         let slot = match tab.kind {
-            TabKind::Home => &mut self.workspace_policy.page_search.home,
+            TabKind::Home | TabKind::Space => &mut self.workspace_policy.page_search.home,
             TabKind::Recycle => &mut self.workspace_policy.page_search.recycle,
             TabKind::Settings => &mut self.workspace_policy.page_search.settings,
             _ => unreachable!("global page navigation requires a tool page"),
@@ -264,7 +264,7 @@ impl Browser {
     fn active_page_search(&self) -> Option<&Entity<input::Input>> {
         let tab = self.tabs.get(self.active)?;
         let search = match tab.kind {
-            TabKind::Home => self.workspace_policy.page_search.home.as_ref(),
+            TabKind::Home | TabKind::Space => self.workspace_policy.page_search.home.as_ref(),
             TabKind::Recycle => self.workspace_policy.page_search.recycle.as_ref(),
             TabKind::Settings => self.workspace_policy.page_search.settings.as_ref(),
             _ => None,
@@ -426,6 +426,7 @@ impl Browser {
         if !self.is_primary || self.tabs[self.active].kind!=TabKind::Directory
             || !chrome::address_bookmark_fits(width,chrome::metrics(&theme).gap,true) {return field;}
         let checked=self.current_bookmark_id(cx).is_some();
+        let git=self.git_indicator(width,cx);
         let enabled=self.current_bookmark_directory().is_some() && self.preferences.read(cx).sidebar_writable();
         let label=fm_settings::localization::tr(if checked {"移除当前目录书签"}else{"为当前目录添加书签"});
         let node=68717;
@@ -445,7 +446,7 @@ impl Browser {
             Some(semantic::Route::Button{key:"bookmark-current-toggle",run}),Some(focus),frame)
             .checked(checked).disabled(!enabled).into_any_element();
         div().w_full().min_w_0().flex().items_center().gap(px(chrome::metrics(&theme).gap*0.5))
-            .child(div().flex_1().min_w_0().child(field)).child(div().flex_none().child(button)).into_any_element()
+            .child(div().flex_1().min_w_0().child(field)).children(git).child(div().flex_none().child(button)).into_any_element()
     }
     pub(crate) fn render_main_popup_button(&self,key:&'static str,node:u64,label:&'static str,
         icon:chrome::Icon,cx:&mut Context<Self>)->AnyElement {
@@ -615,6 +616,9 @@ impl Browser {
                         self.main_sidebar_link(55004,fm_settings::localization::tr("全局搜索"),ui_catalog::Glyph::Search.into(),self.tags.mode == crate::host_tags::Mode::Closed && self.tabs[self.active].kind==TabKind::Search,compact,true,
                             Some(workspace_host::SidebarDestination::GlobalSearch),
                             std::rc::Rc::new(|s,cx|s.open_global_search_page(cx)),frame,cx),
+                        self.main_sidebar_link(55005,fm_settings::localization::tr("磁盘空间分析"),ui_catalog::Glyph::View.into(),self.tabs[self.active].kind==TabKind::Space,compact,true,
+                            None,
+                            std::rc::Rc::new(|s,cx|s.open_space_picker(cx)),frame,cx),
                         div().w_full().flex().items_center().gap(px(3.))
                             .child(div().flex_1().min_w_0().child(self.sidebar_command("settings",
                                 fm_settings::localization::tr("设置"), |s,cx|s.open_settings(cx), compact, cx)))

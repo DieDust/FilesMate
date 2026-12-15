@@ -65,7 +65,7 @@ pub(crate) const NATIVE_CONTEXT_MENU_CONTROL: u64 = 75104;
 
 const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("恢复上次会话", "恢复 启动 标签页 会话 startup restore tabs session", Category::General, STARTUP_OPENING_REVEAL, Some(53401)),
-    ("软件更新", "版本 更新日志 自动更新 自动检查 代理 镜像 GitHub proxy mirror updates release notes", Category::General, "settings-software-update", Some(897641)),
+    ("软件更新", "版本 检查更新 立即更新 新版详情 更新日志 自动更新 自动检查 重试下载 代理 镜像 檢查更新 新版詳情 更新日誌 重試下載 GitHub proxy mirror updates check for updates update now update details retry download release notes 今すぐ更新 更新を確認 更新の詳細 再ダウンロード 更新履歴", Category::General, "settings-software-update", Some(897641)),
     ("主题与皮肤", "浅色 深色 森林 theme dark light skin", Category::Appearance, "settings-appearance", None),
     ("字体与字号", "字体 字号 文字 名称 详情 font size", Category::Appearance, "settings-font", None),
     ("减少动态效果", "动效 动画 减少动态 motion animation reduce", Category::Appearance, REDUCE_MOTION, Some(52363)),
@@ -74,7 +74,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("排序", "升序 降序 名称 大小 修改 类型 sort order", Category::Files, "settings-file-order", None),
     ("悬停时显示文件完整路径", "文件 文件夹 悬浮 提示 全路径 hover tooltip full path", Category::Files, "settings-full-path-hover", Some(52155)),
     ("配置备份", "备份 保存 backup config save", Category::Files, "settings-config-backup", None),
-    ("profile.backup.export", "配置 备份 匯出 設定 バックアップ エクスポート migration export", Category::Files, "settings-config-backup", Some(913_220)),
+    ("profile.backup.export", "导出配置 导出设置 导出备份 备份与恢复 配置 备份 匯出 匯出設定 設定 バックアップ エクスポート migration export settings backup", Category::Diagnostics, "diagnostics-backup", Some(913_220)),
     ("profile.backup.import", "恢复 还原 匯入 設定 復元 インポート restore import migration", Category::Files, "settings-config-backup", Some(913_221)),
     ("搜索默认范围", "搜索 默认 范围 当前 子树 全局 search scope", Category::SearchIndex, SEARCH_SCOPE, None),
     ("正文命中行数", "正文 内容 索引 摘要 文本 snippets content body", Category::SearchIndex, BODY_SNIPPETS, Some(56871)),
@@ -100,6 +100,9 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("显示托盘图标", "隐藏托盘图标 通知区域 系統匣 トレイアイコン 通知領域 hide tray icon notification area", Category::General, "settings-tray", Some(super::general::SHOW_TRAY_ICON_CONTROL)),
     ("侧栏固定文件夹", "桌面 下载 文档 图片 音乐 视频 侧栏 已固定 sidebar pinned folders desktop downloads documents", Category::General, "settings-startup", None),
     ("系统", "开机启动 随系统启动 登录时启动 默认文件管理器 接管资源管理器 硬件渲染 GPU 系统文件对话框助手 system start at sign-in explorer default file manager hardware rendering dialog companion", Category::General, "settings-system-toggles", None),
+    ("git.enabled", "Git 版本控制 版本管理 分支 仓库 儲存庫 變更 暂存 提交 バージョン管理 ブランチ リポジトリ コミット version control branch repository commit", Category::General, crate::git_integration::SETTING, Some(crate::git_integration::TOGGLE)),
+    ("mcp.client.title", "MCP Skill Skills Codex Claude Code Cursor OpenCode WorkBuddy Antigravity Gemini Copilot VS Code connect disconnect install detect read only 一键接入 自动检测 客户端 只读 解除连接 技能 一鍵連接 自動偵測 用戶端 唯讀 解除連線 クライアント 自動検出 接続 解除 読み取り専用 スキル", Category::Mcp, "settings-mcp-clients", Some(897690)),
+    ("mcp.section_title", "MCP 外部 AI 客户端 接入 工具 协议 自动化 窗口连接 配置 复制 只读 Claude Cursor Codex Antigravity external AI client model context protocol bridge automation copy config read-only 人工智慧 智慧 ツール 設定", Category::Mcp, crate::mcp::ui::SETTINGS_CARD_ID, Some(crate::mcp::ui::BRIDGE_TOGGLE_ID)),
     (crate::dialog_companion::SETTING_LABEL, "对话框 助手 接管 打开 保存 另存为 选择文件夹 文件选择器 dialog companion open save file picker folder picker select folder choose directory 資料夾 選擇資料夾 フォルダー選択 ファイル選択 ダイアログ", Category::General, crate::dialog_companion::SETTING_ID, Some(crate::dialog_companion::SETTING_CONTROL)),
     (crate::dialog_companion::AUTO_HANDOFF_LABEL, "自动 切换 接管 浏览器 替换 文件对话框 停靠栏 auto handoff replace dialog automatic file picker folder picker system dialog 自動切換 系統對話方塊 ダイアログ 自動切り替え", Category::General, crate::dialog_companion::AUTO_HANDOFF_SETTING_ID, Some(crate::dialog_companion::AUTO_HANDOFF_SETTING_CONTROL)),
     ("提醒与语言", "界面语言 简体中文 繁体中文 日语 英语 任务完成提醒 操作完成提示 快速设置 新版功能介绍 language notifications task completed", Category::General, "settings-language", None),
@@ -109,7 +112,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("打开与重命名", "文件打开方式 文件夹打开方式 双击 单击 再次单击名称重命名 保留文件扩展名 名称主体 open rename single double click preserve extension", Category::Files, "settings-opening", None),
     ("文件操作", "同名项目处理 文件冲突 每次询问 跳过 保留两者 自动替换 显示操作进度 删除 回收站 确认 直接永久删除 永久删除前确认 操作完成提示 右下角操作卡片 通知 显示操作通知 file operations conflicts copy move delete overwrite progress notification cards", Category::Files, "settings-file-operations", None),
     ("新建类型", "新建 文件类型 文件模板 扩展名 默认文件名 new file types templates", Category::Files, "settings-new-types", None),
-    ("备份与安全", "替换副本 本地替换副本 自动备份配置 配置备份 导入 导出 恢复 backup safety configuration restore import export", Category::Files, "settings-config-backup", None),
+    ("备份与安全", "替换副本 本地替换副本 自动备份配置 配置备份 导入 恢复 backup safety configuration restore import", Category::Files, "settings-config-backup", None),
     ("默认视图", "默认布局 详细信息 列表 图标 平铺 默认排序 显示隐藏文件 文件夹视图记忆 排序 列宽 视图模式 default view layout remember folder view", Category::ViewPreview, "settings-default-view", None),
     ("文件列表", "文件名 显示列 修改日期 创建日期 大小 类型 状态 自动名称列宽 行高 列宽 扩展名 file list rows columns name width", Category::ViewPreview, "settings-view-options", None),
     ("显示列", "文件列 大小 名称 类型 标签 修改日期 创建日期 隐藏列 自动名称列宽 visible columns modified created auto width", Category::ViewPreview, "settings-column-visibility", None),
@@ -136,6 +139,7 @@ fn results(query: &str) -> Vec<Item> {
             Category::History => "操作记录 记录打开历史 访问记录 最近使用 历史记录搜索范围 删除记录 history",
             Category::Shortcuts => "快捷键 键盘 快捷鍵 按鍵 ショートカット keyboard shortcuts hotkeys F1 F2 F3 F4 按键冲突 重置快捷键",
             Category::Devices => "设备 传输 快传 局域网 LocalSend QUIC 远端 黑名单 白名单 WebDAV SFTP 二维码 共享 devices transfer share lan quick transfer remote server qr code 裝置 傳輸 デバイス 転送 共有",
+            Category::Mcp => "MCP 外部 AI 客户端 接入 工具 协议 自动化 窗口连接 配置 复制 只读 Claude Cursor Codex Antigravity model context protocol bridge automation 人工智慧 ツール 連携",
             Category::Toolbar => "工具栏自定义 显示 隐藏 顺序 toolbar customize commands",
             Category::Diagnostics => "诊断 恢复 崩溃 日志 重置 默认设置 修复 兼容 配置诊断 diagnostics recovery logs debug console crash report restore 診斷 偵錯 診断 デバッグ ログ",
             _ => "",
@@ -488,6 +492,23 @@ mod tests {
         assert!(general.contains(&Some(STARTUP_OPENING_REVEAL)));
         let open = results("open at startup");
         assert_eq!(open[0].destination.card, Some(STARTUP_OPENING_REVEAL));
+    }
+
+    #[test]
+    fn update_actions_find_the_software_update_card() {
+        for query in ["立即更新", "重试下载", "檢查更新", "新版詳情", "update now",
+                      "retry download", "今すぐ更新", "更新の詳細"] {
+            assert!(results(query).iter().any(|item| item.destination.card == Some("settings-software-update")), "{query}");
+        }
+    }
+
+    #[test]
+    fn settings_export_targets_diagnostics_in_every_locale() {
+        for query in ["导出设置", "导出备份", "匯出設定", "export settings", "エクスポート"] {
+            assert_eq!(results(query)[0].destination, Destination {
+                category: Category::Diagnostics, card: Some("diagnostics-backup"), control: Some(913_220),
+            }, "{query}");
+        }
     }
 
     #[test]

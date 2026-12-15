@@ -30,7 +30,7 @@ use windows::{
 
 use crate::{
     file_lock::executable,
-    ownership::{LEGACY_MAIN, MAIN, relative_path, same_path, verify_file},
+    ownership::{LEGACY_MAIN, MAIN, Owner, relative_path, same_path, verify_file},
     package::Previous,
     platform::{matching_processes, require_stopped, wide},
 };
@@ -113,8 +113,11 @@ pub(crate) fn token_user(process: HANDLE) -> Result<Vec<usize>> {
 }
 
 pub(crate) fn request_exit(target: &Path, previous: &Previous) -> Result<()> {
-    let owned = previous
-        .owner
+    request_owner_exit(target, &previous.owner, previous.tray_exit)
+}
+
+pub(crate) fn request_owner_exit(target: &Path, owner: &Owner, tray_exit: bool) -> Result<()> {
+    let owned = owner
         .files
         .iter()
         .filter(|entry| executable(Path::new(&entry.path)))
@@ -159,7 +162,7 @@ pub(crate) fn request_exit(target: &Path, previous: &Previous) -> Result<()> {
             let (window, message, command) = if let Some(window) = tray_window(entry.pid) {
                 (window, WM_COMMAND, 2)
             } else {
-                let expects_tray = previous.tray_exit
+                let expects_tray = tray_exit
                     || include_str!("known-tray-executables.txt")
                         .lines()
                         .any(|sha| sha.eq_ignore_ascii_case(expected));

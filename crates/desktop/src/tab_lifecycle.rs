@@ -17,6 +17,7 @@ pub(super) struct ClosedTab {
     // action in the current window and must not take over Ctrl+Z.
     pub(super) session_action: bool,
     kind: TabKind,
+    analysis_root: Option<std::path::PathBuf>,
     settings_category: usize,
     pub saved: Option<SavedTab>,
     pub back: Vec<SavedTab>,
@@ -35,6 +36,7 @@ impl ClosedTab {
             TabKind::Settings => tr("设置").into(),
             TabKind::Recycle => tr("回收站").into(),
             TabKind::Search => tr("全局搜索").into(),
+            TabKind::Space => self.analysis_root.as_deref().map(crate::space_map::title).unwrap_or_else(||self.title.clone()),
             TabKind::Directory => self.title.clone(),
         }
     }
@@ -51,6 +53,7 @@ impl ClosedTab {
             restored: false,
             kind: if saved.page_kind == fm_settings::SavedPageKind::Search { TabKind::Search } else { TabKind::Directory },
             settings_category: 0,
+            analysis_root: None,
             saved: Some(saved.clone()),
             // insert_tab_saved_record expands these points only on reopen.
             back: Vec::new(),
@@ -104,9 +107,11 @@ impl Browser {
             TabKind::Settings => tr("设置").into(),
             TabKind::Recycle => tr("回收站").into(),
             TabKind::Search => tr("全局搜索").into(),
+            TabKind::Space => crate::space_map::title(&tab.session.directory),
             TabKind::Directory => directory_title(&tab.session.directory),
         };
         let mut closed = ClosedTab {
+            analysis_root:(kind==TabKind::Space).then(||tab.session.directory.clone()),
             id: crate::next(),
             title,
             at_ms: Some(crate::operation_history::recorded_now()),
@@ -173,6 +178,9 @@ impl Browser {
                     (self.tabs[self.active].kind == TabKind::Settings).then_some(self.active)
                         .ok_or_else(|| fm_settings::localization::tr("history.workspace.restore_failed").into())
                 }
+                TabKind::Space => closed.analysis_root.clone()
+                    .ok_or_else(|| fm_settings::localization::tr("history.workspace.restore_failed").to_owned())
+                    .and_then(|root|self.open_space_page(root,cx)),
                 TabKind::Recycle => self.open_recycle_page_local(cx).then_some(self.active)
                     .ok_or_else(|| fm_settings::localization::tr("history.workspace.restore_failed").into()),
                 TabKind::Directory | TabKind::Search => unreachable!("closed navigation tab has a snapshot"),

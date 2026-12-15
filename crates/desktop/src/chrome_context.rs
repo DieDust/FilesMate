@@ -177,6 +177,8 @@ impl Browser {
         let mut menu=Menu::default();
         let title=fm_settings::localization::format("打开“{label}”", &[("label",label.to_owned())]);
         menu.add(56640,&title,Glyph::Open.into(),true,move|s,cx|run(s,cx));
+        let drive=path.clone();
+        menu.add(56643,fm_settings::localization::tr("磁盘空间分析"),Glyph::View.into(),true,move|s,cx|s.analyze_space(drive.clone(),cx));
         menu.add(56641,fm_settings::localization::tr("谁在占用"),Glyph::Info.into(),true,move|s,cx|match &target{Ok(path)=>s.open_drive_lock_owners(path.clone(),cx),Err(e)=>s.operation_error(e.clone(),cx)});
         if let Some(target) = self.drive_eject_target(&path) {
             menu.add(56642, fm_settings::localization::tr("drive.eject"), Glyph::Up.into(), true,
@@ -270,8 +272,8 @@ impl Browser {
         let mut menu = Menu::default();
         let tab = &self.tabs[self.active];
         let session = tab.session.id;
-        let path = tab.session.directory.clone();
-        let directory = tab.kind == TabKind::Directory && !tab.unavailable && !tab.relocating;
+        let path = self.address_directory(cx);
+        let directory = matches!(tab.kind, TabKind::Directory | TabKind::Space) && path.is_absolute() && !tab.unavailable && !tab.relocating;
         let copy = path.clone();
         menu.add(
             56620,
@@ -313,7 +315,7 @@ impl Browser {
                 let Some(file) = ready.borrow().clone() else {
                     return;
                 };
-                if !s.address_context_matches(session, &origin)
+                if !s.address_context_matches(session, &origin, cx)
                     || cx.read_from_clipboard().and_then(|item| item.text()) != original_text
                 {
                     return;
@@ -327,7 +329,7 @@ impl Browser {
                 cx.spawn(async move |host, cx| {
                     let result = probe.await;
                     let _ = host.update(cx, |s, cx| {
-                        if !s.address_context_matches(session, &origin)
+                        if !s.address_context_matches(session, &origin, cx)
                             || cx.read_from_clipboard().and_then(|item| item.text())
                                 != original_text
                         {
@@ -357,7 +359,7 @@ impl Browser {
         cx.spawn(async move |host, cx| {
             let result = probe.await;
             let _ = host.update(cx, |s, cx| {
-                if !s.address_context_matches(session, &path)
+                if !s.address_context_matches(session, &path, cx)
                     || cx.read_from_clipboard().and_then(|item| item.text()) != text
                 {
                     return;
@@ -382,12 +384,12 @@ impl Browser {
         })
         .detach();
     }
-    fn address_context_matches(&self, session: u64, path: &std::path::Path) -> bool {
+    fn address_context_matches(&self, session: u64, path: &std::path::Path, cx: &App) -> bool {
         self.session_closing.is_none()
             && self.tabs.get(self.active).is_some_and(|tab| {
                 tab.session.id == session
-                    && tab.kind == TabKind::Directory
-                    && tab.session.directory == path
+                    && matches!(tab.kind, TabKind::Directory | TabKind::Space)
+                    && self.address_directory(cx) == path
                     && !tab.unavailable
                     && !tab.relocating
             })

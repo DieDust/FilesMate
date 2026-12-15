@@ -367,6 +367,7 @@ impl Browser {
             let session = tab.session.id;
             let id = 68000 + index as u64;
             let label = if tab.kind == crate::TabKind::Home { fm_settings::localization::tr("主页").to_owned() }
+            else if tab.kind == crate::TabKind::Space { crate::space_map::title(&tab.session.directory) }
             else if tab.kind == crate::TabKind::Recycle { fm_settings::localization::tr("回收站").to_owned() }
             else if let Some(binding) = tab.search_page.as_ref() {binding.editor.read(cx).title(cx)}
             else if tab.kind == crate::TabKind::Settings {

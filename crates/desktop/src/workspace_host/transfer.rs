@@ -228,7 +228,7 @@ fn request(
             .as_ref()
             .ok_or_else(|| "Search editor is unavailable".to_owned())
             .and_then(|binding| binding.prepare_rehost(cx).map(|_| ())),
-        TabKind::Home | TabKind::Settings | TabKind::Recycle => Ok(()),
+        TabKind::Home | TabKind::Settings | TabKind::Recycle | TabKind::Space => Ok(()),
     };
     if let Err(e) = ready {
         s.operation_error(e, cx);
@@ -263,6 +263,7 @@ fn movable(t: &Tab) -> bool {
     t.pending_tab_admission.is_none() && !t.unavailable && !t.relocating && match t.kind {
         TabKind::Directory => t.root_file.is_some() && t.directory_ticket.is_some(),
         TabKind::Search => t.search_page.is_some(),
+        TabKind::Space => t.space_page.is_some(),
         TabKind::Home | TabKind::Settings | TabKind::Recycle => true,
     }
 }
@@ -387,7 +388,7 @@ pub(crate) fn tick(s: &mut Browser, cx: &mut Context<Browser>) {
         if matches!(kind, TabKind::Directory | TabKind::Search) {
             let source_record=s.saved_tab(index).ok_or("Source record is not yet admitted")?;
             d.preflight_tab_record(&source_record.directory.path,kind,Some(&source_record),dcx)?;
-        } else if d.tabs.iter().any(|tab| tab.kind == kind && Some(tab.session.id) != initial_home) {
+        } else if kind != TabKind::Space && d.tabs.iter().any(|tab| tab.kind == kind && Some(tab.session.id) != initial_home) {
             return Err(fm_settings::localization::tr("目标窗口已打开此页面").into());
         }
         d.tabs.try_reserve(1).map_err(|_|"Destination cannot allocate tab; source retained")?;

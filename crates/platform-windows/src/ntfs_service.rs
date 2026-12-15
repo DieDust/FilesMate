@@ -6,7 +6,8 @@
 //!   `LocalSystem`, `Built-in Administrators`, and the account authorized at setup.
 //! - Strictly read-only metadata RPCs: volume info, single-pass MFT filename enumeration
 //!   (`FSCTL_ENUM_USN_DATA`), and real-time USN journal streaming (`FSCTL_READ_USN_JOURNAL`).
-//! - Never reads file contents, never writes to any NTFS volume, never executes commands.
+//! - Space analysis returns only live names, IDs, type and sizes. Raw MFT records,
+//!   including resident data, never leave the reader. No writes or command execution.
 
 use crate::ntfs::{self, Journal, Reader, Volume, encode_utf16_compact};
 use std::{
@@ -41,6 +42,7 @@ const OP_PING: u8 = 1;
 const OP_QUERY_VOLUME: u8 = 2;
 const OP_ENUM_MFT: u8 = 3;
 const OP_READ_USN: u8 = 4;
+const OP_SPACE: u8 = 5;
 const STATUS_OK: u8 = 0;
 const CHUNK_DATA: u8 = 1;
 const CHUNK_END: u8 = 2;
@@ -105,6 +107,10 @@ pub enum MftStreamEvent<'a> {
 /// Abstract read-only NTFS provider used by the Named Pipe server (real NTFS in production,
 /// mock in unit tests).
 pub trait VolumeProvider: Send + Sync + 'static {
+    fn space_pages(&self, _drive: &str, _serial: u64, _emit: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     fn query_volume(&self, drive: &str) -> io::Result<VolumeSnapshotInfo>;
     fn enum_mft(
         &self,
@@ -155,6 +161,12 @@ impl RealNtfsProvider {
 }
 
 impl VolumeProvider for RealNtfsProvider {
+    fn space_pages(&self, drive: &str, serial: u64, emit: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        let letter = validate_drive_root(drive)?;
+        let root = PathBuf::from(format!("{}:\\", letter as char));
+        Reader::open(&root)?.space_pages(serial, emit)
+    }
+
     fn query_volume(&self, drive: &str) -> io::Result<VolumeSnapshotInfo> {
         let reader = self.reader_for(drive)?;
         let res = (|| {
@@ -976,6 +988,33 @@ fn handle_client(
                     Err(e) => write_error_frame(&mut writer, &e)?,
                 }
             }
+            OP_SPACE => {
+                let drive = read_str16(&mut cur)?;
+                let serial = read_u64(&mut cur)?;
+                validate_drive_root(&drive)?;
+                if cur.position() != payload_len as u64 {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                // Older services return an error before this acknowledgement.
+                write_u8(&mut writer, STATUS_OK)?;
+                writer.flush()?;
+                let result = provider.space_pages(&drive, serial, &mut |page| {
+                    if stop.is_stopped() { return Err(io::ErrorKind::Interrupted.into()); }
+                    write_u8(&mut writer, CHUNK_DATA)?;
+                    write_u32(&mut writer, page.len() as u32)?;
+                    writer.write_all(page)?;
+                    writer.flush()
+                });
+                match result {
+                    Ok(()) => {
+                        write_u8(&mut writer, CHUNK_END)?;
+                        writer.flush()?;
+                    }
+                    Err(e) => write_error_frame(&mut writer, &e)?,
+                }
+                // Cancellation drops the client. Never reuse a partially consumed stream.
+                return Ok(());
+            }
             OP_ENUM_MFT => {
                 let drive = read_str16(&mut cur)?;
                 let mut chunk = Vec::with_capacity(PIPE_CHUNK_TARGET_BYTES + 1024);
@@ -1082,6 +1121,25 @@ fn handle_client(
 // Named Pipe Client & Unified NtfsSource (DirectAdmin OR Service)
 // ---------------------------------------------------------------------------
 
+/// No automatic elevation. Use the existing account-bound service or an
+/// already elevated desktop process. A failed stream never yields a partial index.
+pub fn space_index(
+    path: &Path, serial: u64,
+    mut progress: impl FnMut(&crate::ntfs_space::Index) -> io::Result<()>,
+) -> io::Result<crate::ntfs_space::Index> {
+    let drive = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    validate_drive_root(drive)?;
+    if !crate::elevation::is_elevated() {
+        return NtfsServiceClient::connect_named(PIPE_NAME, 150)?.space_index(drive, serial, progress);
+    }
+    let mut index = crate::ntfs_space::Index::default();
+    Reader::open(path)?.space_pages(serial, |page| {
+        index.push(page)?;
+        progress(&index)
+    })?;
+    Ok(index)
+}
+
 pub struct NtfsServiceClient {
     reader: BufReader<File>,
     writer: BufWriter<File>,
@@ -1138,6 +1196,41 @@ impl NtfsServiceClient {
         write_u32(&mut self.writer, payload.len() as u32)?;
         self.writer.write_all(payload)?;
         self.writer.flush()
+    }
+
+    pub fn space_index(
+        mut self,
+        drive: &str,
+        serial: u64,
+        mut progress: impl FnMut(&crate::ntfs_space::Index) -> io::Result<()>,
+    ) -> io::Result<crate::ntfs_space::Index> {
+        validate_drive_root(drive)?;
+        let mut index = crate::ntfs_space::Index::default();
+        let mut payload = Vec::with_capacity(20);
+        write_str16(&mut payload, drive)?;
+        write_u64(&mut payload, serial)?;
+        self.send_request(OP_SPACE, &payload)?;
+        if read_u8(&mut self.reader)? != STATUS_OK {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let mut buf = Vec::new();
+        loop {
+            match read_u8(&mut self.reader)? {
+                CHUNK_DATA => {
+                    let len = read_u32(&mut self.reader)? as usize;
+                    if len > crate::ntfs_space::PAGE + 550 {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    buf.resize(len, 0);
+                    self.reader.read_exact(&mut buf)?;
+                    index.push(&buf)?;
+                    progress(&index)?;
+                }
+                CHUNK_END => return Ok(index),
+                STATUS_ERR => return Err(read_error_frame(&mut self.reader)),
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
     }
 
     pub fn ping(&mut self) -> io::Result<(u32, u32)> {
@@ -1953,6 +2046,17 @@ mod tests {
     }
 
     impl VolumeProvider for MockNtfsProvider {
+        fn space_pages(&self, drive: &str, serial: u64, emit: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+            if drive != r"C:\" || serial != 17 { return Err(io::ErrorKind::InvalidInput.into()); }
+            let mut page = Vec::new();
+            for id in 100..103u64 {
+                page.clear();
+                for field in [id,5,1024,4096] {page.extend_from_slice(&field.to_le_bytes());}
+                page.extend_from_slice(&[0,0,0,0,2,0,id as u8,0]);
+                emit(&page)?;
+            }
+            Ok(())
+        }
         fn query_volume(&self, drive: &str) -> io::Result<VolumeSnapshotInfo> {
             let _ = validate_drive_root(drive)?;
             Ok(self.info.clone())
@@ -2098,7 +2202,13 @@ mod tests {
         let err = client.read_usn(r"C:\", 777, 100, 0x3300, 0).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(1181));
 
-        drop(client);
+        let index = client.space_index(r"C:\", 17, |_| Ok(())).unwrap();
+        assert_eq!((index.files, index.bytes), (3, 12288));
+        for serial in [17,18] {
+            let client = NtfsServiceClient::connect_named(&pipe_name,500).unwrap();
+            let result = client.space_index(r"C:\",serial,|_| Err(io::ErrorKind::Interrupted.into()));
+            assert!(result.is_err());
+        }
         stop.stop();
         server.join().unwrap();
     }

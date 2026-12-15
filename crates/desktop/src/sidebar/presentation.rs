@@ -228,6 +228,7 @@ pub(crate) fn drive(
     t: &ThemeSnapshot,
     letter: Option<char>,
     sidebar: Option<(bool, f32)>,
+    show_hint: bool,
 ) -> Stateful<Div> {
     let is_selected = sidebar.is_some_and(|(selected, _)| selected);
     let m = metrics(t);
@@ -300,12 +301,12 @@ pub(crate) fn drive(
                             )
                     }))
         })
-        .tooltip(move |_, cx| {
+        .when(show_hint, |row| row.tooltip(move |_, cx| {
             cx.new(|_| ui_style::Hint {
                 text: hint.clone(),
                 theme: theme.clone(),
             })
             .into()
-        });
+        }));
     selected(row, is_selected, t)
 }

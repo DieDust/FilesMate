@@ -27,6 +27,9 @@ gpui.workspace = true
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_json_lenient = { version = "=0.2.4", features = ["raw_value"] }
+toml_edit = "=0.22.27"
+yaml_serde = "=0.10.7"
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "png", "jpeg", "webp"] }
 png = "=0.18.1"
 oxipng = { version = "=10.2.1", default-features = false }

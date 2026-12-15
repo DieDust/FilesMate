@@ -351,6 +351,13 @@ pub(super) fn disable_ntfs_service(owner_hwnd: isize) -> Result<(), String> {
     run_ntfs_service_control(owner_hwnd, false)
 }
 
+pub(super) fn ntfs_control_complete() -> Option<bool> {
+    if NTFS_CTL_BUSY.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(NTFS_CTL_ERROR.lock().unwrap_or_else(|e| e.into_inner()).is_none())
+}
+
 fn run_ntfs_service_control(owner_hwnd: isize, enable: bool) -> Result<(), String> {
     if NTFS_CTL_BUSY
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

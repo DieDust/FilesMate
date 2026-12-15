@@ -31,6 +31,9 @@ mod file_dialog;
 mod profile_backup_ui;
 mod dialog_companion;
 mod file_hash;
+mod space_map;
+mod mcp;
+mod git_integration;
 mod archive_extract;
 mod command_palette;
 mod directory_read_status;
@@ -837,10 +840,11 @@ enum TabKind {
     Search,
     Settings,
     Recycle,
+    Space,
 }
 impl TabKind {
     fn has_address(self) -> bool {
-        matches!(self, Self::Directory | Self::Home | Self::Recycle | Self::Settings)
+        matches!(self, Self::Directory | Self::Home | Self::Recycle | Self::Settings | Self::Space)
     }
 }
 struct PrimaryWindow(WindowHandle<Browser>);
@@ -897,6 +901,7 @@ struct Tab {
     recycle_anchor: Option<fm_recycle_bin::RecycleIdentity>,
     search_draft: Option<fm_query::suggestions::SavedSearch>,
     search_page: Option<host_search_page::SearchBinding>,
+    space_page: Option<Entity<space_map::Analyzer>>,
     kind: TabKind,
     recursive: Option<bool>,
     initial_recursive_depth: Option<u16>,
@@ -1161,6 +1166,7 @@ impl Tab {
 }
 #[derive(Clone)]
 enum FileDragSource {
+    Space(space_map::drag::Source),
     Directory { client:pane_commands::CapturePort, ticket:Ticket, revision:u64, selection_revision:u64, one:Option<RowId> },
     Collection(host_collection::drag::ReferenceDrag),
 }
@@ -1236,6 +1242,7 @@ struct Browser {
     top_tab_rename: Option<(workspace_host::TabNameTarget, Entity<input::Input>)>,
     functionality: host_functionality::State,
     collection: host_collection::State,
+    git: Option<Box<git_integration::State>>,
     lock_owners: Option<host_lock_owners::State>,
     properties: Option<host_properties::State>,
     properties_focus_return: bool,
@@ -1308,6 +1315,7 @@ struct Browser {
     accessibility_focus: std::cell::RefCell<std::collections::BTreeMap<u64, FocusHandle>>,
     scroll_drag: Option<ScrollDrag>,
     preview_selection: Entity<preview_window::Selection>,
+    requested_preview: Option<WindowHandle<preview_window::PreviewWindow>>,
     quick_preview: std::rc::Rc<std::cell::RefCell<Option<WindowHandle<preview_window::PreviewWindow>>>>,
     selected_file: workspace_host::selected_file::Shared,
     item_interaction: item_interaction::State,
@@ -1750,6 +1758,7 @@ impl Browser {
                     .collect();
                 let mut paths: Vec<PathBuf> = paths;
                 paths.extend(hub.read(cx).changed_paths.clone());
+                s.space_changes(&paths, cx);
                 view_thumbnail_source::invalidate_changed_paths(&paths, cx);
                 if hub.read(cx).resync_required {
                     let _ = s.directories.client.invalidate();
@@ -1899,6 +1908,7 @@ impl Browser {
             top_tab_rename: None,
             functionality: Default::default(),
             collection: host_collection::State::new(cx.focus_handle()),
+            git: None,
             lock_owners: None,
             properties: None,
             properties_focus_return: false,
@@ -1971,6 +1981,7 @@ impl Browser {
             accessibility_focus: Default::default(),
             scroll_drag: None,
             preview_selection: cx.new(|_| preview_window::Selection::default()),
+            requested_preview: None,
             quick_preview: Default::default(),
             selected_file: Default::default(),
             item_interaction: Default::default(),
@@ -2052,6 +2063,7 @@ impl Browser {
             recycle_anchor: None,
             search_draft: None,
             search_page: None,
+            space_page: None,
             kind,
             recursive: Some(self.is_primary && kind==TabKind::Directory && self.preferences.read(cx).prefs.view.default_recursive),
             initial_recursive_depth: (self.is_primary && kind==TabKind::Directory && self.preferences.read(cx).prefs.view.default_recursive)
@@ -2338,6 +2350,7 @@ impl Browser {
         self.sync_preview_navigation(cx);
     }
     fn refresh_active(&mut self, cx: &mut Context<Self>) {
+        if self.tabs[self.active].kind==TabKind::Space { self.refresh_space(cx);return; }
         if self.tabs[self.active].kind == TabKind::Search {
             if let Some(body) = self.body_results(cx) {
                 body.update(cx, |view,cx| view.refresh_visible(cx));
@@ -3050,6 +3063,7 @@ impl Browser {
                     TabKind::Search => "Search",
                     TabKind::Settings => "Settings",
                     TabKind::Recycle => "Recycle",
+                    TabKind::Space => "Space",
                 }
                 .to_owned();
                 let projection_current = t.directory_projection_current();
@@ -4298,15 +4312,24 @@ impl Browser {
         let Some((_, file)) = &self.tabs[self.active].primary else {
             return;
         };
-        self.preview_popup_for_file(file.clone(), fullscreen, cx);
+        self.show_preview_card(file.clone(), fullscreen, true, cx);
     }
     pub(crate) fn preview_popup_for_file(&mut self, file: LocatedFile, fullscreen: bool, cx: &mut Context<Self>) {
+        self.show_preview_card(file, fullscreen, false, cx);
+    }
+    fn show_preview_card(&mut self, file: LocatedFile, fullscreen: bool, follow: bool, cx: &mut Context<Self>) -> bool {
         self.release_file_context_warmth();
-        let preview_handle = *self.quick_preview.borrow();
+        let preview_handle = if follow { *self.quick_preview.borrow() } else { self.requested_preview };
         let return_focus = preview_return_focus(self.session_window, cx.entity().downgrade());
         if let Some(handle) = preview_handle {
             if handle
                 .update(cx, |s, w, cx| {
+                    if !follow {
+                        if !s.present_requested(file.clone(), w, cx) { return false; }
+                        s.set_return_focus(return_focus.clone());
+                        if fullscreen { s.enter_pdf_fullscreen(w, cx); }
+                        return true;
+                    }
                     if fullscreen {
                         if s.present(file.clone(), w, cx) {
                             s.set_return_focus(return_focus.clone());
@@ -4317,24 +4340,36 @@ impl Browser {
                 })
                 .is_ok_and(|handled| handled)
             {
-                return;
+                return true;
             }
         }
+        let selection = if follow {
+            self.preview_selection.clone()
+        } else {
+            cx.new(|_| preview_window::Selection {
+                file: Some(file.clone()), count: 1, sample: vec![file.clone()], ..Default::default()
+            })
+        };
         let preview_handle = preview_window::open_on_display(
             file,
-            self.preview_selection.clone(),
+            selection,
             self.theme.clone(),
             self.operations.clone(),
             self.display,
-            Some((self.selected_file.clone(), return_focus)),
+            follow.then(|| (self.selected_file.clone(), return_focus.clone())),
             cx,
         );
-        *self.quick_preview.borrow_mut() = preview_handle;
+        if follow { *self.quick_preview.borrow_mut() = preview_handle; }
+        else { self.requested_preview = preview_handle; }
         if let Some(handle) = preview_handle {
             let renderer = host_chrome::preview_command_renderer(self.theme.clone());
             let quick_owner = (!self.is_primary).then(||cx.entity().downgrade());
             let raise_topmost = self.is_picker();
             let _ = handle.update(cx, |card, window, cx| {
+                if !follow {
+                    card.attach_owner(self.selected_file.clone());
+                    card.set_return_focus(return_focus);
+                }
                 card.set_command_renderer(renderer, cx);
                 card.register_following(self.quick_preview.clone(), handle);
                 if raise_topmost {
@@ -4351,7 +4386,8 @@ impl Browser {
                 }
             });
         }
-        self.sync_preview_navigation(cx);
+        if follow { self.sync_preview_navigation(cx); }
+        preview_handle.is_some()
     }
     /// Retained refresh rows may paint while a new root ticket is verified.
     /// Actions become available only after that ticket's authoritative view arrives.
@@ -5355,6 +5391,10 @@ impl Browser {
         origin: CommandOrigin,
         cx: &mut Context<Self>,
     ) {
+        if matches!(&source.source,FileDragSource::Space(_)) {
+            self.drop_directory_internal(source,target,expected,Modifiers{control:kind==OperationKind::Copy,shift:kind==OperationKind::Move,..Default::default()},origin,None,cx);
+            return;
+        }
         if !source.claim.valid(){self.operation_error("Selection changed before drag handoff; no operation was started".into(),cx);return;}
         if !source.claim.take(){return;}
         if let FileDragSource::Collection(reference)=&source.source {
@@ -6252,6 +6292,7 @@ impl Render for Browser {
             workspace_host::restore_active_pane_focus(self,w,cx);
         }
         workspace_host::activate_focused_pane(self,w,cx);
+        self.sync_git(w,cx);
         // Hosted/embedded Browsers must never overwrite their owning Host's native title.
         if self.workspace.is_none() {
             let title = self.page_window_title(cx);
@@ -6370,7 +6411,7 @@ impl Render for Browser {
             && self.workspace.is_none()
             && !matches!(
                 self.tabs[self.active].kind,
-                TabKind::Home | TabKind::Recycle | TabKind::Settings
+                TabKind::Home | TabKind::Recycle | TabKind::Settings | TabKind::Space
             )
         {
             crate::window_material::render_backdrop_layers(&window_material, window_opacity, &t, cx)
@@ -6876,7 +6917,7 @@ impl Render for Browser {
                 .when_some(transfer_overlays, |d, panel| d.child(deferred(panel).with_priority(122)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
         }
-        if self.tabs[self.active].kind == TabKind::Home {
+        if matches!(self.tabs[self.active].kind, TabKind::Home | TabKind::Space) {
             let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, &frame, w, cx));
             let ntfs_banner = self.render_ntfs_first_run_banner(cx);
             let page=div().size_full().relative().flex().flex_col()
@@ -6885,7 +6926,10 @@ impl Render for Browser {
                 .child(div().flex_1().min_h_0().child(self.render_home_page(div().h(px(0.)), &frame, w, cx)))
                 .children(picker_footer)
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
+                .when_some(self.render_tag_selection_card(&frame, w, cx), |d, card| d.child(deferred(card).with_priority(125)))
                 .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
+                .when_some(properties_popup, |d, panel| d.child(deferred(panel).with_priority(111)))
+                .when_some(command_palette_popup, |d, panel| d.child(deferred(panel).with_priority(126)))
                 .when_some(transfer_overlays, |d, panel| d.child(deferred(panel).with_priority(122)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
             return workspace_host::mount_panes(self,tabs,page,w,cx);
@@ -6897,7 +6941,10 @@ impl Render for Browser {
                 .child(div().flex_1().min_h_0().child(self.render_recycle_page(top,&frame,w,cx)))
                 .children(picker_footer)
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
+                .when_some(self.render_tag_selection_card(&frame, w, cx), |d, card| d.child(deferred(card).with_priority(125)))
                 .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
+                .when_some(properties_popup, |d, panel| d.child(deferred(panel).with_priority(111)))
+                .when_some(command_palette_popup, |d, panel| d.child(deferred(panel).with_priority(126)))
                 .when_some(transfer_overlays, |d, panel| d.child(deferred(panel).with_priority(122)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
             return workspace_host::mount_panes(self,tabs,page,w,cx);
@@ -7666,7 +7713,7 @@ impl Render for Browser {
         }, w, cx);
         let operation_decision = self.operation_decision_open(cx);
         let operation_overlay = self.render_operation_decision(w, &frame, cx);
-        let isolate_file_actions = operation_decision || self.tags.mode == host_tags::Mode::Selection
+        let isolate_file_actions = operation_decision || self.git_open() || self.tags.mode == host_tags::Mode::Selection
             || self.tags.inline_definition || self.properties.is_some();
         semantic::element(
             main_chrome::workspace_actions(div(), cx)
@@ -7698,7 +7745,7 @@ impl Render for Browser {
                     MouseButton::Left,
                     cx.listener(|s, _, _, _| { s.scroll_drag = None; s.preview_resize = None; }),
                 )
-                .when(operation_decision,conflict_card::isolate_navigation)
+                .when(operation_decision || self.git_open(),conflict_card::isolate_navigation)
                 .on_action(cx.listener(|s, _: &NewTab, _, cx| s.new_navigation_tab(cx)))
                 .on_action(cx.listener(|s, _: &NewFileWindow, _, cx| workspace_host::open_from_browser(s, false, cx)))
                 .on_action(cx.listener(|s, _: &SplitWorkspace, _, cx| workspace_host::request_split(s, cx)))
@@ -7759,7 +7806,7 @@ impl Render for Browser {
                         return;
                     }
                     if s.properties.is_some() || s.properties_requests.pending() {s.close_properties(cx);s.properties_focus_return=false;window.focus(&s.focus);cx.notify();cx.stop_propagation();return;}
-                    if s.dismiss_lock_owners(window, cx) {cx.stop_propagation();return;}
+                    if s.escape_git(cx) || s.dismiss_lock_owners(window, cx) {cx.stop_propagation();return;}
                     if s.cancel_collection_drop(cx) {cx.stop_propagation();return;}
                     if s.dismiss_context_popup(cx) {cx.stop_propagation();return;}
                     if s.cancel_address_edit(window, cx) { cx.stop_propagation(); return; }
@@ -7830,6 +7877,13 @@ impl Render for Browser {
                         return;
                     }
                     if s.operation_decision_open(cx) { return; }
+                    if s.git_open() {
+                        if e.keystroke.key == "escape" {
+                            if !e.is_held { s.escape_git(cx); }
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
                     let mods = e.keystroke.modifiers;
                     if e.keystroke.key == "p" && mods.control && mods.shift && !mods.alt && !mods.platform
                         && s.operations.read(cx).conflict.is_none()
@@ -7888,7 +7942,7 @@ impl Render for Browser {
                     if chrome_ui::route_tab(e,w,cx) { return; }
                     // Card controls and Input have already handled their keys.
                     // Never route the remainder to the obscured file list.
-                    if s.tags.mode == host_tags::Mode::Selection || s.tags.inline_definition { return; }
+                    if s.git_open() || s.tags.mode == host_tags::Mode::Selection || s.tags.inline_definition { return; }
                     if workspace_host::cycle_pane_key(s,e,w,cx) { return; }
                     s.item_interaction.cancel_context();
                     if s.view_menu.open {
@@ -7965,6 +8019,7 @@ impl Render for Browser {
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
                 .when_some(context_popup, |root, menu| root.child(menu))
                 .when_some(self.render_tag_selection_card(&frame,w,cx), |root, card| root.child(deferred(card).with_priority(125)))
+                .when_some(self.render_git(w,cx), |root, panel| root.child(deferred(panel).with_priority(118)))
                 .when_some(lock_owners_popup, |root, panel| root.child(deferred(panel).with_priority(110)))
                 .when_some(properties_popup, |root, panel| root.child(deferred(panel).with_priority(111)))
                 .when_some(command_palette_popup, |root, panel| root.child(deferred(panel).with_priority(126)))
@@ -8405,6 +8460,9 @@ fn main() {
     if std::env::args_os().any(|a| a == "--preview-worker") {
         std::process::exit(fm_application::preview_worker());
     }
+    if let Some(code) = mcp::run_if_requested() {
+        std::process::exit(code);
+    }
     // Share exact legacy Shell decoding with integration status; retain all admission below.
     debug_console::init();
     let args = fm_platform_windows::system_integration::registered_launch_args();
@@ -8789,6 +8847,8 @@ fn main() {
         .spawn(DirectoryRuntime::new);
     let activation = Some(instance.clone());
     let settings_directory = profile.settings_directory.clone();
+    let mcp_settings_dir = profile.settings_directory.clone();
+    let mcp_data_dir = profile.data_directory.clone();
     fm_application::view_thumbnails::persist_thumbnails(loaded.snapshot.preferences.view.thumbnails.persist);
     gpui::set_hardware_rendering_enabled(loaded.snapshot.preferences.runtime.hardware_rendering);
     let application = Application::new().with_assets(ui_icons::Assets);
@@ -8836,6 +8896,7 @@ fn main() {
         workspace_policy::install_initial_launch(launch_target, cx);
         updates::install(update_owner, ops.clone(), cx);
         app_lifecycle::install(ops.clone(),activation,cx);
+        app_lifecycle::install_mcp_bridge(&mcp_settings_dir, &mcp_data_dir, cx);
         quick_hotkey::install(root.clone(),target.clone(),folder_default,theme.clone(),ops.clone(),display,cx);
         {
             let (explicit, auto) = {
@@ -8853,6 +8914,7 @@ fn main() {
                     matches!(
                         snap.folder,
                         Ok(fm_platform_windows::system_integration::toggle_policy::State::On
+                            | fm_platform_windows::system_integration::toggle_policy::State::DefaultOnly
                             | fm_platform_windows::system_integration::toggle_policy::State::MovedPortable)
                     )
                 });

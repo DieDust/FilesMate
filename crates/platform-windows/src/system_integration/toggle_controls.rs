@@ -9,7 +9,7 @@ impl Controls {
  pub fn refresh(&mut self)->bool{if self.busy{return false;}self.busy=true;true}
  pub fn request(&mut self,k:Toggle)->Option<bool>{
   if self.busy{return None;}
-  let on=match self.state(k)?{Ok(State::Off)=>true,Ok(_)=>false,Err(_)=>return None};
+  let on=match self.state(k)?{Ok(State::Off|State::MovedInstalled)=>true,Ok(State::Unowned)|Err(_)=>return None,Ok(_)=>false};
   self.busy=true;self.failure=None;Some(on)
  }
  pub fn finish(&mut self,startup:Result<State,String>,folder:Result<State,String>,error:Option<String>){
@@ -50,11 +50,13 @@ pub fn startup_registered(state: Option<&Result<State,String>>) -> bool {
 pub struct Presentation {pub label: &'static str,pub detail:String,pub checked:bool}
 pub fn presentation(kind:Toggle,state:Option<&Result<State,String>>,busy:bool,tr:fn(&'static str)->&'static str)->Presentation {
  let label=tr(match kind {Toggle::Startup=>"开机启动登记",Toggle::DefaultFolders=>"默认资源管理器",Toggle::RecycleBin=>"integration.desktop_recycle_bin"});
- let checked=if kind==Toggle::Startup {startup_registered(state)}else{matches!(state,Some(Ok(State::On|State::MovedPortable)))};
+ let checked=if kind==Toggle::Startup {startup_registered(state)}else{matches!(state,Some(Ok(State::On|State::MovedPortable|State::DefaultOnly)))};
  let key=if busy {"更新中…"}else{match (kind,state) {
   (_,None)=>"",
   (Toggle::Startup,Some(Err(error))) if error == super::INSTALLED_COPY_REQUIRED => "仅安装版可用",
   (_,Some(Err(error))) if error == super::INSTALLED_COPY_REQUIRED => "",
+  (_,Some(Err(error))) if error=="恢复记录属于另一安装路径"=>"integration.other_copy",
+  (_,Some(Err(error))) if error=="原便携版仍可用，请在原位置关闭默认资源管理器"=>"integration.other_portable",
   (_,Some(Err(error)))=>return Presentation{label,detail:format!("{}: {}",tr("无法读取系统集成状态"),error),checked},
   (Toggle::Startup,Some(Ok(State::On)))=>"已登记，Windows允许启动",
   (Toggle::Startup,Some(Ok(State::WindowsUnknown)))=>"已登记；Windows是否允许运行尚未确认，可关闭开关取消登记",
@@ -64,7 +66,10 @@ pub fn presentation(kind:Toggle,state:Option<&Result<State,String>>,busy:bool,tr
   (Toggle::Startup,Some(Ok(State::Recovery)))=>"登记未完成；点击开关恢复原状态后可重新登记",
   (_,Some(Ok(State::WindowsUnknown)))=>"Windows 状态未知",
   (_,Some(Ok(State::Disabled)))=>"Windows 已禁用",
-  (_,Some(Ok(State::Conflict)))=>"登记已变化",
+  (_,Some(Ok(State::Unowned)))=>"integration.unowned",
+  (_,Some(Ok(State::MovedInstalled)))=>"integration.relink",
+  (_,Some(Ok(State::DefaultOnly)))=>"integration.default_only",
+  (_,Some(Ok(State::Conflict)))=>"integration.restore_conflict",
   (_,Some(Ok(State::Recovery)))=>"待恢复",
   (Toggle::DefaultFolders,Some(Ok(State::MovedPortable)))=>"原便携目录已不可用。关闭此开关可恢复原设置。重新开启会登记当前位置。",
   _=>"",
@@ -72,7 +77,15 @@ pub fn presentation(kind:Toggle,state:Option<&Result<State,String>>,busy:bool,tr
  Presentation{label,detail:if key.is_empty(){String::new()}else{tr(key).to_owned()},checked}
 }
 pub fn failure_detail(error:&str,tr:fn(&'static str)->&'static str)->String {
- format!("{}: {}",tr("系统集成操作失败"),error)
+ let cause=match error {
+  "登记不属于本安装路径"|"已有其他路径或未认领的登记，未覆盖"=>tr("integration.unowned"),
+  "恢复记录属于另一安装路径"=>tr("integration.other_copy"),
+  "原便携版仍可用，请在原位置关闭默认资源管理器"=>tr("integration.other_portable"),
+  "登记未完成或已变化，请先关闭恢复"=>tr("integration.restore_conflict"),
+  "文件夹打开方式已由其他程序配置"=>tr("integration.open_changed"),
+  _=>error,
+ };
+ format!("{}: {}",tr("系统集成操作失败"),cause)
 }
 #[cfg(test)] mod presentation_tests {
  use super::*;

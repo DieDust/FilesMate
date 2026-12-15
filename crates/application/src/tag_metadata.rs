@@ -224,6 +224,21 @@ fn verify_catalog(db: &Connection) -> Result<()> {
 impl Store {
     /// Explicit data root only. Never opens, imports or mutates metadata.db.
     pub fn open(data_root: &Path) -> Result<Self> { Self::open_inner(data_root,true) }
+    /// Read an existing catalog without creating or migrating the user's database.
+    pub fn open_read_only(data_root: &Path) -> Result<Option<Self>> {
+        if !data_root.is_absolute() {
+            return Err("Tag data root must be absolute".into());
+        }
+        let path = data_root.join("metadata-v1").join("tags.sqlite3");
+        if !path.try_exists().map_err(|e| file_error("inspect catalog", e))? {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
+        db.busy_timeout(Duration::from_millis(250)).map_err(error)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;").map_err(error)?;
+        verify_catalog(&db)?;
+        Ok(Some(Self { db, path }))
+    }
     /// Existing converted catalog only; never creates a missing native tag store.
     pub fn open_existing(data_root: &Path) -> Result<Self> { Self::open_inner(data_root,false) }
     fn open_inner(data_root: &Path, create:bool) -> Result<Self> {
@@ -238,12 +253,7 @@ impl Store {
                 initialize_catalog(&directory, &path)?;
             }
         }
-        {
-            let read = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(error)?;
-            read.busy_timeout(Duration::from_millis(250)).map_err(error)?;
-            verify_catalog(&read)?;
-        }
+        Self::open_read_only(data_root)?.ok_or("Tag catalog not found")?;
         // Validate the owned catalog before applying any writable pragmas.
         // This happens on the same connection used for subsequent writes.
         let mut db =

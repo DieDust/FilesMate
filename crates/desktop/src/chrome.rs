@@ -36,6 +36,11 @@ impl Browser {
         if key == "toolbar-paste" && crate::transfer_ui::remote_clipboard_available(cx) {
             return ui_catalog::CommandState::enabled(self.ready_paste_target(cx).is_some());
         }
+        if let Some(page) = &tab.space_page
+            && matches!(key, "back" | "forward" | "up" | "parent" | "refresh")
+        {
+            return ui_catalog::CommandState::enabled(!tab.sleeping && page.read(cx).navigation_enabled(key));
+        }
         // These pages have no filesystem parent or directory history.
         // Keep the shared navigation controls and let each page own Refresh.
         if matches!(tab.kind, TabKind::Home | TabKind::Search | TabKind::Recycle)

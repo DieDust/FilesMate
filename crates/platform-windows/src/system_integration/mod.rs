@@ -60,7 +60,7 @@ fn toggle_plan(kind: toggle_policy::Toggle) -> Result<toggle_policy::Plan, Strin
     let mode = LaunchMode::folder_launch(args.get(1..).unwrap_or(&[]), metadata.is_some())
         .ok_or(INSTALLED_COPY_REQUIRED)?;
     let path = exe.to_str().ok_or("程序路径不可引用")?;
-    match (kind, mode) {
+    let plan = match (kind, mode) {
         (_, LaunchMode::Installed) => toggle_policy::Plan::new(path, kind),
         (toggle_policy::Toggle::DefaultFolders | toggle_policy::Toggle::RecycleBin, LaunchMode::Portable) => {
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -81,20 +81,20 @@ fn toggle_plan(kind: toggle_policy::Toggle) -> Result<toggle_policy::Plan, Strin
             }
         }
         _ => Err(INSTALLED_COPY_REQUIRED.into()),
-    }
+    }?;
+    plan.resolve_folder(&mut toggle_native::CurrentUser)
 }
 #[cfg(windows)] pub fn toggle_snapshot()->ToggleSnapshot {
  let result=(||{
   let _guard=SERIAL.lock().map_err(|_|"系统集成忙碌状态不可用".to_owned())?;
   Ok::<_,String>(ToggleSnapshot{
-   startup:toggle_plan(toggle_policy::Toggle::Startup).and_then(|p|p.status(&mut toggle_native::CurrentUser)),
-   folder:toggle_plan(toggle_policy::Toggle::DefaultFolders).and_then(|plan| {
-       let _folder = toggle_native::FolderRegistrationLock::acquire()?;
-       plan.status(&mut toggle_native::CurrentUser)
+   startup:toggle_plan(toggle_policy::Toggle::Startup).and_then(|p|p.control_status(&mut toggle_native::CurrentUser)),
+   folder:toggle_native::FolderRegistrationLock::acquire().and_then(|_guard| {
+       toggle_plan(toggle_policy::Toggle::DefaultFolders)?.control_status(&mut toggle_native::CurrentUser)
    }),
    recycle:toggle_plan(toggle_policy::Toggle::RecycleBin).and_then(|plan| {
        let _folder = toggle_native::FolderRegistrationLock::acquire()?;
-       plan.status(&mut toggle_native::CurrentUser)
+       plan.control_status(&mut toggle_native::CurrentUser)
    }),
   })
  })();
@@ -118,7 +118,7 @@ pub fn sync_recycle_bin(choice: Option<bool>) -> Result<(), String> {
     let mut registry = toggle_native::CurrentUser;
     let enabled = match choice {
         Some(enabled) => enabled,
-        None => toggle_plan(Toggle::DefaultFolders)?.status(&mut registry)? == State::On,
+        None => matches!(toggle_plan(Toggle::DefaultFolders)?.status(&mut registry)?, State::On | State::DefaultOnly),
     };
     let status = plan.status(&mut registry)?;
     let result = if enabled {
@@ -151,7 +151,7 @@ pub fn sync_recycle_bin(_: Option<bool>) -> Result<(), String> {
  let _folder = toggle_native::FolderRegistrationLock::acquire()?;
  let exe=std::env::current_exe().map_err(|e|e.to_string())?;
  let plan=toggle_policy::Plan::new(exe.to_str().ok_or("安装路径不可引用")?,toggle_policy::Toggle::DefaultFolders)?;
- let folders=plan.restore_owned_folders(&mut toggle_native::CurrentUser);
+ let folders=plan.resolve_folder(&mut toggle_native::CurrentUser)?.restore_owned_folders(&mut toggle_native::CurrentUser);
  let recycle=toggle_policy::Plan::new(exe.to_str().ok_or("安装路径不可引用")?,toggle_policy::Toggle::RecycleBin)?
      .restore_owned_folders(&mut toggle_native::CurrentUser);
  toggle_native::notify_folder_associations();

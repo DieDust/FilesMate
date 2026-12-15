@@ -4,7 +4,7 @@ use super::policy::LaunchMode;
 use std::{borrow::Cow, path::Path};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Toggle {Startup,DefaultFolders,RecycleBin}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum State {Off,On,WindowsUnknown,Disabled,Conflict,Recovery,MovedPortable}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum State {Off,On,WindowsUnknown,Disabled,Conflict,Recovery,MovedPortable,MovedInstalled,DefaultOnly,Unowned}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)] pub enum Gate {Enabled,Disabled,#[default] Unknown}
 #[derive(Clone,Debug,PartialEq,Eq)] pub struct Raw {pub kind:u32,pub bytes:Vec<u8>}
 impl Raw {pub fn sz(s:&str)->Self{Self{kind:1,bytes:s.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect()}}}
@@ -16,6 +16,8 @@ pub(super) const RECYCLE_BIN: &str = r"Software\Classes\CLSID\{645FF040-5081-101
 pub const RUN:&str=r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const JOURNAL:&str=r"Software\FilesMate\IntegrationV2";
 pub const DEFAULT_VERB:&str="FilesMate.DefaultFolder";
+// A separate, fixed verb leaves an unowned or extended handler intact.
+pub(super) const SECONDARY_VERB:&str="FilesMate.OpenFolder";
 #[derive(Clone,Debug)] pub struct Entry {pub key:String,pub name:String,pub value:Raw,pub replaceable:bool}
 pub trait Backend {
  fn read(&mut self,key:&str,name:&str)->Result<Option<Raw>,String>;
@@ -23,8 +25,11 @@ pub trait Backend {
  fn checked_write(&mut self,key:&str,name:&str,expected:Option<&Raw>,new:Option<&Raw>)->Result<(),String>;
  fn startup_gate(&mut self)->Result<Gate,String>;
  /// Reject unknown handlers/subkeys and a merged machine-level verb contract.
- fn folder_contract(&mut self)->Result<bool,String>;
+ fn folder_contract(&mut self,verb_name:&str)->Result<bool,String>;
+ /// A Windows delegate may own the literal open verb without preventing a separate default verb.
+ fn explicit_open_contract(&mut self)->Result<bool,String> { Ok(true) }
  fn recycle_contract(&mut self)->Result<bool,String> { Ok(true) }
+ fn installed_target_missing(&mut self, _exe: &Path) -> Result<bool, String> { Ok(false) }
  fn portable_target_missing(&mut self, exe: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(exe) {
         Ok(_) => Ok(false),
@@ -33,7 +38,7 @@ pub trait Backend {
     }
  }
 }
-#[derive(Clone,Debug)] pub struct Plan {pub owner:String,pub toggle:Toggle,pub entries:Vec<Entry>,launch:LaunchMode}
+#[derive(Clone,Debug)] pub struct Plan {pub owner:String,pub toggle:Toggle,pub entries:Vec<Entry>,launch:LaunchMode,verb:&'static str}
 
 struct Journal<'a> {
     raw: Raw,
@@ -52,6 +57,9 @@ impl Plan {
     Self::for_launch(exe, Toggle::RecycleBin, LaunchMode::Portable)
  }
  fn for_launch(exe: &str, toggle: Toggle, mode: LaunchMode) -> Result<Self, String> {
+    Self::with_verb(exe, toggle, mode, DEFAULT_VERB)
+ }
+ fn with_verb(exe: &str, toggle: Toggle, mode: LaunchMode, verb: &'static str) -> Result<Self, String> {
   if !Path::new(exe).is_absolute() || exe.contains(['"','\0','\r','\n','%']) || !exe.to_ascii_lowercase().ends_with(".exe"){return Err("程序路径不可登记".into());}
   let launch=format!("\"{exe}\" {}", mode.flag());
   let mut entries=Vec::new();
@@ -67,19 +75,35 @@ impl Plan {
   }else{
    let command=Raw::sz(&format!("{launch} --open \"%1\""));
    for key in [DIRECTORY,FOLDER]{
-    let verb=format!("{key}\\{DEFAULT_VERB}");
+    let verb=format!("{key}\\{verb}");
     entries.push(Entry{key:verb.clone(),name:"FilesMate.Owner".into(),value:Raw::sz(exe),replaceable:false});
     entries.push(Entry{key:verb.clone(),name:String::new(),value:Raw::sz("Open in FilesMate"),replaceable:false});
     entries.push(Entry{key:format!("{verb}\\command"),name:String::new(),value:command.clone(),replaceable:false});
    }
    // Publish selectors after the corresponding commands can be read back.
-   for key in [DIRECTORY,FOLDER]{entries.push(Entry{key:key.into(),name:String::new(),value:Raw::sz(DEFAULT_VERB),replaceable:true});}
+   for key in [DIRECTORY,FOLDER]{entries.push(Entry{key:key.into(),name:String::new(),value:Raw::sz(verb),replaceable:true});}
    // The original receipt is a prefix. Apps can request the literal `open`
    // verb even when they detect a different default verb on Directory.
-   entries.push(Entry{key:DIRECTORY_OPEN_COMMAND.into(),name:String::new(),value:command,replaceable:true});
+   if verb==DEFAULT_VERB {
+    entries.push(Entry{key:DIRECTORY_OPEN_COMMAND.into(),name:String::new(),value:command,replaceable:true});
+   }
   }
   if exe.len()>65536||entries.iter().any(|entry|entry.value.bytes.len()>65536){return Err("登记命令超过可恢复的长度限制".into());}
-  Ok(Self{owner:exe.into(),toggle,entries,launch:mode})
+  Ok(Self{owner:exe.into(),toggle,entries,launch:mode,verb})
+ }
+ // Select a plan while holding the registration lock. Never switch verbs
+ // underneath a receipt. Its full owner, keys and commands are validated by journal().
+ pub(super) fn resolve_folder(self, b: &mut impl Backend) -> Result<Self,String> {
+    if self.toggle != Toggle::DefaultFolders { return Ok(self); }
+    let secondary = match b.read(JOURNAL,self.journal_name())? {
+        Some(raw) => {
+            let (_,mut targets) = receipt_header(&raw)?;
+            blob(&mut targets)? == format!(r"{DIRECTORY}\{SECONDARY_VERB}").as_bytes()
+        }
+        None => self.status(b)? == State::Conflict,
+    };
+    if secondary { Self::with_verb(&self.owner,self.toggle,self.launch,SECONDARY_VERB) }
+    else { Ok(self) }
  }
  pub fn journal_name(&self)->&'static str {match self.toggle{Toggle::Startup=>"Startup",Toggle::DefaultFolders=>"DefaultFolders",Toggle::RecycleBin=>"RecycleBin"}}
  fn values(&self,b:&mut impl Backend)->Result<Vec<Option<Raw>>,String>{self.entries.iter().map(|e|b.read(&e.key,&e.name)).collect()}
@@ -88,46 +112,84 @@ impl Plan {
     let (owner, targets) = receipt_header(&raw)?;
     let registered = if owner == self.owner {
         Cow::Borrowed(self)
-    } else if self.launch == LaunchMode::Portable {
-        Cow::Owned(Self::for_launch(owner, self.toggle, LaunchMode::Portable)?)
+    } else if self.launch == LaunchMode::Portable || self.toggle == Toggle::DefaultFolders {
+        Cow::Owned(Self::with_verb(owner, self.toggle, self.launch, self.verb)?)
     } else {
         return Err("恢复记录属于另一安装路径".into());
     };
     let before = registered.decode_targets(targets)?;
-    if registered.owner != self.owner && !b.portable_target_missing(Path::new(&registered.owner))? {
-        return Err("原便携版仍可用，请在原位置关闭默认资源管理器".into());
+    if registered.owner != self.owner {
+        let previous = Path::new(&registered.owner);
+        match self.launch {
+            LaunchMode::Portable if !b.portable_target_missing(previous)? =>
+                return Err("原便携版仍可用，请在原位置关闭默认资源管理器".into()),
+            LaunchMode::Installed if previous.file_name()!=Path::new(&self.owner).file_name()
+                || !b.installed_target_missing(previous)? =>
+                return Err("恢复记录属于另一安装路径".into()),
+            _ => {}
+        }
     }
     Ok(Some(Journal { raw, before, registered }))
  }
+ // Only an owned receipt gives the switch a meaningful restore action.
+ pub(super) fn control_status(&self,b:&mut impl Backend)->Result<State,String>{
+  let state=self.status(b)?;
+  if state==State::Conflict && self.journal(b)?.is_none(){return Ok(State::Unowned);}
+  Ok(state)
+ }
  pub fn status(&self,b:&mut impl Backend)->Result<State,String>{
-  if self.toggle==Toggle::DefaultFolders&&!b.folder_contract()?{return Ok(State::Conflict);}
+  if self.toggle==Toggle::DefaultFolders&&!b.folder_contract(self.verb)?{return Ok(State::Conflict);}
   if self.toggle==Toggle::RecycleBin&&!b.recycle_contract()?{return Ok(State::Conflict);}
   let current=self.values(b)?;
   let Some(Journal { before, registered, .. })=self.journal(b)? else {
    return Ok(if current.iter().zip(&self.entries).any(|(v,e)|v.is_some()&&(!e.replaceable||self.toggle!=Toggle::RecycleBin&&v.as_ref()==Some(&e.value))){State::Conflict}else{State::Off});
   };
-  if registered.owner != self.owner { return Ok(State::MovedPortable); }
-  if current.iter().zip(&self.entries).all(|(v,e)|v.as_ref()==Some(&e.value)) {
-   if before.len()!=self.entries.len(){return Ok(State::Recovery);}
+  if registered.owner != self.owner {
+   if self.launch==LaunchMode::Portable { return Ok(State::MovedPortable); }
+   // Only offer an explicit relink if the original opted-in values still match.
+   if !current.iter().zip(&registered.entries).take(before.len()).all(|(v,e)|v.as_ref()==Some(&e.value)) {
+    return Err("恢复记录属于另一安装路径".into());
+   }
+   return Ok(State::MovedInstalled);
+  }
+  if current.iter().zip(&self.entries).take(before.len()).all(|(v,e)|v.as_ref()==Some(&e.value)) {
+   if self.toggle==Toggle::DefaultFolders && (self.verb==SECONDARY_VERB || before.len()!=self.entries.len() || !b.explicit_open_contract()?) {
+    return Ok(State::DefaultOnly);
+   }
    return Ok(if self.toggle==Toggle::Startup {match b.startup_gate()?{Gate::Enabled=>State::On,Gate::Disabled=>State::Disabled,Gate::Unknown=>State::WindowsUnknown}}else{State::On});
   }
   Ok(if current.iter().zip(&before).all(|(a,z)|a==z){State::Recovery}else{State::Conflict})
  }
  pub fn set(&self,b:&mut impl Backend,on:bool)->Result<State,String>{
   if !on{return self.restore(b);}
-  if self.journal(b)?.is_some(){return match self.status(b)?{s@ (State::On|State::WindowsUnknown|State::Disabled)=>Ok(s),_=>Err("登记未完成或已变化，请先关闭恢复".into())};}
+  if self.journal(b)?.is_some(){
+   match self.status(b)? {
+    State::MovedInstalled => { self.restore(b)?; }
+    s @ (State::On|State::WindowsUnknown|State::Disabled|State::DefaultOnly) => return Ok(s),
+    _ => return Err("登记未完成或已变化，请先关闭恢复".into()),
+   }
+  }
   if self.status(b)?!=State::Off{return Err("已有其他路径或未认领的登记，未覆盖".into());}
   if self.toggle==Toggle::Startup && b.startup_gate()?==Gate::Disabled{return Err("Windows 策略已禁用自启".into());}
-  let before=self.values(b)?;
+  let mut before=self.values(b)?;
   if before.iter().zip(&self.entries).any(|(v,e)|v.is_some()&&(!e.replaceable||self.toggle!=Toggle::RecycleBin&&v.as_ref()==Some(&e.value))){return Err("登记读取期间已变化，未接管".into());}
+  // Keep a foreign handler intact. The reversible default-verb receipt is the
+  // original eight-value prefix, without the optional Directory open command.
+  let explicit=self.entries.last().is_some_and(|e|e.key==DIRECTORY_OPEN_COMMAND);
+  if explicit && !b.explicit_open_contract()? {before.pop();}
   let record=self.encode(&before);
   b.checked_write(JOURNAL,self.journal_name(),None,Some(&record))?;
   // The durable record must exist before touching a target, including write-after-error recovery.
   if b.read(JOURNAL,self.journal_name())?.as_ref()!=Some(&record){return Err("恢复记录回读失败".into());}
   let operation:Result<State,String>=(||{
-   for (e,old) in self.entries.iter().zip(&before){b.checked_write(&e.key,&e.name,old.as_ref(),Some(&e.value))?;}
+   for (e,old) in self.entries.iter().zip(&before){
+    if e.key==DIRECTORY_OPEN_COMMAND && !b.explicit_open_contract()? {
+     return Err("文件夹打开方式已由其他程序配置".into());
+    }
+    b.checked_write(&e.key,&e.name,old.as_ref(),Some(&e.value))?;
+   }
    let state=self.status(b)?;
-   if matches!(state,State::On|State::WindowsUnknown|State::Disabled){Ok(state)}else{Err("写入后状态未确认".into())}
+   if matches!(state,State::On|State::WindowsUnknown|State::Disabled|State::DefaultOnly){Ok(state)}else{Err("写入后状态未确认".into())}
   })();
   match operation {
    Ok(s)=>Ok(s),
@@ -137,13 +199,15 @@ impl Plan {
  /// Extend an existing opt-in after an upgrade, keeping the original undo data.
  pub(super) fn upgrade_default_folders(&self,b:&mut impl Backend)->Result<bool,String>{
   debug_assert_eq!(self.toggle,Toggle::DefaultFolders);
-  let Some(Journal { raw: old_receipt, mut before, .. })=self.journal(b)? else{return Ok(false)};
+  let Some(Journal { raw: old_receipt, mut before, registered })=self.journal(b)? else{return Ok(false)};
+  if registered.owner != self.owner {return Ok(false);}
   let Some(open)=self.entries.get(before.len()) else{return Ok(false)};
+  if !b.explicit_open_contract()? {return Ok(false);}
   let current=self.values(b)?;
   if !current.iter().zip(&self.entries).take(before.len()).all(|(v,e)|v.as_ref()==Some(&e.value)){
    return Ok(false);
   }
-  if !b.folder_contract()?{return Err("文件夹打开方式已由其他程序配置".into());}
+  if !b.folder_contract(self.verb)?{return Err("文件夹打开方式已由其他程序配置".into());}
   let prior_open=current[before.len()].as_ref();
   if prior_open==Some(&open.value){return Err("文件夹打开方式缺少归属记录".into());}
   before.push(prior_open.cloned());
@@ -160,7 +224,7 @@ impl Plan {
  pub(super) fn restore_owned_folders(&self,b:&mut impl Backend)->Result<(),String>{
   debug_assert!(matches!(self.toggle, Toggle::DefaultFolders | Toggle::RecycleBin));
   let receipt=self.journal(b);
-  if matches!(&receipt,Ok(Some(_))) {return self.restore(b).map(|_|());}
+  if matches!(&receipt,Ok(Some(j)) if j.registered.owner==self.owner) {return self.restore(b).map(|_|());}
   // A different installation may own the user's selection. Only refuse
   // removal if an exact command still points at this executable.
   for entry in self.entries.iter().filter(|entry|entry.key.ends_with(r"\command")){
@@ -201,7 +265,7 @@ impl Plan {
  fn decode_targets(&self, mut p: &[u8]) -> Result<Vec<Option<Raw>>, String> {
   let mut before=Vec::new();
   for e in &self.entries {
-   if p.is_empty() && self.launch == LaunchMode::Installed && e.key==DIRECTORY_OPEN_COMMAND { break; }
+   if p.is_empty() && e.key==DIRECTORY_OPEN_COMMAND { break; }
    if blob(&mut p)?!=e.key.as_bytes()||blob(&mut p)?!=e.name.as_bytes()||number(&mut p)?!=e.value.kind||blob(&mut p)?!=e.value.bytes{return Err("恢复记录目标不匹配".into());}
    before.push(match take(&mut p,1)?[0]{0=>None,1=>Some(Raw{kind:number(&mut p)?,bytes:blob(&mut p)?.to_vec()}),_=>return Err("恢复记录标记错误".into())});
   }

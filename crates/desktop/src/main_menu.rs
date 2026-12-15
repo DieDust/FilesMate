@@ -772,6 +772,11 @@ impl Browser {
         let owner_directory=self.tabs.get(self.active)
             .filter(|tab|tab.kind==TabKind::Directory&&!tab.sleeping&&!tab.unavailable)
             .and_then(|tab|tab.root_file.clone());
+        if let Some(directory) = &owner_directory {
+            let root = directory.path.clone();
+            rows.push(b.item(68672, tr("磁盘空间分析"), Glyph::View.into(), true, None,
+                move |s, cx| s.analyze_space(root.clone(), cx)));
+        }
         rows.push(b.item(68657,fm_settings::localization::tr("当前目录占用"),Glyph::Info.into(),owner_directory.is_some(),None,move|s,cx|{
             if let Some(directory)=&owner_directory{s.open_lock_owners(vec![directory.clone()],cx);}
         }));

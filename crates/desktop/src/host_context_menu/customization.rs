@@ -57,7 +57,7 @@ fn flatten(items:Vec<Item>,level:MenuLevel,out:&mut Vec<(String,MenuLevel,Item)>
  for row in items {
   if row.id == 73201 {if let Kind::Submenu(children)=row.kind {flatten(children,MenuLevel::Secondary,out,rest,transfer,extra_tools,native_keys);}continue;}
   if row.id == super::SEND_TO_DEVICE_MENU_ID { *transfer = Some(row); continue; }
-  if matches!(row.id, super::EXTRACT_SUBFOLDER_ID | super::EXTRACT_CURRENT_ID | super::FILE_HASH_ID) {
+  if matches!(row.id, super::EXTRACT_SUBFOLDER_ID | super::EXTRACT_CURRENT_ID | super::FILE_HASH_ID | super::SPACE_MAP_ID) {
       extra_tools.push(row);
       continue;
   }

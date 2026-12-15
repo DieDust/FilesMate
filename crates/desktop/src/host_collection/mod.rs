@@ -61,7 +61,7 @@ pub fn reconcile_receipts(changes:&[fm_application::LocationChange],cx:&mut App)
 }
 impl Browser {
     fn collection_available(&self) -> bool {
-        self.is_primary && matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search | TabKind::Recycle)
+        self.is_primary && matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search | TabKind::Recycle | TabKind::Space)
     }
     pub(super) fn sync_collection(&mut self,cx:&App) {
         let latest=&self.preferences.read(cx).prefs.collection;

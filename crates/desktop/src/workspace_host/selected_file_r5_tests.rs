@@ -1,17 +1,16 @@
 use super::{Controller, model, selected};
 use fm_contracts::{Cancel, Entry, Lane, Ticket};
 
-fn fixture() -> (Controller, Vec<Entry>, std::path::PathBuf) {
-    let root = std::env::temp_dir().join(format!("fm-r5-preview-controller-{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    std::fs::create_dir(&root).unwrap();
+fn fixture() -> (Controller, Vec<Entry>, tempfile::TempDir) {
+    let dir = tempfile::Builder::new().prefix("fm-r5-preview-controller-").tempdir().unwrap();
+    let root = dir.path();
     let entries = (0..3).map(|index| {
         let path = root.join(format!("fixture-{index}.txt"));
         std::fs::write(&path, format!("owned-preview-fixture-{index}\n")).unwrap();
         fm_platform_windows::inspect(&path).unwrap()
     }).collect();
     println!("R5_PREVIEW_FIXTURE={}", root.display());
-    (Controller::default(), entries, root)
+    (Controller::default(), entries, dir)
 }
 fn capture(controller: &mut Controller, entry: &Entry, pane: u64) {
     let captured = selected(entry, model::Owner { window: 950, tab: 1, pane }, Default::default());
@@ -22,7 +21,7 @@ fn ticket(generation: u64) -> Ticket { Ticket { session: 950, lane: Lane::Previe
 
 #[test]
 fn r5_native_close_revokes_model_request_and_worker_without_publishing() {
-    let (mut controller, entries, _) = fixture();
+    let (mut controller, entries, _dir) = fixture();
     capture(&mut controller, &entries[0], 1);
     let cancel = Cancel::default();
     assert!(controller.begin(ticket(1), cancel.clone(), model::DataLane::CardPreview));
@@ -38,7 +37,7 @@ fn r5_native_close_revokes_model_request_and_worker_without_publishing() {
 
 #[test]
 fn r5_native_pin_detach_keeps_worker_but_revokes_shared_result() {
-    let (mut controller, entries, _) = fixture();
+    let (mut controller, entries, _dir) = fixture();
     capture(&mut controller, &entries[0], 1);
     let worker = Cancel::default();
     assert!(controller.begin(ticket(1), worker.clone(), model::DataLane::CardPreview));
@@ -57,7 +56,7 @@ fn r5_native_pin_detach_keeps_worker_but_revokes_shared_result() {
 
 #[test]
 fn r5_native_rapid_pane_and_file_switch_isolates_two_hundred_old_results() {
-    let (mut controller, entries, _) = fixture();
+    let (mut controller, entries, _dir) = fixture();
     let mut stale = Vec::new();
     for generation in 1..=200 {
         capture(&mut controller, &entries[(generation as usize - 1) % 3], generation % 2 + 1);
@@ -79,7 +78,7 @@ fn r5_native_rapid_pane_and_file_switch_isolates_two_hundred_old_results() {
 
 #[test]
 fn r5_native_current_model_and_native_payload_share_one_atomic_budget() {
-    let (mut controller, entries, _) = fixture();
+    let (mut controller, entries, _dir) = fixture();
     capture(&mut controller, &entries[0], 1);
     let baseline = controller.model.retained_bytes();
     controller.model.retain_native(123, true, model::MAX_HOST_BYTES - baseline - 512).unwrap();
@@ -96,7 +95,7 @@ fn r5_native_current_model_and_native_payload_share_one_atomic_budget() {
 
 #[test]
 fn r5_native_same_selection_metadata_cannot_bypass_content_budget() {
-    let (mut controller, entries, _) = fixture();
+    let (mut controller, entries, _dir) = fixture();
     capture(&mut controller, &entries[0], 1);
     let initial = controller.current().unwrap();
     let base = initial.retained_bytes();
@@ -116,7 +115,7 @@ fn r5_native_same_selection_metadata_cannot_bypass_content_budget() {
 #[test]
 fn r5_native_async_metadata_and_tags_charge_owned_capacity_before_publication() {
     for tags in [false, true] {
-        let (mut controller, entries, _) = fixture();
+        let (mut controller, entries, _dir) = fixture();
         capture(&mut controller, &entries[0], 1);
         let baseline = controller.model.retained_bytes();
         controller.model.retain_native(123, true, model::MAX_HOST_BYTES - baseline - 512).unwrap();

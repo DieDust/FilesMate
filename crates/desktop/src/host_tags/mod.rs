@@ -774,9 +774,51 @@ impl Browser {
             Err(error) => self.tag_failure(error, cx),
         }
     }
+    pub(crate) fn open_tag_for_located_files(&mut self, files: Vec<LocatedFile>, cx: &mut Context<Self>) {
+        if files.is_empty() || files.len() > metadata::FILE_BATCH_LIMIT { return; }
+        if self.tags.controller.is_none() { self.poll_tags(cx); }
+        let Some(revision) = self.tags.catalog.as_ref().map(|c| c.revision) else {
+            self.operation_notice(fm_settings::localization::tr("标签暂不可用").into(), cx);
+            return;
+        };
+        if !self.tags.ready() {
+            self.operation_notice(fm_settings::localization::tr("标签暂不可用").into(), cx);
+            return;
+        }
+        self.close_chrome_menu();
+        self.collection.set_open(false, false);
+        self.tags.capture = None;
+        self.tags.pending_capture = false;
+        self.tags.show_definition = true;
+        self.tags.editing = None;
+        self.tags.error.clear();
+        self.tags.notice.clear();
+        self.replace_tag_input(TextBuffer::default(), cx);
+        match self.tags.controller.as_mut().unwrap().capture_result_selection(revision, files.clone()) {
+            Ok(()) => {
+                self.tags.result_edit = Some(files);
+                self.accessibility_epoch += 1;
+                record(serde_json::json!({"event":"tag_editor_open","selected":self.tags.result_edit.as_ref().unwrap().len(),"revision":revision}));
+                cx.notify();
+            }
+            Err(error) => self.tag_failure(error, cx),
+        }
+    }
+    pub(crate) fn refresh_tag_catalog(&mut self, cx: &mut Context<Self>) {
+        if let Some(controller) = self.tags.controller.as_mut() {
+            let _ = controller.refresh();
+            cx.notify();
+        }
+    }
     fn close_tag_card(&mut self, cx: &mut Context<Self>) {
         if self.tags.result_edit.take().is_some() {
             if let Some(controller) = self.tags.controller.as_mut() { controller.clear_selection(); }
+            if self.tags.mode == Mode::Closed {
+                if let Some(field) = self.tags.input.take() {
+                    field.update(cx, |input, cx| input.retire(cx));
+                }
+                self.tags.show_definition = false;
+            }
             self.accessibility_epoch += 1;
             cx.notify();
         } else { self.close_tag_page(cx); }

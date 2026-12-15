@@ -82,7 +82,7 @@ impl Browser {
                     return drag.claim.valid() && match &drag.source {
                         FileDragSource::Collection(reference) => reference.preview_references(&prefs, Surface::Bar, cx)
                             != ReferenceDropPreview::Rejected,
-                        FileDragSource::Directory { .. } => (1..=DIRECTORY_OPERATION_LIMIT).contains(&drag.count),
+                        FileDragSource::Space(_) | FileDragSource::Directory { .. } => (1..=DIRECTORY_OPERATION_LIMIT).contains(&drag.count),
                     };
                 }
                 value.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
@@ -129,7 +129,7 @@ impl Browser {
             if let Some(d)=value.downcast_ref::<FileDrag>() {
                 return match &d.source {
                     FileDragSource::Collection(reference)=>reference.preview_references(&prefs,surface,cx),
-                    FileDragSource::Directory{..}=>reference_incoming_preview(&state.prefs,surface,before,d.count,None),
+                    FileDragSource::Space(_)|FileDragSource::Directory{..}=>reference_incoming_preview(&state.prefs,surface,before,d.count,None),
                 };
             }
             if let Some(d)=value.downcast_ref::<ExternalPaths>() {

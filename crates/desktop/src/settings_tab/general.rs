@@ -196,6 +196,7 @@ impl Browser {
         }, cx);
         let notes_page=page.clone();
         let release_notes=self.settings_button(53512,fm_settings::localization::tr("查看"),true,move|_,cx|{
+            crate::updates::reset_showcase(cx);
             notes_page.update(cx,|ui,cx|{ui.release_notes_open=true;cx.notify();});
         },cx);
         let setup_page=page.clone();
@@ -218,6 +219,7 @@ impl Browser {
                 p.operations.notify = fm_contracts::operation_preferences::OperationPreferences::default().notify;
                 p.runtime = Default::default();
                 p.runtime.keep_background_after_close = Some(true);
+                p.extensions.remove(crate::git_integration::KEY);
                 p.extensions.remove(fm_settings::runtime_preferences::SEARCH_LAUNCHER_ENABLED);
                 p.extensions.remove(fm_settings::runtime_preferences::DIALOG_COMPANION_ENABLED);
                 p.extensions.remove(fm_settings::runtime_preferences::DIALOG_COMPANION_AUTO_HANDOFF);
@@ -306,7 +308,19 @@ impl Browser {
             dialog_companion_auto,
             cx,
         ).id(crate::dialog_companion::AUTO_HANDOFF_SETTING_ID);
+        let git = self.settings_toggle_available(crate::git_integration::TOGGLE, tr("git.enabled"),
+            crate::git_integration::enabled(&prefs), self.preferences.read(cx).sidebar_writable(),
+            |host, cx| host.preferences.update(cx, |state, cx| {
+                state.change(|prefs| {
+                    let next = !crate::git_integration::enabled(prefs);
+                    prefs.extensions.insert(crate::git_integration::KEY.into(), next.into());
+                }, cx);
+            }), cx);
+        let git_row = self.settings_content_row(tr("git.enabled"), tr("git.description"),
+            inner, d.toggle_width, git, cx).id(crate::git_integration::SETTING);
         let system = div().w_full().min_w_0().flex().flex_col()
+            .child(self.settings_search_reveal(crate::git_integration::SETTING, git_row, cx))
+            .child(self.general_line(cx))
             .child(self.render_system_toggles(inner,cx))
             .child(self.general_line(cx))
             .child(self.settings_search_reveal(crate::dialog_companion::SETTING_ID, dialog_companion_row, cx))

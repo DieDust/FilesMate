@@ -29,6 +29,7 @@ const SEND_QR_WEB_ID: u64 = 56807;
 const EXTRACT_SUBFOLDER_ID: u64 = 56808;
 const EXTRACT_CURRENT_ID: u64 = 56809;
 const FILE_HASH_ID: u64 = 56810;
+const SPACE_MAP_ID: u64 = 56811;
 const SEND_TARGET_SLOTS: u64 = 4; // +0 default inbox, +1 recent[0], +2 recent[1], +3 open Hub folder picker
 const SEND_TARGET_MAX: u64 = 16;
 const SEND_PEER_BASE_ID: u64 = 56820; // 56820..56884
@@ -1582,6 +1583,9 @@ impl Browser {
             captured_model.items.push(Item::command(COMPRESS_ID, label)
                 .enabled(enabled).disabled_reason((!enabled).then(|| fm_settings::localization::tr(reason).into())));
         }
+        if target_ready && current.selected_directories == 1 && self.is_primary && !self.is_picker() {
+            captured_model.items.push(Item::command(SPACE_MAP_ID, fm_settings::localization::tr("磁盘空间分析")));
+        }
         if current.selected == 1 && !current.selection_pending && !current.selected_unavailable && current.selected_directories == 0 {
             let single_path = self.file_context.files.first().map(|f| &f.path)
                 .or_else(|| self.tabs[self.active].primary.as_ref().map(|(_, f)| &f.path));
@@ -1791,6 +1795,7 @@ impl Browser {
         icons.insert(COMPRESS_ID, Glyph::Files.into());
         icons.insert(EXTRACT_SUBFOLDER_ID, Glyph::Files.into());
         icons.insert(EXTRACT_CURRENT_ID, Glyph::Folder.into());
+        icons.insert(SPACE_MAP_ID, Glyph::View.into());
         icons.insert(FILE_HASH_ID, Glyph::Info.into());
         icons.insert(SEND_TO_DEVICE_MENU_ID, Glyph::Share.into());
         icons.insert(SEND_QR_WEB_ID, Glyph::QrCode.into());
@@ -1886,6 +1891,12 @@ impl Browser {
                 self.selected_local_paths_for_transfer()
             }
         };
+        if id == SPACE_MAP_ID {
+            let target = self.context_single_target(cx);
+            self.close_file_context(cx);
+            if let Some((_,file))=target { self.analyze_space(file.path,cx); }
+            return;
+        }
         if matches!(id, EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID) {
             let paths = context_paths();
             self.close_file_context(cx);
@@ -2184,7 +2195,7 @@ impl Browser {
             m.decorator=Some(Rc::new(move |row,a|{
                 let command = a.id;
                 let built_in = (ID_BASE..ID_BASE + MENU_COMMANDS.len() as u64).contains(&command)
-                    || matches!(command, REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
+                    || matches!(command, REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID | SPACE_MAP_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
                     || (SEND_PEER_BASE_ID..SEND_MENU_ID_END).contains(&command);
                 let (node, route) = if built_in {
                     // Directory publications can advance the accessibility epoch while the popup

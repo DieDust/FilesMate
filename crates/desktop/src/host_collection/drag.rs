@@ -176,6 +176,7 @@ impl Browser {
             DropDestination::Directory { file, row, .. } => self.capture_folder_drop(request, *row, file),
             _ => None,
         };
+        let analysis=incoming.analysis();
         let mut captured = reference.as_ref().map(|r| r.captured.files.clone());
         let (source, paths) = match incoming {
             Incoming::Internal(FileDragSource::Directory {client,ticket,revision,selection_revision,one},_) => {
@@ -202,7 +203,7 @@ impl Browser {
         let source_directory = self.tabs[self.active].session.directory.clone();
         let background_destination = destination.clone();
         let task = cx.background_executor().spawn(async move {
-            let files = if let Some((ticket,rx)) = source {
+            let files = if let Some(source)=analysis{source.capture()?}else if let Some((ticket,rx)) = source {
                 match rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|e|e.to_string())? {
                     DirectoryUpdate::Captured {ticket:actual,request:id,result} if actual==ticket && id==request => result?,
                     _ => return Err(fm_settings::localization::tr("拖放捕获回执不匹配；未执行操作").into()),
@@ -326,6 +327,11 @@ impl Browser {
 }
 
 enum Incoming { Internal(FileDragSource,bridge::DropClaim), External(Vec<PathBuf>), Pin(LocatedFile) }
+impl Incoming{
+    fn analysis(&self)->Option<crate::space_map::drag::Source>{
+        if let Self::Internal(FileDragSource::Space(source),_)=self{Some(source.clone())}else{None}
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct DragPlan {
@@ -415,6 +421,7 @@ impl Browser {
         let id=next();let epoch=self.collection.epoch;
         let original=self.preferences.read(cx).prefs.collection.clone();let copy=original.clone();
         // Strip UI entities before crossing to the background executor.
+        let analysis=incoming.analysis();
         let (source,paths)=match incoming {
             Incoming::Internal(FileDragSource::Directory{client,ticket,revision,selection_revision,one},_)=>(Some((client,ticket,revision,selection_revision,one)),None),
             Incoming::External(paths)=>(None,Some(paths)),
@@ -424,7 +431,7 @@ impl Browser {
         self.collection.pending=Some(id);self.collection.drop_pending=true;
         self.watch_drop_preflight(id, cx);
         let task=cx.background_executor().spawn(async move {
-            let files=if let Some((client,ticket,revision,selection_revision,one))=source {bridge::capture_directory(client,ticket,revision,selection_revision,one,id)?}
+            let files=if let Some(source)=analysis{source.capture()?}else if let Some((client,ticket,revision,selection_revision,one))=source {bridge::capture_directory(client,ticket,revision,selection_revision,one,id)?}
                 else if let Some(paths)=paths {paths.iter().map(|p|fm_platform_windows::locate(p).map_err(|e|e.to_string())).collect::<Result<Vec<_>,_>>()?}
                 else {captured.ok_or(fm_settings::localization::tr("收纳来源缺失"))?};
             bridge::prepare_references(&copy,files)

@@ -1,11 +1,7 @@
 use super::*;
 use crate::{div, px, relative, rgb, rgba, FontWeight, Window, AnyElement, Context, Div, ui_style};
 use gpui::prelude::*;
-use fm_settings::localization::{current, Language};
-
-fn text(zh: &'static str, tw: &'static str, en: &'static str, ja: &'static str) -> &'static str {
-    match current() { Language::ZhCn => zh, Language::ZhTw => tw, Language::En => en, Language::Ja => ja }
-}
+use fm_settings::localization::{current, tr};
 
 /// Split an item line like `统一文件对话框：详细说明...` into `(highlight_title, detail)` when concise.
 fn split_item_lead(text: &str) -> Option<(&str, &str)> {
@@ -33,7 +29,7 @@ pub(crate) fn structured_notes_view(notes: &str, theme: &fm_contracts::ThemeSnap
     let summary_border = rgba((theme.accent << 8) | if dark { 0x52 } else { 0x42 });
     let summary_badge_bg = rgba((theme.accent << 8) | if dark { 0x38 } else { 0x24 });
     let body_ink = rgb(ui_style::blend(theme.text, theme.muted, 0.72));
-    let summary_badge_label = text("版本概览", "版本概覽", "Overview", "概要");
+    let summary_badge_label = tr("版本概览");
 
     let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(7.));
     let mut rendered_any = false;
@@ -262,48 +258,79 @@ fn dismiss(cx: &mut App, panel: Panel) {
     }
 }
 
+fn download_ratio(phase: &Phase) -> Option<f32> {
+    match phase {
+        Phase::Downloading { shown_percent, .. } => Some(*shown_percent as f32 / 100.),
+        _ => None,
+    }
+}
+
+fn update_status(phase: &Phase) -> Option<(u8, String)> {
+    match phase {
+        Phase::Idle | Phase::Current | Phase::Available => None,
+        Phase::Checking { .. } => Some((1, tr("正在连接 GitHub 检查更新…").into())),
+        Phase::Downloading { shown_percent, .. } => Some((0, format!("{} {shown_percent}%", tr("正在下载更新")))),
+        Phase::Staged { mode: Mode::Manual, .. } => Some((2, tr("更新已下载，文件操作结束后将自动安装。").into())),
+        Phase::Staged { .. } => Some((2, tr("更新已下载，等待安装").into())),
+        Phase::Starting | Phase::Installing { .. } => Some((0, tr("正在校验并准备安装…").into())),
+        Phase::Failed(error) => Some((3, error.clone())),
+    }
+}
+
 impl Browser {
+    fn update_now_button(&self, id: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = cx.global::<State>();
+        let label = state.phase.manual_action(state.owner.is_some(), state.available.is_some())?;
+        let version = state.available.as_ref()?.version.clone();
+        Some(self.settings_primary_button(id, tr(label), true, move |_, cx| {
+            // Another window can change the offer between drawing and activation.
+            let state = cx.global::<State>();
+            if state.available.as_ref().is_some_and(|r| r.version == version)
+                && state.phase.manual_action(state.owner.is_some(), true) == Some(label) {
+                download(cx, Mode::Manual);
+                cx.notify();
+            }
+        }, cx))
+    }
+
     pub(crate) fn render_update_settings(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let Some(state) = cx.try_global::<State>() else { return div().into_any_element(); };
         let prefs = policy(&self.preferences.read(cx).prefs);
         let owned = state.owner.is_some();
         let writable = self.preferences.read(cx).sidebar_writable();
         let has_log = release::has_current_notes() || state.receipt.is_some();
-        let can_check = matches!(state.phase, Phase::Idle | Phase::Current | Phase::Available | Phase::Failed(_));
+        let can_check = state.phase.can_check();
         let can_offer = state.available.is_some() && !matches!(state.phase, Phase::Checking { .. });
-        let available_version = state.available.as_ref().map(|r| {
+        let available_version = state.available.as_ref().filter(|_| can_offer).map(|r| {
             if r.version.starts_with('v') { r.version.clone() } else { format!("v{}", r.version) }
         });
         let current_version = format!("v{}", diagnostics::VERSION);
-        let is_checking = matches!(state.phase, Phase::Checking { .. });
-        let is_current = matches!(state.phase, Phase::Current);
-        let transient_note: Option<(u8, String)> = match &state.phase {
-            Phase::Idle | Phase::Current | Phase::Available => None,
-            Phase::Checking { .. } => Some((1, text("正在连接 GitHub 检查更新…", "正在連接 GitHub 檢查更新…", "Checking GitHub for updates…", "GitHub の更新を確認中…").into())),
-            Phase::Downloading { shown_percent, .. } => Some((0, format!("{} {shown_percent}%", text("正在下载更新", "正在下載更新", "Downloading update", "更新をダウンロード中")))),
-            Phase::Staged { .. } => Some((2, text("更新已下载，等待安装", "更新已下載，等待安裝", "Downloaded and ready to install", "ダウンロード済み、インストール待ち").into())),
-            Phase::Starting | Phase::Installing { .. } => Some((0, text("正在准备安装…", "正在準備安裝…", "Preparing to install…", "インストール準備中…").into())),
-            Phase::Failed(error) => Some((3, error.clone())),
+        let latest_status = match state.phase {
+            Phase::Checking { .. } => Some(tr("检查中…")),
+            Phase::Idle => Some(tr("尚未检查")),
+            Phase::Failed(_) if !can_offer => Some(tr("检查失败")),
+            _ => None,
         };
+        let transient_note = update_status(&state.phase);
+        let downloading = download_ratio(&state.phase);
         let d = self.settings_design(cx);
         let inner = (width - 2. * d.card_padding).max(0.);
-        let check_button = self.settings_button(897641,
-            text("立即检查更新", "立即檢查更新", "Check for updates", "更新を確認"), can_check, |_, cx| {
-                cx.global_mut::<State>().skipped = None;
-                check(cx, true);
-                cx.notify();
-            }, cx);
-        let mut actions = div().flex().items_center().flex_wrap().gap(px(d.card_gap)).child(check_button);
+        let mut actions = div().flex().min_w_0().max_w_full().items_center().flex_wrap()
+            .gap(px(d.card_gap)).children(self.update_now_button(897649, cx));
         if can_offer {
-            actions = actions.child(self.settings_button(897645,
-                text("查看可用更新", "查看可用更新", "View available update", "利用可能な更新"), true, |_, cx| {
-                    open_offer(cx);
-                    cx.notify();
-                }, cx));
+            actions = actions.child(self.settings_button(897645, tr("新版详情"), true, |_, cx| {
+                open_offer(cx);
+                cx.notify();
+            }, cx));
         }
+        actions = actions.child(self.settings_button(897641, tr("检查更新"), can_check, |_, cx| {
+            check(cx, true);
+            cx.notify();
+        }, cx));
         if has_log {
             actions = actions.child(self.settings_button(897646,
-                text("查看更新日志", "查看更新日誌", "What's new", "更新履歴"), true, |_, cx| {
+                tr("更新日志"), true, |_, cx| {
+                    showcase_ui::reset_showcase(cx);
                     cx.global_mut::<State>().panel = Some(Panel::Receipt);
                     cx.notify();
                 }, cx));
@@ -311,15 +338,14 @@ impl Browser {
         let theme = self.theme.read(cx).clone();
         let radii = ui_style::CornerRadii::new(&theme);
         let dark = ui_style::color_math::dark_surface(theme.canvas);
-        let has_newer = available_version.is_some();
         let newer_green = if dark { 0x4fd18b } else { 0x18864b };
-        let current_pill_ink = if has_newer { theme.danger } else { theme.text };
-        let current_pill_bg: gpui::Hsla = if has_newer {
+        let current_pill_ink = if can_offer { theme.danger } else { theme.text };
+        let current_pill_bg: gpui::Hsla = if can_offer {
             rgba((theme.danger << 8) | 0x16).into()
         } else {
             ui_style::surface(&theme, theme.panel)
         };
-        let current_pill_border = if has_newer {
+        let current_pill_border = if can_offer {
             rgba((theme.danger << 8) | 0x4a)
         } else {
             rgba((theme.border << 8) | 0x72)
@@ -331,19 +357,12 @@ impl Browser {
                 rgba((newer_green << 8) | 0x18).into(),
                 rgba((newer_green << 8) | 0x52),
             )
-        } else if is_checking {
+        } else if let Some(status) = latest_status {
             (
-                text("检查中…", "檢查中…", "Checking…", "確認中…").to_owned(),
+                status.to_owned(),
                 theme.muted,
                 ui_style::surface(&theme, theme.panel),
                 rgba((theme.border << 8) | 0x62),
-            )
-        } else if is_current {
-            (
-                current_version.clone(),
-                theme.text,
-                ui_style::surface(&theme, theme.panel),
-                rgba((theme.border << 8) | 0x72),
             )
         } else {
             (
@@ -420,7 +439,7 @@ impl Browser {
                                     .items_center()
                                     .flex_wrap()
                                     .gap(px(6.))
-                                    .child(version_label(text("当前版本", "目前版本", "Current", "現在")))
+                                    .child(version_label(tr("当前版本")))
                                     .child(version_pill(current_version, current_pill_ink, current_pill_bg, current_pill_border)),
                             )
                             .child(
@@ -429,7 +448,7 @@ impl Browser {
                                     .items_center()
                                     .flex_wrap()
                                     .gap(px(6.))
-                                    .child(version_label(text("最新版本", "最新版本", "Latest", "最新")))
+                                    .child(version_label(tr("最新版本")))
                                     .child(version_pill(latest_text, latest_ink, latest_bg, latest_border))
                                     .child(
                                         div()
@@ -469,17 +488,18 @@ impl Browser {
             )
             .child(actions);
         let mut body = div().w_full().min_w_0().flex().flex_col().gap(px(d.card_gap * 0.75))
-            .child(hero_banner);
+            .child(hero_banner)
+            .when_some(downloading, |body, ratio| body.child(
+                crate::notification_card::progress_meter(897649, Some(ratio), &theme, theme.accent)
+            ));
         for (id, title, description, checked, enabled, field) in [
-            (897642, text("自动检查更新", "自動檢查更新", "Check automatically", "更新を自動確認"), "",
+            (897642, tr("自动检查更新"), "",
                 prefs.auto_check, writable, 0),
-            (897644, text("自动安装更新", "自動安裝更新", "Install automatically", "更新を自動インストール"),
+            (897644, tr("自动安装更新"),
                 if owned {
-                    text("空闲时安装并重新打开 FilesMate", "閒置時安裝並重新開啟 FilesMate",
-                        "Installs and reopens FilesMate when idle", "アイドル時にインストールして FilesMate を開き直します")
+                    tr("空闲时安装并重新打开 FilesMate")
                 } else {
-                    text("使用安装版可在应用内更新", "使用安裝版可在應用程式內更新",
-                        "Available with an installed copy", "インストール版で利用できます")
+                    tr("使用安装版可在应用内更新")
                 }, prefs.auto_install && owned, owned && writable, 2),
         ] {
             let toggle = self.settings_toggle_available(id, title, checked, enabled, move |host, cx| {
@@ -509,7 +529,7 @@ impl Browser {
             }, cx);
             body = body.child(self.settings_content_row(title, description, inner, d.toggle_width, toggle, cx));
         }
-        self.settings_card_with_icon("settings-software-update", fm_settings::localization::tr("软件更新"),
+        self.settings_card_with_icon("settings-software-update", tr("软件更新"),
             Some(crate::ui_catalog::Glyph::Refresh), width, body, cx).into_any_element()
     }
 
@@ -519,64 +539,33 @@ impl Browser {
         let Some(panel) = state.panel else { return div(); };
         if panel == Panel::Receipt {
             let version = state.receipt.as_ref().map_or_else(|| diagnostics::VERSION.to_owned(), |receipt| receipt.to_version.clone());
-            let mut notes = release::current_notes();
+            let mut notes = release::current_raw_section();
             if notes.is_empty() && let Some(receipt) = &state.receipt {
-                notes = release::display_notes(&release::update_notes(&receipt.notes), current());
+                notes = release::raw_section(&release::update_notes(&receipt.notes), current());
             }
             return div().child(self.release_notes_card(
                 "automatic-release-notes", &version, notes, window,
                 |_, cx| { dismiss(cx, Panel::Receipt); cx.notify(); }, cx,
             ));
         }
-        let version = state.available.as_ref().map_or_else(String::new, |r| r.version.clone());
-        let version_badge = (!version.is_empty()).then(|| version.clone());
+        let Some(release) = &state.available else { return div(); };
+        let version_badge = release.version.clone();
         let phase = &state.phase;
-        let downloading = match phase {
-            Phase::Downloading { shown_percent, .. } => Some((*shown_percent as f32 / 100.).clamp(0., 1.)),
-            _ => None,
-        };
-        let button = match phase {
-            Phase::Available | Phase::Staged { .. } => Some(text("立即更新", "立即更新", "Update now", "今すぐ更新")),
-            Phase::Failed(_) if !version.is_empty() => Some(text("重试下载", "重試下載", "Retry download", "再ダウンロード")),
-            _ => None,
-        };
-        let show_update = button.is_some() && state.owner.is_some();
-        let (title, detail, notes) = match panel {
-            Panel::Receipt => unreachable!(),
-            Panel::Offer => {
-                let detail = match phase {
-                    Phase::Downloading { shown_percent, .. } =>
-                        format!("{} {shown_percent}%", text("正在下载", "正在下載", "Downloading", "ダウンロード中")),
-                    Phase::Staged { .. } => text("已下载。文件操作结束后安装。", "已下載。檔案操作結束後安裝。",
-                        "Downloaded. Waiting for file operations.", "ダウンロード済み。ファイル操作の終了を待機中。").into(),
-                    Phase::Starting | Phase::Installing { .. } => text("正在校验并准备安装…", "正在驗證並準備安裝…",
-                        "Verifying and preparing to install…", "確認してインストールを準備中…").into(),
-                    Phase::Failed(error) => error.clone(),
-                    _ => String::new(),
-                };
-                (text("FilesMate 有新版本", "FilesMate 有新版本", "FilesMate update available", "FilesMate の新バージョン"),
-                    detail, state.available.as_ref().map_or_else(String::new, |r| release::display_notes(&r.notes, current())))
-            }
-        };
+        let downloading = download_ratio(phase);
+        let title = tr("FilesMate 有新版本");
+        let detail = update_status(phase).map_or_else(String::new, |(_, note)| note);
+        let notes = release::raw_section(&release.notes, current());
         let theme = self.theme.read(cx).clone();
         let width = (f32::from(window.viewport_size().width) - 32.).clamp(220., 480.);
         let max_notes = (f32::from(window.viewport_size().height) * 0.42).clamp(68., 294.);
-        let dismiss_label = if panel == Panel::Offer && show_update {
-            text("稍后", "稍後", "Later", "後で")
-        } else {
-            text("关闭", "關閉", "Close", "閉じる")
-        };
+        let button = self.update_now_button(897648, cx);
+        let dismiss_label = if button.is_some() { tr("稍后") } else { tr("关闭") };
         let close = self.settings_button(897647, dismiss_label, true, move |_, cx| {
             dismiss(cx, panel);
             cx.notify();
         }, cx);
-        let mut actions = div().flex().flex_wrap().justify_end().items_center().gap(px(theme.gap)).child(close);
-        if let Some(button) = button.filter(|_| panel == Panel::Offer && show_update) {
-            actions = actions.child(self.settings_primary_button(897648, button, true, |_, cx| {
-                download(cx, Mode::Manual);
-                cx.notify();
-            }, cx));
-        }
+        let actions = div().flex().flex_wrap().justify_end().items_center().gap(px(theme.gap))
+            .child(close).children(button);
         let header = div().w_full().min_w_0().flex().items_center().gap(px(10.))
             .child(div().size(px(34.)).flex_none().rounded(px(9.))
                 .bg(rgba((theme.accent << 8) | 0x16))
@@ -586,13 +575,13 @@ impl Browser {
             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(3.))
                 .child(div().flex().items_center().flex_wrap().gap(px(6.))
                     .child(div().text_size(px(ui_style::Typography::SECTION)).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .when_some(version_badge, |d, v| d.child(
+                    .child(
                         div().max_w_full().truncate().px(px(7.)).py(px(1.5)).rounded_full()
                             .bg(rgba((theme.accent << 8) | 0x16))
                             .font_family("Consolas").text_size(px((theme.details_font_size - 0.5).max(10.5)))
                             .font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.accent))
-                            .child(v)
-                    )))
+                            .child(version_badge)
+                    ))
                 .when(!detail.is_empty(), |d| d.child(
                     div().whitespace_normal().text_size(px(theme.details_font_size))
                         .text_color(rgb(theme.muted)).child(detail)
@@ -607,7 +596,7 @@ impl Browser {
                     .p(px(10.)).rounded(px(ui_style::CornerRadii::new(&theme).control))
                     .bg(ui_style::surface(&theme, theme.canvas))
                     .border_1().border_color(rgba((theme.border << 8) | 0x60))
-                    .child(structured_notes_view(&notes, &theme))))
+                    .child(showcase_ui::compact_offer_highlights(&notes, &theme))))
             .child(div().w_full().pt(px(2.)).child(actions));
         div().child(crate::notification_card::place(window, crate::notification_card::Position::Updates,
             ui_style::appear_menu("software-update-entry", body, &theme, true), 92))

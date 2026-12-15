@@ -1398,13 +1398,7 @@ impl PreviewWindow {
         }
         self.cancel_preview();
         self.reset_pdf(cx); self.pdf_binding = None;
-        if !std::rc::Rc::ptr_eq(&self.retention_owner, &data) {
-            self.retention = None;
-            self.retention_owner = data.clone();
-            self.retention = Some(native_retention(&self.retention_owner, self.session.id));
-            self.retention_owner.borrow_mut().register_native_wake(self.session.id, self.events.wake_handle());
-        }
-        self.follow_data = Some(data.clone());
+        self.attach_owner(data.clone());
         self.shared_data = Some(data);
         self.data_selection = data_selection;
         self.selection_subscription = Some(cx.observe(&source, |s, selection, cx| s.selection_changed(&selection, cx)));
@@ -1420,6 +1414,26 @@ impl PreviewWindow {
         self.selection_changed(&source, cx);
         cx.notify();
     }
+    pub(crate) fn attach_owner(&mut self, data: crate::workspace_host::selected_file::Shared) {
+        if !std::rc::Rc::ptr_eq(&self.retention_owner, &data) {
+            self.retention = None;
+            self.retention_owner = data.clone();
+            self.retention = Some(native_retention(&self.retention_owner, self.session.id));
+            self.retention_owner.borrow_mut().register_native_wake(self.session.id, self.events.wake_handle());
+        }
+        self.follow_data = Some(data);
+    }
+
+    // Explicit requests are independent of the active pane's current selection.
+    // Once pinned or rebound to a pane, a card is no longer ours to repurpose.
+    pub(crate) fn present_requested(&mut self, file: LocatedFile, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.pinned || self.shared_data.is_some() { return false; }
+        self.selection.update(cx, |s, _| {
+            s.replace(Some(file.clone()), 1, std::iter::once(file.clone()));
+        });
+        self.present(file, w, cx)
+    }
+
     pub fn register_following(&mut self, slot: std::rc::Rc<std::cell::RefCell<Option<WindowHandle<Self>>>>, handle: WindowHandle<Self>) {
         self.follow_registration = Some((slot, handle));
     }

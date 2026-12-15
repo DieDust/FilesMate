@@ -239,6 +239,9 @@ impl Browser {
                     })
             });
         self.settings_stack(cx)
+            .children(self.configuration_backup_controls(true, cx).map(|controls| {
+                self.settings_card("diagnostics-backup", tr("profile.backup.title"), width, controls, cx)
+            }))
             .child(self.settings_card("diagnostics-recovery", tr("常见问题"), width, issues, cx))
             .child(self.settings_card("diagnostics-support", tr("支持工具"), width, tools, cx))
             .into_any_element()

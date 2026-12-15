@@ -590,6 +590,7 @@ impl Browser {
                     cx.listener(move |s, _, _, cx| { if let Some(key) = expected { s.toggle_item_selection(index, key, cx); } }))
             };
             div().relative().size(px(edge)).flex_none().child(icon)
+                .children(self.git_badge(&entry.file.path,edge,&t))
                 .child(crate::drag_visuals::record_hit(item_hit.clone())).into_any_element()
         };
         let expander = |width: f32, cx: &Context<Self>| {

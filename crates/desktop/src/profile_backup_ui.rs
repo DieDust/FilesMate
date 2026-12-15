@@ -232,7 +232,7 @@ impl Browser {
         }
     }
 
-    pub(crate) fn configuration_backup_controls(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn configuration_backup_controls(&self, include_export: bool, cx: &mut Context<Self>) -> Option<Div> {
         let state = cx.try_global::<State>()?;
         let ready = matches!(state.transfer, Transfer::Ready);
         let busy = matches!(state.transfer, Transfer::Busy);
@@ -264,17 +264,17 @@ impl Browser {
             .flex()
             .flex_col()
             .gap(gap)
-            .child(self.settings_subtitle(tr("profile.backup.title"), cx))
+            .when(!include_export, |body| body.child(self.settings_subtitle(tr("profile.backup.import"), cx)))
             .child(self.settings_note(tr("profile.backup.scope"), cx))
             .child(
                 buttons()
-                    .child(self.settings_button(
+                    .when(include_export, |buttons| buttons.child(self.settings_button(
                         913_220,
                         tr("profile.backup.export"),
                         ready,
                         Self::export_configuration,
                         cx,
-                    ))
+                    )))
                     .child(self.settings_button(
                         913_221,
                         tr("profile.backup.import"),

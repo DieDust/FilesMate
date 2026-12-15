@@ -1,0 +1,557 @@
+//! Queries use only the inventory. Sorting and grouping never walk the disk again.
+use super::scan::Tree;
+use fm_contracts::Cancel;
+use std::{cmp::Reverse, collections::HashMap};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Folders,
+    Types,
+    Largest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Scope {
+    pub dir: u32,
+    pub mode: Mode,
+    pub extension: Option<String>,
+    pub disk: bool,
+    pub filter: String,
+}
+impl Scope {
+    pub fn root(disk: bool) -> Self {
+        Self {
+            dir: 0,
+            mode: Mode::Folders,
+            extension: None,
+            disk,
+            filter: String::new(),
+        }
+    }
+    // Numeric indices are local to a scan. Restore a drill-down by directory
+    // identity on the scan worker, never by the row that used to occupy it.
+    pub fn resume(mut self, tree: &Tree, dir: fm_contracts::FileId) -> Self {
+        self.disk &= tree.physical;
+        self.dir = if self.dir == 0 || dir.volume != tree.root.id.volume || dir.object == 0 {
+            0
+        } else {
+            tree.nodes
+                .iter()
+                .position(|node| node.folder() && node.object == dir.object)
+                .map(|i| i as u32)
+                .unwrap_or(0)
+        };
+        self
+    }
+    pub fn up(&self, tree: &Tree) -> Option<Self> {
+        if self.extension.is_some() {
+            return Some(Self {
+                extension: None,
+                ..self.clone()
+            });
+        }
+        if self.mode != Mode::Folders {
+            return Some(Self {
+                mode: Mode::Folders,
+                ..self.clone()
+            });
+        }
+        (self.dir != 0).then(|| Self {
+            dir: tree.get(self.dir).parent,
+            ..self.clone()
+        })
+    }
+}
+
+#[derive(Default)]
+struct Group {
+    ext: String,
+    bytes: u64,
+    count: u32,
+}
+#[derive(Default)]
+pub(super) struct Rows {
+    ids: Vec<u32>,
+    groups: Vec<Group>,
+    pub total: u64,
+    pub count: u64,
+    pub tiles: Vec<Tile>,
+    pub legend: Vec<String>,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+#[derive(Clone)]
+pub(super) struct Tile {
+    pub item: Option<usize>,
+    pub bytes: u64,
+    pub node: Option<u32>,
+    pub inside: Vec<Tile>,
+}
+
+pub(super) fn partition(weights: &[u64], aspect: f32) -> Vec<Rect> {
+    fn cut(data: &[u64], total: u64, r: Rect, aspect: f32, out: &mut Vec<Rect>) {
+        if data.len() <= 1 {
+            if total > 0 {
+                out.push(r)
+            }
+            return;
+        }
+        let mut left = data[0];
+        let mut k = 1;
+        while k + 1 < data.len() && left < total / 2 && data[k] < total - 2 * left {
+            left += data[k];
+            k += 1
+        }
+        let ratio = (left as f64 / total as f64) as f32;
+        let (a, b) = if r.w * aspect >= r.h {
+            let w = r.w * ratio;
+            (
+                Rect { w, ..r },
+                Rect {
+                    x: r.x + w,
+                    w: r.w - w,
+                    ..r
+                },
+            )
+        } else {
+            let h = r.h * ratio;
+            (
+                Rect { h, ..r },
+                Rect {
+                    y: r.y + h,
+                    h: r.h - h,
+                    ..r
+                },
+            )
+        };
+        cut(&data[..k], left, a, aspect, out);
+        cut(&data[k..], total - left, b, aspect, out)
+    }
+    let mut out = Vec::with_capacity(weights.len());
+    if !weights.is_empty() {
+        let sum = weights.iter().copied().fold(0u64, u64::saturating_add);
+        if sum > 0 {
+            cut(
+                weights,
+                sum,
+                Rect {
+                    x: 0.,
+                    y: 0.,
+                    w: 1.,
+                    h: 1.,
+                },
+                aspect,
+                &mut out,
+            )
+        }
+    }
+    out
+}
+fn ext(name: &[u16]) -> String {
+    let Some(i) = name.iter().rposition(|&ch| ch == 46) else {
+        return String::new();
+    };
+    if i == 0 || i + 1 == name.len() {
+        return String::new();
+    }
+    String::from_utf16_lossy(&name[i..]).to_lowercase()
+}
+pub(super) fn extension_color(extension: &str) -> usize {
+    // Keep common high-volume formats apart. With a small palette, a raw
+    // polynomial hash put .exe, .db and .pdf in the same bucket.
+    match extension {
+        "" => 7,
+        ".db" => 0,
+        ".mp4" => 1,
+        ".exe" => 2,
+        ".dll" => 3,
+        ".pdf" => 4,
+        ".png" => 5,
+        ".zip" => 6,
+        ".jpg" => 8,
+        ".msi" => 9,
+        ".zst" => 10,
+        ".psd" => 11,
+        _ => {
+            let h = extension.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+            (h ^ (h >> 16)) as usize
+        }
+    }
+}
+
+pub(super) fn file_color(name: &[u16]) -> usize {
+    extension_color(&ext(name))
+}
+
+impl Rows {
+    pub fn len(&self) -> usize {
+        self.groups.len().max(self.ids.len())
+    }
+    pub fn id(&self, i: usize) -> Option<u32> {
+        self.ids.get(i).copied()
+    }
+    pub fn kind(&self, i: usize) -> Option<&str> {
+        self.groups.get(i).map(|g| g.ext.as_str())
+    }
+    pub fn name(&self, tree: &Tree, i: usize) -> String {
+        match self.kind(i) {
+            Some("") => fm_settings::localization::tr("无扩展名").into(),
+            Some(k) => k.to_owned(),
+            None => tree.label(self.ids[i]),
+        }
+    }
+    pub fn bytes(&self, tree: &Tree, scope: &Scope, i: usize) -> u64 {
+        if let Some(g) = self.groups.get(i) {
+            g.bytes
+        } else {
+            tree.get(self.ids[i]).bytes(scope.disk)
+        }
+    }
+    pub fn files(&self, tree: &Tree, i: usize) -> u32 {
+        if let Some(g) = self.groups.get(i) {
+            g.count
+        } else {
+            tree.get(self.ids[i]).files
+        }
+    }
+    // Files sharing an extension share their colour in the chart, list and
+    // legend. Folders retain their individual identity within each view.
+    pub fn color_index(&self, tree: &Tree, i: usize) -> usize {
+        if let Some(kind) = self.kind(i) {
+            extension_color(kind)
+        } else if let Some(id) = self.id(i).filter(|&id| !tree.get(id).folder()) {
+            file_color(tree.name(id))
+        } else {
+            i
+        }
+    }
+    pub fn query(tree: &Tree, scope: &Scope, cancel: &Cancel) -> Self {
+        let mut out = Self::default();
+        let needle = scope.filter.trim().to_lowercase();
+        let filtered = !needle.is_empty();
+        match scope.mode {
+            Mode::Folders if !filtered => out.ids = tree.get(scope.dir).children().collect(),
+            Mode::Folders => {
+                // Instant zero-disk-I/O subtree filter (SpaceSniffer / WizTree style)
+                tree.walk_files(scope.dir, cancel, |i| {
+                    if tree.label(i).to_lowercase().contains(&needle) {
+                        out.ids.push(i);
+                    }
+                });
+            }
+            Mode::Types if scope.extension.is_none() => {
+                let mut map = HashMap::<String, (u64, u32)>::new();
+                tree.walk_files(scope.dir, cancel, |i| {
+                    let e = ext(tree.name(i));
+                    if filtered && !e.contains(&needle) && !tree.label(i).to_lowercase().contains(&needle) {
+                        return;
+                    }
+                    let g = map.entry(e).or_default();
+                    g.0 = g.0.saturating_add(tree.get(i).bytes(scope.disk));
+                    g.1 += 1
+                });
+                out.groups = map
+                    .into_iter()
+                    .map(|(ext, (bytes, count))| Group { ext, bytes, count })
+                    .collect();
+                out.groups
+                    .sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.ext.cmp(&b.ext)));
+            }
+            _ => tree.walk_files(scope.dir, cancel, |i| {
+                if scope.extension.as_ref().is_none_or(|e| ext(tree.name(i)) == *e)
+                    && (!filtered || tree.label(i).to_lowercase().contains(&needle))
+                {
+                    out.ids.push(i)
+                }
+            }),
+        }
+        if cancel.is_cancelled() {
+            return Self::default();
+        }
+        out.ids
+            .sort_unstable_by_key(|&i| (Reverse(tree.get(i).bytes(scope.disk)), i));
+        if scope.extension.is_some() || filtered {
+            if !out.groups.is_empty() {
+                out.count = out.groups.iter().map(|g| g.count as u64).sum();
+                out.total = out.groups.iter().map(|g| g.bytes).fold(0u64, u64::saturating_add);
+            } else {
+                out.count = out.ids.len() as u64;
+                out.total = out
+                    .ids
+                    .iter()
+                    .map(|&i| tree.get(i).bytes(scope.disk))
+                    .fold(0u64, u64::saturating_add);
+            }
+        } else {
+            out.count = tree.get(scope.dir).files as u64;
+            out.total = tree.get(scope.dir).bytes(scope.disk)
+        }
+        if out.total == 0 || cancel.is_cancelled() {
+            return out;
+        }
+        let mut remainder = out.total;
+        for i in 0..out.len().min(1536) {
+            let bytes = out.bytes(tree, scope, i);
+            if bytes == 0 || cancel.is_cancelled() {
+                break;
+            }
+            let mut tile = Tile {
+                item: Some(i),
+                node: out.id(i),
+                bytes,
+                inside: Vec::new(),
+            };
+            if scope.mode == Mode::Folders && !filtered {
+                tile.expand(tree, scope.disk, out.total, 1, cancel)
+            }
+            out.tiles.push(tile);
+            remainder = remainder.saturating_sub(bytes);
+        }
+        if remainder > 0 {
+            out.tiles.push(Tile::rest(remainder))
+        }
+        // Build a small key from the cached map on the query worker. It
+        // represents the largest visible file types, not a second disk scan.
+        if scope.mode == Mode::Folders && !cancel.is_cancelled() {
+            let mut weights = HashMap::<String, u64>::new();
+            for tile in &out.tiles {
+                tile.type_weights(tree, &mut weights);
+            }
+            let mut ranked: Vec<_> = weights.into_iter().collect();
+            ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out.legend = ranked.into_iter().map(|(ext, _)| ext).take(10).collect();
+        }
+        out
+    }
+}
+
+// This only bounds the nested UI. Each drill-down gets a fresh viewport.
+pub(super) const MAX_DEPTH: u8 = 32;
+// Auto can fold directory chains into one heading. Bound the scan-query
+// cache separately so ordinary 32-level settings don't truncate those chains.
+const CACHE_DEPTH: u8 = 96;
+impl Tile {
+    fn type_weights(&self, tree: &Tree, weights: &mut HashMap<String, u64>) {
+        if let Some(id) = self.node && !tree.get(id).folder() {
+            let key = ext(tree.name(id));
+            if key.chars().count() <= 10 {
+                let total = weights.entry(key).or_default();
+                *total = total.saturating_add(self.bytes);
+            }
+        }
+        for child in &self.inside {
+            child.type_weights(tree, weights);
+        }
+    }
+
+    // Join only consecutive single-folder levels. Never hide a sibling,
+    // including an empty folder or a zero-length file.
+    pub(super) fn compact<'a>(&'a self, tree: &Tree, max_chars: usize) -> (&'a Self, Option<String>) {
+        let mut tile = self;
+        let mut path = String::new();
+        let mut chars = 0;
+        for _ in 0..7 {
+            let [child] = tile.inside.as_slice() else { break };
+            let (Some(id), Some(next)) = (tile.node, child.node) else { break };
+            if tree.get(id).children().len() != 1 || !tree.get(next).folder() {
+                break;
+            }
+            if path.is_empty() {
+                chars = tree.name(id).len();
+            }
+            chars += 3 + tree.name(next).len();
+            if chars > max_chars { break; }
+            if path.is_empty() { path = tree.label(id); }
+            path.push_str(" › ");
+            path.push_str(&tree.label(next));
+            tile = child;
+        }
+        (tile, (!path.is_empty()).then_some(path))
+    }
+
+    // Allocate no temporary tiles during resize. Fold the small tail into
+    // one visible tile, preserving its total area and every row in the list.
+    pub(super) fn visible(tiles: &[Self], area: f32) -> (&[Self], Option<Self>) {
+        let total = tiles.iter().map(|t| t.bytes).sum::<u64>();
+        let limit = ((area / 144.) as usize).clamp(12, 1536);
+        let min_bytes = (total as f64 * 95. / area.max(1.) as f64) as u64;
+        let n = tiles.iter().take(limit).take_while(|t|
+            (t.item.is_some() || t.node.is_some()) && t.bytes >= min_bytes
+        ).count().max(1).min(tiles.len());
+        if n == tiles.len() || (n + 1 == tiles.len() && n < limit) {
+            return (tiles, None);
+        }
+        let tail = tiles[n..].iter().map(|t| t.bytes).sum();
+        (&tiles[..n], Some(Self::rest(tail)))
+    }
+    fn rest(bytes: u64) -> Self {
+        Self {
+            item: None,
+            node: None,
+            bytes,
+            inside: Vec::new(),
+        }
+    }
+    // Only cache the weight hierarchy. The viewport and the live divider determine
+    // the rectangles at render time. Large lists always keep every item.
+    fn expand(&mut self, tree: &Tree, disk: bool, total: u64, depth: u8, cancel: &Cancel) {
+        let Some(node) = self.node.filter(|&id| tree.get(id).folder()) else {
+            return;
+        };
+        if depth >= CACHE_DEPTH || self.bytes < total.div_ceil(640) || cancel.is_cancelled() {
+            return;
+        }
+        // Wide directories deserve more than a handful of blocks. Keep just
+        // the largest children, in O(n log k), without sorting the whole drive.
+        let limit = ((self.bytes as f64 / total as f64 * 2048.) as usize).clamp(16, 1024);
+        let mut top = std::collections::BinaryHeap::with_capacity(limit + 1);
+        for child in tree.get(node).children() {
+            if child & 2047 == 0 && cancel.is_cancelled() {
+                return;
+            }
+            let bytes = tree.get(child).bytes(disk);
+            if bytes == 0 { continue; }
+            let candidate = (Reverse(bytes), child);
+            if top.len() < limit {
+                top.push(candidate);
+            } else if let Some(mut last) = top.peek_mut() && candidate < *last {
+                *last = candidate;
+            }
+        }
+        let mut rest = self.bytes;
+        for (Reverse(bytes), id) in top.into_sorted_vec() {
+            if bytes < total.div_ceil(12000) && !self.inside.is_empty() {
+                break;
+            }
+            rest = rest.saturating_sub(bytes);
+            let mut next = Tile {
+                item: None,
+                node: Some(id),
+                bytes,
+                inside: Vec::new(),
+            };
+            next.expand(tree, disk, total, depth + 1, cancel);
+            self.inside.push(next);
+        }
+        if rest > 0 {
+            self.inside.push(Tile::rest(rest))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compact_cells_keep_names_before_secondary_text() {
+        use super::super::render::{fits_tile_name, tile_detail};
+        assert!(fits_tile_name(32., 24., 12.));
+        assert!(!fits_tile_name(14., 70., 12.));
+        assert!(!fits_tile_name(80., 14., 12.));
+        assert!(tile_detail(1024, 2048, 18., 12.).is_none());
+        assert!(tile_detail(1024, 2048, 240., 12.).unwrap().contains("50"));
+    }
+    #[test]
+    fn file_colors_match_type_rows_and_keep_common_extensions_apart() {
+        let mut colors = std::collections::HashSet::new();
+        for kind in ["", ".db", ".exe", ".dll", ".pdf", ".mp4", ".png", ".jpg", ".zip", ".msi", ".zst", ".psd"] {
+            let name = format!("示例{}", kind.to_uppercase()).encode_utf16().collect::<Vec<_>>();
+            assert_eq!(file_color(&name), extension_color(kind));
+            assert!(colors.insert(file_color(&name) % 12));
+        }
+    }
+    #[test]
+    fn small_tiles_are_grouped_without_losing_bytes_or_reordering() {
+        let tiles: Vec<_> = (0..700).map(|i| Tile {
+            item: Some(i), bytes: (700 - i) as u64, node: Some(i as u32), inside: vec![],
+        }).collect();
+        let mut previous = 0;
+        for area in [0., 10000., 400000., 4000000., 30000000.] {
+            let (part, tail) = Tile::visible(&tiles, area);
+            assert!(part.len() >= previous);
+            previous = part.len();
+            assert_eq!(part.last().unwrap().item, Some(part.len() - 1));
+            assert_eq!(part.iter().chain(tail.as_ref()).map(|t| t.bytes).sum::<u64>(), 700 * 701 / 2);
+        }
+        assert_eq!(previous, 700);
+    }
+    #[test]
+    fn deep_paths_and_wide_directories_remain_navigable() {
+        use super::super::scan;
+        let temp = std::env::temp_dir().join(format!("fm-map-depth-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let mut leaf = temp.clone();
+        for _ in 0..36 {
+            leaf.push("d");
+        }
+        std::fs::create_dir_all(&leaf).unwrap();
+        for i in 0..140 {
+            std::fs::write(leaf.join(format!("{i}.dat")), [0u8; 8]).unwrap();
+        }
+        let stop = Cancel::default();
+        let tree = scan::run(&temp, &stop, &scan::Progress::default()).unwrap();
+        std::fs::remove_dir_all(&temp).unwrap();
+        let rows = Rows::query(&tree, &Scope::root(false), &stop);
+        let mut tile = &rows.tiles[0];
+        let (last, caption) = tile.compact(&tree, 40);
+        assert_eq!(caption.as_deref(), Some("d › d › d › d › d › d › d › d"));
+        assert_eq!(tree.get(last.node.unwrap()).folders, 28);
+        assert!(tile.compact(&tree, 2).1.is_none());
+        for _ in 1..MAX_DEPTH {
+            tile = &tile.inside[0];
+        }
+        assert_eq!(tree.get(tile.node.unwrap()).folders, 4);
+        let scope = Scope { dir: tile.node.unwrap(), ..Scope::root(false) };
+        let rows = Rows::query(&tree, &scope, &stop);
+        let mut tile = &rows.tiles[0];
+        while tree.get(tile.inside[0].node.unwrap()).folder() {
+            tile = &tile.inside[0];
+        }
+        assert_eq!(tile.inside.len(), 140);
+        assert_eq!(tile.bytes, 140 * 8);
+    }
+    #[test]
+    fn resize_changes_axis_and_keeps_area() {
+        let wide = partition(&[3, 1], 4.0);
+        let tall = partition(&[3, 1], 0.3);
+        assert_eq!(wide[0].w, 0.75);
+        assert_eq!(wide[1].x, 0.75);
+        assert_eq!(tall[0].h, 0.75);
+        assert_eq!(tall[1].y, 0.75);
+    }
+    #[test]
+    fn geometry_preserves_shares_and_bounds() {
+        for weights in [
+            vec![780],
+            vec![304, 196, 138, 69, 45, 28],
+            vec![1, 1, 1, 1, 1],
+            vec![900000, 21, 1],
+        ] {
+            let total = weights.iter().sum::<u64>() as f32;
+            let boxes = partition(&weights, 1.5);
+            assert_eq!(boxes.len(), weights.len());
+            for (rect, w) in boxes.iter().zip(weights) {
+                assert!(rect.x >= 0. && rect.x + rect.w <= 1.0001 && rect.y >= 0. && rect.y + rect.h <= 1.0001);
+                assert!((rect.w * rect.h - w as f32 / total).abs() < 0.00001)
+            }
+        }
+        assert!(partition(&[], 1.).is_empty())
+    }
+    #[test]
+    fn file_groups_preserve_hidden_names() {
+        for (name, expect) in [
+            ("问题.TXT", ".txt"),
+            (".profile", ""),
+            ("a.b.TxT", ".txt"),
+            ("plain", ""),
+            ("a.", ""),
+        ] {
+            assert_eq!(ext(&name.encode_utf16().collect::<Vec<_>>()), expect)
+        }
+    }
+}

@@ -366,6 +366,7 @@ impl Host {
                         TabKind::Search => PageKind::Search,
                         TabKind::Settings => PageKind::Settings,
                         TabKind::Recycle => PageKind::Recycle,
+                        TabKind::Space => PageKind::Space,
                     },
                 })
                 .collect();

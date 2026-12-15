@@ -13,7 +13,7 @@ mod pane_drop_geometry;
 mod pane_state;
 mod pane_accessibility;
 mod tab_panes;
-pub(crate) use tab_panes::diagnostic_source_visible;
+pub(crate) use tab_panes::{diagnostic_source_visible,reveal_from_space,open_folder_beside};
 pub(crate) use tab_panes::folder_strip_has_focus;
 pub(crate) use tab_panes::shift_focused_folder_tab;
 pub(crate) use tab_panes::{

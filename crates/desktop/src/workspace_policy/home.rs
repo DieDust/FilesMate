@@ -415,6 +415,8 @@ impl Browser {
         let label = drive.label(letter);
         let usage = drive.reading.compact_label();
         let (used, total) = drive.reading.bar();
+        let context_path = drive.path.clone();
+        let context_label = label.clone();
         let run: semantic::Command = std::rc::Rc::new(move |host, cx| {
             host.open_home_drive(owner, drive.path.clone(), cx);
         });
@@ -422,7 +424,8 @@ impl Browser {
         let keyboard_focus = focus.clone();
         let keyboard = run.clone();
         let metrics = ui_style::Metrics::new(&theme);
-        let card = crate::chrome_ui::drive_with_letter(
+        let context = run.clone();
+        let card = crate::sidebar::presentation::drive(
             ("home-drive", node),
             label.clone(),
             usage.clone(),
@@ -431,7 +434,13 @@ impl Browser {
             crate::chrome_ui::Density::Full,
             &theme,
             letter,
+            None,
+            !self.approved_chrome.has_popup(),
         )
+        .on_mouse_down(MouseButton::Right, cx.listener(move |host, e: &MouseDownEvent, w, cx| {
+            host.sidebar_drive_context(&context_label, context_path.clone(), context.clone(), e.position, w, cx);
+            cx.stop_propagation();
+        }))
         .w_full()
         .min_w_0()
         .p(px(theme.gap * 1.5))
@@ -501,7 +510,7 @@ impl Browser {
             });
             let keyboard=run.clone();let context=run.clone();let context_label=label.clone();
             let row = crate::sidebar::presentation::drive(("sidebar-drive",node),label.clone(),usage.clone(),
-                used,total,density,&t,letter,Some((selected, sidebar_width)))
+                used,total,density,&t,letter,Some((selected, sidebar_width)),!self.approved_chrome.has_popup())
                 .when(explorer_light && selected, |drive| drive.text_color(rgb(t.text)))
                 .track_focus(&focus).tab_stop(true)
                 .on_mouse_down(MouseButton::Right,cx.listener(move|s,e:&MouseDownEvent,w,cx|{
@@ -585,40 +594,68 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.workspace_policy.home.generation == 0 {
-            self.refresh_home(cx);
-        }
         let theme = self.theme.read(cx).clone();
         let owner = self.tabs[self.active].session.id;
-        let generation = self.workspace_policy.home.generation;
-        if std::mem::take(&mut self.workspace_policy.home.customize_pending) {
-            self.show_home_components(owner, generation, window, cx);
-        }
         let width = workspace_host::pane_chrome_width(self, window);
         let density = crate::chrome_ui::Density::for_width(width);
-        let available = (workspace_host::page_body_width(self, window, cx) - theme.gap * 6.).max(1.);
-        let columns = sections::tile_columns(available, theme.font_size.max(theme.details_font_size), theme.gap * 2.);
-        let show_drives = self.preferences.read(cx).prefs.workspace.home.show_drives;
-        let mut drives = Vec::new();
-        for (index, drive) in self
-            .workspace_policy
-            .home
-            .capacities
-            .drives
-            .iter()
-            .filter(|_| show_drives)
-            .cloned()
-            .enumerate()
-        {
-            drives.push(div().w_full().min_w_0().child(self.home_drive_card(
-                DRIVE_NODE + index as u64,
-                owner,
-                drive,
-                frame,
-                cx,
-            )).into_any_element());
-        }
-        let empty_drives = if self.workspace_policy.home.load.is_none() { "没有可用的驱动器" } else { "" };
+        let analysis = self.space_content(cx);
+        let space = analysis.is_some();
+        let content = if let Some(page)=analysis {
+            let transition=self.approved_chrome.view_transition.observe(owner,
+                &self.tabs[self.active].session.directory,std::time::Instant::now(),
+                ui_style::content_duration(&theme),true);
+            div().size_full().min_h_0().min_w_0().child(page)
+                .when_some(transition,|body,sample|ui_style::appear_content_switch(body,sample,window))
+                .into_any_element()
+        } else {
+            if self.workspace_policy.home.generation == 0 {
+                self.refresh_home(cx);
+            }
+            let generation = self.workspace_policy.home.generation;
+            if std::mem::take(&mut self.workspace_policy.home.customize_pending) {
+                self.show_home_components(owner, generation, window, cx);
+            }
+            let available = (workspace_host::page_body_width(self, window, cx) - theme.gap * 6.).max(1.);
+            let columns = sections::tile_columns(available, theme.font_size.max(theme.details_font_size), theme.gap * 2.);
+            let show_drives = self.preferences.read(cx).prefs.workspace.home.show_drives;
+            let mut drives = Vec::new();
+            for (index, drive) in self
+                .workspace_policy
+                .home
+                .capacities
+                .drives
+                .iter()
+                .filter(|_| show_drives)
+                .cloned()
+                .enumerate()
+            {
+                drives.push(div().w_full().min_w_0().child(self.home_drive_card(
+                    DRIVE_NODE + index as u64,
+                    owner,
+                    drive,
+                    frame,
+                    cx,
+                )).into_any_element());
+            }
+            let empty_drives = if self.workspace_policy.home.load.is_none() { "没有可用的驱动器" } else { "" };
+            let header = self.render_home_header(owner, generation, frame, cx);
+            let (quick, lower) = self.render_home_sections(available, columns, owner, generation, frame, window, cx);
+            let refresh = self.home_action(interactions::HOME_ACTION_BASE + 3, "刷新", ui_catalog::Glyph::Refresh.into(),
+                self.workspace_policy.home.load.is_none(), false, std::rc::Rc::new(move |s, cx| {
+                    if s.home_current(owner, generation) { s.refresh_home(cx); }
+                }), frame, cx);
+            let body = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(theme.gap * 2.)).children(quick)
+                .when(show_drives, |d| d.child(sections::section("驱动器", crate::chrome_ui::Icon::SidebarDrive(None),
+                    columns, drives, empty_drives, Some(refresh), &theme)))
+                .children(lower);
+            let transition = self.approved_chrome.view_transition.observe(
+                owner, std::path::Path::new(""), std::time::Instant::now(),
+                ui_style::content_duration(&theme), true);
+            let body = body.when_some(transition, |body, sample| {
+                ui_style::appear_content_switch(body, sample, window)
+            }).into_any_element();
+            home_content(header, body, "", "", &theme).into_any_element()
+        };
         let shared_chrome = workspace_host::panel_mode(self);
         let chrome_sidebar_width = self.main_sidebar_width(width, density, cx);
         let sidebar = self.render_main_sidebar(density, width, frame, cx);
@@ -626,6 +663,8 @@ impl Browser {
             workspace_host::resizable_sidebar(self, sidebar, chrome_sidebar_width, frame, cx)
         };
         let navigation = self.render_global_page_navigation(width, frame, window, cx);
+        // Keep drop targets stationary when focus moves between the
+        // analyzer and a directory in the same split workspace.
         let toolbar = if shared_chrome {
             self.render_toolbar(density != crate::chrome_ui::Density::Full,
                 (width - chrome_sidebar_width).max(0.), window, cx)
@@ -633,24 +672,7 @@ impl Browser {
             div().into_any_element()
         };
         let bookmarks = self.render_bookmark_bar(width, chrome_sidebar_width, window, cx);
-        let header = self.render_home_header(owner, generation, frame, cx);
-        let (quick, lower) = self.render_home_sections(available, columns, owner, generation, frame, window, cx);
-        let refresh = self.home_action(interactions::HOME_ACTION_BASE + 3, "刷新", ui_catalog::Glyph::Refresh.into(),
-            self.workspace_policy.home.load.is_none(), false, std::rc::Rc::new(move |s, cx| {
-                if s.home_current(owner, generation) { s.refresh_home(cx); }
-            }), frame, cx);
-        let body = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(theme.gap * 2.)).children(quick)
-            .when(show_drives, |d| d.child(sections::section("驱动器", crate::chrome_ui::Icon::SidebarDrive(None),
-                columns, drives, empty_drives, Some(refresh), &theme)))
-            .children(lower);
-        let transition = self.approved_chrome.view_transition.observe(
-            owner, std::path::Path::new(""), std::time::Instant::now(),
-            ui_style::content_duration(&theme), true);
-        let body = body.when_some(transition, |body, sample| {
-            ui_style::appear_content_switch(body, sample, window)
-        }).into_any_element();
-        let content = home_content(header, body, "", "", &theme);
-        let status = crate::chrome_ui::status(self.workspace_policy.home.message.clone(),
+        let status = crate::chrome_ui::status(if space{String::new()}else{self.workspace_policy.home.message.clone()},
             self.render_main_recent(frame, cx), &theme);
         let root = crate::main_chrome::workspace_actions(div(), cx)
                 .size_full()
@@ -662,16 +684,44 @@ impl Browser {
                 .track_focus(&self.focus)
                 .key_context("Browser")
                 .on_action(cx.listener(|s, _: &NewTab, _, cx| s.new_navigation_tab(cx)))
+                .on_action(cx.listener(|s, _: &SplitWorkspace, _, cx| workspace_host::request_split(s,cx)))
                 .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close_active_tab(cx)))
                 .on_action(cx.listener(|s, _: &ReopenClosedTab, _, cx| s.reopen_closed_tab(cx)))
                 .on_action(cx.listener(|s, _: &ShiftTabLeft, w, cx| s.shift_tab_from_focus(false, w, cx)))
                 .on_action(cx.listener(|s, _: &ShiftTabRight, w, cx| s.shift_tab_from_focus(true, w, cx)))
                 .on_action(cx.listener(|s, _: &OpenSettings, _, cx| s.open_settings(cx)))
-                .on_action(cx.listener(|s, _: &Refresh, _, cx| s.refresh_home(cx)))
-                .on_action(cx.listener(|s, _: &NewSearch, w, cx| s.focus_page_global_search(w, cx)))
+                .when(space, |d| d
+                    .on_action(cx.listener(|s, _: &BackDirectory, _, cx| s.focused_history(false, cx)))
+                    .on_action(cx.listener(|s, _: &ForwardDirectory, _, cx| s.focused_history(true, cx)))
+                    .on_action(cx.listener(|s, _: &ParentDirectory, w, cx| {
+                        if let Some(page) = s.space_content(cx)
+                            && !page.read(cx).filter_focused(w,cx)
+                        {
+                            s.navigate_parent(cx)
+                        }
+                    })))
+                .on_action(cx.listener(|s, _: &Refresh, _, cx| {
+                    if s.tabs[s.active].kind==TabKind::Space{s.refresh_space(cx)}else{s.refresh_home(cx)}
+                }))
+                .on_action(cx.listener(|s, _: &NewSearch, w, cx| {
+                    if s.tabs[s.active].kind == TabKind::Space
+                        && let Some(page) = s.space_content(cx)
+                    {
+                        page.update(cx, |p, cx| p.toggle_filter(true, w, cx));
+                        return;
+                    }
+                    s.focus_page_global_search(w, cx)
+                }))
                 .on_action(cx.listener(|s, _: &FocusAddress, w, cx| s.focus_address(w, cx)))
                 .on_action(cx.listener(|s, _: &CancelTask, w, cx| {
-                    if s.dismiss_transfer_popups(cx) || s.dismiss_lock_owners(w,cx) || s.cancel_address_edit(w, cx) { cx.stop_propagation(); }
+                    if s.dismiss_transfer_popups(cx) || s.dismiss_lock_owners(w,cx)
+                        || s.cancel_address_edit(w, cx) || s.dismiss_context_popup(cx)
+                        || s.space_content(cx).is_some_and(|page| page.update(cx, |p,cx| p.dismiss_transient(w,cx)))
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
                 }))
                 .capture_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" && !e.is_held && s.dismiss_transfer_popups(cx) {
@@ -680,9 +730,10 @@ impl Browser {
                 }))
                 .child({
                     let preview = self.render_remote_drawer_or_inspector(None, window, cx);
+                    let collection = space.then(|| self.render_collection_panel(window, frame, cx).into_any_element());
                     workspace_host::page_shell(self,crate::chrome_ui::ShellSlots {
                         tabs: tabs.into_any_element(), navigation, sidebar,
-                        bookmarks, toolbar, collection: None,
+                        bookmarks, toolbar, collection,
                         content: content.into_any_element(), preview, status: status.into_any_element(),
                     }, &theme, window, cx)
                 });

@@ -16,6 +16,8 @@ mod media_stream;
 pub mod ntfs;
 #[cfg(windows)]
 pub mod ntfs_service;
+#[cfg(windows)]
+pub mod ntfs_space;
 pub mod office_preview;
 pub mod thumbnail_preview;
 pub mod system_icons;

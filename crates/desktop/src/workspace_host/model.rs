@@ -19,6 +19,7 @@ pub enum PageKind {
     Search,
     Settings,
     Recycle,
+    Space,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowRole {

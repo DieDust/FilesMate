@@ -235,6 +235,7 @@ pub(crate) fn format_copy_variant(path: &Path, variant: CopyVariant) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommandId {
     HashSelected,
+    SpaceMap,
     ExtractZipSubfolder,
     ExtractZipCurrent,
     OpenTerminalHere,
@@ -450,6 +451,19 @@ impl Browser {
                 shortcut: "",
                 state_pill: None,
                 glyph: Glyph::Folder,
+                search_only: false,
+            });
+        }
+        if self.tabs.get(self.active).is_some_and(|t| t.kind==crate::TabKind::Directory && !t.unavailable && !t.sleeping) {
+            cmds.push(PaletteCommand {
+                id: CommandId::SpaceMap,
+                group: "当前项",
+                title: "磁盘空间分析",
+                subtitle: "分析文件夹和大文件的空间占比",
+                keywords: "disk space analyzer treemap storage usage 大文件 磁碟空間分析 ディスク使用量",
+                shortcut: "",
+                state_pill: None,
+                glyph: Glyph::View,
                 search_only: false,
             });
         }
@@ -936,6 +950,12 @@ impl Browser {
         let target_path = selected.clone().unwrap_or_else(|| current_dir.clone());
 
         match id {
+            CommandId::SpaceMap => {
+                let root = self.tabs[self.active].view.as_ref().and_then(|v| v.primary.as_ref())
+                    .filter(|(_, item)| item.is_dir && !item.is_link)
+                    .map_or(current_dir, |(_,item)| item.file.path.clone());
+                self.analyze_space(root, cx);
+            }
             CommandId::HashSelected => {
                 if let Some(file) = selected.filter(|p| p.is_file()) {
                     let theme = self.theme.clone();

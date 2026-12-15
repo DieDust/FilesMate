@@ -30,6 +30,7 @@ fn page_label(kind: TabKind, directory: &Path, search: Option<&str>) -> String {
         TabKind::Home => tr("主页").into(),
         TabKind::Settings => tr("设置").into(),
         TabKind::Recycle => tr("回收站").into(),
+        TabKind::Space => crate::space_map::title(directory),
         TabKind::Search => search.unwrap_or_else(|| tr("搜索")).into(),
         TabKind::Directory => crate::known_folder_labels::caption(directory),
     }

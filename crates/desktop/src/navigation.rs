@@ -147,6 +147,7 @@ pub(crate) fn tab_icon(kind: TabKind) -> (crate::chrome_ui::Icon, f32) {
     let icon = match kind {
         TabKind::Settings => Icon::Shared(crate::ui_catalog::Glyph::Settings),
         TabKind::Home => Icon::Home,
+        TabKind::Space => Icon::Shared(crate::ui_catalog::Glyph::View),
         _ => Icon::File { name: "", directory: true },
     };
     (icon, crate::chrome_ui::ChromeRoles::TAB_ICON)
@@ -281,6 +282,10 @@ impl Browser {
         self.activate_page_host(self.tabs[i].session.id,cx)
     }
     pub(super) fn navigate_parent(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = self.space_content(cx) {
+            page.update(cx, |s, cx| s.up(cx));
+            return;
+        }
         let tab = &self.tabs[self.active];
         match crate::navigation_shortcuts::parent_target(
             &tab.session.directory, tab.kind == TabKind::Directory, tab.navigation_frame.is_some(),
@@ -353,6 +358,12 @@ impl Browser {
             return;
         }
         let input = self.path_input.read(cx);
+        if self.tabs[self.active].space_page.is_some() && !inline_edit
+            && !input.focus.is_focused(window) && input.buffer.marked.is_none()
+        {
+            self.reset_address_input(cx);
+        }
+        let input = self.path_input.read(cx);
         let selection = crate::navigation_shortcuts::address_selection(
             self.tabs[self.active].kind.has_address(), inline_edit || input.buffer.marked.is_some(),
             &input.buffer.text,
@@ -367,10 +378,16 @@ impl Browser {
         cx.notify();
     }
 
+    pub(crate) fn address_directory(&self, cx: &App) -> PathBuf {
+        let tab = &self.tabs[self.active];
+        tab.space_page.as_ref().and_then(|p| p.read(cx).directory())
+            .map_or_else(|| tab.session.directory.clone(), |d| d.path)
+    }
+
     pub(super) fn reset_address_input(&self, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.active];
         let text = crate::typed_navigation::AddressPage::of(tab.kind)
-            .map_or_else(|| tab.session.directory.display().to_string(), |page| page.caption().into());
+            .map_or_else(|| self.address_directory(cx).display().to_string(), |page| page.caption().into());
         let end = text.len();
         self.path_input.update(cx, |input, cx| {
             input.buffer = fm_contracts::TextBuffer { text, selection: end..end, anchor: end, ..Default::default() };
@@ -796,6 +813,10 @@ impl Browser {
         }
     }
     pub(super) fn history(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(page) = self.space_content(cx) {
+            page.update(cx, |s, cx| s.travel(forward, cx));
+            return;
+        }
         let tab = &self.tabs[self.active];
         if tab.kind != TabKind::Directory { return; }
         #[cfg(feature="experimental-compact-index")]
@@ -1348,7 +1369,7 @@ impl Browser {
         if self.experimental_active(cx)&&self.tabs[index].kind==TabKind::Directory{
             self.experimental_navigate_with_reveal(index,directory.path,Some(directory.id),None,true,None,selected,true,cx);return;
         }
-        let target_index = if matches!(self.tabs[index].kind, TabKind::Home | TabKind::Recycle | TabKind::Search | TabKind::Settings) {
+        let target_index = if matches!(self.tabs[index].kind, TabKind::Home | TabKind::Recycle | TabKind::Search | TabKind::Settings | TabKind::Space) {
             // Virtual pages retain their own tab state. The typed location opens
             // a normal browsing tab through the same identity-bound admission.
             let Some(index) = self.open_address_directory(directory.path.clone(), Some(directory.id), cx) else { return; };
@@ -1378,7 +1399,7 @@ impl Browser {
             return;
         }
         let tab = &self.tabs[self.active];
-        let (session, ticket, origin) = (tab.session.id, tab.directory_ticket, tab.session.directory.clone());
+        let (session, ticket, origin) = (tab.session.id, tab.directory_ticket, self.address_directory(cx));
         let base = if origin.is_absolute() { origin.clone() } else { self.root.clone() };
         let request = next();
         self.operations.update(cx, |hub, _| hub.navigation_intents.begin(session, request));
@@ -1402,11 +1423,19 @@ impl Browser {
             let _ = host.update(cx, |s, cx| {
                 if s.session_closing.is_some() || !s.operations.read(cx).navigation_intents.current(session, request) { return; }
                 let current = s.tabs.get(s.active).is_some_and(|t|
-                    t.session.id == session && t.directory_ticket == ticket && t.session.directory == origin);
+                    t.session.id == session && t.directory_ticket == ticket && s.address_directory(cx) == origin);
                 s.operations.update(cx, |hub, _| hub.navigation_intents.submitted(session, request));
                 if !current || s.path_input.read(cx).buffer.text != path { return; }
                 match result {
-                    Ok(target) => s.navigate_input_target(s.active, target, cx),
+                    Ok(target) => {
+                        if target.selected.is_none() && let Some(page) = s.space_content(cx)
+                            && page.update(cx, |p, cx| p.breadcrumb(&target.directory.path, cx))
+                        {
+                            s.restore_list_focus = true;
+                        } else {
+                            s.navigate_input_target(s.active, target, cx)
+                        }
+                    }
                     Err(error) => s.path_input.update(cx, |input, cx| {
                         input.validation_error = Some((path, error));
                         cx.notify();

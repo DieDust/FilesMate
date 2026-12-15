@@ -46,7 +46,9 @@ pub(crate) struct SettingsUi {
     pub release_notes_open: bool,
     pub diagnostic_feedback: Option<String>,
     pub diagnostic_logs_open: bool,
+    pub mcp_setup: crate::mcp::clients::Setup,
     pub quick_setup: Option<super::quick_setup::Step>,
+    pub setup_index_details: bool,
     pub advanced_integration_open: bool,
     pub live_write_budget: Entity<input::Input>,
     pub live_free_reserve: Entity<input::Input>,
@@ -257,7 +259,7 @@ impl SettingsUi {
         }).detach();
         Self {
             wallpaper_editor: None,
-            menu_scrolls:Default::default(),menu_rail_grabs:Default::default(),menu_path:Vec::new(),menu_selected:None,menu_drag_placement:None,menu_label,menu_filter,menu_feedback:None,menu_edit:None,menu_popup:None,release_notes_open:false,diagnostic_feedback:None,diagnostic_logs_open:false,quick_setup:None,advanced_integration_open:false,
+            menu_scrolls:Default::default(),menu_rail_grabs:Default::default(),menu_path:Vec::new(),menu_selected:None,menu_drag_placement:None,menu_label,menu_filter,menu_feedback:None,menu_edit:None,menu_popup:None,release_notes_open:false,diagnostic_feedback:None,diagnostic_logs_open:false,mcp_setup:Default::default(),quick_setup:None,setup_index_details:false,advanced_integration_open:false,
             live_write_budget,live_free_reserve,
             input: SettingsInput::Keyboard,
             page_category: None,

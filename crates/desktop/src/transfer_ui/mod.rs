@@ -2156,18 +2156,19 @@ impl Browser {
         }
         let count = drag.count;
         let claim = drag.claim.clone();
+        let analysis=if let FileDragSource::Space(source)=&drag.source{Some(source.clone())}else{None};
         let directory = match &drag.source {
             FileDragSource::Directory { client, ticket, revision, selection_revision, one } => {
                 Some((client.clone(), *ticket, *revision, *selection_revision, *one))
             }
-            FileDragSource::Collection(_) => None,
+            FileDragSource::Collection(_) | FileDragSource::Space(_) => None,
         };
         let capture = cx.background_executor().spawn(async move {
             let files = match directory {
                 Some((client, ticket, revision, selection, one)) => crate::host_collection::bridge::capture_directory(
                     client, ticket, revision, selection, one, crate::next(),
                 )?,
-                None => reference_files.unwrap_or_default(),
+                None => match analysis{Some(source)=>source.capture()?,None=>reference_files.unwrap_or_default()},
             };
             if files.len() != count || files.is_empty() {
                 return Err(fm_settings::localization::tr("拖入的文件选择已变化，请重新选择后发送").into());

@@ -1,6 +1,6 @@
 //! Exact-byte HKCU adapter. Only the finite values used by toggle_policy are writable.
 //! No recursive key deletion; checked writes explicitly do not promise atomic CAS.
-use super::toggle_policy::{Backend,Raw,Gate,DIRECTORY,DIRECTORY_OPEN,DIRECTORY_OPEN_COMMAND,FOLDER,RUN,JOURNAL,DEFAULT_VERB,RECYCLE_BIN};
+use super::toggle_policy::{Backend,Raw,Gate,DIRECTORY,DIRECTORY_OPEN,DIRECTORY_OPEN_COMMAND,FOLDER,RUN,JOURNAL,DEFAULT_VERB,SECONDARY_VERB,RECYCLE_BIN};
 use std::{ffi::c_void,ptr};
 type H=*mut c_void;
 const HKCU:H=0x80000001u32 as i32 as isize as H;
@@ -54,8 +54,10 @@ fn writable(key:&str,name:&str)->bool {
  if key==recycle_open { return name=="FilesMate.Owner"; }
  if key==format!(r"{recycle_open}\command") { return name.is_empty(); }
  [DIRECTORY,FOLDER].iter().any(|root|{
-  let verb=format!("{root}\\{DEFAULT_VERB}");
-  (key==*root&&name.is_empty())||(key==verb&&matches!(name,""|"FilesMate.Owner"))||(key==format!("{verb}\\command")&&name.is_empty())
+  (key==*root && name.is_empty()) || [DEFAULT_VERB,SECONDARY_VERB].iter().any(|id| {
+   let verb=format!(r"{root}\{id}");
+   (key==verb&&matches!(name,""|"FilesMate.Owner"))||(key==format!(r"{verb}\command")&&name.is_empty())
+  })
  })
 }
 fn contract_key(root:H,path:&str,values:&[&str],children:&[&str])->Result<bool,String>{
@@ -104,14 +106,34 @@ impl Backend for CurrentUser {
   if code!=0&&!(code==2&&new.is_none()){return Err(error(code));}
   if self.read(key,name)?.as_ref()!=new{return Err("登记写入后回读不一致".into());}Ok(())
  }
- fn folder_contract(&mut self)->Result<bool,String>{
+ fn installed_target_missing(&mut self, exe:&std::path::Path)->Result<bool,String>{
+  // A disconnected share or removable volume is not an uninstalled copy.
+  let Some(std::path::Component::Prefix(prefix))=exe.components().next() else {return Ok(false)};
+  let std::path::Prefix::Disk(letter)=prefix.kind() else {return Ok(false)};
+  #[link(name="kernel32")] unsafe extern "system" {fn GetDriveTypeW(root:*const u16)->u32;}
+  let root=[letter as u16,58,92,0];
+  if unsafe{GetDriveTypeW(root.as_ptr())} != 3 {return Ok(false);}
+  for path in exe.ancestors().skip(1) {
+   use std::os::windows::fs::MetadataExt;
+   match std::fs::symlink_metadata(path) {
+    Ok(meta) if meta.file_attributes() & 0x400 != 0 => return Ok(false),
+    Err(e) if e.kind()!=std::io::ErrorKind::NotFound => return Ok(false),
+    _ => {}
+   }
+  }
+  self.portable_target_missing(exe)
+ }
+ fn folder_contract(&mut self,verb_name:&str)->Result<bool,String>{
   for root in [DIRECTORY,FOLDER]{
-   let verb=format!("{root}\\{DEFAULT_VERB}");
+   let verb=format!("{root}\\{verb_name}");
    let mut h=ptr::null_mut();let path=wide(&verb);let machine=0x80000002u32 as i32 as isize as H;
    let code=unsafe{RegOpenKeyExW(machine,path.as_ptr(),0,1,&mut h)};
    if code==0{let _key=Key(h);return Ok(false);}if code!=2{return Err(error(code));}
    if !contract_key(HKCU,&verb,&["","FilesMate.Owner"],&["command"])?||!contract_key(HKCU,&format!("{verb}\\command"),&[""],&[])?{return Ok(false);}
   }
+  Ok(true)
+ }
+ fn explicit_open_contract(&mut self)->Result<bool,String>{
   // A delegate, DDE or drop target can take precedence over the command.
   // Check the merged view that ShellExecute will actually read.
   let open=DIRECTORY_OPEN.strip_prefix(r"Software\Classes\").unwrap();
@@ -147,7 +169,7 @@ pub(super) fn notify_folder_associations(){
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system_integration::toggle_policy::{Plan, State};
+    use crate::system_integration::toggle_policy::{Plan, State, Toggle};
     use std::{process::Command, time::{SystemTime, UNIX_EPOCH}};
 
     const HKLM: H = 0x80000002u32 as i32 as isize as H;
@@ -231,7 +253,7 @@ mod tests {
             Some(Raw::sz(&format!("\"{}\" --portable --open \"%1\"", original.display()))));
         assert_eq!(moved.status(&mut registry), Ok(State::MovedPortable));
         assert_eq!(moved.set(&mut registry, false), Ok(State::Off));
-        assert_eq!(registry.read(DIRECTORY, "").unwrap(), Some(before));
+        assert_eq!(registry.read(DIRECTORY, "").unwrap(), Some(before.clone()));
         assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(), None);
         assert_eq!(registry.read(JOURNAL, "DefaultFolders").unwrap(), None);
         assert_eq!(moved.set(&mut registry, true), Ok(State::On));
@@ -253,5 +275,34 @@ mod tests {
         assert_eq!(registry.read(RECYCLE_BIN, "").unwrap(), Some(selector));
         assert_eq!(registry.read(&command, "").unwrap(), None);
         assert_eq!(registry.read(JOURNAL, "RecycleBin").unwrap(), None);
+        // Simulate an unrelated handler on the merged Directory open verb.
+        let key = wide(r"Directory\shell\open\command");
+        let mut delegate = ptr::null_mut();
+        assert_eq!(unsafe { RegCreateKeyExW(HKCR, key.as_ptr(), 0, ptr::null_mut(), 0, 0xf003f,
+            ptr::null(), &mut delegate, ptr::null_mut()) }, 0);
+        let delegate = Key(delegate);
+        let name = wide("DelegateExecute");
+        let value = Raw::sz("test delegate");
+        assert_eq!(unsafe { RegSetValueExW(delegate.0, name.as_ptr(), 0, value.kind,
+            value.bytes.as_ptr(), value.bytes.len() as u32) }, 0);
+        let folders = Plan::new(r"C:\Fixture\filesmate-rust.exe", Toggle::DefaultFolders).unwrap();
+        let original = Raw::sz("previous open command");
+        registry.checked_write(DIRECTORY_OPEN_COMMAND, "", None, Some(&original)).unwrap();
+        for plan in [folders, moved] {
+            assert_eq!(plan.control_status(&mut registry), Ok(State::Off));
+            assert_eq!(plan.set(&mut registry, true), Ok(State::DefaultOnly));
+            assert_eq!(registry.read(DIRECTORY, "").unwrap(), Some(Raw::sz(DEFAULT_VERB)));
+            assert_eq!(registry.read(FOLDER, "").unwrap(), Some(Raw::sz(DEFAULT_VERB)));
+            assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(), Some(original.clone()));
+            assert!(!plan.upgrade_default_folders(&mut registry).unwrap());
+            assert_eq!(plan.set(&mut registry, false), Ok(State::Off));
+            assert_eq!(registry.read(DIRECTORY, "").unwrap(), Some(before.clone()));
+            assert_eq!(registry.read(JOURNAL, "DefaultFolders").unwrap(), None);
+            assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(), Some(original.clone()));
+        }
+        let mut len = 0;
+        assert_eq!(unsafe { RegQueryValueExW(delegate.0, name.as_ptr(), ptr::null_mut(),
+            ptr::null_mut(), ptr::null_mut(), &mut len) }, 0);
+        assert_eq!(len as usize, value.bytes.len());
     }
 }

@@ -33,9 +33,8 @@ impl Render for GroupDrag {
 
 impl Browser {
     pub(crate) fn main_sidebar_retracted(&self, cx: &App) -> bool {
-        let tab = &self.tabs[self.active];
-        if tab.kind == TabKind::Settings {
-            return !tab.panes.settings_sidebar_open;
+        if let Some(open) = workspace_host::sidebar_motion(self).borrow().tool_open {
+            return !open;
         }
         self.preferences.read(cx).prefs.sidebar.retracted
     }
@@ -59,6 +58,18 @@ impl Browser {
     pub(crate) fn tick_sidebar_motion(&self,w:&mut Window,cx:&mut Context<Self>) {
         let width=workspace_host::pane_chrome_width(self,w);
         let expanded=self.main_sidebar_expanded_width(width,chrome::Density::for_width(width),cx);
+        // All visible panes use the outer tab's rail. Moving focus between
+        // panes must not move the target of the second click or a drop.
+        if self.workspace.as_ref().is_none_or(|w| w.embedded.is_none()) {
+            let tab = &self.tabs[self.active];
+            let model = &tab.panes.model;
+            let tools = matches!(tab.kind, TabKind::Settings | TabKind::Space)
+                || model.peers.iter().take(model.geometry.layout.count().saturating_sub(1)).any(|peer| {
+                    let pane = peer.read(cx);
+                    pane.tabs.get(pane.active).is_some_and(|t| t.kind == TabKind::Space)
+                });
+            tab.panes.sidebar_motion.borrow_mut().set_tool_page(tools);
+        }
         let retracted = self.main_sidebar_retracted(cx);
         let theme = self.theme.read(cx);
         let session = Some(self.tabs[self.active].session.id);
@@ -111,10 +122,10 @@ impl Browser {
         }
     }
     fn toggle_main_sidebar(&mut self, cx: &mut Context<Self>) {
-        let is_settings = self.tabs[self.active].kind == TabKind::Settings;
+        let motion = workspace_host::sidebar_motion(self);
         let retracted = !self.main_sidebar_retracted(cx);
-        if is_settings {
-            self.tabs[self.active].panes.settings_sidebar_open = !retracted;
+        if motion.borrow().tool_open.is_some() {
+            motion.borrow_mut().tool_open = Some(!retracted);
         } else {
             let mut next = self.preferences.read(cx).prefs.sidebar.clone();
             next.retracted = retracted;
@@ -123,8 +134,8 @@ impl Browser {
                 return;
             }
         }
-        workspace_host::sidebar_motion(self).borrow_mut().request_toggle();
-        record(serde_json::json!({"event":"sidebar_retracted","value":retracted,"settings":is_settings}));
+        motion.borrow_mut().request_toggle();
+        record(serde_json::json!({"event":"sidebar_retracted","value":retracted,"settings":self.tabs[self.active].kind == TabKind::Settings}));
         self.accessibility_epoch += 1;
         cx.notify();
     }

@@ -524,6 +524,14 @@ mod native {
             let file = opts.open(volume.guid.trim_end_matches('\\'))?;
             Ok(Self { volume, file, overlapped })
         }
+        pub(crate) fn space_pages(&self, serial: u64, emit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+            if self.overlapped || self.volume.serial != serial
+                || unsafe { GetDriveTypeW(wide(&self.volume.mount).as_ptr()) } != 3
+            {
+                return Err(invalid("Expected a fixed NTFS volume"));
+            }
+            crate::ntfs_space::stream(&self.file, serial as u32, emit)
+        }
         fn ioctl_into(
             &self,
             code: u32,

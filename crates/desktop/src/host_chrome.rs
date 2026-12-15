@@ -192,7 +192,8 @@ impl Browser {
         let error = input.validation_error.as_ref().filter(|(submitted,_)|editing && submitted==&value)
             .map(|(_,message)| fm_settings::localization::render(message));
         let tab = &self.tabs[self.active];
-        let path = &tab.session.directory;
+        let scope = tab.space_page.as_ref().and_then(|p| p.read(cx).directory());
+        let path = scope.as_ref().map_or(&tab.session.directory, |dir| &dir.path);
         let font_size = if self.is_primary { chrome_ui::ChromeRoles::NAVIGATION } else { t.font_size };
         let content = if editing {
             self.path_input.clone().into_any_element()
@@ -264,7 +265,14 @@ impl Browser {
                             let dropdown = self.render_breadcrumb_dropdown(index, dropdown_parent, &dropdown_label, &metrics, frame, cx);
                             let run: semantic::Command = std::rc::Rc::new({
                                 let target = target.clone();
-                                move |s, cx| s.navigate(target.clone(), cx)
+                                move |s, cx| {
+                                    if let Some(page) = s.space_content(cx)
+                                        && page.update(cx, |p, cx| p.breadcrumb(&target, cx))
+                                    {
+                                        return;
+                                    }
+                                    s.navigate(target.clone(), cx)
+                                }
                             });
                             let face = div()
                                     .id(("breadcrumb", index))

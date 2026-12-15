@@ -1324,7 +1324,17 @@ pub(super) fn controls(
     let (target, sharing) = capture(browser, cx)?;
     let record = sharing.borrow();
     let slot = &record.slots[target.slot];
-    let current_folder = browser.tabs[browser.active].kind == TabKind::Directory;
+    let kind = browser.tabs[browser.active].kind;
+    // The analyzer has its own target picker and toolbar. Keep real sibling
+    // folder tabs accessible, but never show an empty strip / duplicate action.
+    if kind == TabKind::Space && slot.tabs.is_empty() {
+        let strip = strip(browser);
+        strip.bounds.set(Bounds::default());
+        strip.drop_hover.set(None);
+        strip.native_hover.set(false);
+        return None;
+    }
+    let current_folder = kind == TabKind::Directory;
     let can_duplicate = current_folder && slot.tabs.len() < fm_settings::TAB_LIMIT;
     let pane_label = fm_settings::localization::format(
         "分栏 {} 标签页",
@@ -1518,7 +1528,7 @@ pub(super) fn controls(
             })
             .when(drop_highlighted, |d| d.bg(rgba((theme.accent << 8) | 0x22)))
             .child(tabs)
-            .child(duplicate_tab_button(browser, target, can_duplicate, cx))
+            .when(kind != TabKind::Space, |d| d.child(duplicate_tab_button(browser, target, can_duplicate, cx)))
             .child(
                 canvas(move |bounds, _, _| drop_bounds.set(bounds), |_, _, _, _| {})
                     .absolute()

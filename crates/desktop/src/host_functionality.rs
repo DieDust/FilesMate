@@ -321,7 +321,8 @@ impl Browser {
     }
     pub(crate) fn bookmark_strip_visible(&self,cx:&App)->bool {
         self.preview_bookmark_bar(cx)
-            && matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search | TabKind::Home | TabKind::Recycle)
+            && (matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search | TabKind::Home | TabKind::Recycle)
+                || self.tabs[self.active].kind == TabKind::Space && crate::workspace_host::panel_mode(self))
     }
     pub(crate) fn begin_bookmark_folder_editor(&mut self, action: crate::settings_tab::bookmarks::FolderAction,
         cx: &mut Context<Self>) {

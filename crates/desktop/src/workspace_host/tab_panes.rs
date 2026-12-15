@@ -49,7 +49,6 @@ pub(crate) struct State {
     owner: Rc<RefCell<Option<(WeakEntity<Browser>, u64)>>>,
     pub sidebar_width: Rc<Cell<Option<f32>>>,
     pub sidebar_motion: Rc<RefCell<crate::sidebar::motion::Motion>>,
-    pub settings_sidebar_open: bool,
     pub shell_width: Rc<Cell<f32>>,
     shared_layout: Rc<Cell<Layout>>,
     shared_order: Rc<Cell<[usize; 4]>>,
@@ -82,7 +81,6 @@ impl Default for State {
             owner: Default::default(),
             sidebar_width: Default::default(),
             sidebar_motion: Default::default(),
-            settings_sidebar_open: false,
             shell_width: Default::default(),
             shared_layout: Default::default(),
             shared_order: Rc::new(Cell::new(fm_settings::DEFAULT_PANE_ORDER)),
@@ -259,6 +257,40 @@ pub(super) fn content_bounds(s: &Browser) -> Rc<Cell<Bounds<Pixels>>> {
 pub(crate) fn sidebar_motion(s:&Browser)->Rc<RefCell<crate::sidebar::motion::Motion>> {
     embedded(s).map_or_else(||s.tabs[s.active].panes.sidebar_motion.clone(),|b|b.sidebar_motion)
 }
+/// Keep the analysis visible when a directory pane can show the selected item.
+/// Only use a currently visible, ready, local directory. The normal navigation
+/// path still checks the captured file identity and discards stale replies.
+pub(crate) fn reveal_from_space(s:&mut Browser,file:LocatedFile,cx:&mut Context<Browser>){
+    let session=s.tabs[s.active].session.id;
+    if embedded(s).is_some(){
+        route_outer_page(s,cx,move|owner,cx|reveal_on_host(owner,session,file,cx));
+    }else{reveal_on_host(s,session,file,cx)}
+}
+fn reveal_on_host(s:&mut Browser,source:u64,file:LocatedFile,cx:&mut Context<Browser>){
+    let active=&s.tabs[s.active];
+    let peers=active.panes.model.visible().cloned().collect::<Vec<_>>();
+    let ready=|tab:&Tab|tab.kind==TabKind::Directory&&!tab.sleeping&&!tab.relocating&&!tab.unavailable
+        &&tab.root_file.is_some()&&tab.navigation_frame.is_none()&&tab.pending_tab_admission.is_none();
+    let origin=|tab:&Tab|tab.kind==TabKind::Space&&tab.session.id==source;
+    if !origin(active)&&!peers.iter().any(|peer|{let p=peer.read(cx);origin(&p.tabs[p.active])}){return}
+    if ready(active){
+        set_active(s,0,cx);s.restore_list_focus=true;
+    }else if let Some((index,peer))=peers.iter().enumerate().find(|(_,peer)|{
+        let b=peer.read(cx);ready(&b.tabs[b.active])
+    }){
+        set_active(s,index+1,cx);
+        peer.update(cx,|p,cx|{p.restore_list_focus=true;p.locate_captured_file(file,cx)});
+        return
+    }else if !origin(active){
+        // All other visible panes are tools. Keep those tabs intact.
+        if let Some(peer)=peers.iter().find(|peer|{let b=peer.read(cx);origin(&b.tabs[b.active])}){
+            peer.update(cx,|p,cx|p.locate_captured_file(file,cx));
+        }
+        return
+    }
+    s.locate_captured_file(file,cx);
+}
+
 /// Window-level tool pages belong to the outer Browser, not to a directory pane.
 /// Defer the owner update so the originating pane can finish dispatching its event.
 pub(crate) fn route_outer_page(
@@ -296,8 +328,10 @@ pub(crate) fn cycle_layout(s:&mut Browser,cx:&mut Context<Browser>) {
 pub(crate) fn restore_focus(s:&Browser,w:&mut Window,cx:&App) {
     let pane=&s.tabs[s.active].panes;
     let active=pane.model.active_index();
-    let focus=active.checked_sub(1).and_then(|index|pane.model.visible().nth(index))
-        .map(|peer|peer.read(cx).focus.clone()).unwrap_or_else(||s.focus.clone());
+    let target=active.checked_sub(1).and_then(|index|pane.model.visible().nth(index))
+        .map(|peer|peer.read(cx)).unwrap_or(s);
+    let focus=target.tabs[target.active].space_page.as_ref().map(|page|page.read(cx).focus.clone())
+        .unwrap_or_else(||target.focus.clone());
     w.focus(&focus);
 }
 pub(crate) fn activate_focused(s: &mut Browser, w: &Window, cx: &mut Context<Browser>) {
@@ -663,12 +697,13 @@ pub(crate) fn request_layout(s: &mut Browser, layout: Layout, cx: &mut Context<B
     set_layout(s, s.active, layout, cx);
 }
 fn set_layout(s: &mut Browser, index: usize, layout: Layout, cx: &mut Context<Browser>) {
-    apply_layout(s, index, layout, None, cx);
+    apply_layout(s, index, layout, None, None, cx);
 }
 
 #[derive(Clone)]
 enum PaneContent {
     Folder(LocatedFile),
+    Space(Entity<crate::space_map::Analyzer>),
     Home,
     RecycleBin,
     Search(Box<fm_settings::SavedTab>),
@@ -678,7 +713,7 @@ enum PaneContent {
 
 impl PaneContent {
     fn opens_tool_tab(&self) -> bool {
-        matches!(self, Self::Home | Self::RecycleBin | Self::Search(_) | Self::GlobalSearch(_))
+        matches!(self, Self::Home | Self::RecycleBin | Self::Search(_) | Self::GlobalSearch(_) | Self::Space(_))
     }
 }
 
@@ -703,6 +738,7 @@ fn open_content(peer: &mut Browser, content: &PaneContent, cx: &mut Context<Brow
             peer.tabs[peer.active].kind == TabKind::Home
         }
         PaneContent::RecycleBin => peer.open_recycle_page_local(cx),
+        PaneContent::Space(page) => peer.attach_space_page(page.clone(),cx).is_ok(),
         PaneContent::Search(saved) => peer.open_search_pane(saved, cx),
         PaneContent::GlobalSearch(directory) => peer.open_global_search_pane(directory, cx),
         PaneContent::Tag(scope) => {
@@ -824,8 +860,18 @@ pub(super) fn commit_split_transfer(s: &mut Browser, split: PreparedSplit, cx: &
     commit_layout(s, index, plan.geometry.layout, prepared, Some(plan), cx);
 }
 
+/// Keep the current directory intact. Reuse the last secondary pane if already split.
+pub(crate) fn open_folder_beside(s: &mut Browser, file: LocatedFile, cx: &mut Context<Browser>) -> bool {
+    let index = s.active;
+    let layout = match s.tabs[index].panes.model.geometry.layout {
+        Layout::Single => Layout::LeftRight,
+        existing => existing,
+    };
+    apply_layout(s, index, layout, Some(PaneContent::Folder(file)), None, cx)
+}
+
 fn apply_layout(s: &mut Browser, index: usize, layout: Layout,
-    drop: Option<(DropPlan, PaneContent)>, cx: &mut Context<Browser>) -> bool {
+    content: Option<PaneContent>, drop: Option<DropPlan>, cx: &mut Context<Browser>) -> bool {
     if !s.is_primary || s.session_closing.is_some() || s.tabs[index].kind == TabKind::Settings {
         return false;
     }
@@ -833,18 +879,19 @@ fn apply_layout(s: &mut Browser, index: usize, layout: Layout,
     let missing = s.tabs[index].panes.model.missing(layout);
     folder_tabs::seed_pins(s, index, layout.count(), cx);
     *s.tabs[index].panes.owner.borrow_mut() = Some((cx.weak_entity(), session));
-    let incoming = drop.as_ref().map(|(_, content)| content);
+    let incoming = content.as_ref();
     let folder = incoming.and_then(|content| match content { PaneContent::Folder(file) => Some(file), _ => None });
     let tool = incoming.is_some_and(PaneContent::opens_tool_tab);
+    let analyzed=incoming.is_none().then(||s.tabs[index].space_page.as_ref()?.read(cx).directory()).flatten();
     let path = if tool { PathBuf::new() }
-    else if let Some(file) = folder { file.path.clone() }
+    else if let Some(file) = folder.or(analyzed.as_ref()) { file.path.clone() }
     else if s.tabs[index].kind == TabKind::Directory {
         s.tabs[index].session.directory.clone()
     } else {
         s.root.clone()
     };
     let bound = if tool { None }
-    else if let Some(file) = folder { Some(file.clone()) }
+    else if let Some(file) = folder.or(analyzed.as_ref()) { Some(file.clone()) }
     else if s.tabs[index].kind == TabKind::Directory {
         s.tabs[index].root_file.clone()
     } else {
@@ -881,7 +928,7 @@ fn apply_layout(s: &mut Browser, index: usize, layout: Layout,
             folder_tabs::remember_opened(s, index, layout.count() - 1, peer.read(cx), cx);
         }
     }
-    commit_layout(s, index, layout, prepared, drop.map(|(plan, _)| plan), cx);
+    commit_layout(s, index, layout, prepared, drop, cx);
     true
 }
 
@@ -1425,6 +1472,7 @@ fn measured_single_content(s: &Browser, content: AnyElement, w: &Window, cx: &mu
         let hint = tab.session.directory.to_string_lossy().into_owned();
         let icon = match tab.kind {
             TabKind::Recycle => chrome_ui::Icon::RecycleBin,
+            TabKind::Space => ui_catalog::Glyph::View.into(),
             TabKind::Search => ui_catalog::Glyph::Search.into(),
             _ => chrome_ui::Icon::File { name: "", directory: true },
         };
@@ -1632,13 +1680,28 @@ pub(crate) fn mount(
         .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| { cycle_pane_key(s, e, w, cx); }))
         .on_action(cx.listener(|s, _: &BackDirectory, _, cx| s.history(false, cx)))
         .on_action(cx.listener(|s, _: &ForwardDirectory, _, cx| s.history(true, cx)))
+        .on_action(cx.listener(|s, _: &ParentDirectory, w, cx| {
+            if let Some(page) = s.space_content(cx)
+                && !page.read(cx).filter_focused(w,cx)
+            {
+                s.navigate_parent(cx)
+            }
+        }))
         .on_action(cx.listener(|s, _: &OpenSettings, _, cx| s.open_settings(cx)))
         .on_action(
             cx.listener(|s, _: &NewFileWindow, _, cx| super::open_from_browser(s, false, cx)),
         )
         .on_action(cx.listener(|s, _: &SplitWorkspace, _, cx| super::request_split(s, cx)))
         .on_action(cx.listener(|s, _: &PinCurrent, _, cx| s.pin_current(cx)))
-        .on_action(cx.listener(|s, _: &NewSearch, _, cx| s.open_search(cx)))
+        .on_action(cx.listener(|s, _: &NewSearch, w, cx| {
+            if s.tabs[s.active].kind == TabKind::Space
+                && let Some(page) = s.space_content(cx)
+            {
+                page.update(cx, |p, cx| p.toggle_filter(true, w, cx));
+                return;
+            }
+            s.open_search(cx)
+        }))
         .on_action(cx.listener(|s, _: &Refresh, _, cx| {
             if s.tags.mode != host_tags::Mode::Closed {
                 s.retry_tags(cx);
@@ -1710,6 +1773,7 @@ fn pane_caption(s: &Browser) -> String {
         TabKind::Home => fm_settings::localization::tr("主页").into(),
         TabKind::Settings => fm_settings::localization::tr("设置").into(),
         TabKind::Recycle => fm_settings::localization::tr("回收站").into(),
+        TabKind::Space => crate::space_map::title(&tab.session.directory),
         TabKind::Search => fm_settings::localization::tr("搜索").into(),
     }
 }
@@ -1755,6 +1819,7 @@ fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>
     let icon = if tag_view { chrome_ui::Icon::Tag }
         else { match tab.kind {
             TabKind::Recycle => chrome_ui::Icon::RecycleBin,
+            TabKind::Space => ui_catalog::Glyph::View.into(),
             TabKind::Search => ui_catalog::Glyph::Search.into(),
             _ => chrome_ui::Icon::File { name: "", directory: true },
         }};

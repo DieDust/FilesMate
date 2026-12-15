@@ -1,0 +1,216 @@
+use super::*;
+use std::fs;
+use tempfile::tempdir;
+const EXE: &str = r"C:\Program Files\文書\FilesMate\filesmate-rust.exe";
+
+fn client(path: &std::path::Path, client: Client) -> Target {
+    Target {
+        client,
+        config: path.join("config"),
+        skill: path.join("skills/filesmate/SKILL.md"),
+    }
+}
+
+#[test]
+fn all_formats_link_and_unlink_in_each_language() {
+    for c in [
+        Client::Codex,
+        Client::Claude,
+        Client::Cursor,
+        Client::OpenCode,
+        Client::Gemini,
+        Client::Antigravity,
+        Client::WorkBuddy,
+        Client::Copilot,
+        Client::Kivio,
+        Client::DeepSeek,
+    ] {
+        for lang in Language::ALL {
+            let dir = tempdir().unwrap();
+            let t = client(dir.path(), c);
+            assert_eq!(t.inspect(EXE), Status::Available);
+            t.apply(EXE, Status::Available, true, lang).unwrap();
+            let text = fs::read_to_string(&t.config).unwrap();
+            assert!(text.contains("--read-only") && text.contains("--mcp"));
+            assert!(
+                fs::read_to_string(&t.skill)
+                    .unwrap()
+                    .starts_with("---\nname: filesmate\n")
+            );
+            assert_eq!(t.inspect(EXE), Status::Linked);
+            assert_eq!(
+                t.apply(EXE, Status::Available, true, lang),
+                Err(Problem::Changed)
+            );
+            assert_eq!(fs::read_to_string(&t.config).unwrap(), text);
+            t.apply(EXE, Status::Linked, false, lang).unwrap();
+            assert_eq!(t.inspect(EXE), Status::Available);
+            assert!(!t.skill.exists());
+            assert!(!fs::read_to_string(&t.config).unwrap().contains("filesmate"));
+        }
+    }
+}
+
+#[test]
+fn preserve_jsonc_toml_and_foreign_servers() {
+    let samples = [
+        (
+            Client::OpenCode,
+            "\u{feff}// header\r\n{\"mcp\":{ /* keep , */ \"other\":{\"type\":\"local\",\"command\":[\"a\"],},},\"large\":10000000000000000001,}",
+        ),
+        (
+            Client::Codex,
+            "# keep\nmodel = 'm'\n[mcp_servers.other]\ncommand = 'a'\n# keep this too\n",
+        ),
+        (
+            Client::WorkBuddy,
+            r#"{"key":1.001200,"nested":{"mcpServers":{"x":3}},"mcpServers":{"other":{}}}"#,
+        ),
+    ];
+    for (c, input) in samples {
+        let Server::Absent(added) = config::plan(c, input, EXE).unwrap() else {
+            panic!()
+        };
+        let Server::Owned(removed) = config::plan(c, &added, EXE).unwrap() else {
+            panic!()
+        };
+        for content in [added, removed] {
+            for marker in [
+                "// header",
+                "/* keep , */",
+                "10000000000000000001",
+                "# keep this too",
+                "command = 'a'",
+                "1.001200",
+                "\"other\":{}",
+            ] {
+                if input.contains(marker) {
+                    assert!(content.contains(marker), "{content:?}")
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_or_custom_config_and_foreign_skills_are_preserved() {
+    for (c, input) in [
+        (Client::Codex, "[mcp_servers.filesmate]\ncommand='x'"),
+        (
+            Client::Claude,
+            r#"{"mcpServers":{"filesmate":{"command":"x"}}}"#,
+        ),
+        (Client::Gemini, r#"{"mcpServers":[]}"#),
+        (Client::WorkBuddy, r#"{"mcpServers":{},"mcpServers":{}}"#),
+        (Client::OpenCode, "{"),
+        (Client::Codex, "[broken"),
+    ] {
+        let dir = tempdir().unwrap();
+        let t = client(dir.path(), c);
+        fs::write(&t.config, input).unwrap();
+        assert!(matches!(t.inspect(EXE), Status::Blocked(_)));
+        assert!(t.apply(EXE, Status::Available, true, Language::En).is_err());
+        assert_eq!(fs::read_to_string(&t.config).unwrap(), input);
+        assert!(!t.skill.exists())
+    }
+    let dir = tempdir().unwrap();
+    let t = client(dir.path(), Client::Cursor);
+    fs::create_dir_all(t.skill.parent().unwrap()).unwrap();
+    fs::write(&t.skill, "my skill").unwrap();
+    assert_eq!(
+        t.apply(EXE, Status::Available, true, Language::En),
+        Err(Problem::Skill)
+    );
+    assert!(!t.config.exists());
+    assert_eq!(fs::read_to_string(t.skill).unwrap(), "my skill")
+}
+
+#[test]
+fn manual_readonly_registration_survives_disconnect() {
+    let dir = tempdir().unwrap();
+    let t = client(dir.path(), Client::Cursor);
+    let before=serde_json::json!({"mcpServers":{"filesmate":{"command":EXE,"args":["--mcp","--read-only"]}}}).to_string();
+    fs::write(&t.config, &before).unwrap();
+    assert_eq!(t.inspect(EXE), Status::AddSkill);
+    t.apply(EXE, Status::AddSkill, true, Language::Ja).unwrap();
+    t.apply(EXE, Status::Manual, false, Language::ZhTw).unwrap();
+    assert_eq!(fs::read_to_string(t.config).unwrap(), before)
+}
+
+#[test]
+fn repair_changed_files_and_refuse_nonlocal_paths() {
+    let dir = tempdir().unwrap();
+    let t = client(dir.path(), Client::Gemini);
+    t.apply(EXE, Status::Available, true, Language::En).unwrap();
+    fs::remove_file(&t.skill).unwrap();
+    assert_eq!(t.inspect(EXE), Status::Repair);
+    t.apply(EXE, Status::Repair, true, Language::ZhCn).unwrap();
+    assert_eq!(t.inspect(EXE), Status::Linked);
+    assert_eq!(
+        storage::swap(&t.skill, Some("changed"), None),
+        Err(Problem::Changed)
+    );
+    assert!(t.skill.exists());
+    assert!(!detect::local(std::path::Path::new(r"\\host\profile\file")));
+    assert!(!detect::local(std::path::Path::new(r"C:\a\..\file")));
+}
+
+#[test]
+fn kivio_preserves_server_list_settings_and_disabled_tools() {
+    let before = r#"{"settings":{"chatTools":{"enabled":false,"servers":[{"id":"custom","command":"x"}]},"untouched":1.001200},"other":42}"#;
+    let Server::Absent(new) = config::plan(Client::Kivio, before, EXE).unwrap() else {
+        panic!()
+    };
+    let data: serde_json::Value = serde_json::from_str(&new).unwrap();
+    let tools = &data["settings"]["chatTools"];
+    assert_eq!(tools["enabled"], false);
+    assert_eq!(tools["servers"][0]["command"], EXE);
+    assert_eq!(tools["servers"][1]["id"], "custom");
+    let Server::Owned(old) = config::plan(Client::Kivio, &new, EXE).unwrap() else {
+        panic!()
+    };
+    assert_eq!(old, before);
+    assert!(matches!(
+        config::plan(Client::Kivio, &new.replace("--read-only", "--other"), EXE),
+        Err(Problem::Conflict)
+    ));
+    for bad in [
+        r#"{"settings":{"chatTools":{"servers":{}}}}"#,
+        r#"{"settings":[]}"#,
+        r#"{"settings":{},"settings":{}}"#,
+    ] {
+        assert!(config::plan(Client::Kivio, bad, EXE).is_err());
+    }
+}
+#[test]
+fn dsh_preserves_patch_bytes_and_rejects_foreign_entries() {
+    let before = "\u{feff}# existing\r\n- insert:\r\n    - name: foo\r\n      config:\r\n        cwd: !!js process.cwd()\r\n";
+    let Server::Absent(new) = config::plan(Client::DeepSeek, before, EXE).unwrap() else {
+        panic!()
+    };
+    assert!(new.starts_with(before));
+    let Server::Owned(restored) = config::plan(Client::DeepSeek, &new, EXE).unwrap() else {
+        panic!()
+    };
+    assert_eq!(restored, before);
+    assert!(matches!(
+        config::plan(
+            Client::DeepSeek,
+            &new.replace("--read-only", "--custom"),
+            EXE
+        ),
+        Err(Problem::Conflict)
+    ));
+    for bad in [
+        "- insert:\n    - config: {serverName: FilesMate}\n",
+        "- insert: [{id: filesmate-mcp}]",
+        "not: a-sequence",
+        "- [broken",
+    ] {
+        assert!(config::plan(Client::DeepSeek, bad, EXE).is_err());
+    }
+    assert!(matches!(
+        config::plan(Client::DeepSeek, "[]\n", EXE),
+        Ok(Server::Absent(_))
+    ));
+}

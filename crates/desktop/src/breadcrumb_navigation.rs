@@ -1,7 +1,7 @@
 //! Address dropdowns share the existing popup and identity-checked navigation.
 use crate::{Browser, chrome_ui::{Icon, model::{Item, Model}}, semantic, ui_catalog::Glyph};
 use fm_contracts::{Entry, Ticket};
-use gpui::{Context, Pixels, Point, Window, point, px};
+use gpui::{App, Context, Pixels, Point, Window, point, px};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, rc::Rc,
     sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 
@@ -74,15 +74,15 @@ fn read_children_with(path: &Path, mut inspect_child: impl FnMut(&Path) -> std::
 }
 
 impl Browser {
-    fn breadcrumb_scope_matches(&self, session: u64, origin: &Path, ticket: Option<Ticket>) -> bool {
+    fn breadcrumb_scope_matches(&self, session: u64, origin: &Path, ticket: Option<Ticket>, cx: &App) -> bool {
         self.session_closing.is_none() && self.tabs.get(self.active).is_some_and(|tab|
-            tab.session.id == session && tab.kind == crate::TabKind::Directory
-                && tab.session.directory == origin && tab.directory_ticket == ticket
+            tab.session.id == session && matches!(tab.kind, crate::TabKind::Directory | crate::TabKind::Space)
+                && self.address_directory(cx) == origin && tab.directory_ticket == ticket
                 && !tab.unavailable && !tab.relocating)
     }
     pub(crate) fn queue_breadcrumb_children(&mut self, parent: PathBuf, index: usize, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.active];
-        let (session, origin, ticket) = (tab.session.id, tab.session.directory.clone(), tab.directory_ticket);
+        let (session, origin, ticket) = (tab.session.id, self.address_directory(cx), tab.directory_ticket);
         let request=Request { parent, index, session, origin, ticket };
         if should_close(&request,self.approved_chrome.pending_breadcrumb.as_ref(),self.approved_chrome.current_breadcrumb.as_ref(),self.current_chrome_menu().is_some()) {
             self.close_chrome_menu();self.restore_list_focus=true;
@@ -94,7 +94,7 @@ impl Browser {
     pub(crate) fn open_breadcrumb_request(&mut self, request: Request, w: &mut Window, cx: &mut Context<Self>) {
         let trigger=request.clone();
         let Request { parent, index, session, origin, ticket } = request;
-        if !self.breadcrumb_scope_matches(session, &origin, ticket) { return; }
+        if !self.breadcrumb_scope_matches(session, &origin, ticket, cx) { return; }
         let anchor = self.approved_chrome.breadcrumb_anchors.get(&index).copied().unwrap_or(point(px(0.), px(80.)));
         let permit = ReadPermit::acquire();
         let status = fm_settings::localization::tr(if permit.is_some() {"navigation.breadcrumb.loading"} else {"navigation.breadcrumb.busy"});
@@ -112,7 +112,7 @@ impl Browser {
         cx.spawn(async move |host, cx| {
             timer.await;
             let _ = host.update(cx, |s, cx| {
-                if !s.breadcrumb_scope_matches(session, &timeout_origin, ticket) { return; }
+                if !s.breadcrumb_scope_matches(session, &timeout_origin, ticket, cx) { return; }
                 let Some(current) = s.current_chrome_menu().filter(|p| p.entity_id() == popup_id) else { return; };
                 if !current.read(cx).model.items.iter().any(|item| item.label == fm_settings::localization::tr("navigation.breadcrumb.loading")) { return; }
                 s.replace_chrome_menu_data(&timeout_popup, Model::plain(vec![Item::heading(fm_settings::localization::tr("navigation.breadcrumb.timeout"))]), BTreeMap::new(), BTreeMap::new(), cx);
@@ -122,7 +122,7 @@ impl Browser {
         cx.spawn(async move |host, cx| {
             let result = probe.await;
             let _ = host.update(cx, |s, cx| {
-                if started.elapsed() >= DEADLINE || !s.breadcrumb_scope_matches(session, &origin, ticket)
+                if started.elapsed() >= DEADLINE || !s.breadcrumb_scope_matches(session, &origin, ticket, cx)
                     || !s.current_chrome_menu().is_some_and(|p| p.entity_id() == popup_id) { return; }
                 let mut items = Vec::new(); let mut icons = BTreeMap::<u64, Icon>::new(); let mut commands = BTreeMap::<u64, semantic::Command>::new();
                 match result {
@@ -133,7 +133,7 @@ impl Browser {
                             icons.insert(id, Glyph::Folder.into());
                             let expected = entry.file; let captured_origin = origin.clone();
                             commands.insert(id, Rc::new(move |s, cx| {
-                                if s.breadcrumb_scope_matches(session, &captured_origin, ticket) {
+                                if s.breadcrumb_scope_matches(session, &captured_origin, ticket, cx) {
                                     s.route_verified_directory(s.active, expected.clone(),
                                         Some(fm_settings::workspace_policy::OpenTarget::CurrentTab), cx);
                                 }

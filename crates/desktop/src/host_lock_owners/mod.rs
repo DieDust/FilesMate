@@ -1,7 +1,7 @@
 //! Read-only queries and user-directed actions on the resulting process instances.
 mod cancel_identity;
 mod modules;
-mod native;
+pub(crate) mod native;
 mod path_policy;
 mod process;
 mod row236;

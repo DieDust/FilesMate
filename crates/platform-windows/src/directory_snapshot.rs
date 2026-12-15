@@ -14,6 +14,7 @@ use std::{
 
 const BYTES: usize = 262_144;
 const HEADER: usize = 104;
+const EXTENDED_HEADER: usize = 88;
 // Win32 accepts both separators in ordinary DOS paths. Normalize only the
 // drive probe, not the caller's path or identity. UNC/device/relative paths
 // still use the existing fallback; the resolved handle is checked below.
@@ -123,11 +124,20 @@ pub struct Reader {
     name_buffer: Vec<u16>,
     offset: Option<usize>,
     done: bool,
+    extended_ids: bool,
     cancel: Cancel,
     pub stats: Stats,
 }
 impl Reader {
     pub fn open(root: &Entry, cancel: &Cancel) -> io::Result<Self> {
+        Self::open_local(root, cancel, false)
+    }
+    /// A read-only count needs identity and allocation but no DOS short names or
+    /// stable membership lease. Ordinary browser snapshots keep their original policy.
+    pub fn open_for_analysis(root: &Entry, cancel: &Cancel) -> io::Result<Self> {
+        Self::open_local(root, cancel, true)
+    }
+    fn open_local(root: &Entry, cancel: &Cancel, analysis: bool) -> io::Result<Self> {
         stopped(cancel)?;
         if !root.is_dir || root.is_link {
             return Err(io::Error::new(
@@ -148,7 +158,7 @@ impl Reader {
         }
         let file = OpenOptions::new()
             .access_mode(1)
-            .share_mode(3)
+            .share_mode(if analysis { 7 } else { 3 })
             .custom_flags(0x02200000)
             .open(&root.file.path)?;
         let mut handle_info = windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
@@ -255,6 +265,7 @@ impl Reader {
             name_buffer: Vec::with_capacity(128),
             offset: None,
             done: false,
+            extended_ids: analysis,
             cancel: cancel.clone(),
             stats: Stats {
                 max_buffer_bytes: BYTES,
@@ -262,20 +273,51 @@ impl Reader {
             },
         })
     }
+    /// Reuse this NTFS cursor's buffer for a directory from the same scan.
+    /// The directory index is only a hint. Recheck identity on the new handle.
+    pub fn reopen_directory(&mut self, expected: fm_contracts::LocatedFile) -> io::Result<()> {
+        stopped(&self.cancel)?;
+        if expected.id.volume != self.root.file.id.volume {
+            return Err(invalid("different volume"));
+        }
+        let file = OpenOptions::new()
+            .access_mode(1)
+            .share_mode(7)
+            .custom_flags(0x02200000)
+            .open(&expected.path)?;
+        let (actual, attrs) = crate::identity_and_attributes(&file)?;
+        if actual != expected.id || attrs & (0x400 | 0x10) != 0x10 {
+            return Err(invalid("changed directory or reparse point"));
+        }
+        self.file = file;
+        self.root.file = expected;
+        self.offset = None;
+        self.done = false;
+        self.stats.calls = 0;
+        self.stats.rows = 0;
+        Ok(())
+    }
     /// Duplicate the already-opened, identity-verified directory handle as a lease
     /// (same `share_mode(3)` and `OPEN_REPARSE_POINT`), avoiding a redundant `CreateFileW`.
     pub fn duplicate_lease(&self) -> io::Result<File> {
         self.file.try_clone()
     }
     pub fn next(&mut self) -> io::Result<Option<SnapshotRecord>> {
-        Ok(self.next_metadata()?.map(|row| row.into_record(
+        Ok(self.next_metadata()?.map(|(row, _)| row.into_record(
             &self.name_buffer, &self.root.file.path, self.root.file.id.volume,
         )))
     }
     pub fn next_fields(&mut self) -> io::Result<Option<(&[u16], SnapshotMetadata)>> {
-        Ok(self.next_metadata()?.map(|row| (self.name_buffer.as_slice(), row)))
+        Ok(self.next_metadata()?.map(|(row, _)| (self.name_buffer.as_slice(), row)))
     }
-    fn next_metadata(&mut self) -> io::Result<Option<SnapshotMetadata>> {
+    pub fn next_with_allocation(&mut self) -> io::Result<Option<(&[u16], SnapshotMetadata, u64)>> {
+        Ok(self.next_metadata()?.map(|(row, offset)| {
+            // Both directory formats share this aligned prefix through FileNameLength. AllocationSize
+            // immediately follows EndOfFile, and is needed only by the space analyzer.
+            (self.name_buffer.as_slice(), row, self.buffer[offset / 8 + 6])
+        }))
+    }
+    fn next_metadata(&mut self) -> io::Result<Option<(SnapshotMetadata, usize)>> {
         loop {
             stopped(&self.cancel)?;
             if self.done {
@@ -284,7 +326,10 @@ impl Reader {
             if self.offset.is_none() {
                 // Only clear the leading record header (128 bytes) instead of zeroing the full 256 KiB buffer per kernel call.
                 self.buffer[..16].fill(0);
-                let class = if self.stats.calls == 0 { 11 } else { 10 };
+                // FileIdExtdDirectoryInfo / FileIdBothDirectoryInfo, with Restart
+                // only on the first request for this directory.
+                let class = if self.extended_ids { 19 } else { 10 }
+                    + i32::from(self.stats.calls == 0);
                 self.stats.calls += 1;
                 if unsafe {
                     GetFileInformationByHandleEx(
@@ -296,6 +341,13 @@ impl Reader {
                 } == 0
                 {
                     let error = io::Error::last_os_error();
+                    if self.extended_ids && self.stats.calls == 1
+                        && matches!(error.raw_os_error(), Some(1 | 50 | 87 | 120 | 124))
+                    {
+                        self.extended_ids = false;
+                        self.stats.calls = 0;
+                        continue;
+                    }
                     if error.raw_os_error() == Some(18) {
                         self.done = true;
                         return Ok(None);
@@ -306,11 +358,12 @@ impl Reader {
             }
             let bytes =
                 unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), BYTES) };
-            let (row, next) = decode(bytes, self.offset.unwrap(), &mut self.name_buffer)?;
+            let offset = self.offset.unwrap();
+            let (row, next) = decode_row(bytes, offset, &mut self.name_buffer, self.extended_ids)?;
             self.offset = next;
             if let Some(row) = row {
                 self.stats.rows += 1;
-                return Ok(Some(row));
+                return Ok(Some((row, offset)));
             }
         }
     }
@@ -322,12 +375,20 @@ impl Reader {
         crate::verify(&self.root.file)
     }
 }
-fn decode(
+#[cfg(test)]
+fn decode(bytes: &[u8], offset: usize, name_buffer: &mut Vec<u16>)
+    -> io::Result<(Option<SnapshotMetadata>, Option<usize>)>
+{
+    decode_row(bytes, offset, name_buffer, false)
+}
+fn decode_row(
     bytes: &[u8],
     offset: usize,
     name_buffer: &mut Vec<u16>,
+    extended_ids: bool,
 ) -> io::Result<(Option<SnapshotMetadata>, Option<usize>)> {
-    if offset % 8 != 0 || offset > bytes.len() || bytes.len() - offset < HEADER {
+    let header = if extended_ids { EXTENDED_HEADER } else { HEADER };
+    if offset % 8 != 0 || offset > bytes.len() || bytes.len() - offset < header {
         return Err(invalid("unaligned/truncated directory record"));
     }
     let b = &bytes[offset..];
@@ -335,15 +396,15 @@ fn decode(
     let u64_at = |n: usize| u64::from_le_bytes(b[n..n + 8].try_into().unwrap());
     let step = u32_at(0) as usize;
     let len = u32_at(60) as usize;
-    if step != 0 && (step < HEADER || step % 8 != 0 || step > b.len() - HEADER) {
+    if step != 0 && (step < header || step % 8 != 0 || step > b.len() - header) {
         return Err(invalid("invalid directory next offset"));
     }
     let bound = if step == 0 { b.len() } else { step };
-    if len == 0 || len % 2 != 0 || len > bound - HEADER {
+    if len == 0 || len % 2 != 0 || len > bound - header {
         return Err(invalid("invalid UTF-16 filename length"));
     }
     name_buffer.clear();
-    name_buffer.extend(b[HEADER..HEADER + len].chunks_exact(2)
+    name_buffer.extend(b[header..header + len].chunks_exact(2)
         .map(|v| u16::from_le_bytes([v[0], v[1]])));
     let wide = name_buffer.as_slice();
     let next = if step == 0 { None } else { Some(offset + step) };
@@ -353,7 +414,14 @@ fn decode(
     if wide.iter().any(|v| [0, 47, 92, 58].contains(v)) {
         return Err(invalid("directory filename escapes parent"));
     }
-    let object = u64_at(96);
+    // The scan admits only verified NTFS volumes. Reject IDs that cannot
+    // be represented by the same 64-bit index as the inspected handles.
+    let object = if extended_ids {
+        if u64_at(80) != 0 { return Err(invalid("non-NTFS file identifier")); }
+        u64_at(72)
+    } else {
+        u64_at(96)
+    };
     let size = u64_at(40);
     let attrs = u32_at(56);
     if object == 0 || size > i64::MAX as u64 {
@@ -439,6 +507,20 @@ mod tests {
             b[HEADER + 2 * i..HEADER + 2 * i + 2].copy_from_slice(&c.to_le_bytes());
         }
         b
+    }
+    #[test]
+    fn extended_rows_keep_ntfs_identity_and_reject_wide_ids() {
+        let mut row = record(&[65, 66], 123);
+        row.copy_within(96..108, 72);
+        row[80..88].fill(0);
+        row[88..92].copy_from_slice(&[65, 0, 66, 0]);
+        let mut name = Vec::new();
+        let (entry, _) = decode_row(&row[..92], 0, &mut name, true).unwrap();
+        assert_eq!(entry.unwrap().object, 123);
+        assert_eq!(name, [65, 66]);
+        row[81] = 1;
+        assert!(decode_row(&row, 0, &mut name, true).is_err());
+        assert!(decode_row(&row[..91], 0, &mut name, true).is_err());
     }
     #[test]
     fn rejects_truncation_offsets_missing_identity_and_parent_escape() {

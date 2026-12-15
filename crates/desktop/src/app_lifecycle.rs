@@ -16,6 +16,8 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 static LAUNCHER_ONLY: AtomicBool = AtomicBool::new(false);
 struct Coordinator {
     activation: Option<Arc<fm_settings::single_instance::Primary>>,
+    mcp_profile: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    mcp_bridge: Option<Arc<crate::mcp::bridge::BridgeServer>>,
     tray: Option<Tray>,
     operations: Entity<OperationHub>,
     windows: BTreeMap<isize, AnyWindowHandle>,
@@ -52,7 +54,7 @@ pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<f
         Ok(tray) => { let _ = NATIVE_STATUS.set(tray.status()); Some(tray) }
         Err(error) => { record(serde_json::json!({"event":"tray_start_failed","error":error.to_string()})); None }
     };
-    cx.set_global(Coordinator { activation, tray, operations, windows: BTreeMap::new(),
+    cx.set_global(Coordinator { activation, mcp_profile: None, mcp_bridge: None, tray, operations, windows: BTreeMap::new(),
         registered_window: false, last: None, exit_started: None, observed: None, last_tray_config: None, memory_release_at: None,
         next_memory_check: Instant::now() + Duration::from_secs(2),
         was_actively_shown: true,
@@ -63,6 +65,72 @@ pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<f
         Timer::after(Duration::from_millis(100)).await;
         if cx.update(poll).is_err() { break; }
     }).detach();
+}
+pub(crate) fn install_mcp_bridge(settings_dir: &std::path::Path, data_dir: &std::path::Path, cx: &mut App) {
+    if cx.try_global::<Coordinator>().is_none() { return; }
+    cx.global_mut::<Coordinator>().mcp_profile = Some((settings_dir.to_path_buf(), data_dir.to_path_buf()));
+    let enabled = crate::mcp::bridge::bridge_enabled_in_prefs(&settings::entity(cx).read(cx).prefs);
+    set_mcp_bridge_enabled(enabled, cx);
+}
+pub(crate) fn set_mcp_bridge_enabled(enabled: bool, cx: &mut App) {
+    let Some(c) = cx.try_global::<Coordinator>() else { return; };
+    if !enabled {
+        // Tear down the named pipe and worker thread completely -> 0 threads, 0 handles, 0 idle RAM.
+        cx.global_mut::<Coordinator>().mcp_bridge = None;
+        return;
+    }
+    if c.mcp_bridge.is_some() {
+        if let Some(bridge) = c.mcp_bridge.as_ref() {
+            bridge.set_enabled(true);
+        }
+        return;
+    }
+    let Some((settings_dir, data_dir)) = c.mcp_profile.clone() else { return; };
+    match crate::mcp::bridge::BridgeServer::start(&settings_dir, &data_dir, true) {
+        Ok(server) => {
+            let pipe = server.pipe_name().to_owned();
+            cx.global_mut::<Coordinator>().mcp_bridge = Some(Arc::new(server));
+            record(serde_json::json!({"event":"mcp_bridge_started","pipe":pipe,"enabled":true}));
+        }
+        Err(error) => {
+            record(serde_json::json!({"event":"mcp_bridge_start_failed","error":error.to_string()}));
+        }
+    }
+}
+pub(crate) fn mcp_bridge_active(cx: &App) -> bool {
+    cx.try_global::<Coordinator>()
+        .is_some_and(|c| c.mcp_bridge.is_some())
+}
+pub(crate) fn active_browser_window(cx: &mut App) -> Option<(AnyWindowHandle, Entity<Browser>)> {
+    if exiting() || cx.try_global::<Coordinator>().is_none() { return None; }
+    let live = cx.windows();
+    if let Some(primary) = cx.try_global::<PrimaryWindow>().map(|p| p.0)
+        .filter(|h| live.iter().any(|w| w.downcast::<Browser>() == Some(*h)))
+    {
+        let entity = primary.entity(cx).ok()?;
+        return Some((primary.into(), entity));
+    }
+    let registered = cx.global::<Coordinator>().windows.values().copied().collect::<Vec<_>>();
+    let hosts: Vec<_> = registered
+        .into_iter()
+        .filter(|h| live.contains(h))
+        .filter_map(|h| h.downcast::<workspace_host::Host>())
+        .collect();
+    let active: Vec<_> = hosts
+        .iter()
+        .map(|h| h.update(cx, |host, w, _| (host.accepts_external_directory(), w.is_window_active())).unwrap_or((false, false)))
+        .collect();
+    let index = activation_target::choose(&active)?;
+    let host = hosts[index];
+    let browser = host
+        .update(cx, |h, _, _| {
+            h.topology
+                .panel(h.topology.active)
+                .or_else(|| h.topology.panels.first())
+                .map(|p| p.content.clone())
+        })
+        .ok()??;
+    Some((host.into(), browser))
 }
 pub(super) fn native_snapshot() -> Option<tray::Snapshot> { NATIVE_STATUS.get().map(|s|s.snapshot()) }
 pub(super) fn exiting() -> bool { EXITING.load(Ordering::Acquire) }
@@ -269,6 +337,13 @@ fn poll(cx: &mut App) {
                 if received!=Reply::Accepted {received}else if match target {Some(h)=>restore_exact(h,cx),None=>restore_or_reopen(cx)}{Reply::Accepted}else{Reply::WindowRestore}
             };
             request.complete_reason(result);
+        }
+    }
+    if !exiting() {
+        let mcp_bridge = cx.global::<Coordinator>().mcp_bridge.clone();
+        for _ in 0..4 {
+            let Some(call) = mcp_bridge.as_ref().and_then(|b| b.take_call()) else { break; };
+            crate::mcp::dispatch_gui_call(call, cx);
         }
     }
     let preferences = &settings::entity(cx).read(cx).prefs;

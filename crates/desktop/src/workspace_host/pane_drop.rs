@@ -81,6 +81,7 @@ fn captured_index(s: &Browser, drag: &TabDrag) -> Option<usize> {
             && match tab.kind {
                 TabKind::Directory => drag.bound.is_some() && tab.root_file == drag.bound && !tab.unavailable,
                 TabKind::Home | TabKind::Recycle | TabKind::Search => true,
+                TabKind::Space => tab.space_page.is_some(),
                 _ => false,
             }
     })
@@ -96,6 +97,7 @@ fn captured_content(s: &Browser, drag: &TabDrag, index: usize) -> Option<PaneCon
         TabKind::Directory => drag.bound.clone().map(PaneContent::Folder),
         TabKind::Home => Some(PaneContent::Home),
         TabKind::Recycle => Some(PaneContent::RecycleBin),
+        TabKind::Space => s.tabs[index].space_page.clone().map(PaneContent::Space),
         TabKind::Search => s.saved_tab(index).map(|tab| PaneContent::Search(Box::new(tab))),
         TabKind::Settings => None,
     }
@@ -315,7 +317,7 @@ fn submit(
                 s.operation_error(fm_settings::localization::tr("无法打开此分栏位置").into(), cx);
                 return;
             }
-            if apply_layout(s, s.active, plan.geometry.layout, Some((plan, content)), cx) {
+            if apply_layout(s, s.active, plan.geometry.layout, Some(content), Some(plan), cx) {
                 match move_source {
                     Some(MoveSource::TopTab(source_session)) => {
                         s.remove_moved_tab(source_session, cx);
@@ -494,7 +496,12 @@ pub(super) fn zone(s: &Browser, cx: &Context<Browser>) -> Option<AnyElement> {
             if is_four_grid { return; }
             let Some(plan) = current_plan(s, session, tab_area.get(), pos) else { return; };
             let Some(index) = tab_index(s, drag, cx.entity_id()) else { return; };
-            let content = captured_content(s, drag, index);
+            // A split which keeps its source must never mount the same GPUI
+            // entity twice. Pair the analysis with its verified directory.
+            let content = if s.tabs[index].kind==TabKind::Space
+                && (drag.session==session || s.top_tab_is_pinned(drag.session,cx)){
+                s.tabs[index].space_page.as_ref().and_then(|p|p.read(cx).directory()).map(PaneContent::Folder)
+            }else{captured_content(s,drag,index)};
             if let Some(content) = content {
                 // Native tab detachment polls this same flag after the mouse release.
                 drag.handled.set(true);

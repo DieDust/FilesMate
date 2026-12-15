@@ -162,20 +162,16 @@ fn source_usage(source: &runtime::Source, scanning: bool) -> String {
 impl Browser {
     pub(crate) fn render_native_index_locations(&self, width: f32, frame: &semantic::Frame,
         window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        self.index_location_controls(width, frame, window, None, cx)
+    }
+
+    pub(crate) fn index_location_controls(&self, width: f32, frame: &semantic::Frame, window: &Window,
+        setup: Option<Entity<crate::settings_tab::appearance::SettingsUi>>, cx: &mut Context<Self>) -> AnyElement {
+        let show_details = setup.as_ref().is_none_or(|page| page.read(cx).setup_index_details);
         let view = runtime::status();
         let d = self.settings_design(cx);
         let writable = view.started && self.index_management.picker.is_none()
             && self.preferences.read(cx).sidebar_writable();
-        let change_label = tr("更改位置");
-        let change_width = self.settings_management_button_width(change_label, Action::Secondary, window, cx);
-        let choose_location = self.settings_management_button(CONTROL, change_label, Action::Secondary, writable,
-            |host, cx| host.choose_native_index_folder(FolderChoice::Storage, cx), cx);
-        let open_label = tr("打开索引目录");
-        let open_width = self.settings_management_button_width(open_label, Action::Secondary, window, cx);
-        let open_location = self.settings_management_button(CONTROL + 99, open_label, Action::Secondary,
-            view.started && view.location.is_some(), |host, cx| {
-                if let Some(path) = runtime::status().location { host.open_index_directory(path, cx); }
-            }, cx);
         let choose_scope = self.settings_button(CONTROL + 1, tr("添加文件夹…"), writable,
             |host, cx| host.choose_native_index_folder(FolderChoice::Scope, cx), cx);
         let scope = div().w(px(width)).max_w_full().min_w_0().flex_none()
@@ -195,35 +191,47 @@ impl Browser {
 
         let allocation = total_usage(&view, |source| source.storage_allocated_bytes);
         let allocated = allocation.label();
-        let logical = total_usage(&view, |source| source.storage_bytes);
-        let mut usage = match allocation {
-            TotalUsage::Reading => allocated.clone(),
-            TotalUsage::Unknown => tr("磁盘占用未知").to_owned(),
-            _ => format!("{} {allocated}", tr("当前索引占用")),
-        };
-        if let Some(logical) = logical.visible_logical(&allocated) {
-            usage.push_str(&format!(" · {} {logical}", tr("文件逻辑大小")));
-        }
-        let title = tr("索引保存位置");
-        let address = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(2.))
-            .child(semantic::element(self.settings_subtitle(title, cx).w_full().flex_none(),
-                STORAGE_TITLE, 1, Role::Label, title, None, None, frame))
-            .children(view.location.as_deref().map(|path| {
-                let path = display(path);
-                semantic::element(self.native_index_path("native-index-storage-path", path.clone(), true, cx),
-                    STORAGE_PATH, 1, Role::Label, path, None, None, frame)
-            }));
-        // The measured header reserves a stable text lane for the path and usage.
-        let summary_theme = self.theme.read(cx).clone();
-        let usage_row = self.settings_note(&usage, cx).id("native-index-usage")
-            .w_full().min_w_0().flex_none().overflow_hidden()
-            .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
-                text: tr("合计包含当前保存位置所选索引的主库、WAL、SHM 和回滚日志。").to_owned(),
-                theme: summary_theme.clone(),
-            }).into());
-        let usage = semantic::element(usage_row, STORAGE_USAGE, 1, Role::Label, usage, None, None, frame);
-        let location = self.settings_management_header(width, address.child(usage),
-            vec![(open_width, open_location), (change_width, choose_location)], cx);
+        let location = show_details.then(|| {
+            let change_label = tr("更改位置");
+            let change_width = self.settings_management_button_width(change_label, Action::Secondary, window, cx);
+            let choose_location = self.settings_management_button(CONTROL, change_label, Action::Secondary, writable,
+                |host, cx| host.choose_native_index_folder(FolderChoice::Storage, cx), cx);
+            let open_label = tr("打开索引目录");
+            let open_width = self.settings_management_button_width(open_label, Action::Secondary, window, cx);
+            let open_location = self.settings_management_button(CONTROL + 99, open_label, Action::Secondary,
+                view.started && view.location.is_some(), |host, cx| {
+                    if let Some(path) = runtime::status().location { host.open_index_directory(path, cx); }
+                }, cx);
+            let logical = total_usage(&view, |source| source.storage_bytes);
+            let mut usage = match allocation {
+                TotalUsage::Reading => allocated.clone(),
+                TotalUsage::Unknown => tr("磁盘占用未知").to_owned(),
+                _ => format!("{} {allocated}", tr("当前索引占用")),
+            };
+            if let Some(logical) = logical.visible_logical(&allocated) {
+                usage.push_str(&format!(" · {} {logical}", tr("文件逻辑大小")));
+            }
+            let title = tr("索引保存位置");
+            let address = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(2.))
+                .child(semantic::element(self.settings_subtitle(title, cx).w_full().flex_none(),
+                    STORAGE_TITLE, 1, Role::Label, title, None, None, frame))
+                .children(view.location.as_deref().map(|path| {
+                    let path = display(path);
+                    semantic::element(self.native_index_path("native-index-storage-path", path.clone(), true, cx),
+                        STORAGE_PATH, 1, Role::Label, path, None, None, frame)
+                }));
+            // The measured header reserves a stable text lane for the path and usage.
+            let summary_theme = self.theme.read(cx).clone();
+            let usage_row = self.settings_note(&usage, cx).id("native-index-usage")
+                .w_full().min_w_0().flex_none().overflow_hidden()
+                .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
+                    text: tr("合计包含当前保存位置所选索引的主库、WAL、SHM 和回滚日志。").to_owned(),
+                    theme: summary_theme.clone(),
+                }).into());
+            let usage = semantic::element(usage_row, STORAGE_USAGE, 1, Role::Label, usage, None, None, frame);
+            self.settings_management_header(width, address.child(usage),
+                vec![(open_width, open_location), (change_width, choose_location)], cx)
+        });
         let kpi_theme = self.theme.read(cx).clone();
         let kpi_radii = ui_style::CornerRadii::new(&kpi_theme);
         let total_entries: u64 = view.sources.iter().filter_map(|s| s.indexed_entries).sum();
@@ -337,18 +345,24 @@ impl Browser {
                 0x7c5fd4,
             ));
         let ntfs_card = self.render_ntfs_service_card(width, &view, frame, window, cx);
-        let noise_section = self.render_noise_control_section(width, &view, writable, cx);
-        let nas_section = self.render_nas_index_section(width, &view, writable, cx);
-        div().w(px(width)).max_w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap * 0.75))
-            .child(kpi_strip)
-            .child(ntfs_card)
-            .child(location)
-            .child(self.settings_divider(cx))
-            .child(scope)
-            .child(self.settings_divider(cx))
-            .child(noise_section)
-            .child(self.settings_divider(cx))
-            .child(nas_section)
+        let body = div().w(px(width)).max_w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap * 0.75));
+        // Put the actual search scope first during setup. Keep the settings page's order.
+        let body = if let Some(page) = setup {
+            let toggle = self.settings_available_choice(CONTROL+112, tr("setup.index_options"), show_details, true,
+                move |host, cx| {
+                    page.update(cx, |ui, cx| { ui.setup_index_details = !ui.setup_index_details; cx.notify(); });
+                    host.accessibility_epoch += 1;
+                    cx.notify();
+                },cx);
+            body.child(scope).child(kpi_strip).child(ntfs_card).child(toggle).children(location)
+        } else {
+            body.child(kpi_strip).child(ntfs_card).children(location)
+                .child(self.settings_divider(cx)).child(scope)
+        };
+        body.when(show_details, |body| body.child(self.settings_divider(cx))
+                .child(self.render_noise_control_section(width, &view, writable, cx))
+                .child(self.settings_divider(cx))
+                .child(self.render_nas_index_section(width, &view, writable, cx)))
             .when(!status.is_empty() && view.network_roots.is_empty(), |body| body.child(self.settings_note(status, cx)))
             .children(view.error.as_deref().map(|error| self.settings_note(&render(&index_text(error)), cx)))
             .when(!view.sources.is_empty(), |body| body.child(self.settings_divider(cx))

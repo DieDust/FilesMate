@@ -5,7 +5,7 @@ impl Browser {
  pub(crate) fn default_folders_active(&self) -> bool {
   matches!(
    self.functionality.system_toggles.state(Toggle::DefaultFolders),
-   Some(Ok(integration::toggle_policy::State::On | integration::toggle_policy::State::MovedPortable))
+   Some(Ok(integration::toggle_policy::State::On | integration::toggle_policy::State::DefaultOnly | integration::toggle_policy::State::MovedPortable))
   )
  }
  pub(crate) fn refresh_system_toggles(&mut self,cx:&mut Context<Self>){
@@ -63,7 +63,7 @@ impl Browser {
      "integration.desktop_recycle_bin_help"
     }).to_owned()
    } else { presentation.detail };let checked=presentation.checked;
-   let available=!c.busy&&!self.functionality.integration_busy&&matches!(value,Some(Ok(_)))
+   let available=!c.busy&&!self.functionality.integration_busy&&matches!(value,Some(Ok(state)) if *state!=integration::toggle_policy::State::Unowned)
     && (kind!=Toggle::RecycleBin || self.preferences.read(cx).sidebar_writable());
    let toggle=self.settings_toggle_available((1u64<<44)+74000+index,label,checked,available,move|host,cx|host.request_system_toggle(kind,cx),cx);
    body=body.child(self.settings_content_row(label,&detail,width,d.toggle_width,toggle,cx));

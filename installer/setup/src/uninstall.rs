@@ -43,8 +43,6 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
         })
         .cloned()
         .collect::<Vec<_>>();
-    require_stopped(&executables)?;
-
     let mut menus = Vec::new();
     let mut shortcuts = Vec::new();
     for folder in [Some(channel.display_name), channel.legacy_display_name, channel.alternate_menu()]
@@ -62,8 +60,12 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
     let registration = Registration::new(env, channel);
     let snapshot = registration.snapshot(target)?;
 
+    // Validate the installation, shortcuts and registration before asking the
+    // matching instance to quit. Recheck for a restart before moving any files.
+    crate::process::request_owner_exit(target, &owner, true)?;
+
     let ntfs_service_exe = target.join("filesmate-ntfs-service.exe");
-    if env.fixture.is_none() && ntfs_service_exe.is_file() {
+    if env.fixture.is_none() && executables.iter().any(|image| same_path(image, &ntfs_service_exe)) {
         // Only prompts UAC if the optional NTFS metadata service is actually installed.
         let _ = Command::new(&ntfs_service_exe)
             .arg("--uninstall-if-installed")

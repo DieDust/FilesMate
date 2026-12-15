@@ -3,8 +3,12 @@ mod release;
 mod mirrors;
 mod windows_proxy;
 mod transfer;
+mod showcase;
+mod showcase_ui;
 mod ui;
-pub(crate) use release::current_notes;
+pub(crate) use release::{current_notes, current_raw_section};
+pub(crate) use showcase::{TryAction, VisualScene};
+pub(crate) use showcase_ui::{render_visual_scene, reset_showcase};
 pub(crate) use ui::structured_notes_view;
 
 use crate::{app_lifecycle, diagnostics, settings, App, Browser, Duration, Global, Instant, OperationHub};
@@ -79,6 +83,21 @@ enum Phase {
     Failed(String),
 }
 
+impl Phase {
+    fn can_check(&self) -> bool {
+        matches!(self, Self::Idle | Self::Current | Self::Available | Self::Failed(_))
+    }
+
+    fn manual_action(&self, installed: bool, has_release: bool) -> Option<&'static str> {
+        if !installed || !has_release { return None; }
+        match self {
+            Self::Available | Self::Staged { mode: Mode::Automatic, .. } => Some("立即更新"),
+            Self::Failed(_) => Some("重试下载"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel { Offer, Receipt }
 
@@ -112,8 +131,8 @@ fn refresh(cx: &mut App) {
 
 fn check(cx: &mut App, manual: bool) {
     let state = cx.global_mut::<State>();
-    if matches!(state.phase, Phase::Checking { .. } | Phase::Downloading { .. } | Phase::Staged { .. }
-        | Phase::Starting | Phase::Installing { .. }) { return; }
+    if !state.phase.can_check() { return; }
+    if manual && state.panel == Some(Panel::Offer) { state.panel = None; }
     state.phase = Phase::Checking { manual };
     state.next_check = Instant::now() + Duration::from_secs(12 * 60 * 60);
     let task = cx.background_executor().spawn(async { transfer::check(diagnostics::VERSION) });
@@ -125,8 +144,9 @@ fn check(cx: &mut App, manual: bool) {
             let Phase::Checking { manual } = state.phase else { return; };
             match result {
                 Ok(Some(available)) => {
-                    if state.skipped.as_ref() != Some(&available.version) && (manual || prefs.auto_check && !prefs.auto_install)
-                        && state.panel != Some(Panel::Receipt) {
+                    // Manual checks report inline. Only a background check needs a reminder.
+                    if !manual && prefs.auto_check && !prefs.auto_install
+                        && state.skipped.as_ref() != Some(&available.version) && state.panel != Some(Panel::Receipt) {
                         state.panel = Some(Panel::Offer);
                     }
                     state.available = Some(available);
@@ -138,6 +158,9 @@ fn check(cx: &mut App, manual: bool) {
                     if state.panel == Some(Panel::Offer) { state.panel = None; }
                 }
                 Err(error) => {
+                    // A failed check must not turn an old offer into a download retry.
+                    state.available = None;
+                    if state.panel == Some(Panel::Offer) { state.panel = None; }
                     state.phase = Phase::Failed(error);
                 }
             }
@@ -148,18 +171,16 @@ fn check(cx: &mut App, manual: bool) {
 
 fn download(cx: &mut App, mode: Mode) {
     let state = cx.global_mut::<State>();
+    // Keep the initiating surface. Settings shows progress inline and an open
+    // reminder keeps its own progress bar.
     if let Phase::Staged { mode: staged_mode, .. } = &mut state.phase {
-        if mode == Mode::Manual {
-            *staged_mode = mode;
-            state.panel = Some(Panel::Offer);
-        }
+        if mode == Mode::Manual { *staged_mode = mode; }
         return;
     }
     if !matches!(state.phase, Phase::Available | Phase::Failed(_)) { return; }
     let (Some(owner), Some(available)) = (state.owner.clone(), state.available.clone()) else { return; };
     let progress = Arc::new(AtomicU64::new(0));
     state.phase = Phase::Downloading { progress: progress.clone(), shown_percent: 0 };
-    if mode == Mode::Manual { state.panel = Some(Panel::Offer); }
     let task = cx.background_executor().spawn(async move { transfer::download(owner, available, progress) });
     cx.spawn(async move |cx| {
         let result = task.await;
@@ -237,7 +258,7 @@ pub(super) fn tick(cx: &mut App) {
     let prefs = policy(&settings::entity(cx).read(cx).prefs);
     let state = cx.global::<State>();
     let allow_automatic_work = !app_lifecycle::launcher_only();
-    if allow_automatic_work && matches!(state.phase, Phase::Idle | Phase::Current | Phase::Available | Phase::Failed(_))
+    if allow_automatic_work && state.phase.can_check()
         && prefs.auto_check && now >= state.next_check {
         check(cx, false);
         return;
@@ -293,4 +314,33 @@ pub(super) fn tick(cx: &mut App) {
         _ => false,
     };
     if changed { refresh(cx); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_update_requires_an_installed_copy_and_a_known_release() {
+        assert_eq!(Phase::Available.manual_action(true, true), Some("立即更新"));
+        assert_eq!(Phase::Available.manual_action(false, true), None);
+        assert_eq!(Phase::Available.manual_action(true, false), None);
+        let failed = Phase::Failed(String::new());
+        assert_eq!(failed.manual_action(true, true), Some("重试下载"));
+        assert_eq!(failed.manual_action(true, false), None);
+        assert_eq!(failed.manual_action(false, true), None);
+    }
+
+    #[test]
+    fn no_duplicate_actions_while_busy() {
+        for phase in [Phase::Checking { manual: true }, Phase::Checking { manual: false },
+                      Phase::Downloading { progress: Arc::default(), shown_percent: 0 }, Phase::Starting] {
+            assert!(!phase.can_check());
+            assert_eq!(phase.manual_action(true, true), None);
+        }
+        for phase in [Phase::Idle, Phase::Current] {
+            assert!(phase.can_check());
+            assert_eq!(phase.manual_action(true, false), None);
+        }
+    }
 }

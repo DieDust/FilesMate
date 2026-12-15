@@ -9,8 +9,13 @@ pub(crate) struct Motion {
     animating: bool,
     retracted: Option<bool>,
     toggle_requested: bool,
+    pub(super) tool_open: Option<bool>,
 }
 impl Motion {
+    pub(super) fn set_tool_page(&mut self, present: bool) {
+        self.tool_open = present.then_some(self.tool_open.unwrap_or(false));
+    }
+
     pub fn request_toggle(&mut self) {
         self.toggle_requested = true;
     }
@@ -34,5 +39,22 @@ impl Motion {
         self.animating = sample.active;
         self.retracted = Some(retracted);
         self.animating
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tool_rail_stays_local_until_the_last_analysis_pane_leaves() {
+        let mut motion = super::Motion::default();
+        motion.set_tool_page(true);
+        assert_eq!(motion.tool_open, Some(false));
+        motion.tool_open = Some(true);
+        motion.set_tool_page(true);
+        assert_eq!(motion.tool_open, Some(true));
+        motion.set_tool_page(false);
+        assert_eq!(motion.tool_open, None);
+        motion.set_tool_page(true);
+        assert_eq!(motion.tool_open, Some(false));
     }
 }
