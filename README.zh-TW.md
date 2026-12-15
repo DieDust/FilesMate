@@ -5,9 +5,9 @@
 <p align="center">以 Rust 開發的 Windows 11 x64 開放原始碼檔案管理員</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">安裝版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">可攜版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#繁體中文">更新紀錄</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Rust-Polish397-Upgrade-x64.exe">安裝版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Polish397-Portable-x64.zip">可攜版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261215.polish397.md#繁體中文">更新紀錄</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">所有版本</a> ·
   <a href="#下載與建置">建置指南</a>
 </p>
@@ -27,6 +27,11 @@
     <td width="340" align="center" valign="top"><strong><a href="#選單書籤與標籤">選單與書籤</a></strong><br>自訂工具列和檔案標籤</td>
     <td width="340" align="center" valign="top"><strong><a href="#內建佈景主題">佈景主題</a></strong><br>四款主題，隨時切換深淺色</td>
     <td width="340" align="center" valign="top"><strong><a href="#設定與移轉">設定移轉</a></strong><br>換電腦時還原書籤和工作階段</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#space-analysis">磁碟空間分析</a></strong><br>依資料夾、類型與大型檔案檢視用量</td>
+    <td width="340" align="center" valign="top"><strong><a href="#ai-clients">MCP 連接</a></strong><br>讓外部用戶端呼叫本機檔案工具</td>
+    <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git 工作台</a></strong><br>檢視差異、暫存、提交與切換分支</td>
   </tr>
 </table>
 
@@ -100,6 +105,18 @@
 </td>
 </tr>
 </table>
+
+<a id="space-analysis"></a>
+
+## 磁碟空間分析
+
+在磁碟機或資料夾上按右鍵，選擇 **磁碟空間分析**。色塊越大，占用空間越多。沿著資料夾標題逐層查看，相同副檔名會使用相同顏色。將游標移到色塊上可查看完整路徑。按兩下進入資料夾，也可沿用自訂開啟方式，並用工具列返回上一頁或上一層。
+
+- **找出大型檔案**　依類型檢視空間用量，再切換到大型檔案清單。按 <kbd>Ctrl+F</kbd> 篩選現有結果，無需重新掃描。按一下圖例中的副檔名即可查看對應檔案，按上一頁回到原圖。
+- **看懂容量**　拉寬清單即可比較檔案數及資料夾數。若磁碟提供配置大小，還可比較檔案大小與磁碟用量。其餘已用空間包含未列入檔案樹的用量，例如檔案系統中繼資料。
+- **邊看邊整理**　把分析分頁拖入分割窗格，與目的地並排使用。新版 NTFS 服務支援以 MFT 分析整顆磁碟，一般資料夾支援平行掃描。按 <kbd>Esc</kbd> 取消。
+
+[![空間分析的階層、大小和類型色塊](docs/screenshots/zh-TW/space-analysis.png)](docs/screenshots/zh-TW/space-analysis.png)
 
 ## 檔案傳輸
 
@@ -284,7 +301,45 @@
 </tr>
 </table>
 
+<a id="ai-clients"></a>
+
+## MCP 連接
+
+FilesMate 沒有內建 AI，也不會自動新增用戶端設定。需要時，可透過 MCP 將本機檔案工具提供給你選擇的外部 AI 用戶端。
+
+開啟 **設定 → MCP 連接**，勾選用戶端後確認。重新啟動所選用戶端，依提示授權後，在該用戶端提出需求。用戶端與模型決定何時呼叫工具。
+
+- **搜尋與分析**　試試「在文件中搜尋檔名含有期末考卷的檔案」或「找出下載資料夾中內容相同的檔案」。支援內文搜尋、資料夾樹、空間分析、SHA-256 重複檔案比對與檔案占用檢查。
+- **視窗連動**　允許視窗連動後，可詢問目前分頁、定位檔案或開啟預覽。也可查詢標籤、收納箱和資源回收筒。
+- **依標籤搜尋**　試著問「找出有複習標籤的檔案」。`tags_manage` 支援分頁查詢。`search_files` 會逐層搜尋指定的資料夾，未使用桌面索引。預演本機複製及移動時不會將檔案傳送到遠端。
+- **預演整理**　一鍵連接使用 `--mcp --read-only`。可預演複製、移動、重新命名、分類整理與移到資源回收筒。伺服器會拒絕實際寫入。唯讀仍可讀取目前帳戶有權存取的檔案。手動設定可用 `--allowed-root` 限定資料夾，原有可寫設定不會自動變更。
+
+**可偵測的用戶端**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
+
+請先結束 Kivio。連接後重新啟動 Kivio，視需要在其中啟用工具。 DeepSeek Harness 的連接適用於目前使用者的所有設定檔。
+
+[![外部用戶端與唯讀權限](docs/screenshots/zh-TW/ai-clients.png)](docs/screenshots/zh-TW/ai-clients.png)
+
+<a id="git-workspace"></a>
+
+## Git 工作台
+
+安裝 Git 後，在 **設定 → 一般** 開啟 **Git 整合**。此功能預設關閉，請僅在信任的存放庫中使用。開啟存放庫，按一下網址列旁的分支名稱。左側會分開列出已暫存及未暫存的檔案，右側顯示逐行差異。使用差異下方的按鈕，可切換到上一個或下一個有變更的檔案。
+
+可逐一暫存檔案或取消暫存，填寫訊息並確認提交。也能查看提交記錄、建立或切換本機分支。設定上游分支後即可快轉拉取及推送。
+
+[![Git 工作台的暫存區與檔案差異](docs/screenshots/zh-TW/git-workspace.png)](docs/screenshots/zh-TW/git-workspace.png)
+
 ## 設定與移轉
+
+首次開啟時可選擇搜尋範圍，索引會在背景建立。前往 **設定 → 一般 → 快速設定** 可再次開啟圖文導覽，瞭解空間分析、MCP 連接與 Git。
+
+<details>
+<summary>快速設定 · 試試這些功能</summary>
+
+<a href="docs/screenshots/zh-TW/quick-setup.png"><img src="docs/screenshots/zh-TW/quick-setup.png" alt="快速設定" width="780"></a>
+
+</details>
 
 <table>
 <tr>
@@ -301,9 +356,9 @@
 
 **匯出與匯入設定**
 
-<a href="docs/screenshots/zh-TW/profile-backup.png"><img src="docs/screenshots/zh-TW/profile-backup.png" alt="匯出與匯入設定" width="100%"></a>
+<a href="docs/screenshots/zh-TW/diagnostics-backup.png"><img src="docs/screenshots/zh-TW/diagnostics-backup.png" alt="匯出與匯入設定" width="100%"></a>
 
-從 **設定 → 檔案與資料夾 → 備份與安全** 匯出設定。換電腦後可還原偏好設定、書籤、檔案標籤、分割窗格、佈景主題和歷程記錄。
+從 **設定 → 診斷與復原 → 設定匯入與匯出** 匯出設定。換電腦後可還原偏好設定、書籤、檔案標籤、分割窗格、佈景主題和歷程記錄。
 
 </td>
 </tr>
@@ -322,7 +377,7 @@
 
 FilesMate 以 Rust 開發，透過 GPUI 提供 GPU 加速介面。
 
-[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261214.polish395.md#繁體中文)
+[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261215.polish397.md#繁體中文)
 
 ## 致謝
 

@@ -5,9 +5,9 @@
 <p align="center">Rust で開発した Windows 11 x64 向けのオープンソースファイルマネージャー</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">インストーラー</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">ZIP 版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#日本語">更新履歴</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Rust-Polish397-Upgrade-x64.exe">インストーラー</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Polish397-Portable-x64.zip">ZIP 版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261215.polish397.md#日本語">更新履歴</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全リリース</a> ·
   <a href="#ダウンロードとビルド">ビルド手順</a>
 </p>
@@ -27,6 +27,11 @@
     <td width="340" align="center" valign="top"><strong><a href="#メニューとブックマークとタグ">メニューとタグ</a></strong><br>ツールバーの編集と色分け</td>
     <td width="340" align="center" valign="top"><strong><a href="#テーマ">テーマ</a></strong><br>4 種類のテーマとダークモード</td>
     <td width="340" align="center" valign="top"><strong><a href="#設定と移行">設定の移行</a></strong><br>設定とタブを新しい PC に移行</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#space-analysis">ディスク使用量の分析</a></strong><br>フォルダー・種類・大きいファイル別に確認</td>
+    <td width="340" align="center" valign="top"><strong><a href="#ai-clients">MCP 連携</a></strong><br>外部クライアントにファイル操作を提供</td>
+    <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git ワークスペース</a></strong><br>差分の確認、ステージング、ブランチの切り替え</td>
   </tr>
 </table>
 
@@ -100,6 +105,18 @@
 </td>
 </tr>
 </table>
+
+<a id="space-analysis"></a>
+
+## ディスク使用量の分析
+
+ドライブやフォルダーを右クリックし、**ディスク使用量の分析** を選びます。面積は使用量を表し、拡張子ごとに色が分かれます。見出しで階層をたどり、マウスを合わせるとフルパスを確認できます。ダブルクリックや設定した操作でフォルダーを開き、「戻る」「進む」「上へ」で移動できます。
+
+- **大きなファイルを探す**　種類別に比較し、大きいファイルの一覧で場所を確認できます。<kbd>Ctrl+F</kbd> で再スキャンせずに絞り込めます。凡例の拡張子をクリックすると、該当するファイルが表示されます。「戻る」で元の図に戻れます。
+- **容量を比較する**　一覧を広げるとファイル数とフォルダー数が表示されます。対応するボリュームではサイズとディスク上のサイズを比較できます。その他の使用領域には、ファイルシステムのメタデータなどツリーに含まれない領域が含まれます。
+- **並べて整理する**　分析タブを分割ペインにドラッグし、移動先と並べて表示できます。新しい NTFS サービスはドライブ全体の分析に MFT を利用します。通常のフォルダーは並列でスキャンし、<kbd>Esc</kbd> で中止できます。
+
+[![フォルダー階層、使用量、拡張子による色分け](docs/screenshots/ja-JP/space-analysis.png)](docs/screenshots/ja-JP/space-analysis.png)
 
 ## ファイル転送
 
@@ -284,7 +301,45 @@ PC でファイルを追加すると、スマートフォンのページに自�
 </tr>
 </table>
 
+<a id="ai-clients"></a>
+
+## MCP 連携
+
+FilesMate に AI は内蔵されていません。必要な場合のみ、選択した外部 AI クライアントに MCP を通じてローカルのファイル操作を提供できます。
+
+**設定 → MCP 連携** でクライアントを選び、接続を確定します。クライアントを再起動して必要な権限を確認し、そのクライアントで依頼してください。ツールを呼び出すかどうかはクライアントとモデルが判断します。
+
+- **検索と分析**　「ドキュメントから期末試験のファイルを探して」「ダウンロードで中身が同じファイルを探して」と依頼できます。本文検索やフォルダーツリーの表示、容量分析、SHA-256 による重複確認、ファイルロックの確認に対応します。
+- **ウィンドウ連携**　連携を許可すると、開いているタブの確認、ファイルの場所の表示、プレビューができます。タグ、コレクション、ごみ箱も確認できます。
+- **タグ検索**　「復習タグの付いたファイルを探して」と頼んでみましょう。`tags_manage` はページ単位で結果を取得できます。`search_files` はデスクトップのインデックスを使わずに指定フォルダーを検索します。ローカルのコピーや移動のプレビューでリモート端末にファイルを送ることはできません。
+- **変更のプレビュー**　自動設定は `--mcp --read-only` を使います。コピー、移動、名前変更、分類、ごみ箱への移動を事前に確認でき、サーバーが書き込みを拒否します。現在のアカウントで読み取れるファイルにはアクセスできます。範囲を限定する場合は手動で `--allowed-root` を指定してください。既存の書き込み可能な設定は変わりません。
+
+**検出対象のクライアント**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
+
+連携前に Kivio を終了してください。連携後に再起動し、必要に応じて Kivio 側でツールを有効にしてください。 DeepSeek Harness の連携は、現在のユーザーの全プロファイルに適用されます。
+
+[![外部クライアントの選択と読み取り専用の権限](docs/screenshots/ja-JP/ai-clients.png)](docs/screenshots/ja-JP/ai-clients.png)
+
+<a id="git-workspace"></a>
+
+## Git ワークスペース
+
+Git をインストールし、**設定 → 全般** で **Git 連携を有効にする** をオンにします。既定ではオフです。信頼できるリポジトリでのみ使用してください。アドレスバーの横にあるブランチ名をクリックすると、ステージ済み・未ステージのファイルと行単位の差分が表示されます。差分の下にあるボタンで、変更したファイルを前後に切り替えられます。
+
+ファイルごとにステージまたは解除し、メッセージを入力してコミットを確認できます。履歴の確認、ローカルブランチの作成と切り替えにも対応します。上流ブランチを設定すると、早送りでのプルとプッシュが可能です。
+
+[![Git ワークスペースのステージングと差分](docs/screenshots/ja-JP/git-workspace.png)](docs/screenshots/ja-JP/git-workspace.png)
+
 ## 設定と移行
+
+初回起動時に検索範囲を選ぶと、バックグラウンドでインデックスが作成されます。**設定 → 全般 → クイックセットアップ** から容量分析、MCP 連携、Git の図解ガイドをいつでも開けます。
+
+<details>
+<summary>クイックセットアップ · 便利な機能を試す</summary>
+
+<a href="docs/screenshots/ja-JP/quick-setup.png"><img src="docs/screenshots/ja-JP/quick-setup.png" alt="クイックセットアップ" width="780"></a>
+
+</details>
 
 <table>
 <tr>
@@ -301,9 +356,9 @@ PC でファイルを追加すると、スマートフォンのページに自�
 
 **設定のエクスポートとインポート**
 
-<a href="docs/screenshots/ja-JP/profile-backup.png"><img src="docs/screenshots/ja-JP/profile-backup.png" alt="設定のエクスポートとインポート" width="100%"></a>
+<a href="docs/screenshots/ja-JP/diagnostics-backup.png"><img src="docs/screenshots/ja-JP/diagnostics-backup.png" alt="設定のエクスポートとインポート" width="100%"></a>
 
-**設定 → ファイルとフォルダー → バックアップと安全** から設定を書き出します。別の PC で設定、ブックマーク、ファイルタグ、分割ペイン、テーマ、履歴を復元できます。
+**設定 → 診断と復旧 → 設定のインポートとエクスポート** から設定を書き出します。別の PC で設定、ブックマーク、ファイルタグ、分割ペイン、テーマ、履歴を復元できます。
 
 </td>
 </tr>
@@ -322,7 +377,7 @@ PC でファイルを追加すると、スマートフォンのページに自�
 
 Rust で開発し、GPU アクセラレーション対応の GPUI で画面を描画します。
 
-[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261214.polish395.md#日本語)
+[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261215.polish397.md#日本語)
 
 ## 謝辞
 

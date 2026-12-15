@@ -5,9 +5,9 @@
 <p align="center">用 Rust 编写的 Windows 11 x64 开源文件管理器</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">安装版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">便携版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#简体中文">更新日志</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Rust-Polish397-Upgrade-x64.exe">安装版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Polish397-Portable-x64.zip">便携版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261215.polish397.md#简体中文">更新日志</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a> ·
   <a href="#下载与构建">构建指南</a>
 </p>
@@ -27,6 +27,11 @@
     <td width="340" align="center" valign="top"><strong><a href="#菜单书签与标签">菜单与书签</a></strong><br>调整工具栏，用标签整理文件</td>
     <td width="340" align="center" valign="top"><strong><a href="#内置皮肤">内置皮肤</a></strong><br>四款皮肤，深浅色随时切换</td>
     <td width="340" align="center" valign="top"><strong><a href="#设置与配置迁移">配置迁移</a></strong><br>换电脑时带上书签和标签页</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#space-analysis">磁盘空间分析</a></strong><br>按目录、类型和大文件查看占用</td>
+    <td width="340" align="center" valign="top"><strong><a href="#ai-clients">MCP 接入</a></strong><br>让外部客户端调用本地文件工具</td>
+    <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git 工作台</a></strong><br>查看差异、暂存、提交与切换分支</td>
   </tr>
 </table>
 
@@ -100,6 +105,18 @@
 </td>
 </tr>
 </table>
+
+<a id="space-analysis"></a>
+
+## 磁盘空间分析
+
+右键驱动器或文件夹，选择 **磁盘空间分析**。越大的色块占用空间越多。顺着目录标题往下找，同一种扩展名的文件会使用相同颜色。悬停可查看完整路径，双击进入目录，按工具栏的后退或上一级返回。打开方式沿用你的文件夹设置。
+
+- **查大文件**　切换到「按类型」看哪种文件最占空间，再到「大文件」定位具体文件。按 <kbd>Ctrl+F</kbd> 筛选当前结果，无需重新扫描。点击图例里的扩展名可查看对应文件，点后退返回原图。
+- **读懂容量**　拖宽列表对照文件数和文件夹数。支持分配大小的磁盘还可对照文件大小与磁盘占用。「其余已用空间」包括没有计入文件树的空间，例如文件系统元数据。
+- **边看边整理**　把分析标签页拖进分栏，与目标文件夹并排使用。新版 NTFS 服务可通过 MFT 分析整盘，普通文件夹支持并行扫描。按 <kbd>Esc</kbd> 取消。
+
+[![空间分析的目录层级、大小和类型色块](docs/screenshots/zh-CN/space-analysis.png)](docs/screenshots/zh-CN/space-analysis.png)
 
 ## 文件传输
 
@@ -284,7 +301,45 @@
 </tr>
 </table>
 
+<a id="ai-clients"></a>
+
+## MCP 接入
+
+FilesMate 不内置 AI，也不会自动为客户端添加配置。需要时，可以通过 MCP 把本地文件工具提供给你选择的外部 AI 客户端。
+
+打开 **设置 → MCP 接入**，勾选客户端，点击 **接入所选**。重启所选客户端并按提示授权，然后在那个客户端中提出需求。客户端和模型决定何时调用工具。
+
+- **查找与分析**　试试“在文稿中找文件名含期末试卷的文档”或“查找下载目录中内容相同的文件”。支持按正文搜索、目录树、空间分析、SHA-256 查重和文件占用检查。
+- **联动窗口**　允许窗口联动后，可以询问当前标签页、定位文件或打开预览。也可查询标签、收纳箱和回收站。
+- **按标签查找**　试试“找出带有复习标签的文件”。`tags_manage` 支持分页查询。`search_files` 在指定目录内遍历，未使用桌面索引。预演本地复制和移动时不会向远端发送文件。
+- **预演整理**　一键接入使用 `--mcp --read-only`。可以预演复制、移动、重命名、按类别归档和移入回收站。服务端拒绝实际写入。只读仍可读取本账户有权访问的本地文件。手动配置可用 `--allowed-root` 限定目录，旧的可写配置不会自动改变。
+
+**可检测的客户端**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
+
+请先退出 Kivio。接入后重启 Kivio，如有需要，在其中开启工具。 DeepSeek Harness 的接入对当前用户的所有配置档生效。
+
+[![选择外部客户端和只读权限](docs/screenshots/zh-CN/ai-clients.png)](docs/screenshots/zh-CN/ai-clients.png)
+
+<a id="git-workspace"></a>
+
+## Git 工作台
+
+安装 Git 后，在 **设置 → 常规** 启用 **Git 集成**。默认关闭，仅在信任的仓库中开启。打开仓库，点击地址栏旁的分支名称。左侧区分已暂存和未暂存的文件，右侧显示逐行差异。点击差异下方的「上一个文件」或「下一个文件」，依次检查改动。
+
+可按文件暂存或取消暂存，填写说明并确认提交。也可查看提交记录、新建或切换本地分支。有上游分支时，支持快进拉取和推送。
+
+[![Git 工作台中的暂存区和文件差异](docs/screenshots/zh-CN/git-workspace.png)](docs/screenshots/zh-CN/git-workspace.png)
+
 ## 设置与配置迁移
+
+首次打开时可以选搜索范围，索引在后台建立。到 **设置 → 常规 → 快速设置** 可重新打开图文导览，了解空间分析、MCP 接入和 Git。
+
+<details>
+<summary>快速设置 · 试试这些功能</summary>
+
+<a href="docs/screenshots/zh-CN/quick-setup.png"><img src="docs/screenshots/zh-CN/quick-setup.png" alt="快速设置" width="780"></a>
+
+</details>
 
 <table>
 <tr>
@@ -299,11 +354,11 @@
 </td>
 <td width="50%" valign="top">
 
-**配置导入与导出**
+**设置导入与导出**
 
-<a href="docs/screenshots/zh-CN/profile-backup.png"><img src="docs/screenshots/zh-CN/profile-backup.png" alt="配置导入与导出" width="100%"></a>
+<a href="docs/screenshots/zh-CN/diagnostics-backup.png"><img src="docs/screenshots/zh-CN/diagnostics-backup.png" alt="设置导入与导出" width="100%"></a>
 
-在 **设置 → 文件与文件夹 → 备份与安全** 导出配置。换电脑后可恢复设置、书签、文件标签、分栏会话、皮肤和历史记录。
+在 **设置 → 诊断与恢复 → 设置导入与导出** 导出设置。换电脑后可恢复设置、书签、文件标签、分栏会话、皮肤和历史记录。
 
 </td>
 </tr>
@@ -322,7 +377,7 @@
 
 FilesMate 使用 Rust 开发，通过 GPUI 提供 GPU 加速界面。
 
-[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261214.polish395.md#简体中文)
+[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261215.polish397.md#简体中文)
 
 ## 致谢
 

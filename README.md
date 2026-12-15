@@ -5,9 +5,9 @@
 <p align="center">An open-source file manager for Windows 11 x64, built with Rust.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Rust-Polish395-Upgrade-x64.exe">Installer</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261214.polish395/FilesMate-Polish395-Portable-x64.zip">Portable ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261214.polish395.md#english">What’s new</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Rust-Polish397-Upgrade-x64.exe">Installer</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Polish397-Portable-x64.zip">Portable ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261215.polish397.md#english">What’s new</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">Releases</a> ·
   <a href="#download-and-build">Build</a>
 </p>
@@ -27,6 +27,11 @@
     <td width="340" align="center" valign="top"><strong><a href="#menus-bookmarks-and-tags">Menus &amp; tags</a></strong><br>Arrange tools and tag files</td>
     <td width="340" align="center" valign="top"><strong><a href="#skins">Built-in skins</a></strong><br>Four skins in light and dark</td>
     <td width="340" align="center" valign="top"><strong><a href="#settings-and-migration">Settings &amp; backup</a></strong><br>Move your setup to a new PC</td>
+  </tr>
+  <tr>
+    <td width="340" align="center" valign="top"><strong><a href="#space-analysis">Disk space analyzer</a></strong><br>Find large folders, file types and files</td>
+    <td width="340" align="center" valign="top"><strong><a href="#ai-clients">MCP connections</a></strong><br>Optional file tools for external clients</td>
+    <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git Workspace</a></strong><br>Review changes, stage files and switch branches</td>
   </tr>
 </table>
 
@@ -100,6 +105,18 @@ Press <kbd>Ctrl+J</kbd> to find frequent folders. Filter by `#tag` or `@bookmark
 </td>
 </tr>
 </table>
+
+<a id="space-analysis"></a>
+
+## Disk space analyzer
+
+Right-click a drive or folder and choose **Disk space analyzer**. Larger rectangles represent more space. Follow the folder headers down the tree and use the colors to recognize file extensions. Hover for the full path. Double-click to enter a folder or use your preferred opening gesture. Back, Forward and Up work here too.
+
+- **Track down large files.** Compare types first, then open the largest files list. Use <kbd>Ctrl+F</kbd> to filter the results without scanning again. Click an extension in the chart legend to see its files. Use Back to return to the map.
+- **Compare sizes.** Widen the list for file and folder counts. On supported volumes, compare logical size with allocated space. Other used space covers data outside the tree, including file system metadata.
+- **Work side by side.** Drag the analysis tab into a split pane alongside a destination folder. The updated NTFS service can read the MFT for full drives, while folder scans run in parallel. Press <kbd>Esc</kbd> to cancel.
+
+[![Folder hierarchy, space on disk and extension colors](docs/screenshots/en-US/space-analysis.png)](docs/screenshots/en-US/space-analysis.png)
 
 ## File transfer
 
@@ -284,7 +301,45 @@ Organize file tags by category and color. Assign a Kubai line icon to each categ
 </tr>
 </table>
 
+<a id="ai-clients"></a>
+
+## MCP connections
+
+FilesMate has no built-in AI. It provides local file tools through MCP. No external AI client is configured unless you choose one.
+
+In **Settings → MCP connections**, select a client and choose **Connect selected**. Restart the client and follow its permission prompts. Make requests in that client. The client and model decide when to call a tool.
+
+- **Find and inspect.** Try “Find the final exams in Documents” or “Which downloads have identical contents?” Search names and text, browse a directory tree, check disk usage, compare SHA-256 hashes and inspect file locks.
+- **Use the desktop.** With window integration enabled, ask about open tabs, reveal a file or preview it. You can also look up tags, the Collection and the Recycle Bin.
+- **Search by tag.** Try “Find files tagged Revision.” `tags_manage` supports paginated results. `search_files` walks the requested folder without using the desktop index. Local copy and move previews cannot send files to remote devices.
+- **Preview changes.** Automatic setup uses `--mcp --read-only`. Plan copies, moves, renames, grouping and recycling. The server blocks writes. Read-only clients can still read files accessible to your account. Set `--allowed-root` manually to limit scope. Existing writable configurations stay unchanged.
+
+**Detected client types**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
+
+Quit Kivio before connecting. Restart it afterward and enable tools in Kivio if needed. Connecting DeepSeek Harness applies to all profiles for the current user.
+
+[![External clients and read-only permissions](docs/screenshots/en-US/ai-clients.png)](docs/screenshots/en-US/ai-clients.png)
+
+<a id="git-workspace"></a>
+
+## Git Workspace
+
+Install Git and turn on **Enable Git integration** in **Settings → General**. It is off by default. Use it in trusted repositories only. Click the branch next to the address bar to see staged and unstaged files alongside a line-by-line diff. Use the buttons below the diff to move to the previous or next changed file.
+
+Stage or unstage individual files, write a message and confirm the commit. View history, create a local branch or switch branches. A configured upstream enables fast-forward pulls and pushes.
+
+[![Staged changes and a line-by-line diff in Git Workspace](docs/screenshots/en-US/git-workspace.png)](docs/screenshots/en-US/git-workspace.png)
+
 ## Settings and migration
+
+Choose where to search on first launch. Indexing continues in the background. Reopen **Settings → General → Quick setup** for an illustrated guide to disk usage, MCP connections and Git.
+
+<details>
+<summary>Quick setup · Explore FilesMate</summary>
+
+<a href="docs/screenshots/en-US/quick-setup.png"><img src="docs/screenshots/en-US/quick-setup.png" alt="Quick setup" width="780"></a>
+
+</details>
 
 <table>
 <tr>
@@ -301,9 +356,9 @@ Choose where to start, restore a session or change what appears on Home. Setting
 
 **Export and import a profile**
 
-<a href="docs/screenshots/en-US/profile-backup.png"><img src="docs/screenshots/en-US/profile-backup.png" alt="Export and import a profile" width="100%"></a>
+<a href="docs/screenshots/en-US/diagnostics-backup.png"><img src="docs/screenshots/en-US/diagnostics-backup.png" alt="Export and import a profile" width="100%"></a>
 
-Open **Settings → Files and folders → Backup and safety** to export your profile. Restore preferences, bookmarks, file tags, pane layouts, skins and history on another PC.
+Open **Settings → Diagnostics & recovery → Import and export settings** to export your profile. Restore preferences, bookmarks, file tags, pane layouts, skins and history on another PC.
 
 </td>
 </tr>
@@ -322,7 +377,7 @@ FilesMate runs on **Windows 11 x64**.
 
 FilesMate is written in Rust and uses GPUI for GPU-accelerated rendering.
 
-[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261214.polish395.md#english)
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261215.polish397.md#english)
 
 ## Credits
 
