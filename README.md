@@ -29,9 +29,9 @@
     <td width="340" align="center" valign="top"><strong><a href="#settings-and-migration">Settings &amp; backup</a></strong><br>Move your setup to a new PC</td>
   </tr>
   <tr>
-    <td width="340" align="center" valign="top"><strong><a href="#space-analysis">Disk space analyzer</a></strong><br>Find large folders, file types and files</td>
-    <td width="340" align="center" valign="top"><strong><a href="#ai-clients">MCP connections</a></strong><br>Optional file tools for external clients</td>
-    <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git Workspace</a></strong><br>Review changes, stage files and switch branches</td>
+    <td width="340" align="center" valign="top"><strong><a href="#space-analysis">Disk usage</a></strong><br>Find large files by type or folder</td>
+    <td width="340" align="center" valign="top"><strong><a href="#ai-clients">MCP access</a></strong><br>Let an MCP client find files</td>
+    <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git tools</a></strong><br>Review diffs and stage files</td>
   </tr>
 </table>
 
