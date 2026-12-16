@@ -8,7 +8,8 @@ LangString FM_UpdateFolder ${LANG_ENGLISH} "FilesMate will update in place. Your
 LangString FM_UpdateFolder ${LANG_ENGLISH} "FilesMate will update in place and keep your settings and index data."
 !endif
 LangString FM_ChooseInstallation ${LANG_ENGLISH} "Multiple installations were found. Choose the existing folder to update."
-LangString FM_ClosingFilesMate ${LANG_ENGLISH} "Waiting for FilesMate to close…"
+LangString FM_ClosingFilesMate ${LANG_ENGLISH} "Closing FilesMate and disconnecting MCP…"
+LangString FM_BackgroundBusy ${LANG_ENGLISH} "FilesMate is still busy (PID $1). Finish pending tasks or disconnect FilesMate MCP in your client, then retry."
 LangString FM_Extracting ${LANG_ENGLISH} "Extracting setup files…"
 LangString FM_Installing ${LANG_ENGLISH} "Verifying and installing FilesMate…"
 LangString FM_Failed ${LANG_ENGLISH} "FilesMate Setup could not continue."
@@ -26,7 +27,8 @@ LangString FM_UpdateFolder ${LANG_SIMPCHINESE} "将在原目录更新 FilesMate 
 LangString FM_UpdateFolder ${LANG_SIMPCHINESE} "将在原目录更新 FilesMate，并保留设置和索引数据。"
 !endif
 LangString FM_ChooseInstallation ${LANG_SIMPCHINESE} "检测到多处同渠道安装。请选择要更新的原目录。"
-LangString FM_ClosingFilesMate ${LANG_SIMPCHINESE} "正在等待 FilesMate 正常退出…"
+LangString FM_ClosingFilesMate ${LANG_SIMPCHINESE} "正在退出 FilesMate 并断开 MCP 连接…"
+LangString FM_BackgroundBusy ${LANG_SIMPCHINESE} "FilesMate 后台进程仍在运行（PID $1）。请等待任务完成，或在客户端中断开 FilesMate MCP 后重试。"
 LangString FM_Extracting ${LANG_SIMPCHINESE} "正在解压安装文件…"
 LangString FM_Installing ${LANG_SIMPCHINESE} "正在校验并安装 FilesMate…"
 LangString FM_Failed ${LANG_SIMPCHINESE} "无法继续安装 FilesMate。"
@@ -44,7 +46,8 @@ LangString FM_UpdateFolder ${LANG_TRADCHINESE} "FilesMate 會在原位置更新�
 LangString FM_UpdateFolder ${LANG_TRADCHINESE} "FilesMate 會在原位置更新，並保留設定與索引資料。"
 !endif
 LangString FM_ChooseInstallation ${LANG_TRADCHINESE} "找到多個相同更新管道的安裝。請選擇要更新的原始資料夾。"
-LangString FM_ClosingFilesMate ${LANG_TRADCHINESE} "正在等待 FilesMate 正常結束…"
+LangString FM_ClosingFilesMate ${LANG_TRADCHINESE} "正在結束 FilesMate 並中斷 MCP 連線…"
+LangString FM_BackgroundBusy ${LANG_TRADCHINESE} "FilesMate 背景處理程序仍在執行（PID $1）。請等候工作完成，或在用戶端中斷 FilesMate MCP 連線後重試。"
 LangString FM_Extracting ${LANG_TRADCHINESE} "正在解壓縮安裝檔案…"
 LangString FM_Installing ${LANG_TRADCHINESE} "正在驗證並安裝 FilesMate…"
 LangString FM_Failed ${LANG_TRADCHINESE} "無法繼續安裝 FilesMate。"
@@ -62,7 +65,8 @@ LangString FM_UpdateFolder ${LANG_JAPANESE} "既存のフォルダーで更新�
 LangString FM_UpdateFolder ${LANG_JAPANESE} "既存のフォルダーで更新します。設定とインデックスデータは引き継がれます。"
 !endif
 LangString FM_ChooseInstallation ${LANG_JAPANESE} "同じ更新チャネルの FilesMate が複数見つかりました。更新するフォルダーを選択してください。"
-LangString FM_ClosingFilesMate ${LANG_JAPANESE} "FilesMate の終了を待っています…"
+LangString FM_ClosingFilesMate ${LANG_JAPANESE} "FilesMate を終了し、MCP 接続を切断しています…"
+LangString FM_BackgroundBusy ${LANG_JAPANESE} "FilesMate のバックグラウンド処理が続いています（PID $1）。処理が終わるまで待つか、クライアントで FilesMate MCP を切断してから、もう一度お試しください。"
 LangString FM_Extracting ${LANG_JAPANESE} "セットアップ ファイルを展開しています…"
 LangString FM_Installing ${LANG_JAPANESE} "FilesMate を検証してインストールしています…"
 LangString FM_Failed ${LANG_JAPANESE} "FilesMate のセットアップを続行できませんでした。"

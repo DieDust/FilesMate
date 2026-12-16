@@ -71,6 +71,7 @@ pub(crate) fn install_mcp_bridge(settings_dir: &std::path::Path, data_dir: &std:
     cx.global_mut::<Coordinator>().mcp_profile = Some((settings_dir.to_path_buf(), data_dir.to_path_buf()));
     let enabled = crate::mcp::bridge::bridge_enabled_in_prefs(&settings::entity(cx).read(cx).prefs);
     set_mcp_bridge_enabled(enabled, cx);
+    cx.background_executor().spawn(async { crate::mcp::clients::upgrade_managed() }).detach();
 }
 pub(crate) fn set_mcp_bridge_enabled(enabled: bool, cx: &mut App) {
     let Some(c) = cx.try_global::<Coordinator>() else { return; };

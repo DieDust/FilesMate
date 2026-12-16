@@ -5,7 +5,7 @@ use fm_platform_windows::{
     self as platform, directory_snapshot::Reader, shell_commands::features::home::capacity,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashSet, HashMap},
     ffi::OsString,
     fs,
     os::windows::{
@@ -95,6 +95,13 @@ pub(crate) struct Tree {
     pub elapsed: Duration,
 }
 impl Tree {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<Node>()
+            + self.names.capacity() * size_of::<u16>()
+            + self.fallback_times.capacity() * size_of::<u64>()
+            + self.root.path.capacity()
+    }
+
     pub fn get(&self, i: u32) -> &Node {
         &self.nodes[i as usize]
     }
@@ -213,7 +220,17 @@ impl Failure {
     }
 }
 
+// Extra metadata only for a user-scoped MCP scan. In particular, never
+// turn skipped or inaccessible directories into empty-folder candidates.
+#[derive(Default)]
+pub(crate) struct Audit {
+    pub modified_ms: Vec<u64>,
+    pub skipped: HashMap<u32, (u64, u64)>,
+    pub shared: HashMap<u64, u64>,
+}
+
 struct Scan<'a> {
+    audit: Option<&'a mut Audit>,
     tree: Tree,
     seen: HashSet<u64>,
     dirs: Vec<u32>,
@@ -222,6 +239,16 @@ struct Scan<'a> {
     progress: &'a Progress,
 }
 impl Scan<'_> {
+    fn skipped(&mut self, parent: u32, link: bool) {
+        self.tree.links += u64::from(link);
+        self.tree.unreadable += u64::from(!link);
+        if let Some(audit) = &mut self.audit {
+            let counts = audit.skipped.entry(parent).or_default();
+            counts.0 += u64::from(link);
+            counts.1 += u64::from(!link);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     fn append(
         &mut self,
         parent: u32,
@@ -230,6 +257,7 @@ impl Scan<'_> {
         attrs: u32,
         size: u64,
         disk: u64,
+        modified_ms: u64,
     ) -> Result<(), Failure> {
         if self.tree.names.len() + name.len() > u32::MAX as usize {
             return Err(Failure::TooLarge);
@@ -237,6 +265,9 @@ impl Scan<'_> {
         let offset = self.tree.names.len() as u32;
         if attrs & 0x400 == 0 {
             self.tree.names.extend_from_slice(name);
+            if let Some(audit) = &mut self.audit {
+                audit.modified_ms.push(modified_ms);
+            }
         }
         self.add(
             parent,
@@ -261,7 +292,7 @@ impl Scan<'_> {
             shared,
         } = entry;
         if attrs & 0x400 != 0 {
-            self.tree.links += 1;
+            self.skipped(parent, true);
             return Ok(());
         }
         let folder = attrs & 0x10 != 0;
@@ -289,6 +320,9 @@ impl Scan<'_> {
                 self.bytes = self.bytes.saturating_add(disk);
             } else {
                 self.tree.shared += 1;
+                if let Some(audit) = &mut self.audit {
+                    audit.shared.insert(object, disk);
+                }
                 // MFT children are consumed depth-first. Only the ordinary
                 // parallel walk has to defer hard-link attribution.
                 if self.tree.mft {
@@ -339,7 +373,7 @@ impl Scan<'_> {
     ) -> Result<(), Failure> {
         let end = self.tree.nodes.len() as u32;
         match result {
-            Err(Failure::Unavailable) if i != 0 || end != first => self.tree.unreadable += 1,
+            Err(Failure::Unavailable) if i != 0 || end != first => self.skipped(i, false),
             Err(e) => return Err(e),
             Ok(()) => {}
         }
@@ -381,19 +415,19 @@ impl Scan<'_> {
                 return Err(Failure::Cancelled);
             }
             let Ok((entry, meta)) = child.and_then(|e| e.metadata().map(|m| (e, m))) else {
-                self.tree.unreadable += 1;
+                self.skipped(i, false);
                 continue;
             };
             let attrs = meta.file_attributes();
             if attrs & 0x400 != 0 {
-                self.tree.links += 1;
+                self.skipped(i, true);
                 continue;
             }
             let object = if meta.is_dir() {
                 match platform::locate(&entry.path()) {
                     Ok(v) if v.id.volume == self.tree.root.id.volume => v.id.object,
                     _ => {
-                        self.tree.unreadable += 1;
+                        self.skipped(i, false);
                         continue;
                     }
                 }
@@ -407,6 +441,7 @@ impl Scan<'_> {
                 attrs,
                 meta.len(),
                 meta.len(),
+                meta.last_write_time().saturating_sub(116_444_736_000_000_000) / 10_000,
             )?;
             self.tree.fallback_times.push(meta.last_write_time());
         }
@@ -418,7 +453,7 @@ fn read_directory(
     reader: &mut Reader,
     at: Option<LocatedFile>,
     cancel: &Cancel,
-    mut visit: impl FnMut(&[u16], u64, u32, u64, u64) -> Result<(), Failure>,
+    mut visit: impl FnMut(&[u16], u64, u32, u64, u64, u64) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     if let Some(location) = at {
         reader
@@ -441,6 +476,7 @@ fn read_directory(
             record.attributes,
             record.size,
             allocated,
+            record.modified_ms,
         )?;
     }
     Ok(())
@@ -456,6 +492,7 @@ enum Record {
         attrs: u32,
         size: u64,
         disk: u64,
+        modified_ms: u64,
     },
     Begin(u32),
     End(Result<(), Failure>),
@@ -485,7 +522,7 @@ fn prefetch(
                 &mut reader,
                 Some(at),
                 cancel,
-                |name, object, attrs, size, disk| {
+                |name, object, attrs, size, disk, modified_ms| {
                     work.names.extend_from_slice(name);
                     work.records.push(Record::File {
                         end: work.names.len(),
@@ -493,6 +530,7 @@ fn prefetch(
                         attrs,
                         size,
                         disk,
+                        modified_ms,
                     });
                     if work.records.len() >= 2048 {
                         results
@@ -574,6 +612,7 @@ impl Scan<'_> {
                                     attrs,
                                     size,
                                     disk,
+                                    modified_ms,
                                 } => {
                                     self.append(
                                         i,
@@ -582,6 +621,7 @@ impl Scan<'_> {
                                         attrs,
                                         size,
                                         disk,
+                                        modified_ms,
                                     )?;
                                     start = end;
                                 }
@@ -614,7 +654,7 @@ impl Scan<'_> {
 }
 
 pub(crate) fn run(path: &Path, cancel: &Cancel, progress: &Progress) -> Result<Tree, Failure> {
-    inventory(path, cancel, progress, true, false)
+    inventory(path, cancel, progress, true, false, None)
 }
 
 /// Keep the privileged metadata channel exclusive to the interactive analyzer.
@@ -624,7 +664,7 @@ pub(crate) fn run_for_ui(
     cancel: &Cancel,
     progress: &Progress,
 ) -> Result<Tree, Failure> {
-    inventory(path, cancel, progress, true, true)
+    inventory(path, cancel, progress, true, true, None)
 }
 
 fn try_mft(
@@ -670,12 +710,21 @@ fn try_mft(
     progress.stage.store(reason, Ordering::Relaxed);
     Ok(None)
 }
+pub(crate) fn audited(path: &Path, cancel: &Cancel) -> Result<(Tree, Audit), Failure> {
+    let mut audit = Audit::default();
+    audit.modified_ms.push(0);
+    let tree = inventory(path, cancel, &Progress::default(), true, false, Some(&mut audit))?;
+    debug_assert_eq!(tree.nodes.len(), audit.modified_ms.len());
+    Ok((tree, audit))
+}
+
 fn inventory(
     path: &Path,
     cancel: &Cancel,
     progress: &Progress,
     prefer_native: bool,
     interactive: bool,
+    audit: Option<&mut Audit>,
 ) -> Result<Tree, Failure> {
     let start = Instant::now();
     if cancel.is_cancelled() {
@@ -731,6 +780,7 @@ fn inventory(
         elapsed: Duration::ZERO,
     };
     let mut scan = Scan {
+        audit,
         tree,
         seen: HashSet::new(),
         dirs: vec![0],
@@ -753,7 +803,7 @@ fn inventory(
             // fan out on spinning disks, network paths or unknown devices.
             if cpus >= 4 && platform::ntfs::supports_parallel_copy(path, path, meta.file.id.volume)
             {
-                scan.parallel(&meta, cancel, (cpus * 3 / 4).min(12))?;
+                scan.parallel(&meta, cancel, (cpus * 3 / 4).min(if scan.audit.is_some() { 4 } else { 12 }))?;
             }
         }
         let Some(i) = scan.dirs.pop() else { break };
@@ -763,7 +813,7 @@ fn inventory(
                 reader,
                 (i != 0).then(|| scan.tree.location(i)),
                 cancel,
-                |name, object, attrs, size, disk| scan.append(i, name, object, attrs, size, disk),
+                |name, object, attrs, size, disk, modified_ms| scan.append(i, name, object, attrs, size, disk, modified_ms),
             ),
             None => scan.portable(i, cancel),
         };
@@ -918,7 +968,7 @@ mod tests {
             run(&first, &cancel, &Progress::default()),
             Err(Failure::Link)
         ));
-        let other = inventory(&dir, &cancel, &Progress::default(), false, false).unwrap();
+        let other = inventory(&dir, &cancel, &Progress::default(), false, false, None).unwrap();
         assert!(!other.physical);
         assert_eq!(other.get(0).size, t.get(0).size);
         assert_eq!(other.get(0).files, t.get(0).files);

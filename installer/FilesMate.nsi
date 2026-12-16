@@ -124,13 +124,19 @@ Section "FilesMate"
   Call InspectDirectory
   StrCmp $Upgrade "1" 0 extract
   SetDetailsPrint textonly
+  prepare:
   DetailPrint "$(FM_ClosingFilesMate)"
   SetDetailsPrint none
   Delete "$Result"
   ClearErrors
   ExecWait '"$Worker" prepare "$INSTDIR\."' $ExitCode
   IfErrors failed
-  StrCmp $ExitCode 0 0 failed
+  StrCmp $ExitCode 0 extract
+  ReadINIStr $1 "$Result" "result" "busy_pid"
+  StrCmp $1 "" failed
+  IfSilent failed
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(FM_BackgroundBusy)" IDRETRY prepare
+  Goto cancelled
   extract:
     SetDetailsPrint textonly
     DetailPrint "$(FM_Extracting)"
@@ -180,6 +186,10 @@ Function LaunchInstalled
 FunctionEnd
 
 Function ReportFailure
+  ReadINIStr $1 "$Result" "result" "busy_pid"
+  StrCmp $1 "" +3
+  StrCpy $0 "$(FM_BackgroundBusy)"
+  Goto display
   ReadINIStr $0 "$Result" "result" "message"
   StrCmp $0 "" 0 display
   StrCpy $0 "$(FM_Failed)"
@@ -200,9 +210,14 @@ Section "Uninstall"
   IfErrors failed
   StrCmp $ExitCode 0 done
   failed:
+    ReadINIStr $1 "$PLUGINSDIR\status.ini" "result" "busy_pid"
+    StrCmp $1 "" +3
+    StrCpy $0 "$(FM_BackgroundBusy)"
+    Goto uninstall_display
     ReadINIStr $0 "$PLUGINSDIR\status.ini" "result" "message"
     StrCmp $0 "" 0 +2
     StrCpy $0 "$(FM_UninstallFailed)"
+    uninstall_display:
     DetailPrint "$0"
     IfSilent +2
     MessageBox MB_OK|MB_ICONSTOP "$0"

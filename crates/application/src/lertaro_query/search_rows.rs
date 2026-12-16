@@ -117,6 +117,27 @@ impl Rows {
             .map(|(index, row)| (self.displayed_index(index), row.clone()))
     }
 
+    /// Spill ids are physical offsets. Reuse a position only after checking
+    /// identity, then seek by the existing sort order if an insertion moved it.
+    /// No secondary per-file map or full result scan is needed.
+    #[cfg(feature = "experimental-native-filename-index")]
+    pub fn relocate(&self, old: &DirectoryRow, hint: usize, order: &fm_index::NativeEntryOrder) -> Option<(usize, RowId)> {
+        if let Some(row) = self.at(hint).filter(|row| row.entry.file == old.entry.file) {
+            return Some((hint, row.id));
+        }
+        let (mut low, mut high) = (0, self.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let row = self.at(mid)?;
+            match order.compare(&row.entry, &old.entry) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+                std::cmp::Ordering::Equal => return (row.entry.file == old.entry.file).then_some((mid, row.id)),
+            }
+        }
+        None
+    }
+
     fn displayed_index(&self, index: usize) -> usize {
         #[cfg(feature = "experimental-native-filename-index")]
         if let Some(names) = self.names.as_ref().filter(|_| self.descending) {
@@ -200,6 +221,22 @@ mod sorting {
     use std::{cmp::Ordering, collections::BinaryHeap, io::{BufWriter, Write}};
     use tempfile::TempPath;
 
+    fn sort_run() -> io::Result<tempfile::NamedTempFile> {
+        if let Some(path) = super::super::SEARCH_SCRATCH.get()
+            && let Ok(file) = tempfile::NamedTempFile::new_in(path) {
+            return Ok(file);
+        }
+        tempfile::NamedTempFile::new()
+    }
+
+    fn result_file() -> io::Result<std::fs::File> {
+        if let Some(path) = super::super::SEARCH_SCRATCH.get()
+            && let Ok(file) = tempfile::tempfile_in(path) {
+            return Ok(file);
+        }
+        tempfile::tempfile()
+    }
+
     const RUN_ENTRIES: usize = 4096;
     const MERGE_FAN_IN: usize = 32;
     pub(in super::super) struct Sorter<'a> {
@@ -223,7 +260,7 @@ mod sorting {
 
         fn flush(&mut self) -> io::Result<()> {
             self.order.sort_for_storage(&mut self.entries);
-            let mut file = tempfile::NamedTempFile::new()?;
+            let mut file = sort_run()?;
             {
                 let mut writer = BufWriter::new(file.as_file_mut());
                 for entry in self.entries.drain(..) {
@@ -257,13 +294,13 @@ mod sorting {
                 let mut merged = Vec::new();
                 while !self.runs.is_empty() {
                     let group = self.runs.drain(..self.runs.len().min(MERGE_FAN_IN)).collect::<Vec<_>>();
-                    let mut file = tempfile::NamedTempFile::new()?;
+                    let mut file = sort_run()?;
                     merge(&group, file.as_file_mut(), self.order, cancel, false)?;
                     merged.push(file.into_temp_path());
                 }
                 self.runs = merged;
             }
-            let mut file = tempfile::tempfile()?;
+            let mut file = result_file()?;
             let merged = merge(&self.runs, &mut file, self.order, cancel, true)?;
             Ok(Rows { inline: Vec::new(), spill: Some(Arc::new(Spill {
                 reader: Mutex::new(BufReader::new(file)), offsets: merged.offsets,
@@ -396,6 +433,15 @@ mod tests {
             let mut expected = entries.clone();
             expected.sort_by(|a, b| order.compare(a, b));
             assert!(rows.set_name_direction(descending));
+            // A row number from an earlier snapshot is not a file identity.
+            for index in [0, 61, 2012, expected.len() - 1] {
+                let original = rows.at(index).unwrap();
+                let mut old = original.clone();
+                old.id = RowId(77777);
+                assert_eq!(rows.relocate(&old, index + 20, &order), Some((index, original.id)));
+                old.entry.file.id.object += 50000;
+                assert!(rows.relocate(&old, index, &order).is_none());
+            }
             for (i, page) in expected.chunks(137).enumerate() {
                 let found = rows.page(i * 137, page.len()).unwrap();
                 assert!(found.iter().map(|r| &r.entry).eq(page));

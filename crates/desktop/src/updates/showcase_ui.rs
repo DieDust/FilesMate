@@ -134,6 +134,34 @@ pub(crate) fn render_visual_scene(scene: VisualScene, t: &ThemeSnapshot) -> Div 
                         .child(band(tr("whats_new.art.space_docs"), "5 GB", color(".pdf")))
                         .child(div().flex().h(px(34.)).child(file("Book.pdf", "5 GB", color(".pdf")))))))
         }
+        VisualScene::Transfer => {
+            // Show the actual direction and a one-file result, including in narrow panes.
+            let section = |icon, label, detail: Div| {
+                div().w_full().flex_1().min_h_0().flex().flex_col().justify_center()
+                    .gap(px(7.)).p(px(10.)).rounded(px(9.)).bg(card_bg)
+                    .border_1().border_color(card_border).overflow_hidden()
+                    .child(div().flex().items_center().gap(px(6.)).text_color(rgb(accent_read))
+                        .text_size(px(12.)).font_weight(FontWeight::SEMIBOLD)
+                        .child(ui_style::glyph(icon, 15., accent_read))
+                        .child(div().flex_1().truncate().child(label)))
+                    .child(detail)
+            };
+            let path = div().flex().items_center().gap(px(6.)).rounded(px(6.))
+                .border_1().border_color(stage_border).bg(soft_bg).px(px(8.)).py(px(5.))
+                .child(div().flex_1().min_w_0().truncate().child(r"D:\Team\Report.zip"))
+                .child(div().flex_none().rounded(px(4.)).bg(rgb(stage_bg)).px(px(5.))
+                    .text_color(rgb(accent_read)).text_size(px(10.)).child("Enter"));
+            let received = div().flex().items_center().gap(px(7.)).py(px(4.))
+                .child(ui_icons::file_icon("Report.zip", false, 20.))
+                .child(div().flex_1().min_w_0().truncate().child("Report.zip"))
+                .child(div().flex_none().text_size(px(11.)).child("12 MB"))
+                .child(ui_style::glyph(Glyph::Check, 16., accent_read));
+            div().size_full().flex().flex_col().items_center().justify_center().gap(px(3.))
+                .text_color(rgb(t.text)).text_size(px(12.))
+                .child(section(Glyph::DesktopPc, tr("远端设备"), path))
+                .child(ui_style::glyph(Glyph::Download, 18., accent_read))
+                .child(section(Glyph::Folder, tr("当前文件夹"), received))
+        }
         VisualScene::Git => {
             let row = |name: &'static str, status: &'static str, color: u32| {
                 div().w_full().flex().items_center().gap(px(6.)).text_size(px(11.))

@@ -110,7 +110,9 @@ pub(crate) enum Action {
     Disconnect(Client),
 }
 
-fn skill(lang: Language) -> String {
+// The four original resource strings are frozen. Equality is intentionally
+// byte-for-byte: never infer ownership from a title, path or partial match.
+fn skill_397(lang: Language) -> String {
     let text = |key| localization::text(lang, key);
     format!(
         "---\nname: filesmate\ndescription: {}\n---\n\n# FilesMate\n\n{}\n\n{}\n\n{}\n",
@@ -119,6 +121,31 @@ fn skill(lang: Language) -> String {
         text("mcp.skill.analyze"),
         text("mcp.skill.review")
     )
+}
+
+fn skill(lang: Language) -> String {
+    match lang {
+        Language::ZhCn => include_str!("clients/skills/zh-CN.md"),
+        Language::ZhTw => include_str!("clients/skills/zh-TW.md"),
+        Language::En => include_str!("clients/skills/en-US.md"),
+        Language::Ja => include_str!("clients/skills/ja-JP.md"),
+    }
+    .replace("\r\n", "\n")
+}
+
+fn legacy_language(old: &str) -> Option<Language> {
+    use sha2::{Digest,Sha256};
+    if old.len()<=1024 {
+        return Language::ALL.into_iter().find(|&lang| old==skill_397(lang));
+    }
+    // Only the exact, managed pre-search Skill is replaceable. Preserve edits.
+    match format!("{:x}",Sha256::digest(old.as_bytes())).as_str(){
+        "0ddd2e1ba506694a322b85246c1444efcf9b2651276bbc79cb4cc9e61d47bec8" => Some(Language::ZhCn),
+        "acd51079626a2f707afb328f80b5a6f440e47f3e9cf1b237d3c0f6465d4208fb" => Some(Language::En),
+        "fd8c5152e9d1cbc5b87027d5ec38d0bf380c82eed7d9c236c8fa623760d7a651" => Some(Language::Ja),
+        "799d133a703617199d68d44d19284eaefb739e43e10e49a0fcd5d89fa8a9e036" => Some(Language::ZhTw),
+        _=>None,
+    }
 }
 
 struct Plan {
@@ -133,7 +160,9 @@ impl Target {
         let server = config::plan(self.client, before.as_deref().unwrap_or(""), exe)?;
         let previous_skill = storage::read(&self.skill)?;
         if let Some(old) = previous_skill.as_ref() {
-            if !Language::ALL.iter().any(|&lang| skill(lang) == *old) {
+            if !Language::ALL.iter().any(|&lang| skill(lang) == *old)
+                && legacy_language(old).is_none()
+            {
                 return Err(Problem::Skill);
             }
         } else if self.skill.parent().is_some_and(|dir| {
@@ -154,6 +183,29 @@ impl Target {
             server,
             status,
         })
+    }
+    fn upgrade_skill(&self, exe: &str) -> Result<bool> {
+        let Some(old) = storage::read(&self.skill)? else {
+            return Ok(false);
+        };
+        let Some(lang) = legacy_language(&old) else {
+            return Ok(false);
+        };
+        let Some(config) = storage::read(&self.config)? else {
+            return Ok(false);
+        };
+        if !matches!(config::plan(self.client, &config, exe)?, Server::Owned(_)) {
+            return Ok(false);
+        }
+        let new = skill(lang);
+        if old == new { return Ok(false); }
+        storage::swap(&self.skill, Some(&old), Some(&new))?;
+        // The external client may have edited its registration concurrently.
+        if storage::read(&self.config).as_ref().map(|s| s.as_deref()) != Ok(Some(config.as_str())) {
+            storage::swap(&self.skill, Some(&new), Some(&old)).map_err(|_| Problem::Rollback)?;
+            return Err(Problem::Changed);
+        }
+        Ok(true)
     }
     fn inspect(&self, exe: &str) -> Status {
         self.plan(exe)
@@ -186,12 +238,9 @@ impl Target {
             }
         }
         let old = plan.previous_skill.as_deref();
-        let installed = skill(lang);
-        let new = if connect {
-            old.or(Some(&installed))
-        } else {
-            None
-        };
+        let legacy = old.and_then(legacy_language);
+        let installed = skill(legacy.unwrap_or(lang));
+        let new = connect.then_some(old.filter(|_| legacy.is_none()).unwrap_or(&installed));
         // Publish the server last. If registration fails, revert just our own skill.
         storage::swap(&self.skill, old, new)?;
         let result = if next == before
@@ -215,12 +264,22 @@ impl Target {
     }
 }
 
+static SERIAL: Mutex<()> = Mutex::new(());
+
+pub(crate) fn upgrade_managed() {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let exe = super::ui::exe_path_string();
+    for target in detect::existing_skills() {
+        // No registration changes, no new files. Retry busy clients on next launch.
+        let _ = target.upgrade_skill(&exe);
+    }
+}
+
 pub(crate) fn run(
     action: Action,
     chosen: Vec<Row>,
     lang: Language,
 ) -> (Vec<Row>, Option<&'static str>) {
-    static SERIAL: Mutex<()> = Mutex::new(());
     let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let exe = super::ui::exe_path_string();
     let mut failures = Vec::new();
@@ -242,6 +301,9 @@ pub(crate) fn run(
         .into_iter()
         .map(|target| {
             let failure = failures.iter().find(|f| f.0 == target).map(|f| f.1);
+            if action == Action::Scan && target.skill.is_file() {
+                let _ = target.upgrade_skill(&exe);
+            }
             let status = target.inspect(&exe);
             Row {
                 target,

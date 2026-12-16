@@ -896,6 +896,20 @@ fn remove_retired_indexes(data: &Path, settings: &Path, location: &Path) {
     }
 }
 
+/// Read only the stores owned by this profile. Never start the live indexer from MCP.
+pub(crate) fn search_stores(settings: &Path, data: &Path) -> Vec<PathBuf> {
+    output_preference::init(settings);
+    let parent = output_preference::saved();
+    if output_preference::check(parent.as_deref().unwrap_or(data)).is_err() {
+        return Vec::new();
+    }
+    let location = storage_location(parent.as_deref(), settings, data);
+    if check_storage(&location).is_err() { return Vec::new(); }
+    fs::read_dir(location).into_iter().flatten().flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path()).filter(|p| check_storage(p).is_ok()).collect()
+}
+
 fn storage_location(parent: Option<&Path>, settings: &Path, data: &Path) -> PathBuf {
     let Some(parent) = parent.filter(|path| path_key(path) != path_key(data)) else {
         return data.join(NAMESPACE);

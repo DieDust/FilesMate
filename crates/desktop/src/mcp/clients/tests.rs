@@ -37,6 +37,21 @@ fn all_formats_link_and_unlink_in_each_language() {
                     .unwrap()
                     .starts_with("---\nname: filesmate\n")
             );
+            let installed = fs::read_to_string(&t.skill).unwrap();
+            assert!(installed.contains("include_cleanup") && installed.contains("snapshot_id"));
+            assert!(installed.contains("dry_run") && installed.contains("workspace_status"));
+            assert_eq!(installed.matches("```json").count(), 6);
+            for api in ["release_snapshot","refine_search","files_truncated","next_cursor","use_index","content_contains"] {
+                assert!(installed.contains(api),"{api}");
+            }
+            for block in installed.split("```json\n").skip(1) {
+                let _: serde_json::Value =
+                    serde_json::from_str(block.lines().next().unwrap()).unwrap();
+            }
+            fs::write(&t.skill, skill_397(lang)).unwrap();
+            assert!(t.upgrade_skill(EXE).unwrap());
+            assert_eq!(fs::read_to_string(&t.skill).unwrap(), installed);
+            assert!(!t.upgrade_skill(EXE).unwrap());
             assert_eq!(t.inspect(EXE), Status::Linked);
             assert_eq!(
                 t.apply(EXE, Status::Available, true, lang),
@@ -213,4 +228,35 @@ fn dsh_preserves_patch_bytes_and_rejects_foreign_entries() {
         config::plan(Client::DeepSeek, "[]\n", EXE),
         Ok(Server::Absent(_))
     ));
+}
+
+#[test]
+fn upgrade_preserves_manual_missing_modified_and_disconnected_skills() {
+    let temp = tempdir().unwrap();
+    let t = client(temp.path(), Client::Codex);
+    t.apply(EXE, Status::Available, true, Language::ZhCn)
+        .unwrap();
+    let cfg = fs::read_to_string(&t.config).unwrap();
+    let old = skill_397(Language::ZhCn);
+    let custom = format!("{old}\nMy own workflow.");
+    fs::write(&t.skill, &custom).unwrap();
+    assert!(!t.upgrade_skill(EXE).unwrap());
+    assert_eq!(fs::read_to_string(&t.skill).unwrap(), custom);
+    fs::remove_file(&t.skill).unwrap();
+    assert!(!t.upgrade_skill(EXE).unwrap());
+    assert!(!t.skill.exists());
+    fs::write(&t.skill, &old).unwrap();
+    assert!(t.upgrade_skill("Another.exe").is_err());
+    for config in [
+        String::new(),
+        cfg.lines()
+            .filter(|s| !s.contains("FILESMATE_MCP_CLIENT"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ] {
+        fs::write(&t.config, &config).unwrap();
+        assert!(!t.upgrade_skill(EXE).unwrap_or(false));
+        assert_eq!(fs::read_to_string(&t.skill).unwrap(), old);
+        assert_eq!(fs::read_to_string(&t.config).unwrap(), config);
+    }
 }

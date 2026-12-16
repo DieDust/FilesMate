@@ -8,6 +8,8 @@ pub(crate) mod bridge;
 pub(crate) mod clients;
 mod connect_ui;
 mod readonly;
+#[cfg(windows)]
+mod setup_exit;
 pub(crate) mod tools;
 pub(crate) mod ui;
 
@@ -23,7 +25,10 @@ use tools::ToolContext;
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const SERVER_NAME: &str = "filesmate-mcp";
-const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SERVER_VERSION: &str = match option_env!("FILESMATE_RELEASE_VERSION") {
+    Some(release) => release,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 /// Checks command-line arguments and runs the headless MCP server if `--mcp` is requested.
 /// Returns `Some(exit_code)` when handled, or `None` to continue normal GUI startup.
@@ -37,8 +42,12 @@ pub(crate) fn run_if_requested() -> Option<i32> {
         eprintln!("filesmate --mcp: Invalid command line");
         return Some(2);
     };
-    match parse_context(&args) {
-        Ok(ctx) => Some(run_stdio(&ctx)),
+    #[cfg(windows)]
+    if setup_exit::install_in_progress() {
+        return Some(0);
+    }
+    match parse_options(&args) {
+        Ok(options) => Some(run_stdio(options)),
         Err(err) => {
             eprintln!("filesmate --mcp: {err}");
             Some(2)
@@ -46,36 +55,36 @@ pub(crate) fn run_if_requested() -> Option<i32> {
     }
 }
 
-fn parse_context(args: &[String]) -> Result<ToolContext, String> {
-    let mut settings_override: Option<PathBuf> = None;
-    let mut data_override: Option<PathBuf> = None;
-    let mut allowed_roots: Vec<PathBuf> = Vec::new();
-    let mut read_only = false;
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--mcp" => {}
-            "--read-only" => read_only = true,
-            "--settings-dir" => {
-                i += 1;
-                let v = args.get(i).ok_or("Missing value for --settings-dir")?;
-                settings_override = Some(PathBuf::from(v));
-            }
-            "--data-dir" => {
-                i += 1;
-                let v = args.get(i).ok_or("Missing value for --data-dir")?;
-                data_override = Some(PathBuf::from(v));
-            }
-            "--allowed-root" => {
-                i += 1;
-                let v = args.get(i).ok_or("Missing value for --allowed-root")?;
-                allowed_roots.push(PathBuf::from(v));
+#[derive(Default)]
+struct ServerOptions {
+    read_only: bool,
+    settings_override: Option<PathBuf>,
+    data_override: Option<PathBuf>,
+    allowed_roots: Vec<PathBuf>,
+}
+
+fn parse_options(args: &[String]) -> Result<ServerOptions, String> {
+    let mut options = ServerOptions::default();
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--read-only" => options.read_only = true,
+            "--settings-dir" | "--data-dir" | "--allowed-root" => {
+                let path = PathBuf::from(args.next().ok_or_else(|| format!("Missing value for {arg}"))?);
+                match arg.as_str() {
+                    "--settings-dir" => options.settings_override = Some(path),
+                    "--data-dir" => options.data_override = Some(path),
+                    _ => options.allowed_roots.push(path),
+                }
             }
             _ => {}
         }
-        i += 1;
     }
+    Ok(options)
+}
 
+fn resolve_context(options: ServerOptions) -> Result<ToolContext, String> {
+    let ServerOptions { read_only, settings_override, data_override, allowed_roots } = options;
     let (settings_dir, data_dir) = if let (Some(s), Some(d)) = (settings_override.clone(), data_override.clone()) {
         (s, d)
     } else {
@@ -91,6 +100,7 @@ fn parse_context(args: &[String]) -> Result<ToolContext, String> {
     };
 
     Ok(ToolContext {
+        space: Default::default(), cancel: Default::default(),
         settings_dir,
         data_dir,
         allowed_roots,
@@ -98,38 +108,91 @@ fn parse_context(args: &[String]) -> Result<ToolContext, String> {
     })
 }
 
+#[derive(Clone, Copy)]
 enum Framing {
     Line,
     ContentLength,
 }
 
-fn run_stdio(ctx: &ToolContext) -> i32 {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
-    let mut framing = Framing::Line;
-
-    loop {
-        match read_message(&mut reader, &mut framing) {
-            Ok(Some(msg)) => {
-                if let Some(reply) = handle_jsonrpc(ctx, &msg)
-                    && write_message(&mut writer, &reply, &framing).is_err()
-                {
-                    break;
-                }
+// Keep reading cancellation notifications while an inventory or hash is in
+// flight. A bounded queue still serializes normal requests and file operations.
+fn run_stdio(options: ServerOptions) -> i32 {
+    use fm_contracts::Cancel;
+    use std::sync::{Arc, Mutex, mpsc};
+    // Discovery uses static metadata. Resolve the profile (including the installed
+    // executable hash) once, before any tool or resource can access user data.
+    let read_only = options.read_only;
+    let mut context = std::cell::LazyCell::new(|| resolve_context(options));
+    let (tx, rx) = mpsc::sync_channel(16);
+    let tx = Arc::new(tx);
+    let pending = Arc::new(Mutex::new(Vec::<(Value, Cancel)>::new()));
+    // Holding a sender while waiting for setup would prevent EOF from ending the server.
+    #[cfg(windows)]
+    {
+        let stop = Arc::downgrade(&tx);
+        let calls = pending.clone();
+        setup_exit::listen(move || {
+            let Some(tx) = stop.upgrade() else { return };
+            if read_only {
+                for (_, token) in calls.lock().unwrap().iter() { token.cancel(); }
             }
-            Ok(None) => break,
-            Err(err) => {
-                let reply = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
-                });
-                if write_message(&mut writer, &reply, &framing).is_err() {
-                    break;
+            let _ = tx.send(None);
+        });
+    }
+    let active = pending.clone();
+    let input = std::thread::Builder::new().name("mcp-input".into()).spawn(move || {
+        let mut reader = BufReader::new(io::stdin().lock());
+        let mut framing = Framing::Line;
+        loop {
+            let msg = match read_message(&mut reader, &mut framing) {
+                Ok(Some(v)) => v,
+                Ok(None) => break,
+                Err(e) => {
+                    if tx.send(Some((Err(e), framing, Cancel::default()))).is_err() { break; }
+                    continue;
                 }
+            };
+            if msg["method"] == "notifications/cancelled" {
+                if let Some(id) = msg["params"].get("requestId") {
+                    for (key, token) in active.lock().unwrap().iter() {
+                        if key == id { token.cancel(); }
+                    }
+                }
+                continue;
             }
+            let token = Cancel::default();
+            if msg["method"] == "tools/call" && let Some(id) = msg.get("id") {
+                active.lock().unwrap().push((id.clone(), token.clone()));
+            }
+            if tx.send(Some((Ok(msg), framing, token))).is_err() { break; }
+        }
+    });
+    if input.is_err() { return 2; }
+    let mut writer = io::stdout().lock();
+    while let Ok(Some((msg, framing, token))) = rx.recv() {
+        let reply = match msg {
+            Ok(msg) => {
+                let result = if token.is_cancelled() {
+                    None
+                } else {
+                    dispatch_jsonrpc(read_only, &msg, || {
+                        let ctx = std::cell::LazyCell::force_mut(&mut context)
+                            .as_mut().map_err(|err| err.clone())?;
+                        ctx.cancel = token.clone();
+                        Ok(&*ctx)
+                    })
+                };
+                if msg["method"] == "tools/call" && let Some(id) = msg.get("id") {
+                    pending.lock().unwrap().retain(|(key, _)| key != id);
+                }
+                result
+            }
+            Err(err) => Some(json!({"jsonrpc":"2.0", "id":Value::Null,
+                "error":{"code":-32700,"message":format!("Parse error: {err}")}})),
+        };
+        if !token.is_cancelled() && let Some(reply) = reply
+            && write_message(&mut writer, &reply, &framing).is_err() {
+            break;
         }
     }
     0
@@ -191,7 +254,11 @@ fn write_message<W: Write>(writer: &mut W, msg: &Value, framing: &Framing) -> io
     writer.flush()
 }
 
-pub(crate) fn handle_jsonrpc(ctx: &ToolContext, req: &Value) -> Option<Value> {
+fn dispatch_jsonrpc<'a>(
+    read_only: bool,
+    req: &Value,
+    context: impl FnOnce() -> Result<&'a ToolContext, String>,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -224,19 +291,19 @@ pub(crate) fn handle_jsonrpc(ctx: &ToolContext, req: &Value) -> Option<Value> {
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION
                 },
-                "instructions": if ctx.read_only { "FilesMate read-only MCP. Use workspace_status for current folders, search_files to find files, analyze_space for disk usage and find_duplicates for duplicates. Only preview changes with dry_run=true. Never apply changes through this connection." } else { "FilesMate native MCP server. Prefer `workspace_status` first to know the user's open folders/tabs, `directory_tree` for compact multi-level overviews in 1 call, `analyze_space` for fast hard-link-deduplicated disk analysis, `find_duplicates` / `find_cleanup_candidates` for cleanup audits (cloud-only placeholders are skipped safely), `batch_organize` / `batch_transfer` / `batch_rename` with `dry_run: true` before big edits, `recycle_files` for safe reversible deletion, and `collection_manage` / `tags_manage` / `ui_action` to hand off visual review in the FilesMate desktop window." }
+                "instructions": if read_only { "Read only. Check coverage and cursors. Reuse IDs, release_snapshot when done. Never poll or execute changes." } else { "Check coverage and cursors. Reuse IDs, release_snapshot when done. Preview changes first and obtain confirmation." }
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": if ctx.read_only { readonly::catalog(tools::list_tools()) } else { tools::list_tools() } })),
+        "tools/list" => Ok(json!({ "tools": if read_only { readonly::catalog(tools::list_tools()) } else { tools::list_tools() } })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match tools::call_tool(ctx, name, &args) {
+            match context().and_then(|ctx| tools::call_tool(ctx, name, &args)) {
                 Ok(payload) => Ok(json!({
                     "content": [{
                         "type": "text",
-                        "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                        "text": serde_json::to_string(&payload).unwrap_or_default()
                     }],
                     "structuredContent": payload,
                     "isError": false
@@ -253,13 +320,13 @@ pub(crate) fn handle_jsonrpc(ctx: &ToolContext, req: &Value) -> Option<Value> {
         "resources/list" => Ok(json!({ "resources": tools::list_resources() })),
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            tools::read_resource(ctx, uri)
+            context().and_then(|ctx| tools::read_resource(ctx, uri))
         }
-        "prompts/list" => Ok(json!({ "prompts": if ctx.read_only { readonly::prompts(tools::list_prompts()) } else { tools::list_prompts() } })),
+        "prompts/list" => Ok(json!({ "prompts": if read_only { readonly::prompts(tools::list_prompts()) } else { tools::list_prompts() } })),
         "prompts/get" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            if ctx.read_only { readonly::prompt(name, &args) } else { tools::get_prompt(name, &args) }
+            if read_only { readonly::prompt(name, &args) } else { tools::get_prompt(name, &args) }
         }
         other => {
             return Some(json!({
@@ -542,6 +609,44 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn handle_jsonrpc(ctx: &ToolContext, req: &Value) -> Option<Value> {
+        dispatch_jsonrpc(ctx.read_only, req, || Ok(ctx))
+    }
+
+    #[test]
+    fn discovery_needs_no_profile_and_failed_validation_blocks_data_access() {
+        for read_only in [false, true] {
+            for method in ["initialize", "ping", "tools/list", "resources/list", "prompts/list", "prompts/get"] {
+                let req = json!({"id": 1, "method": method});
+                let reply = dispatch_jsonrpc(read_only, &req, || panic!("profile read on {method}"));
+                assert!(reply.is_some());
+            }
+            let call = json!({"id": 2, "method": "tools/call", "params": {"name": "workspace_status"}});
+            let resource = json!({"id": 3, "method": "resources/read", "params": {"uri": "filesmate://workspace"}});
+            let deny = || Err("invalid profile".to_owned());
+            let reply = dispatch_jsonrpc(read_only, &call, deny).unwrap();
+            assert_eq!(reply["result"]["isError"], true);
+            assert_eq!(reply["result"]["content"][0]["text"], "invalid profile");
+            let reply = dispatch_jsonrpc(read_only, &resource, deny).unwrap();
+            assert_eq!(reply["error"]["message"], "invalid profile");
+        }
+    }
+
+    #[test]
+    fn options_parse_values_before_announcing_read_only_mode() {
+        let args = ["app", "--mcp", "--allowed-root", "--read-only", "--settings-dir", "s", "--data-dir", "d"]
+            .map(String::from);
+        let options = parse_options(&args).unwrap();
+        assert!(!options.read_only);
+        assert_eq!(options.allowed_roots, [PathBuf::from("--read-only")]);
+        assert!(parse_options(&args[..7]).is_err());
+        let mut options = parse_options(&["app".into(), "--mcp".into(), "--read-only".into()]).unwrap();
+        assert!(options.read_only);
+        options.settings_override = Some("s".into());
+        options.data_override = Some("d".into());
+        assert!(resolve_context(options).unwrap().read_only);
+    }
+
     fn test_ctx(dir: &TempDir, read_only: bool) -> ToolContext {
         let settings = dir.path().join("settings");
         let data = dir.path().join("data");
@@ -550,11 +655,38 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&work).unwrap();
         ToolContext {
+            space: Default::default(), cancel: Default::default(),
             settings_dir: settings,
             data_dir: data,
             allowed_roots: vec![work],
             read_only,
         }
+    }
+
+    #[test]
+    fn inventory_is_scoped_pinned_and_invalidated_by_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(&tmp, false);
+        let root = ctx.allowed_roots[0].clone();
+        let sub = root.join("child");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("item.tmp"), b"test").unwrap();
+        let query = |path: &Path| tools::call_tool(&ctx, "analyze_space", &json!({"path":path, "include_cleanup":true})).unwrap();
+        let first = query(&root);
+        assert_eq!(first["snapshot"]["reused"], false);
+        let pin = &first["snapshot"]["id"];
+        assert_eq!(first["cleanup"]["temp_and_backup_files"]["total_count"], 1);
+        assert_eq!(query(&sub)["snapshot"]["reused"], true);
+        let filter = || tools::call_tool(&ctx, "find_cleanup_candidates", &json!({"root":sub, "snapshot_id":pin}));
+        assert_eq!(filter().unwrap()["snapshot"]["id"], *pin);
+        assert!(tools::call_tool(&ctx,"analyze_space",&json!({"path":tmp.path(),"snapshot_id":pin})).is_err());
+        let dest = sub.join("new");
+        tools::call_tool(&ctx, "create_directory", &json!({"paths":[dest]})).unwrap();
+        assert!(filter().is_err());
+        let second = query(&root);
+        assert_eq!(second["snapshot"]["reused"], false);
+        assert_ne!(second["snapshot"]["id"], *pin);
+        assert_eq!(second["cleanup"]["empty_directories"]["total_count"], 1);
     }
 
     #[test]
@@ -631,8 +763,7 @@ mod tests {
     fn readonly_tags_are_scoped_pageable_and_do_not_create_a_catalog() {
         let dir = TempDir::new().unwrap();
         let mut reader = test_ctx(&dir,true);
-        let mut writer = reader.clone();
-        writer.read_only=false;
+        let writer = test_ctx(&dir,false);
         let base=dir.path().join("work");
         let scoped=base.join("lessons");
         std::fs::create_dir_all(&scoped).unwrap();

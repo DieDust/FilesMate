@@ -206,6 +206,27 @@ mod tests {
     }
 
     #[test]
+    fn polish398_skill_disk_and_search_notes_in_all_four_languages() {
+        let notes = update_notes(include_str!("../../../../release-notes/0.1.0-test-beta.20261216.polish398.md"));
+        let mut summaries = std::collections::BTreeSet::new();
+        for language in Language::ALL {
+            let text = display_notes(&notes, language);
+            assert!(text.contains("Skill") && text.contains("MCP") && !text.contains("<!--"));
+            let sc = super::super::showcase::parse_showcase(&raw_section(&notes, language));
+            summaries.insert(sc.summary.unwrap());
+            assert_eq!(sc.highlights.len(), 4);
+            assert_eq!(sc.highlights[0].visual, super::super::showcase::VisualScene::SpaceMap);
+            assert_eq!(sc.highlights[1].visual, super::super::showcase::VisualScene::AiMcp);
+            assert_eq!(sc.highlights[2].visual, super::super::showcase::VisualScene::Search);
+            assert!(!sc.highlights[2].description.is_empty());
+            assert_eq!(sc.highlights[3].visual, super::super::showcase::VisualScene::Transfer);
+            assert!(sc.highlights[3].description.contains("Enter"));
+            assert_eq!(sc.more_items.len(), 2);
+        }
+        assert_eq!(summaries.len(), Language::ALL.len());
+    }
+
+    #[test]
     fn polish397_showcase_parses_cleanly_in_all_four_languages() {
         let source = include_str!("../../../../release-notes/0.1.0-test-beta.20261215.polish397.md");
         let notes = update_notes(source);

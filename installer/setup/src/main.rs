@@ -29,7 +29,12 @@ fn main() {
         Ok(code) => code,
         Err(error) => {
             let message = format!("{error:#}");
-            if platform::write_status(&message).is_err() {
+            let status = if let Some(busy) = error.downcast_ref::<process::BackgroundBusy>() {
+                platform::write_fields(&[("message", &message), ("busy_pid", &busy.0.to_string())])
+            } else {
+                platform::write_status(&message)
+            };
+            if status.is_err() {
                 platform::show_error(&message);
             }
             1

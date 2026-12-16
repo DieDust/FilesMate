@@ -1229,6 +1229,10 @@ struct Browser {
     pending_tab_close: Option<(u64, Instant)>,
     failed_tab_close: Option<u64>,
     session_window: Option<AnyWindowHandle>,
+    #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+    search_activation: Option<(AnyWindowHandle, gpui::Subscription)>,
+    #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+    search_window_active: bool,
     quick_presentation: quick_presentation::State,
     quick_folder: host_search::QuickFolderState,
     quick_transition: Option<Task<()>>,
@@ -1895,6 +1899,10 @@ impl Browser {
             pending_tab_close: None,
             failed_tab_close: None,
             session_window: None,
+            #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+            search_activation: None,
+            #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+            search_window_active: true,
             quick_presentation: Default::default(),
             quick_folder: initial_quick_folder,
             quick_transition: None,
@@ -6249,14 +6257,34 @@ impl Drop for Browser {
     }
 }
 impl Browser {
+    #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+    fn observe_search_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.search_window_active = w.is_window_active();
+        let handle = w.window_handle();
+        if self.search_activation.as_ref().is_some_and(|(owner, _)| owner.window_id() == handle.window_id()) {
+            return;
+        }
+        if !self.tabs.iter().any(|t| t.kind == TabKind::Search) { return; }
+        let subscription = cx.observe_window_activation(w, |browser, window, _| {
+            browser.search_window_active = window.is_window_active();
+            browser.sync_directory_presentation();
+        });
+        self.search_activation = Some((handle, subscription));
+    }
+
     pub(crate) fn sync_directory_presentation(&self) {
         // Every visible pane remains visible even without keyboard focus. Native
         // window activation/minimization is deliberately not used as a proxy.
         let host_visible=self.workspace.as_ref().and_then(|b|b.embedded.as_ref()).map_or(true,|b|b.is_presented());
         for (index,tab) in self.tabs.iter().enumerate() {
-            if tab.kind!=TabKind::Directory {continue;}
-            if let Some(ticket)=tab.directory_ticket {
-                self.directories.client.presentation(ticket,host_visible && index==self.active && !tab.sleeping);
+            let Some(ticket) = tab.directory_ticket else { continue; };
+            let presented = host_visible && index == self.active && !tab.sleeping;
+            if tab.kind == TabKind::Directory {
+                self.directories.client.presentation(ticket, presented);
+            }
+            #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+            if tab.kind == TabKind::Search && tab.search_scope == SearchScope::Global {
+                fm_application::lertaro_query::present_search(ticket, presented && self.search_window_active);
             }
         }
     }
@@ -6277,6 +6305,8 @@ impl Render for Browser {
         if !w.is_window_active() && !live_pointer_drag {
             self.cancel_pointer_gestures("inactive_render", w, cx);
         }
+        #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+        self.observe_search_window(w, cx);
         workspace_host::prepare_panes(self,cx);
         workspace_host::tick_column_reorder(self,w,cx);
         self.sync_directory_presentation();
@@ -8626,6 +8656,8 @@ fn main() {
     let data_dir = profile.data_directory.clone();
     let update_owner = updates::owner(&exe, &profile);
     diagnostics::set_profile(&data_dir);
+    #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+    fm_application::lertaro_query::set_search_scratch_directory(&data_dir);
     #[cfg(windows)]
     if normal_read_scope && matches!(profile.mode, fm_settings::profile_paths::Mode::Installed | fm_settings::profile_paths::Mode::TestInstalled)
         && fm_platform_windows::system_integration::policy::launch_supported(&args[1..], false)

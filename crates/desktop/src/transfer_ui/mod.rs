@@ -363,6 +363,7 @@ pub(crate) struct RemoteDrawerState {
     pub current_root_id: String,
     pub current_rel_path: String,
     browse_request: u64,
+    address_lookup: Option<u64>,
     pub entries: Vec<RemoteEntry>,
     pub selection: Selection<String, u64>,
     scroll: ScrollHandle,
@@ -407,6 +408,15 @@ pub(crate) fn remote_clipboard_available(cx: &App) -> bool {
 }
 
 impl RemoteDrawerState {
+    // Re-entering the editor supersedes even a pending file request. Esc or
+    // a rejected replacement path must not revive the previous download.
+    fn cancel_address_lookup(&mut self) {
+        if self.address_lookup.take() == Some(self.browse_request) {
+            self.browse_request = crate::next();
+            self.loading = false;
+        }
+    }
+
     fn single_selected(&self) -> Option<String> {
         (self.selection.len() == 1).then(|| self.selection.primary()).flatten()
     }
@@ -468,6 +478,7 @@ impl RemoteDrawerState {
             current_root_id: String::new(),
             current_rel_path: String::new(),
             browse_request: 0,
+            address_lookup: None,
             entries: Vec::new(),
             selection: Selection::default(),
             scroll: ScrollHandle::new(),
@@ -1173,6 +1184,8 @@ impl Browser {
         let rd = &mut self.transfer_ui.remote_drawer;
         if rd.open || rd.active || rd.address_editing || rd.root_picker_open {
             self.restore_list_focus |= rd.active;
+            rd.browse_request = crate::next();
+            rd.loading = false;
             rd.open = false;
             rd.active = false;
             rd.focus_pending = false;
@@ -1321,6 +1334,7 @@ impl Browser {
             || rd.inline_action.is_some() { return; }
         let text = (!rd.address_editing).then(|| self.remote_drawer_editable_path());
         let rd = &mut self.transfer_ui.remote_drawer;
+        rd.cancel_address_lookup();
         rd.active = true;
         rd.address_editing = true;
         rd.focus_pending = true;
@@ -1352,17 +1366,108 @@ impl Browser {
 
     fn go_to_remote_address(&mut self, raw: &str, cx: &mut Context<Self>) {
         let rd = &mut self.transfer_ui.remote_drawer;
+        rd.cancel_address_lookup();
         rd.address_editing = false;
         rd.focus_pending = true;
-        match resolve_remote_address_input(raw, &rd.roots, &rd.current_root_id, &rd.current_rel_path) {
-            Ok((root_id, rel_path)) => {
-                self.remote_drawer_navigate(root_id, rel_path, true, cx);
-            }
-            Err(msg) => {
-                self.transfer_ui.remote_drawer.error = Some(msg);
-                cx.notify();
-            }
+        rd.error = None;
+        cx.notify();
+        if !rd.open || rd.needs_pairing || !rd.permission.can_browse() {
+            return;
         }
+        let Some(path) = remote_clipboard_path(raw).or_else(|| raw.trim().is_empty().then_some("/")) else {
+            rd.error = Some(l10n(
+                "请输入一个远端文件或文件夹的路径。", "請輸入一個遠端檔案或資料夾的路徑。",
+                "Enter one remote file or folder path.", "リモートのファイルまたはフォルダーのパスを 1 つ入力してください。",
+            ).into());
+            return;
+        };
+        let (root, rel) = match resolve_remote_address_input(path, &rd.roots, &rd.current_root_id, &rd.current_rel_path) {
+            Ok(resolved) => resolved,
+            Err(msg) => { rd.error = Some(msg); return; }
+        };
+        if !rd.roots.iter().any(|r| r.id == root) { return; }
+        if rel.is_empty() || matches!(path.rsplit(['/', '\\']).next(), Some("" | "." | ".."))
+            || (root == rd.current_root_id && rel == rd.current_rel_path)
+        {
+            self.remote_drawer_navigate(root, rel, true, cx);
+            return;
+        }
+
+        // A cached child already has a type. For an arbitrary pasted path ask
+        // the peer for its parent, without changing the visible folder or history.
+        let Some(source) = rd.source.clone() else { return };
+        let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if !rd.loading && root == rd.current_root_id && parent == rd.current_rel_path
+            && let Some(entry) = remote_address_entry(&rd.entries, &rel, &source)
+        {
+            if entry.is_dir {
+                self.remote_drawer_navigate(root, rel, true, cx);
+            } else {
+                let file = entry.rel_path.clone();
+                self.remote_drawer_download(file, cx);
+            }
+            return;
+        }
+        let Some(service) = self.transfer_ui.service.clone() else { return };
+        let request = crate::next();
+        rd.browse_request = request;
+        rd.address_lookup = Some(request);
+        rd.loading = true;
+        let local = self.active_remote_destination(cx);
+        let session = self.tabs[self.active].session.id;
+        let rx = service.remote_list_dir(source.clone(), root.clone(), parent.to_owned());
+        let lookup_source = source.clone();
+        let lookup = cx.background_executor().spawn(async move {
+            let list = rx.await.ok()?.ok()?;
+            remote_address_entry(&list, &rel, &lookup_source).cloned()
+        });
+        cx.spawn(async move |this, cx| {
+            let result = lookup.await;
+            let _ = this.update(cx, |s, cx| {
+                let rd = &mut s.transfer_ui.remote_drawer;
+                if !rd.open || rd.browse_request != request || rd.source.as_ref() != Some(&source) {
+                    return;
+                }
+                rd.address_lookup = None;
+                rd.loading = false;
+                cx.notify();
+                if rd.address_editing || rd.needs_pairing || !rd.permission.can_browse()
+                    || !rd.roots.iter().any(|r| r.id == root)
+                    || s.tabs[s.active].session.id != session || !s.remote_drawer_visible(cx)
+                {
+                    return;
+                }
+                let Some(entry) = result else {
+                    s.transfer_ui.remote_drawer.error = Some(l10n(
+                        "找不到远端项目或没有访问权限，请检查路径和共享范围。",
+                        "找不到遠端項目或沒有存取權，請檢查路徑和共用範圍。",
+                        "Remote item unavailable. Check the path and sharing permissions.",
+                        "リモートの項目にアクセスできません。パスと共有範囲を確認してください。",
+                    ).into());
+                    return;
+                };
+                if entry.is_dir {
+                    s.remote_drawer_navigate(root, entry.rel_path, true, cx);
+                    return;
+                }
+                let Some((target, ticket, owner)) = local else {
+                    s.remote_destination_required(cx);
+                    return;
+                };
+                if !s.active_remote_destination(cx).is_some_and(|(now, current, pane)|
+                    now == target && current == ticket && pane.entity_id() == owner.entity_id())
+                {
+                    s.operation_error(l10n(
+                        "本机目录已变化，未下载文件。", "本機資料夾已變更，未下載檔案。",
+                        "The local folder changed. No file was downloaded.",
+                        "ローカルフォルダーが変わったため、ダウンロードを中止しました。",
+                    ).into(), cx);
+                    return;
+                }
+                let response = service.remote_download_entries(source, root, vec![entry], target.clone());
+                Self::refresh_remote_copy(response, owner, target, cx);
+            });
+        }).detach();
     }
 
     pub(crate) fn cancel_remote_address_edit(&mut self, cx: &mut Context<Self>) {
@@ -2286,19 +2391,28 @@ impl Browser {
         }
     }
 
-    fn copy_remote_to_active_local(&mut self, selection: RemoteFileDrag, cx: &mut Context<Self>) {
+    fn active_remote_destination(&self, cx: &Context<Self>) -> Option<(LocatedFile, fm_contracts::Ticket, WeakEntity<Self>)> {
         let tab = &self.tabs[self.active];
         let peer = tab.panes.model.active_index().checked_sub(1)
-            .and_then(|index| tab.panes.model.peers.get(index)).cloned();
-        let local = peer.as_ref().map_or(&*self, |entity| entity.read(cx));
-        let Some((target, _)) = local.ready_paste_target(cx) else {
-            self.operation_error(l10n(
-                "请先在本地窗格打开一个文件夹。", "請先在本機窗格開啟一個資料夾。",
-                "Open a folder in the local pane first.", "ローカルペインでフォルダーを開いてください。",
-            ).into(), cx);
+            .and_then(|index| tab.panes.model.peers.get(index));
+        let local = peer.map_or(self, |entity| entity.read(cx));
+        let (target, ticket) = local.ready_paste_target(cx)?;
+        let owner = peer.map_or_else(|| cx.weak_entity(), |entity| entity.downgrade());
+        Some((target, ticket, owner))
+    }
+
+    fn remote_destination_required(&mut self, cx: &mut Context<Self>) {
+        self.operation_error(l10n(
+            "请先在本地窗格打开一个文件夹。", "請先在本機窗格開啟一個資料夾。",
+            "Open a folder in the local pane first.", "ローカルペインでフォルダーを開いてください。",
+        ).into(), cx);
+    }
+
+    fn copy_remote_to_active_local(&mut self, selection: RemoteFileDrag, cx: &mut Context<Self>) {
+        let Some((target, _, owner)) = self.active_remote_destination(cx) else {
+            self.remote_destination_required(cx);
             return;
         };
-        let owner = peer.map_or_else(|| cx.weak_entity(), |entity| entity.downgrade());
         self.start_remote_pull(&selection, target.clone(), owner, target, cx);
     }
 
@@ -2765,11 +2879,26 @@ fn remote_drive_letter(root: &RemoteRoot) -> Option<u8> {
         })
 }
 
+/// Compare the complete share-relative path, never the display name or extension.
+/// Only a Windows peer can use a unique case-insensitive fallback.
+fn remote_address_entry<'a>(entries: &'a [RemoteEntry], path: &str, source: &RemoteSource) -> Option<&'a RemoteEntry> {
+    let mut exact = entries.iter().filter(|e| e.rel_path == path);
+    if let Some(entry) = exact.next() {
+        return exact.next().is_none().then_some(entry);
+    }
+    if !matches!(source, RemoteSource::FmLink { .. }) { return None; }
+    let mut candidates = entries.iter().filter(|e| e.rel_path.eq_ignore_ascii_case(path));
+    let entry = candidates.next()?;
+    candidates.next().is_none().then_some(entry)
+}
+
 /// Accept one path, including an Explorer-style quoted path. Do not feed
 /// URLs, UNC hosts or a newline-separated file list to a relative navigation.
 fn remote_clipboard_path(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    let path = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(trimmed);
+    let path = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('“').and_then(|s| s.strip_suffix('”')))
+        .unwrap_or(trimmed);
     (!path.trim().is_empty() && !path.chars().any(|c| c.is_control() || c == '"')
         && !path.contains("://") && !path.starts_with("//") && !path.starts_with(r"\\"))
         .then_some(path)
@@ -2863,6 +2992,31 @@ mod remote_address_tests {
             ("../docs", "inbox", "old/docs"), ("/", "inbox", "")] {
             assert_eq!(resolve_remote_address_input(remote_clipboard_path(text).unwrap(), &sample_roots(), "inbox", "old/sub"),
                 Ok((root.into(), path.into())));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn remote_address_matches_type_and_full_path_not_name_or_extension() {
+        let src = RemoteSource::FmLink { peer_id: "pc".into() };
+        let dav = RemoteSource::WebDav { server_id: "web".into() };
+        let entry = |path: &str, is_dir| RemoteEntry {
+            name: "not the path".into(), rel_path: path.into(), is_dir, size: 0, modified_ms: 0,
+        };
+        let entries = [entry("共享/test.exe", true), entry("共享/README", false), entry("other/README", false)];
+        assert!(remote_address_entry(&entries, "共享/test.exe", &dav).unwrap().is_dir);
+        assert!(!remote_address_entry(&entries, "共享/readme", &src).unwrap().is_dir);
+        assert!(remote_address_entry(&entries, "共享/readme", &dav).is_none());
+        assert!(remote_address_entry(&entries, "README", &src).is_none());
+        assert!(remote_address_entry(&entries, "共享/test", &src).is_none());
+        assert!(remote_address_entry(&[entry("A", true), entry("a", false)], "a", &src).is_some_and(|e| !e.is_dir));
+        assert!(remote_address_entry(&[entry("AB", true), entry("Ab", false)], "ab", &src).is_none());
+        assert!(remote_address_entry(&[entry("x", true), entry("x", false)], "x", &src).is_none());
+        for raw in [r#""C:\a b\日本語.zip""#, r"“C:\a b\日本語.zip”", "C:/a b/日本語.zip"] {
+            let path = remote_clipboard_path(raw).unwrap();
+            assert!(resolve_remote_address_input(path, &sample_roots(), "inbox", "").is_err());
+            let path = path.replacen("C:", "D:", 1);
+            assert_eq!(resolve_remote_address_input(&path, &sample_roots(), "inbox", ""),
+                Ok(("drive:D".into(), "a b/日本語.zip".into())));
         }
     }
 

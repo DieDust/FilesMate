@@ -28,6 +28,8 @@ use windows::{
     core::{BOOL, PCWSTR, PWSTR, w},
 };
 
+mod mcp;
+
 use crate::{
     file_lock::executable,
     ownership::{LEGACY_MAIN, MAIN, Owner, relative_path, same_path, verify_file},
@@ -44,8 +46,12 @@ pub(crate) struct Identity {
 
 impl Identity {
     pub(crate) fn get(pid: u32) -> Option<Self> {
+        Self::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+    }
+
+    fn open(pid: u32, access: windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS) -> Option<Self> {
         unsafe {
-            let current = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let current = OpenProcess(access, false, pid).ok()?;
             let handle = OwnedHandle::from_raw_handle(current.0);
             let mut buffer = vec![0u16; 32768];
             let mut size = buffer.len() as u32;
@@ -130,6 +136,8 @@ pub(crate) fn request_owner_exit(target: &Path, owner: &Owner, tray_exit: bool) 
     let until = Instant::now() + Duration::from_secs(120);
     let mut requested = BTreeSet::new();
     let mut awaiting_tray = BTreeMap::new();
+    let mut notified = BTreeSet::new();
+    let started = Instant::now();
     let mut unacknowledged = BTreeMap::<_, u8>::new();
     while Instant::now() < until {
         let known = matching_processes(&paths)?
@@ -155,6 +163,13 @@ pub(crate) fn request_owner_exit(target: &Path, owner: &Owner, tray_exit: bool) 
         }
         for (entry, expected) in &known {
             if !is_main(&entry.path) {
+                // Give child processes time to follow their owner out. Never kill a
+                // worker just because it happens to live in the installation.
+                if started.elapsed() >= Duration::from_secs(15)
+                    && !known.iter().any(|(p, _)| is_main(&p.path))
+                {
+                    return Err(BackgroundBusy(entry.pid).into());
+                }
                 continue;
             }
             // A verified build can expose the tray exit command even when its
@@ -162,17 +177,33 @@ pub(crate) fn request_owner_exit(target: &Path, owner: &Owner, tray_exit: bool) 
             let (window, message, command) = if let Some(window) = tray_window(entry.pid) {
                 (window, WM_COMMAND, 2)
             } else {
+                let key = (entry.pid, entry.started);
+                if notified.contains(&key) {
+                    continue;
+                }
+                let since = awaiting_tray.entry(key).or_insert_with(Instant::now);
+                if mcp::signal(entry, expected)? {
+                    notified.insert(key);
+                    continue;
+                }
                 let expects_tray = tray_exit
                     || include_str!("known-tray-executables.txt")
                         .lines()
                         .any(|sha| sha.eq_ignore_ascii_case(expected));
-                if expects_tray {
-                    let since = awaiting_tray.entry((entry.pid, entry.started)).or_insert_with(Instant::now);
-                    if since.elapsed() < Duration::from_secs(2) {
-                        continue;
-                    }
+                if expects_tray && since.elapsed() < Duration::from_secs(2) {
+                    continue;
                 }
                 let Some(window) = main_window(entry.pid) else {
+                    if since.elapsed() >= Duration::from_secs(1)
+                        && mcp::close_legacy_read_only(entry, expected)?
+                    {
+                        notified.insert(key);
+                    } else if since.elapsed() >= Duration::from_secs(12)
+                        && !requested.contains(&(entry.pid, entry.started, WM_COMMAND))
+                        && !requested.contains(&(entry.pid, entry.started, WM_CLOSE))
+                    {
+                        return Err(BackgroundBusy(entry.pid).into());
+                    }
                     continue;
                 };
                 (window, WM_CLOSE, 0)
@@ -227,6 +258,16 @@ pub(crate) fn request_owner_exit(target: &Path, owner: &Owner, tray_exit: bool) 
         "FilesMate or one of its background tasks is still running. Setup stopped before replacing files. Exit FilesMate from the tray and retry setup."
     )
 }
+
+#[derive(Debug)]
+pub(crate) struct BackgroundBusy(pub u32);
+
+impl std::fmt::Display for BackgroundBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FilesMate background process {} is still running. Finish pending tasks or disconnect FilesMate MCP, then retry.", self.0)
+    }
+}
+impl std::error::Error for BackgroundBusy {}
 
 fn is_main(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {

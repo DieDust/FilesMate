@@ -5,9 +5,9 @@
 <p align="center">以 Rust 開發的 Windows 11 x64 開放原始碼檔案管理員</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Rust-Polish397-Upgrade-x64.exe">安裝版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Polish397-Portable-x64.zip">可攜版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261215.polish397.md#繁體中文">更新紀錄</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish398/FilesMate-Rust-Polish398-Upgrade-x64.exe">安裝版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish398/FilesMate-Polish398-Portable-x64.zip">可攜版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261216.polish398.md#繁體中文">更新紀錄</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">所有版本</a> ·
   <a href="#下載與建置">建置指南</a>
 </p>
@@ -76,6 +76,8 @@
 只記得文件中的一句話時，可以直接搜尋內文。也可以只搜尋檔名，或同時搜尋兩者。全域搜尋會醒目標示支援格式中相符的段落，方便開啟前先確認內容。
 
 <a href="docs/screenshots/zh-TW/global-search.png"><img src="docs/screenshots/zh-TW/global-search.png" alt="全域搜尋同時顯示相符檔名與醒目標示的文件內文片段" width="100%"></a>
+
+**切換視窗後**　全域檔名搜尋完成後，切換到其他視窗或分頁會暫停自動重新整理結果清單。索引會繼續記錄檔案變更，切回來時再一次更新，不必重新輸入關鍵字。
 
 **本機與 NAS**　檔案管理員與啟動器共用本機的 NTFS 檔名索引與內文索引，變更關鍵字或重新啟動後都能沿用。SMB 共用資料夾與對應的網路磁碟機離線時仍能搜尋已建立索引的檔名，開啟檔案時會核對實際路徑。
 
@@ -248,6 +250,8 @@
 
 從首頁或資料夾開啟遠端窗格，並排瀏覽本機和已連線的裝置、WebDAV 或 SFTP 目錄。縮窄窗格時，類型、大小和日期會移到檔名下方。
 
+在遠端位址列貼上遠端檔案的完整路徑，按 Enter 即可下載到本機目前的資料夾。貼上資料夾路徑則會開啟該資料夾。
+
 </td>
 </tr>
 </table>
@@ -309,9 +313,16 @@ FilesMate 沒有內建 AI，也不會自動新增用戶端設定。需要時，�
 
 開啟 **設定 → MCP 連接**，勾選用戶端後確認。重新啟動所選用戶端，依提示授權後，在該用戶端提出需求。用戶端與模型決定何時呼叫工具。
 
+有些用戶端會在工作階段開始時啟動背景處理程序 `filesmate-rust.exe --mcp --read-only`，以取得工具清單。列出工具不會掃描磁碟。首次呼叫工具或讀取資源時才驗證已安裝的主程式。同一連線會沿用驗證結果，閒置時只會等候要求。升級時，安裝程式會中斷此版本的 MCP 連線。如果用戶端沒有自動重新連線，可以手動重新連線或重新啟動用戶端。
+
+**Skill 更新**　原地升級後首次啟動 FilesMate 時，會為仍由這份 FilesMate 管理的用戶端更新未經修改的 Skill，並保留原本的語言。自訂內容與已中斷的連線保持原狀。重新啟動用戶端即可重新載入。
+
 - **搜尋與分析**　試試「在文件中搜尋檔名含有期末考卷的檔案」或「找出下載資料夾中內容相同的檔案」。支援內文搜尋、資料夾樹、空間分析、SHA-256 重複檔案比對與檔案占用檢查。
+- **組合搜尋**　試試「在下載與文件中找歷史考古題，排除模擬題，依資料夾列出數量」。依名稱搜尋優先使用現有索引。需要核對未建立索引的檔案時可用 `use_index:false`。目錄樹的 `compact:true` 保留階層與位元組數，並標示不完整的檔案範例。
+- **搜尋內文**　先指定資料夾與格式，再檢查 UTF-8 文字、DOCX、XLSX、PPTX、PDF 文字層與書籤。結果附摘要，PDF 有頁碼時會一併顯示。掃描檔可選用 Windows 本機 OCR。無法讀取或超過擷取範圍的檔案會計入略過項目。
+- **分析用量**　一次掃描可同時列出清理建議。同一連線中的搜尋與空間快照依大小保留 30、60 或 120 秒，可查看預估用量與剩餘時間。完成工作後可用 `release_snapshot` 主動釋放，記憶體不足時也會提早釋放。
 - **視窗連動**　允許視窗連動後，可詢問目前分頁、定位檔案或開啟預覽。也可查詢標籤、收納箱和資源回收筒。
-- **依標籤搜尋**　試著問「找出有複習標籤的檔案」。`tags_manage` 支援分頁查詢。`search_files` 會逐層搜尋指定的資料夾，未使用桌面索引。預演本機複製及移動時不會將檔案傳送到遠端。
+- **依標籤搜尋**　試著問「找出有複習標籤的檔案」。`tags_manage` 支援分頁查詢。預演本機複製及移動時不會將檔案傳送到遠端。
 - **預演整理**　一鍵連接使用 `--mcp --read-only`。可預演複製、移動、重新命名、分類整理與移到資源回收筒。伺服器會拒絕實際寫入。唯讀仍可讀取目前帳戶有權存取的檔案。手動設定可用 `--allowed-root` 限定資料夾，原有可寫設定不會自動變更。
 
 **可偵測的用戶端**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
@@ -377,7 +388,7 @@ FilesMate 沒有內建 AI，也不會自動新增用戶端設定。需要時，�
 
 FilesMate 以 Rust 開發，透過 GPUI 提供 GPU 加速介面。
 
-[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261215.polish397.md#繁體中文)
+[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261216.polish398.md#繁體中文)
 
 ## 致謝
 

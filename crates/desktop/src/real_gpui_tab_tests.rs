@@ -364,6 +364,10 @@ impl Browser {
             pending_tab_close: None,
             failed_tab_close: None,
             session_window: None,
+            #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+            search_activation: None,
+            #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+            search_window_active: true,
             quick_presentation: Default::default(),
             quick_folder: Default::default(),
             quick_transition: None,

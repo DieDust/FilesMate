@@ -144,6 +144,11 @@ impl Setup<'_> {
         self.check_parent(&verified.install)?;
         let payload = self.package.verify_payload(&verified.install)?;
         let previous = verified.previous.as_ref();
+        if let Some(previous) = previous {
+            // An external client can reconnect during NSIS payload extraction.
+            // Repeat the verified exit handshake under the target lock.
+            crate::process::request_exit(target, previous)?;
+        }
         let paths = previous
             .into_iter()
             .flat_map(|entry| &entry.owner.files)

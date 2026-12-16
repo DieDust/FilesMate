@@ -317,6 +317,9 @@ impl Reader {
             (self.name_buffer.as_slice(), row, self.buffer[offset / 8 + 6])
         }))
     }
+    fn page_bytes(&self) -> usize {
+        if self.extended_ids && self.stats.calls <= 2 { 8192 } else { BYTES }
+    }
     fn next_metadata(&mut self) -> io::Result<Option<(SnapshotMetadata, usize)>> {
         loop {
             stopped(&self.cancel)?;
@@ -336,7 +339,9 @@ impl Reader {
                         self.file.as_raw_handle(),
                         class,
                         self.buffer.as_mut_ptr().cast(),
-                        BYTES as u32,
+                        // Most analysis directories fit in one short page. The kernel
+                        // also probes the output buffer for the final NO_MORE_FILES.
+                        self.page_bytes() as u32,
                     )
                 } == 0
                 {
@@ -357,7 +362,7 @@ impl Reader {
                 self.offset = Some(0);
             }
             let bytes =
-                unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), BYTES) };
+                unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), self.page_bytes()) };
             let offset = self.offset.unwrap();
             let (row, next) = decode_row(bytes, offset, &mut self.name_buffer, self.extended_ids)?;
             self.offset = next;

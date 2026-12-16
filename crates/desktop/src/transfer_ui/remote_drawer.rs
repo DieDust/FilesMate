@@ -548,7 +548,7 @@ impl Browser {
                             slim_header_icon_btn(
                                 "remote-addr-go",
                                 Glyph::Check,
-                                l10n("前往该路径 (Enter)", "前往該路徑 (Enter)", "Go (Enter)", "移動 (Enter)"),
+                                l10n("打开远端文件夹或下载文件 (Enter)", "開啟遠端資料夾或下載檔案 (Enter)", "Open folder or download file (Enter)", "フォルダーを開く、またはファイルをダウンロード (Enter)"),
                                 true,
                                 true,
                                 &t,

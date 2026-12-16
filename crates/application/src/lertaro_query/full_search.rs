@@ -19,6 +19,8 @@ pub(super) struct State {
     reorder: Option<Cached>,
     searched_revision: u64,
     retry_after: Option<Instant>,
+    background: bool,
+    pub(super) deferred_view: bool,
 }
 
 struct Cached {
@@ -28,6 +30,19 @@ struct Cached {
 }
 
 impl State {
+    pub(super) fn parked(&self) -> bool {
+        self.background && self.job.is_none() && self.reorder.is_none()
+    }
+
+    // Never cancel an explicit first search or a user-requested sort. Only
+    // speculative replacement jobs can be dropped without losing the view.
+    fn park_refresh(&mut self, background: bool, loaded: bool) -> bool {
+        self.background = background;
+        if !background || !loaded { return false; }
+        if !self.reordering() { self.job = None; }
+        true
+    }
+
     pub(super) fn reordering(&self) -> bool {
         self.reorder.is_some() || self.job.as_ref().is_some_and(|job| job.reordering)
     }
@@ -156,16 +171,34 @@ fn settle(panel: &mut Panel, outcome: Batch, requested: u64, now: Instant) {
         return;
     }
     panel.revision = REVISIONS.fetch_add(1, Ordering::Relaxed);
+    let top = panel.viewport_top.filter(|index| *index > 0);
+    let order = (top.is_some() || !panel.selected.is_empty()).then(|| {
+        validate(fm_index::Scope::Global, &panel.options)
+            .and_then(|query| super::native::entry_order(&query)).ok()
+    }).flatten();
+    // At the top, show newly arrived results. Below it, keep the file the user
+    // was reading in place. The desktop still rejects anchors after a newer scroll.
+    let mut shift = 0;
+    if let (Some(index), Some(order)) = (top, &order)
+        && let Some(old) = panel.rows.at(index)
+        && let Some((new, _)) = rows.relocate(&old, index, order)
+    {
+        panel.viewport_top = Some(new);
+        shift = new as isize - index as isize;
+    }
     if rows.is_inline() && panel.rows.is_inline() {
         panel.replace_refreshed_rows(rows);
     } else {
-        // Result ids in the temporary file are positions. Retain a selection
-        // only when the document at that position has the same identity.
-        let retained: std::collections::HashSet<_> = panel.selected.iter().copied().filter(|id| {
-            panel.rows.find(*id).zip(rows.find(*id)).is_some_and(|((_, old), (_, new))| old.entry.file == new.entry.file)
+        let mut primary = None;
+        let retained = panel.selected.iter().filter_map(|id| {
+            let (index, old) = panel.rows.find(*id)?;
+            let (new, replacement) = rows.relocate(&old, index.saturating_add_signed(shift), order.as_ref()?)?;
+            shift = new as isize - index as isize;
+            if Some(*id) == panel.primary { primary = Some(replacement); }
+            Some(replacement)
         }).collect();
-        if retained != panel.selected {
-            panel.primary = panel.primary.filter(|id| retained.contains(id));
+        if retained != panel.selected || primary != panel.primary {
+            panel.primary = primary;
             panel.selected = retained;
             panel.selection_revision += 1;
         }
@@ -205,6 +238,14 @@ pub(super) fn refresh(panel: &mut Panel, status: &Result<u64, String>) {
         }
         return;
     };
+    // Keep checking source revocation and health above, even when hidden.
+    // The accepted revision stays frozen, so resume needs just one fresh query.
+    if panel.full.park_refresh(super::background(panel.ticket), panel.host_revision != 0 || panel.stale) {
+        return;
+    }
+    if !panel.full.background && std::mem::take(&mut panel.full.deferred_view) && !panel.full.reordering() {
+        panel.emit(super::DirectoryUpdate::View(panel.view()));
+    }
     if panel.full.job.is_some() || panel.full.reorder.is_some() || panel.full.searched_revision >= *revision
         || panel.full.retry_after.is_some_and(|time| time > Instant::now()) { return; }
     let outcome = validate(fm_index::Scope::Global, &panel.options)
@@ -235,5 +276,54 @@ pub(super) fn poll(panel: &mut Panel) {
         Ok(Some(job)) => panel.full.job = Some(job),
         Ok(None) => {}
         Err(error) => panel.fail(&error),
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    use crate::lertaro_query::Presentation;
+    use fm_contracts::{Lane, Ticket};
+
+    #[test]
+    fn late_focus_callbacks_cannot_pause_a_replacement_search() {
+        let ticket = Ticket { session: 4, lane: Lane::Directory, generation: 2 };
+        let mut session = Presentation { ticket, background: false };
+        assert!(!session.update(Ticket { generation: 1, ..ticket }, false));
+        assert!(!session.update(ticket, true));
+        assert!(session.update(ticket, false));
+        assert!(!session.update(ticket, false));
+        assert!(session.update(ticket, true));
+    }
+
+    #[test]
+    fn park_cancels_only_automatic_work_and_preserves_the_accepted_revision() {
+        let root = Cancel::default();
+        let cancel = root.child();
+        let (_, messages) = mpsc::sync_channel(1);
+        let mut state = State {
+            job: Some(Job { requested: 44, reordering: false, cancel: cancel.clone(), messages }),
+            searched_revision: 39,
+            ..State::default()
+        };
+        assert!(!state.park_refresh(true, false));
+        assert!(!cancel.is_cancelled() && !state.parked());
+        assert!(state.park_refresh(true, true));
+        assert!(state.parked() && cancel.is_cancelled() && !root.is_cancelled());
+        assert_eq!(state.searched_revision, 39);
+        assert!(!state.park_refresh(false, true));
+        assert!(!state.parked());
+    }
+
+    #[test]
+    fn switching_windows_does_not_cancel_requested_sort() {
+        let cancel = Cancel::default();
+        let (_, messages) = mpsc::sync_channel(1);
+        let mut state = State {
+            job: Some(Job { requested: 9, reordering: true, cancel: cancel.clone(), messages }),
+            ..State::default()
+        };
+        assert!(state.park_refresh(true, true));
+        assert!(state.reordering() && !state.parked() && !cancel.is_cancelled());
     }
 }

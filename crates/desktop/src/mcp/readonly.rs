@@ -15,6 +15,8 @@ fn access(name: &str) -> Access {
         | "list_directory"
         | "directory_tree"
         | "search_files"
+        | "refine_search"
+        | "release_snapshot"
         | "get_file_info"
         | "analyze_space"
         | "find_duplicates"
@@ -62,6 +64,9 @@ pub(super) fn catalog(mut list: Value) -> Value {
     if let Some(tools) = list.as_array_mut() {
         tools.retain_mut(|tool| {
             let name = tool["name"].as_str().unwrap_or_default();
+            // Old direct calls and resources still work. Only suppress aliases
+            // after their full read-only views are available in the main tools.
+            if matches!(name,"collection_manage"|"find_cleanup_candidates"){return false;}
             match access(name) {
                 Access::Denied => return false,
                 Access::Read => {}
@@ -77,8 +82,18 @@ pub(super) fn catalog(mut list: Value) -> Value {
                     }
                 }
                 Access::Actions(allowed, message) => {
+                    let hidden = match name {
+                        "recycle_bin_manage" => Some("original_paths"),
+                        "tags_manage" => Some("color_hex"),
+                        _ => None,
+                    };
                     tool["description"] = json!(message);
-                    tool["inputSchema"]["properties"]["action"]["enum"] = json!(allowed);
+                    let fields = &mut tool["inputSchema"]["properties"];
+                    fields["action"]["enum"] = json!(allowed);
+                    // These belong exclusively to write actions which were just removed.
+                    if let (Some(obj), Some(key)) = (fields.as_object_mut(), hidden) {
+                        obj.remove(key);
+                    }
                 }
             }
             true
@@ -90,7 +105,7 @@ pub(super) fn catalog(mut list: Value) -> Value {
 fn guide(name: &str) -> Option<&'static str> {
     Some(match name {
         "clean_disk_space" => {
-            "Analyze space and summarize cleanup candidates without deleting files."
+            "Call analyze_space once with include_cleanup=true. Report usage and candidates without deleting files. Reuse snapshot.id for space follow-ups and search_id for paging/refinement. Report incomplete searches and index scope. Call release_snapshot when finished. Do not poll or rescan."
         }
         "organize_folder" => "Use batch_organize with dry_run=true to propose a folder layout.",
         "deduplicate_folder" => {

@@ -26,8 +26,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Debug)]
+mod space;
+mod tree;
+#[cfg(test)]
+mod tests;
+
 pub(crate) struct ToolContext {
+    pub(super) space: space::Session,
+    pub(super) cancel: Cancel,
     pub settings_dir: PathBuf,
     pub data_dir: PathBuf,
     pub allowed_roots: Vec<PathBuf>,
@@ -209,25 +215,26 @@ pub(crate) fn list_tools() -> Value {
     json!([
         {
             "name": "workspace_status",
-            "description": "Inspect the live FilesMate workspace (active folder, open tabs, split panes, active Disk Space Analyzer, Collection count, Bookmarks/Pinned folders) plus local drive capacities. Call this first when the user refers to 'current folder', 'open tabs', or 'my drives'.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
+            "description":"Read workspace or one view. Page collection via offset.",
+            "inputSchema":{"type":"object","properties":{
+                "view":{"type":"string","enum":["all","active","drives","bookmarks","collection","snapshots"]},
+                "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500},
+                "snapshot_only":{"type":"boolean"}
+            },"additionalProperties":false}
         },
         {
             "name": "list_directory",
-            "description": "Fast structured listing of a directory with sorting, extension/glob/size filtering, and pagination. Much faster and cleaner than shelling out to dir/ls.",
+            "description": "List, sort and page direct children.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Absolute directory path." },
+                    "path": { "type": "string" },
                     "sort_by": { "type": "string", "enum": ["name", "size", "modified", "extension"], "default": "name" },
                     "order": { "type": "string", "enum": ["asc", "desc"], "default": "asc" },
                     "kind": { "type": "string", "enum": ["all", "files", "dirs"], "default": "all" },
-                    "extensions": { "type": "array", "items": { "type": "string" }, "description": "Filter by extensions, e.g. ['mp4', 'mkv'] or ['.pdf']." },
-                    "glob": { "type": "string", "description": "Case-insensitive wildcard pattern (* and ?)." },
+                    "extensions": { "type": "array", "items": { "type": "string" } },
+                    "modified_within_days":{"type":"number","minimum":0},
+                    "glob": { "type": "string", "description": "Wildcards * and ?" },
                     "min_size_bytes": { "type": "integer", "minimum": 0 },
                     "max_size_bytes": { "type": "integer", "minimum": 0 },
                     "include_hidden": { "type": "boolean", "default": false },
@@ -239,44 +246,30 @@ pub(crate) fn list_tools() -> Value {
         },
         {
             "name": "directory_tree",
-            "description": "Compact multi-level directory tree overview in a single low-token call (with direct file counts and sizes per folder, skipping reparse loops). Prefer this over calling list_directory repeatedly to explore a folder hierarchy.",
+            "description": "Hierarchy with direct counts. Check truncation_reasons. Use list_directory for all names.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "root": { "type": "string", "description": "Absolute root directory path." },
+                    "root": { "type": "string" },
                     "max_depth": { "type": "integer", "minimum": 1, "maximum": 8, "default": 3 },
-                    "max_nodes": { "type": "integer", "minimum": 10, "maximum": 500, "default": 150 },
-                    "include_files": { "type": "boolean", "default": false, "description": "If true, also include top files inside each visited directory." },
+                    "compact":{"type":"boolean","default":false,"description":"Join child names to root."},
+                    "max_nodes": { "type": "integer", "minimum": 1, "maximum": 500, "default": 150 },
+                    "include_files": { "type": "boolean", "default": false, "description": "Top 15 per folder. Check files_truncated." },
                     "include_hidden": { "type": "boolean", "default": false }
                 },
                 "required": ["root"]
             }
         },
+        space::search::schema(false),
+        space::search::schema(true),
         {
-            "name": "search_files",
-            "description": "Fast recursive file search with name/glob, extension, size, age, depth, and optional UTF-8 text content matching. Returns bounded structured hits with sizes and timestamps.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "root": { "type": "string", "description": "Absolute directory to search under." },
-                    "query": { "type": "string", "description": "Case-insensitive filename substring or glob (* / ?)." },
-                    "extensions": { "type": "array", "items": { "type": "string" } },
-                    "kind": { "type": "string", "enum": ["all", "files", "dirs"], "default": "all" },
-                    "min_size_bytes": { "type": "integer", "minimum": 0 },
-                    "max_size_bytes": { "type": "integer", "minimum": 0 },
-                    "modified_within_days": { "type": "number", "minimum": 0 },
-                    "older_than_days": { "type": "number", "minimum": 0 },
-                    "max_depth": { "type": "integer", "minimum": 0, "maximum": 64 },
-                    "content_contains": { "type": "string", "description": "Optional case-insensitive substring match inside text files <= 2 MB." },
-                    "include_hidden": { "type": "boolean", "default": false },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
-                },
-                "required": ["root"]
-            }
+            "name":"release_snapshot",
+            "description":"Free one search_id or snapshot_id. Files are unaffected.",
+            "inputSchema":{"type":"object","properties":{"snapshot_id":{"type":"string"},"search_id":{"type":"string"}},"additionalProperties":false}
         },
         {
             "name": "get_file_info",
-            "description": "Get detailed metadata for a file or folder: logical & physical size, timestamps, attributes, FilesMate tags, optional SHA-256 hash, and optional text preview snippet.",
+            "description": "Metadata and tags. Hash and text preview are optional.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -289,12 +282,21 @@ pub(crate) fn list_tools() -> Value {
         },
         {
             "name": "analyze_space",
-            "description": "Run FilesMate's native hard-link-deduplicated disk space analyzer on a drive or folder. Returns total physical & logical bytes, drive capacity, top folders, top file types, largest files, and empty directories in one fast call.",
+            "description": "Scan once. Reuse snapshot.id for descendants. Set include_cleanup for both, view=cleanup for candidates only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Absolute folder or drive root path." },
-                    "metric": { "type": "string", "enum": ["disk", "size"], "default": "disk", "description": "'disk' = NTFS physical allocated size (hard-link deduplicated); 'size' = logical file size." },
+                    "path": { "type": "string" },
+                    "view":{"type":"string","enum":["summary","cleanup"]},
+                    "snapshot_id": {"type":"string","description":"Stale ID fails without rescanning."},
+                    "refresh": {"type":"boolean","default":false,"description":"New scan. Omit snapshot_id."},
+                    "include_cleanup": {"type":"boolean","default":false},
+                    "large_min_mb": { "type": "number", "minimum": 0.1, "default": 50 },
+                    "stale_days": { "type": "number", "minimum": 0, "default": 90 },
+                    "include_zero_byte": { "type": "boolean", "default": true },
+                    "include_temp_files": { "type": "boolean", "default": true },
+                    "limit_per_category": { "type": "integer", "minimum": 1, "maximum": 200, "default": 30 },
+                    "metric": { "type": "string", "enum": ["disk", "size"], "default": "disk", "description": "Allocated or logical bytes." },
                     "top_folders": { "type": "integer", "minimum": 1, "maximum": 100, "default": 15 },
                     "top_types": { "type": "integer", "minimum": 1, "maximum": 100, "default": 15 },
                     "top_files": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
@@ -305,7 +307,7 @@ pub(crate) fn list_tools() -> Value {
         },
         {
             "name": "find_duplicates",
-            "description": "Fast multi-stage duplicate file detector (exact size -> lazy NTFS hard-link dedup -> 64KB head+tail fingerprint -> full SHA-256). Skips cloud-only OneDrive placeholders so nothing is accidentally downloaded. Returns duplicate groups sorted by reclaimable bytes.",
+            "description": "SHA-256 duplicates ranked by potential savings. Skips cloud placeholders and hard links.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -321,11 +323,14 @@ pub(crate) fn list_tools() -> Value {
         },
         {
             "name": "find_cleanup_candidates",
-            "description": "Read-only audit of common cleanup opportunities under a folder: large stale files, temporary/backup files (.tmp/.bak/.old/.log), zero-byte files, and empty directories.",
+            "description": "Filter the existing space inventory for large stale files, temporary files, zero-byte files and empty directories. Supply snapshot_id to avoid another scan. Candidate categories overlap and are not proof of safe deletion.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "root": { "type": "string" },
+                    "view":{"type":"string","enum":["summary","cleanup"],"description":"Use cleanup with snapshot_id for only the filtered candidates."},
+                    "snapshot_id": {"type":"string","description":"Use a previous snapshot.id for this root or a subfolder. A stale or mismatched ID fails without rescanning."},
+                    "refresh": {"type":"boolean","default":false,"description":"Only request a new inventory when data changed or the user asks. Omit snapshot_id."},
                     "large_min_mb": { "type": "number", "minimum": 0.1, "default": 50 },
                     "stale_days": { "type": "number", "minimum": 0, "default": 90 },
                     "include_empty_dirs": { "type": "boolean", "default": true },
@@ -381,7 +386,7 @@ pub(crate) fn list_tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "directory": { "type": "string", "description": "Absolute path of the folder to organize." },
+                    "directory": { "type": "string" },
                     "by": { "type": "string", "enum": ["category", "extension", "year_month"], "default": "category" },
                     "conflict": { "type": "string", "enum": ["rename", "skip"], "default": "rename" },
                     "include_hidden": { "type": "boolean", "default": false },
@@ -407,12 +412,12 @@ pub(crate) fn list_tools() -> Value {
                             "required": ["path", "new_name"]
                         }
                     },
-                    "directory": { "type": "string", "description": "Alternative rule mode: target directory." },
+                    "directory": { "type": "string" },
                     "extensions": { "type": "array", "items": { "type": "string" } },
                     "find": { "type": "string" },
                     "replace": { "type": "string" },
                     "prefix": { "type": "string" },
-                    "suffix": { "type": "string", "description": "Inserted before the file extension." },
+                    "suffix": { "type": "string" },
                     "numbering_start": { "type": "integer" },
                     "numbering_pad": { "type": "integer", "minimum": 1, "maximum": 8, "default": 3 },
                     "dry_run": { "type": "boolean", "default": false }
@@ -438,8 +443,8 @@ pub(crate) fn list_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "restore"] },
-                    "query": { "type": "string", "description": "Optional filename/path substring filter for 'list'." },
-                    "original_paths": { "type": "array", "items": { "type": "string" }, "description": "Original paths to restore (for 'restore')." },
+                    "query": { "type": "string" },
+                    "original_paths": { "type": "array", "items": { "type": "string" } },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
                 },
                 "required": ["action"]
@@ -447,7 +452,7 @@ pub(crate) fn list_tools() -> Value {
         },
         {
             "name": "check_file_locks",
-            "description": "Find which Windows processes (PID & executable path) currently hold an open handle/lock on given files or folders.",
+            "description": "Identify processes locking paths.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -478,8 +483,8 @@ pub(crate) fn list_tools() -> Value {
                     "action": { "type": "string", "enum": ["list", "create", "assign", "remove", "search", "file_tags"] },
                     "tag_name": { "type": "string" },
                     "tag_id": { "type": "integer" },
-                    "cursor": { "type": "string", "description": "For search, pass next_cursor from the previous page of the same tag. Continue while has_more is true." },
-                    "color_hex": { "type": "string", "description": "Hex RGB color for 'create', e.g. '#3b82f6'." },
+                    "cursor": { "type": "string", "description": "Use next_cursor for this tag." },
+                    "color_hex": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 100 }
                 },
@@ -493,7 +498,7 @@ pub(crate) fn list_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["open_folder", "open_split", "reveal_file", "analyze_space", "preview_file", "bookmarks_list"] },
-                    "path": { "type": "string", "description": "Target file or folder path (required except for 'bookmarks_list')." }
+                    "path": { "type": "string", "description": "Required except for bookmarks_list." }
                 },
                 "required": ["action"]
             }
@@ -558,7 +563,7 @@ pub(crate) fn list_prompts() -> Value {
     json!([
         {
             "name": "clean_disk_space",
-            "description": "Analyze disk usage, detect safe cleanup candidates and duplicates, stage them into FilesMate Collection for visual review, and open Disk Space Analyzer.",
+            "description": "Analyze disk usage and report cleanup candidates using one inventory.",
             "arguments": [
                 { "name": "path", "description": "Folder or drive to analyze (defaults to active FilesMate folder).", "required": false }
             ]
@@ -596,7 +601,7 @@ pub(crate) fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
         "clean_disk_space" => (
             "Guided safe disk space cleanup with FilesMate",
             format!(
-                "Analyze disk space for {target}:\n1. Call `analyze_space` and `find_cleanup_candidates`.\n2. If large folders may contain duplicates, call `find_duplicates`.\n3. Present top space consumers and safe reclaimable items clearly.\n4. Call `ui_action` (`analyze_space`) so the user can inspect visually, and stage recommended cleanup files into `collection_manage` (`add`) before calling `recycle_files` only after user confirmation."
+                "Call analyze_space once on {target} with include_cleanup=true. Use the returned data, not polling. Pass snapshot.id as snapshot_id for specific follow-up questions. Report skipped items and overlapping categories. Do not scan for duplicates, launch UI, or modify files unless requested."
             ),
         ),
         "organize_folder" => (
@@ -632,20 +637,33 @@ pub(crate) fn call_tool(ctx: &ToolContext, name: &str, args: &Value) -> Result<V
     if ctx.read_only && !super::readonly::permits(name, args) {
         return Err("FilesMate is read-only. Changes are blocked. Use dry_run=true for supported previews.".into());
     }
+    // A failed batch may have made partial changes.
+    if !ctx.read_only && !super::readonly::permits(name, args)
+        && matches!(name, "create_directory" | "batch_transfer" | "batch_organize"
+            | "batch_rename" | "recycle_files" | "recycle_bin_manage")
+    {
+        ctx.space.invalidate();
+    }
     match name {
-        "workspace_status" => tool_workspace_status(ctx),
+        "workspace_status" if args["snapshot_only"] == true => Ok(ctx.space.status()),
+        "workspace_status" => tool_workspace_status(ctx,args),
         "list_directory" => tool_list_directory(ctx, args),
-        "directory_tree" => tool_directory_tree(ctx, args),
-        "search_files" => tool_search_files(ctx, args),
+        "directory_tree" => tree::read(ctx, args),
+        "search_files" | "refine_search" => ctx.space.search(ctx, args, name == "refine_search"),
+        "release_snapshot" => ctx.space.release(args),
         "get_file_info" => tool_get_file_info(ctx, args),
-        "analyze_space" => tool_analyze_space(ctx, args),
+        "analyze_space" => match args["view"].as_str().unwrap_or("summary") {
+            "summary" => ctx.space.query(ctx,args,false),
+            "cleanup" => ctx.space.query(ctx,args,true),
+            _ => Err("Invalid space analysis view".into()),
+        },
         "find_duplicates" => tool_find_duplicates(ctx, args),
-        "find_cleanup_candidates" => tool_find_cleanup_candidates(ctx, args),
+        "find_cleanup_candidates" => ctx.space.query(ctx, args, true),
         "create_directory" => tool_create_directory(ctx, args),
-        "batch_transfer" => tool_batch_transfer(ctx, args),
-        "batch_organize" => tool_batch_organize(ctx, args),
-        "batch_rename" => tool_batch_rename(ctx, args),
-        "recycle_files" => tool_recycle_files(ctx, args),
+        "batch_transfer" => tool_batch_transfer(ctx, args).map(summarize_preview),
+        "batch_organize" => tool_batch_organize(ctx, args).map(summarize_preview),
+        "batch_rename" => tool_batch_rename(ctx, args).map(summarize_preview),
+        "recycle_files" => tool_recycle_files(ctx, args).map(summarize_preview),
         "recycle_bin_manage" => tool_recycle_bin_manage(ctx, args),
         "check_file_locks" => tool_check_file_locks(ctx, args),
         "collection_manage" => tool_collection_manage(ctx, args),
@@ -677,67 +695,85 @@ fn read_drives() -> Vec<Value> {
     drives
 }
 
-fn read_settings_snapshot(ctx: &ToolContext) -> Option<fm_settings::Preferences> {
-    let path = ctx.settings_dir.join("settings.json");
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<fm_settings::Preferences>(&raw).ok()
-}
-
-fn pin_json(pin: &fm_settings::Pin) -> Value {
-    json!({
-        "label": pin.label,
-        "path": pin.location().map(|f| f.path.display().to_string()),
-        "url": pin.website(),
-    })
-}
-
-fn tool_workspace_status(ctx: &ToolContext) -> Result<Value, String> {
-    let drives = read_drives();
-    match ctx.bridge_call(&BridgeRequest::WorkspaceStatus) {
-        Ok(Some(mut live)) => {
-            if let Some(obj) = live.as_object_mut() {
-                obj.insert("gui_connected".into(), json!(true));
-                obj.insert("drives".into(), json!(drives));
-                obj.insert("read_only".into(), json!(ctx.read_only));
-                if !ctx.allowed_roots.is_empty() {
-                    obj.insert(
-                        "allowed_roots".into(),
-                        json!(ctx.allowed_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()),
-                    );
-                }
-            }
-            Ok(live)
-        }
-        Ok(None) => {
-            let prefs = read_settings_snapshot(ctx);
-            let bookmarks: Vec<Value> = prefs
-                .as_ref()
-                .map(|p| {
-                    p.navigation
-                        .pins
-                        .iter()
-                        .chain(p.navigation.bookmarks.as_deref().unwrap_or(&[]).iter())
-                        .map(pin_json)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let collection_count = prefs.as_ref().map_or(0, |p| p.collection.items.len());
-            Ok(json!({
-                "gui_connected": false,
-                "note": "FilesMate GUI is not currently running for this profile; all headless filesystem, disk analysis, search, tag, and recycle tools remain fully available.",
-                "read_only": ctx.read_only,
-                "collection_count": collection_count,
-                "bookmarks": bookmarks,
-                "drives": drives,
-            }))
-        }
-        Err(err) => Ok(json!({
-            "gui_connected": false,
-            "bridge_note": err,
-            "read_only": ctx.read_only,
-            "drives": drives,
-        })),
+fn read_settings_snapshot(ctx: &ToolContext) -> Result<fm_settings::Preferences, String> {
+    let dir = &ctx.settings_dir;
+    if !dir
+        .join("settings.json")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(fm_settings::Preferences::default());
     }
+    fm_settings::Store::read_snapshot(dir).map(|s| s.preferences)
+}
+
+fn bookmarks(p: &fm_settings::Preferences) -> Value {
+    json!({"gui_connected":false,
+        "pinned":p.navigation.pins.iter().map(super::pin_json).collect::<Vec<_>>(),
+        "bookmarks":p.navigation.bookmarks.as_deref().unwrap_or_default().iter().map(super::pin_json).collect::<Vec<_>>()})
+}
+
+fn tool_workspace_status(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
+    let view = args["view"].as_str().unwrap_or("all");
+    match view {
+        "drives" => return Ok(json!({"drives":read_drives()})),
+        "snapshots" => return Ok(ctx.space.status()),
+        "bookmarks" => return tool_ui_action(ctx, &json!({"action":"bookmarks_list"})),
+        "collection" => {
+            let mut v = tool_collection_manage(ctx, &json!({"action":"list"}))?;
+            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
+            let items = v["items"].as_array_mut().ok_or("Collection unavailable")?;
+            let count = items.len();
+            *items = items.drain(..).skip(offset).take(limit).collect();
+            let returned = items.len();
+            v["returned"] = json!(returned);
+            v["offset"] = json!(offset);
+            v["truncated"] = json!(offset.saturating_add(returned) < count);
+            v["next_offset"] = json!((v["truncated"] == true).then(|| offset + returned));
+            return Ok(v);
+        }
+        "active" | "all" => {}
+        _ => return Err("Invalid workspace view".into()),
+    }
+    let mut out = match ctx.bridge_call(&BridgeRequest::WorkspaceStatus) {
+        Ok(Some(mut live)) => {
+            live["gui_connected"] = json!(true);
+            live
+        }
+        Ok(None) if view == "active" => json!({"gui_connected":false,"active_directory":null}),
+        Ok(None) => {
+            let prefs = read_settings_snapshot(ctx)?;
+            let mut v = bookmarks(&prefs);
+            v["collection_count"] = json!(prefs.collection.items.len());
+            v
+        }
+        Err(err) => json!({"gui_connected":false,"bridge_note":err}),
+    };
+    if view == "active" {
+        out.as_object_mut()
+            .ok_or("Workspace unavailable")?
+            .retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "gui_connected"
+                        | "active_tab_index"
+                        | "active_directory"
+                        | "split_panes"
+                        | "bridge_note"
+                )
+            });
+        return Ok(out);
+    }
+    out["read_only"] = json!(ctx.read_only);
+    out["drives"] = json!(read_drives());
+    if !ctx.allowed_roots.is_empty() {
+        out["allowed_roots"] = json!(ctx.allowed_roots);
+    }
+    out.as_object_mut()
+        .ok_or("Workspace unavailable")?
+        .extend(ctx.space.status().as_object().unwrap().clone());
+    Ok(out)
 }
 
 fn parse_extensions(args: &Value) -> HashSet<String> {
@@ -788,14 +824,6 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn name_matches_query(query: &str, name: &str) -> bool {
-    if query.contains('*') || query.contains('?') {
-        wildcard_match(query, name)
-    } else {
-        name.to_lowercase().contains(&query.to_lowercase())
-    }
-}
-
 fn sys_time_secs(t: Result<SystemTime, std::io::Error>) -> Option<u64> {
     t.ok()
         .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
@@ -835,7 +863,10 @@ fn tool_list_directory(ctx: &ToolContext, args: &Value) -> Result<Value, String>
     let mut dir_count = 0usize;
     let mut file_count = 0usize;
 
-    for entry in read {
+    let within = args["modified_within_days"].as_f64();
+    let now = SystemTime::now();
+    for (i, entry) in read.enumerate() {
+        if i & 255 == 0 && ctx.cancel.is_cancelled() { return Err("Cancelled".into()); }
         let Ok(entry) = entry else {
             skipped += 1;
             continue;
@@ -879,6 +910,13 @@ fn tool_list_directory(ctx: &ToolContext, args: &Value) -> Result<Value, String>
         {
             continue;
         }
+        let modified = meta.modified();
+        if let Some(days) = within {
+            let Ok(when) = &modified else { skipped += 1; continue };
+            if now.duration_since(*when).unwrap_or_default().as_secs_f64() / 86400.0 > days {
+                continue;
+            }
+        }
         if is_dir {
             dir_count += 1;
         } else {
@@ -892,7 +930,7 @@ fn tool_list_directory(ctx: &ToolContext, args: &Value) -> Result<Value, String>
             is_link,
             cloud_only,
             size,
-            modified: sys_time_secs(meta.modified()).unwrap_or(0),
+            modified: sys_time_secs(modified).unwrap_or(0),
             ext,
             hidden,
         });
@@ -944,297 +982,6 @@ fn tool_list_directory(ctx: &ToolContext, args: &Value) -> Result<Value, String>
     }))
 }
 
-fn tool_directory_tree(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
-    let raw = args.get("root").and_then(Value::as_str).ok_or("Missing 'root'")?;
-    let root = ctx.validate_path(raw, false)?;
-    if !root.is_dir() {
-        return Err(format!("Root must be an existing directory: {}", root.display()));
-    }
-    let max_depth = args.get("max_depth").and_then(Value::as_u64).unwrap_or(3).clamp(1, 8) as usize;
-    let max_nodes = args.get("max_nodes").and_then(Value::as_u64).unwrap_or(150).clamp(10, 500) as usize;
-    let include_files = args.get("include_files").and_then(Value::as_bool).unwrap_or(false);
-    let include_hidden = args.get("include_hidden").and_then(Value::as_bool).unwrap_or(false);
-
-    fn build_node(
-        dir: &Path,
-        depth: usize,
-        max_depth: usize,
-        include_files: bool,
-        include_hidden: bool,
-        nodes_used: &mut usize,
-        max_nodes: usize,
-        truncated: &mut bool,
-    ) -> Value {
-        *nodes_used += 1;
-        let name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| dir.display().to_string());
-        let mut subdirs: Vec<PathBuf> = Vec::new();
-        let mut files: Vec<(String, u64)> = Vec::new();
-        let mut direct_file_count = 0usize;
-        let mut direct_file_bytes = 0u64;
-        let mut unreadable = 0usize;
-
-        match fs::read_dir(dir) {
-            Ok(read) => {
-                for entry in read {
-                    let Ok(entry) = entry else {
-                        unreadable += 1;
-                        continue;
-                    };
-                    let Ok(meta) = entry.metadata() else {
-                        unreadable += 1;
-                        continue;
-                    };
-                    let attrs = meta.file_attributes();
-                    if !include_hidden && attrs & 0x2 != 0 {
-                        continue;
-                    }
-                    if meta.is_dir() {
-                        if attrs & 0x400 == 0 {
-                            subdirs.push(entry.path());
-                        }
-                    } else {
-                        let sz = meta.len();
-                        direct_file_count += 1;
-                        direct_file_bytes = direct_file_bytes.saturating_add(sz);
-                        if include_files {
-                            files.push((entry.file_name().to_string_lossy().into_owned(), sz));
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                return json!({
-                    "name": name,
-                    "path": dir.display().to_string(),
-                    "unreadable": true,
-                });
-            }
-        }
-
-        subdirs.sort();
-        let total_subdirs = subdirs.len();
-        let mut children = Vec::new();
-        if depth < max_depth {
-            for sub in subdirs {
-                if *nodes_used >= max_nodes {
-                    *truncated = true;
-                    break;
-                }
-                children.push(build_node(
-                    &sub,
-                    depth + 1,
-                    max_depth,
-                    include_files,
-                    include_hidden,
-                    nodes_used,
-                    max_nodes,
-                    truncated,
-                ));
-            }
-        } else if total_subdirs > 0 {
-            *truncated = true;
-        }
-
-        let mut node = json!({
-            "name": name,
-            "path": dir.display().to_string(),
-            "direct_files": direct_file_count,
-            "direct_subdirs": total_subdirs,
-            "direct_file_bytes": direct_file_bytes,
-            "direct_file_human": format_size(direct_file_bytes),
-        });
-        if unreadable > 0 {
-            node["unreadable_entries"] = json!(unreadable);
-        }
-        if !children.is_empty() {
-            node["children"] = json!(children);
-        }
-        if include_files && !files.is_empty() {
-            files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let cap = 15usize;
-            let file_items: Vec<Value> = files
-                .into_iter()
-                .take(cap)
-                .map(|(n, s)| json!({ "name": n, "size_bytes": s, "size_human": format_size(s) }))
-                .collect();
-            node["top_files"] = json!(file_items);
-        }
-        node
-    }
-
-    let mut nodes_used = 0usize;
-    let mut truncated = false;
-    let tree = build_node(
-        &root,
-        0,
-        max_depth,
-        include_files,
-        include_hidden,
-        &mut nodes_used,
-        max_nodes,
-        &mut truncated,
-    );
-
-    Ok(json!({
-        "root": root.display().to_string(),
-        "max_depth": max_depth,
-        "nodes_visited": nodes_used,
-        "truncated": truncated,
-        "tree": tree,
-    }))
-}
-
-fn tool_search_files(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
-    let raw = args.get("root").and_then(Value::as_str).ok_or("Missing 'root'")?;
-    let root = ctx.validate_path(raw, false)?;
-    let query = args.get("query").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
-    let exts = parse_extensions(args);
-    let kind = args.get("kind").and_then(Value::as_str).unwrap_or("all");
-    let min_sz = args.get("min_size_bytes").and_then(Value::as_u64);
-    let max_sz = args.get("max_size_bytes").and_then(Value::as_u64);
-    let within_days = args.get("modified_within_days").and_then(Value::as_f64);
-    let older_days = args.get("older_than_days").and_then(Value::as_f64);
-    let max_depth = args.get("max_depth").and_then(Value::as_u64).map(|v| v as usize);
-    let content_needle = args
-        .get("content_contains")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_lowercase());
-    let include_hidden = args.get("include_hidden").and_then(Value::as_bool).unwrap_or(false);
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 500) as usize;
-
-    let now = SystemTime::now();
-    let mut stack = vec![(root.clone(), 0usize)];
-    let mut hits = Vec::new();
-    let mut scanned_entries = 0usize;
-    let mut skipped_cloud = 0usize;
-    let mut truncated = false;
-    // Reusable bounded read buffer so content search doesn't allocate per file.
-    let mut content_buf: Vec<u8> = Vec::new();
-    const MAX_SCAN_ENTRIES: usize = 200_000;
-    const MAX_CONTENT_SCAN_BYTES: u64 = 512 * 1024;
-
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(read) = fs::read_dir(&dir) else { continue };
-        for entry in read.flatten() {
-            scanned_entries += 1;
-            if scanned_entries > MAX_SCAN_ENTRIES {
-                truncated = true;
-                break;
-            }
-            let Ok(meta) = entry.metadata() else { continue };
-            let attrs = meta.file_attributes();
-            let hidden = attrs & 0x2 != 0;
-            if hidden && !include_hidden {
-                continue;
-            }
-            let is_link = attrs & 0x400 != 0;
-            let is_dir = meta.is_dir();
-            let path = entry.path();
-            if is_dir && !is_link && max_depth.is_none_or(|m| depth < m) {
-                stack.push((path.clone(), depth + 1));
-            }
-            if kind == "files" && is_dir {
-                continue;
-            }
-            if kind == "dirs" && !is_dir {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(q) = query
-                && !name_matches_query(q, &name)
-            {
-                continue;
-            }
-            let ext = if is_dir { String::new() } else { ext_lower(&name) };
-            if !exts.is_empty() && (is_dir || !exts.contains(&ext)) {
-                continue;
-            }
-            let size = if is_dir { 0 } else { meta.len() };
-            if let Some(m) = min_sz
-                && (is_dir || size < m)
-            {
-                continue;
-            }
-            if let Some(m) = max_sz
-                && (is_dir || size > m)
-            {
-                continue;
-            }
-            let age_days = meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .map(|d| d.as_secs_f64() / 86400.0);
-            if let Some(w) = within_days
-                && age_days.is_none_or(|a| a > w)
-            {
-                continue;
-            }
-            if let Some(o) = older_days
-                && age_days.is_none_or(|a| a < o)
-            {
-                continue;
-            }
-            let mut snippet = None;
-            if let Some(ref needle) = content_needle {
-                if is_dir || size == 0 || size > 2 * 1024 * 1024 || is_known_binary_ext(&ext) {
-                    continue;
-                }
-                // Never hydrate cloud-only OneDrive/iCloud placeholders during text search.
-                if is_cloud_placeholder(attrs) {
-                    skipped_cloud += 1;
-                    continue;
-                }
-                let Ok(f) = File::open(&path) else { continue };
-                content_buf.clear();
-                if f.take(MAX_CONTENT_SCAN_BYTES).read_to_end(&mut content_buf).is_err() {
-                    continue;
-                }
-                if content_buf.iter().take(4096).any(|&b| b == 0) {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&content_buf);
-                let lower = text.to_lowercase();
-                let Some(pos) = lower.find(needle) else { continue };
-                let start = pos.saturating_sub(60);
-                let end = (pos + needle.len() + 80).min(text.len());
-                let safe_s = text.floor_char_boundary(start);
-                let safe_e = text.ceil_char_boundary(end);
-                snippet = Some(text[safe_s..safe_e].replace(['\r', '\n'], " "));
-            }
-            hits.push(json!({
-                "name": name,
-                "path": path.display().to_string(),
-                "kind": if is_dir { "dir" } else { "file" },
-                "size_bytes": size,
-                "size_human": if is_dir { None } else { Some(format_size(size)) },
-                "modified_unix": sys_time_secs(meta.modified()),
-                "snippet": snippet,
-            }));
-            if hits.len() >= limit {
-                truncated = true;
-                break;
-            }
-        }
-        if truncated {
-            break;
-        }
-    }
-
-    Ok(json!({
-        "root": root.display().to_string(),
-        "scanned_entries": scanned_entries,
-        "skipped_cloud_placeholders": skipped_cloud,
-        "returned": hits.len(),
-        "truncated": truncated,
-        "hits": hits,
-    }))
-}
-
 fn tool_get_file_info(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
     let raw = args.get("path").and_then(Value::as_str).ok_or("Missing 'path'")?;
     let path = ctx.validate_path(raw, false)?;
@@ -1263,7 +1010,7 @@ fn tool_get_file_info(ctx: &ToolContext, args: &Value) -> Result<Value, String> 
 
     let sha256 = if include_sha256 && meta.is_file() && !cloud_only {
         let mut buf = vec![0u8; 65536];
-        Some(sha256_file_with_buf(&path, &mut buf)?)
+        Some(sha256_file_with_buf(&path, &mut buf, &ctx.cancel)?)
     } else {
         None
     };
@@ -1306,142 +1053,6 @@ fn tool_get_file_info(ctx: &ToolContext, args: &Value) -> Result<Value, String> 
     }))
 }
 
-fn tool_analyze_space(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
-    let raw = args.get("path").and_then(Value::as_str).ok_or("Missing 'path'")?;
-    let path = ctx.validate_path(raw, false)?;
-    let disk_metric = args.get("metric").and_then(Value::as_str) != Some("size");
-    let top_folders_n = args.get("top_folders").and_then(Value::as_u64).unwrap_or(15).clamp(1, 100) as usize;
-    let top_types_n = args.get("top_types").and_then(Value::as_u64).unwrap_or(15).clamp(1, 100) as usize;
-    let top_files_n = args.get("top_files").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
-    let include_empty = args.get("include_empty_dirs").and_then(Value::as_bool).unwrap_or(true);
-
-    let cancel = Cancel::default();
-    let progress = crate::space_map::scan::Progress::default();
-    let tree = crate::space_map::scan::run(&path, &cancel, &progress)
-        .map_err(|f| format!("Space scan failed: {}", f.label()))?;
-
-    let use_disk = disk_metric && tree.physical;
-    let root_node = tree.get(0);
-    let total_bytes = root_node.bytes(use_disk);
-
-    let pct_of = |b: u64| -> f64 {
-        if total_bytes == 0 {
-            0.0
-        } else {
-            ((b as f64 / total_bytes as f64) * 1000.0).round() / 10.0
-        }
-    };
-
-    // Top immediate children (folders & files)
-    let mut children: Vec<u32> = root_node.children().collect();
-    children.sort_unstable_by_key(|&id| Reverse(tree.get(id).bytes(use_disk)));
-    let top_children: Vec<Value> = children
-        .into_iter()
-        .take(top_folders_n)
-        .map(|id| {
-            let n = tree.get(id);
-            let b = n.bytes(use_disk);
-            json!({
-                "name": tree.label(id),
-                "path": tree.path(id).display().to_string(),
-                "kind": if n.folder() { "dir" } else { "file" },
-                "bytes": b,
-                "human": format_size(b),
-                "percent": pct_of(b),
-                "files": n.files,
-                "folders": n.folders,
-            })
-        })
-        .collect();
-
-    // Extension breakdown + largest files + empty directories
-    let mut by_ext: HashMap<String, (u64, u32)> = HashMap::new();
-    let mut all_files: Vec<(u64, u32)> = Vec::new();
-    tree.walk_files(0, &cancel, |id| {
-        let b = tree.get(id).bytes(use_disk);
-        let label = tree.label(id);
-        let e = ext_lower(&label);
-        let key = if e.is_empty() { "(no ext)".into() } else { format!(".{e}") };
-        let entry = by_ext.entry(key).or_default();
-        entry.0 = entry.0.saturating_add(b);
-        entry.1 += 1;
-        all_files.push((b, id));
-    });
-    let mut ext_vec: Vec<(String, u64, u32)> = by_ext.into_iter().map(|(k, (b, c))| (k, b, c)).collect();
-    ext_vec.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let top_types: Vec<Value> = ext_vec
-        .into_iter()
-        .take(top_types_n)
-        .map(|(ext, b, count)| {
-            json!({
-                "extension": ext,
-                "bytes": b,
-                "human": format_size(b),
-                "percent": pct_of(b),
-                "file_count": count,
-            })
-        })
-        .collect();
-
-    all_files.sort_unstable_by_key(|&(b, id)| (Reverse(b), id));
-    let top_files: Vec<Value> = all_files
-        .into_iter()
-        .take(top_files_n)
-        .map(|(b, id)| {
-            json!({
-                "name": tree.label(id),
-                "path": tree.path(id).display().to_string(),
-                "bytes": b,
-                "human": format_size(b),
-                "percent": pct_of(b),
-            })
-        })
-        .collect();
-
-    let empty_dirs: Vec<String> = if include_empty {
-        tree.nodes
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(_, n)| n.folder() && n.files == 0 && n.folders == 0)
-            .take(50)
-            .map(|(id, _)| tree.path(id as u32).display().to_string())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    Ok(json!({
-        "root": tree.root.path.display().to_string(),
-        "metric": if use_disk { "disk" } else { "size" },
-        "physical_supported": tree.physical,
-        "total_bytes": total_bytes,
-        "total_human": format_size(total_bytes),
-        "logical_bytes": root_node.size,
-        "logical_human": format_size(root_node.size),
-        "disk_bytes": root_node.disk,
-        "disk_human": format_size(root_node.disk),
-        "files": root_node.files,
-        "folders": root_node.folders,
-        "hard_links_deduplicated": tree.shared,
-        "skipped_links": tree.links,
-        "unreadable_entries": tree.unreadable,
-        "elapsed_ms": (tree.elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
-        "volume_capacity": tree.capacity.map(|c| json!({
-            "total_bytes": c.total_bytes,
-            "used_bytes": c.used_bytes,
-            "free_bytes": c.free_bytes,
-            "total_human": format_size(c.total_bytes),
-            "used_human": format_size(c.used_bytes),
-            "free_human": format_size(c.free_bytes),
-        })),
-        "top_entries": top_children,
-        "top_types": top_types,
-        "largest_files": top_files,
-        "empty_directories": empty_dirs,
-    }))
-}
-
 fn quick_fingerprint(path: &Path, size: u64, buf: &mut [u8]) -> Result<[u8; 32], String> {
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     let mut h = Sha256::new();
@@ -1457,10 +1068,11 @@ fn quick_fingerprint(path: &Path, size: u64, buf: &mut [u8]) -> Result<[u8; 32],
     Ok(h.finalize().into())
 }
 
-fn sha256_file_with_buf(path: &Path, buf: &mut [u8]) -> Result<String, String> {
+fn sha256_file_with_buf(path: &Path, buf: &mut [u8], cancel:&Cancel) -> Result<String, String> {
     let mut f = File::open(path).map_err(|e| format!("Cannot hash {}: {e}", path.display()))?;
     let mut h = Sha256::new();
     loop {
+        if cancel.is_cancelled() { return Err("Cancelled".into()); }
         let n = f.read(buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
@@ -1515,8 +1127,10 @@ fn tool_find_duplicates(ctx: &ToolContext, args: &Value) -> Result<Value, String
 
     // Stage 1: pure metadata walk — ZERO CreateFileW/locate() handles opened here!
     while let Some(dir) = stack.pop() {
+        if ctx.cancel.is_cancelled() { return Err("Cancelled".into()); }
         let Ok(read) = fs::read_dir(&dir) else { continue };
         for entry in read.flatten() {
+            if ctx.cancel.is_cancelled() { return Err("Cancelled".into()); }
             let Ok(meta) = entry.metadata() else { continue };
             let attrs = meta.file_attributes();
             if !include_hidden && attrs & 0x2 != 0 {
@@ -1567,12 +1181,14 @@ fn tool_find_duplicates(ctx: &ToolContext, args: &Value) -> Result<Value, String
     // followed by 64 KB head+tail fingerprint. Eliminates ~95% of CreateFileW syscalls!
     let mut by_partial: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for (size, paths) in by_size {
+        if ctx.cancel.is_cancelled(){return Err("Cancelled".into());}
         if paths.len() < 2 {
             continue;
         }
         let mut seen_file_ids: HashSet<(u64, u64)> = HashSet::with_capacity(paths.len());
         let mut unique_paths = Vec::with_capacity(paths.len());
         for path in paths {
+            if ctx.cancel.is_cancelled() { return Err("Cancelled".into()); }
             if let Ok(loc) = fm_platform_windows::locate(&path)
                 && loc.id.object != 0
                 && !seen_file_ids.insert((loc.id.volume, loc.id.object))
@@ -1585,7 +1201,13 @@ fn tool_find_duplicates(ctx: &ToolContext, args: &Value) -> Result<Value, String
         if unique_paths.len() < 2 {
             continue;
         }
+        if size <= 2 * io_buf.len() as u64 {
+            // Head and tail cover this entire file. Hash it once, to EOF.
+            by_partial.insert((size,[0;32]),unique_paths);
+            continue;
+        }
         for path in unique_paths {
+            if ctx.cancel.is_cancelled(){return Err("Cancelled".into());}
             if let Ok(fp) = quick_fingerprint(&path, size, &mut io_buf) {
                 by_partial.entry((size, fp)).or_default().push(path);
             }
@@ -1600,7 +1222,8 @@ fn tool_find_duplicates(ctx: &ToolContext, args: &Value) -> Result<Value, String
         }
         let mut by_sha: HashMap<String, Vec<String>> = HashMap::new();
         for path in paths {
-            if let Ok(hash) = sha256_file_with_buf(&path, &mut io_buf) {
+            if ctx.cancel.is_cancelled(){return Err("Cancelled".into());}
+            if let Ok(hash) = sha256_file_with_buf(&path, &mut io_buf,&ctx.cancel) {
                 by_sha.entry(hash).or_default().push(path.display().to_string());
             }
         }
@@ -1642,102 +1265,6 @@ fn tool_find_duplicates(ctx: &ToolContext, args: &Value) -> Result<Value, String
         "total_reclaimable_human": format_size(total_wasted),
         "returned_groups": out_groups.len(),
         "groups": out_groups,
-    }))
-}
-
-fn tool_find_cleanup_candidates(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
-    let raw = args.get("root").and_then(Value::as_str).ok_or("Missing 'root'")?;
-    let root = ctx.validate_path(raw, false)?;
-    let large_min_bytes = (args.get("large_min_mb").and_then(Value::as_f64).unwrap_or(50.0) * 1024.0 * 1024.0) as u64;
-    let stale_days = args.get("stale_days").and_then(Value::as_f64).unwrap_or(90.0);
-    let want_empty = args.get("include_empty_dirs").and_then(Value::as_bool).unwrap_or(true);
-    let want_zero = args.get("include_zero_byte").and_then(Value::as_bool).unwrap_or(true);
-    let want_temp = args.get("include_temp_files").and_then(Value::as_bool).unwrap_or(true);
-    let cap = args.get("limit_per_category").and_then(Value::as_u64).unwrap_or(30).clamp(1, 200) as usize;
-
-    let temp_exts: HashSet<&str> = ["tmp", "temp", "bak", "old", "dmp", "log", "crdownload", "part"].into();
-    let now = SystemTime::now();
-    let mut large_stale: Vec<(u64, f64, String)> = Vec::new();
-    let mut temp_files: Vec<(u64, String)> = Vec::new();
-    let mut zero_files: Vec<String> = Vec::new();
-    let mut empty_dirs: Vec<String> = Vec::new();
-
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        let Ok(read) = fs::read_dir(&dir) else { continue };
-        let mut child_count = 0usize;
-        for entry in read.flatten() {
-            child_count += 1;
-            let Ok(meta) = entry.metadata() else { continue };
-            let attrs = meta.file_attributes();
-            if attrs & 0x400 != 0 {
-                continue;
-            }
-            let path = entry.path();
-            if meta.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let size = meta.len();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let ext = ext_lower(&name);
-            let age_days = meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .map(|d| d.as_secs_f64() / 86400.0)
-                .unwrap_or(0.0);
-            if want_zero && size == 0 {
-                zero_files.push(path.display().to_string());
-            }
-            if want_temp && (temp_exts.contains(ext.as_str()) || name.starts_with("~$")) {
-                temp_files.push((size, path.display().to_string()));
-            }
-            if size >= large_min_bytes && age_days >= stale_days {
-                large_stale.push((size, age_days, path.display().to_string()));
-            }
-        }
-        if want_empty && child_count == 0 && dir != root {
-            empty_dirs.push(dir.display().to_string());
-        }
-    }
-
-    large_stale.sort_unstable_by_key(|x| Reverse(x.0));
-    temp_files.sort_unstable_by_key(|x| Reverse(x.0));
-    let large_bytes: u64 = large_stale.iter().map(|x| x.0).sum();
-    let temp_bytes: u64 = temp_files.iter().map(|x| x.0).sum();
-
-    Ok(json!({
-        "root": root.display().to_string(),
-        "large_stale_files": {
-            "total_count": large_stale.len(),
-            "total_bytes": large_bytes,
-            "total_human": format_size(large_bytes),
-            "items": large_stale.into_iter().take(cap).map(|(b, days, p)| json!({
-                "path": p,
-                "size_bytes": b,
-                "size_human": format_size(b),
-                "age_days": (days * 10.0).round() / 10.0,
-            })).collect::<Vec<_>>(),
-        },
-        "temp_and_backup_files": {
-            "total_count": temp_files.len(),
-            "total_bytes": temp_bytes,
-            "total_human": format_size(temp_bytes),
-            "items": temp_files.into_iter().take(cap).map(|(b, p)| json!({
-                "path": p,
-                "size_bytes": b,
-                "size_human": format_size(b),
-            })).collect::<Vec<_>>(),
-        },
-        "zero_byte_files": {
-            "total_count": zero_files.len(),
-            "items": zero_files.into_iter().take(cap).collect::<Vec<_>>(),
-        },
-        "empty_directories": {
-            "total_count": empty_dirs.len(),
-            "items": empty_dirs.into_iter().take(cap).collect::<Vec<_>>(),
-        },
     }))
 }
 
@@ -1846,6 +1373,57 @@ fn transfer_item(src: &Path, dst: &Path, copy: bool, overwrite: bool) -> std::io
     publish(&staged)
 }
 
+// Keep the legacy rows and key names. The summary points at the same rows
+// rather than emitting all source and destination paths a second time.
+fn summarize_preview(mut out: Value) -> Value {
+    if out["dry_run"] != true {
+        return out;
+    }
+    let key = if out.get("items").is_some() {
+        "items"
+    } else {
+        "results"
+    };
+    let mut conflicts = 0;
+    let mut errors = 0;
+    let mut planned = 0;
+    let mut targets = HashSet::new();
+    if let Some(rows) = out[key].as_array_mut() {
+        for row in rows {
+            let duplicate = row["destination"]
+                .as_str()
+                .or_else(|| row["to"].as_str())
+                .is_some_and(|s| !targets.insert(normalize_cmp(Path::new(s))));
+            if duplicate {
+                row["conflict"] = json!("duplicate_target");
+            }
+            match row["status"].as_str() {
+                Some("skipped_conflict") => {
+                    row["conflict"] = json!("target_exists");
+                }
+                Some("error") => errors += 1,
+                Some("planned" | "planned_recycle") => planned += 1,
+                _ => {}
+            }
+            if !row["conflict"].is_null() {
+                conflicts += 1;
+            }
+        }
+    }
+    let legacy = out["conflicts"].as_array().map_or(0, Vec::len);
+    let (source, target) = if key == "items" {
+        ("from", Some("to"))
+    } else if out.get("recycled_count").is_some() {
+        ("path", None)
+    } else {
+        ("source", Some("destination"))
+    };
+    out["preview"] = json!({"executed":false,"rows":key,"source_field":source,"destination_field":target,
+        "planned_count":planned,"conflict_count":conflicts.max(legacy),"error_count":errors,
+        "unchecked":["runtime_permissions","file_locks","changes_after_preview"]});
+    out
+}
+
 fn tool_batch_transfer(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
     let mode = args.get("mode").and_then(Value::as_str).ok_or("Missing 'mode'")?;
     if !matches!(mode, "move" | "copy") {
@@ -1887,7 +1465,8 @@ fn tool_batch_transfer(ctx: &ToolContext, args: &Value) -> Result<Value, String>
             raw_dst
         };
 
-        let final_dest = if target.exists() {
+        let collision = target.exists();
+        let final_dest = if collision {
             match conflict {
                 "skip" => {
                     skipped += 1;
@@ -1917,6 +1496,7 @@ fn tool_batch_transfer(ctx: &ToolContext, args: &Value) -> Result<Value, String>
             results.push(json!({
                 "source": src.display().to_string(),
                 "destination": final_dest.display().to_string(),
+                "conflict": collision.then_some(conflict),
                 "status": "planned",
             }));
             continue;
@@ -2028,7 +1608,8 @@ fn tool_batch_organize(ctx: &ToolContext, args: &Value) -> Result<Value, String>
         let bucket_dir = dir.join(&bucket);
         ctx.validate_path(bucket_dir.to_str().ok_or("Invalid group name")?, !dry_run)?;
         let raw_dest = bucket_dir.join(fname);
-        let final_dest = if raw_dest.exists() {
+        let collision = raw_dest.exists();
+        let final_dest = if collision {
             if conflict == "skip" {
                 skipped += 1;
                 items.push(json!({
@@ -2053,6 +1634,7 @@ fn tool_batch_organize(ctx: &ToolContext, args: &Value) -> Result<Value, String>
                 "from": src.display().to_string(),
                 "to": final_dest.display().to_string(),
                 "group": bucket,
+                "conflict": collision.then_some(conflict),
                 "status": "planned",
             }));
             continue;
@@ -2196,7 +1778,9 @@ fn tool_batch_rename(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
     let mut target_set: HashSet<String> = HashSet::new();
     let mut source_set = HashSet::new();
     let mut conflicts = Vec::new();
+    let mut checks=Vec::new();
     for (src, dst) in &plan {
+        let before=conflicts.len();
         if !src.exists() {
             conflicts.push(format!("Source missing: {}", src.display()));
         }
@@ -2212,10 +1796,14 @@ fn tool_batch_rename(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
         if dst != src && fs::symlink_metadata(dst).is_ok() {
             conflicts.push(format!("Target already exists: {}", dst.display()));
         }
+        if dry_run {checks.push((before,conflicts.len()));}
     }
     if !conflicts.is_empty() {
+        let items=plan.iter().zip(checks).map(|((src,dst),(begin,end))|
+            json!({"from":src,"to":dst,"status":if begin==end{"blocked"}else{"conflict"},
+                "conflict":(begin<end).then_some(begin..end)})).collect::<Vec<_>>();
         return Ok(json!({
-            "dry_run": dry_run,
+            "dry_run": dry_run, "items":items,
             "ok": false,
             "conflicts": conflicts,
             "planned_count": plan.len(),
@@ -2456,18 +2044,19 @@ fn tool_collection_manage(ctx: &ToolContext, args: &Value) -> Result<Value, Stri
         return Ok(live);
     }
 
-    // Headless fallback: read or mutate persisted settings.json safely via fm_settings::Store
+    if action == "list" {
+        let prefs = read_settings_snapshot(ctx)?;
+        return Ok(json!({
+            "gui_connected": false,
+            "count": prefs.collection.items.len(),
+            "items": prefs.collection.items.iter().map(|i| json!({
+                "id":i.id,"path":i.file.path.display().to_string(),
+            })).collect::<Vec<_>>(),
+        }));
+    }
     let (mut store, loaded) = fm_settings::Store::open(ctx.settings_dir.clone(), None)?;
     let mut snapshot = loaded.snapshot;
     match action {
-        "list" => Ok(json!({
-            "gui_connected": false,
-            "count": snapshot.preferences.collection.items.len(),
-            "items": snapshot.preferences.collection.items.iter().map(|i| json!({
-                "id": i.id,
-                "path": i.file.path.display().to_string(),
-            })).collect::<Vec<_>>(),
-        })),
         "add" => {
             let mut located = Vec::new();
             for raw in &paths {
@@ -2669,24 +2258,7 @@ fn tool_ui_action(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
         if let Some(live) = ctx.bridge_call(&BridgeRequest::BookmarksList)? {
             return Ok(live);
         }
-        let prefs = read_settings_snapshot(ctx);
-        let pins: Vec<Value> = prefs
-            .as_ref()
-            .map(|p| p.navigation.pins.iter().map(pin_json).collect())
-            .unwrap_or_default();
-        let bookmarks: Vec<Value> = prefs
-            .as_ref()
-            .map(|p| {
-                p.navigation
-                    .bookmarks
-                    .as_deref()
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(pin_json)
-                    .collect()
-            })
-            .unwrap_or_default();
-        return Ok(json!({ "gui_connected": false, "pinned": pins, "bookmarks": bookmarks }));
+        return Ok(bookmarks(&read_settings_snapshot(ctx)?));
     }
 
     let raw = args.get("path").and_then(Value::as_str).ok_or("Missing 'path'")?;

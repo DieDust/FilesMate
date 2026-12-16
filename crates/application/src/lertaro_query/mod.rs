@@ -244,8 +244,9 @@ fn wake_native_actor() {
 enum Work{Command(Command),Ancestor{ticket:Ticket,qg:u64,revision:u64,file:LocatedFile,levels_up:usize,reply:SyncSender<Result<IndexDirectoryScope,String>>},Stop(SyncSender<()>),NativeChanged,
     #[cfg(feature = "experimental-native-filename-index")]
     QueryReady,
+    PresentationChanged,
 }
-struct Client{allow_multiple:bool,native:bool,tx:SyncSender<Work>,sessions:Mutex<HashSet<u64>>,stop:Cancel}
+struct Client{allow_multiple:bool,native:bool,tx:SyncSender<Work>,sessions:Mutex<HashMap<u64, Presentation>>,stop:Cancel}
 static SOURCE_HEALTHY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 pub fn source_ready()->bool{SOURCE_HEALTHY.load(Ordering::Acquire)}
 static CLIENT:OnceLock<Client>=OnceLock::new();static REVISIONS:AtomicU64=AtomicU64::new(1);
@@ -294,7 +295,7 @@ fn spawn_query_actor(c: Config, scope: fm_index::read_scope::ReadScope, expected
                      allow_multiple: bool, stop: Cancel) -> Result<(), String> {
     let (tx, rx) = mpsc::sync_channel(32);
     let native = c.endpoint.is_empty();
-    let client = Client { allow_multiple, native, tx, sessions: Mutex::new(HashSet::new()), stop: stop.clone() };
+    let client = Client { allow_multiple, native, tx, sessions: Mutex::new(HashMap::new()), stop: stop.clone() };
     let thread_name = if native { "fm-native-filename-query" } else { "fm-lertaro-query" };
     std::thread::Builder::new().name(thread_name.into()).spawn(move || {
         let mut panels = HashMap::<u64, Panel>::new();
@@ -307,9 +308,13 @@ fn spawn_query_actor(c: Config, scope: fm_index::read_scope::ReadScope, expected
             let message = if native_idle {
                 rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
             } else {
-                rx.recv_timeout(Duration::from_millis(25))
+                // Completed hidden searches have no frames to service. Commands, new
+                // revisions and worker completions still wake the actor immediately.
+                let idle = panels.values().all(|p| p.cancel.is_cancelled()
+                    || (p.pending.is_empty() && p.options.full_filename_results && p.full.parked()));
+                rx.recv_timeout(if idle { Duration::from_millis(500) } else { Duration::from_millis(25) })
             };
-             let source_changed = matches!(&message, Ok(Work::NativeChanged));
+             let source_changed = matches!(&message, Ok(Work::NativeChanged | Work::PresentationChanged));
              match message {
                 Ok(Work::Ancestor { ticket, qg, revision, file, levels_up, reply }) => {
                     let _ = reply.try_send(ancestor_for(&scope, &panels, ticket, qg, revision, &file, levels_up));
@@ -317,11 +322,16 @@ fn spawn_query_actor(c: Config, scope: fm_index::read_scope::ReadScope, expected
                 Ok(Work::Command(command)) => handle(&c, &scope, expected.as_ref(), &mut panels, command),
                 #[cfg(feature = "experimental-native-filename-index")]
                 Ok(Work::QueryReady) => {} // The regular poll below consumes the result.
+                Ok(Work::PresentationChanged) => {} // Coalesced by ticket. Read the latest state below.
                  Ok(Work::NativeChanged) => {
                      let epoch = backend::epoch();
                      for panel in panels.values_mut().filter(|panel| panel.authority_epoch == epoch && !panel.cancel.is_cancelled()) {
                          #[cfg(feature="experimental-native-filename-index")]
                          if panel.full.reordering() { continue; }
+                         if panel.options.full_filename_results && background(panel.ticket) {
+                             panel.full.deferred_view = true;
+                             continue;
+                         }
                          panel.emit(DirectoryUpdate::View(panel.view()));
                      }
                  }
@@ -389,11 +399,65 @@ fn ancestor_for(
     }
     backend::bind_directory(panel.authority_epoch, panel.host_revision, directory.file, &panel.cancel)
 }
+// The app data root is already excluded from every local filename index.
+// Large result sorts must not invalidate the same index that triggered them.
+static SEARCH_SCRATCH: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_search_scratch_directory(data: &std::path::Path) {
+    let _ = SEARCH_SCRATCH.set(data.to_owned());
+}
+
 pub fn configured()->bool{CLIENT.get().is_some()}
 pub fn can_reorder_full_filename_results() -> bool {
     backend::native_limit().is_some() && !broker::enabled()
 }
-pub(crate) fn route(command:Command)->Result<Option<Command>,String>{let Some(c)=CLIENT.get()else{return Ok(Some(command))};let mut sessions=c.sessions.lock().map_err(|e|e.to_string())?;let (dispatch,add,remove)=match &command{Command::Search{ticket,..}=>(true,Some(ticket.session),None),Command::Directory(D::Close(id))=>(sessions.contains(id),None,Some(*id)),Command::Directory(d)=>(ticket(d).is_some_and(|t|sessions.contains(&t.session)),None,None),_=>(false,None,None)};if dispatch{c.tx.try_send(Work::Command(command)).map_err(|e|format!("搜索后台忙：{e}"))?;if let Some(id)=add{sessions.insert(id);}if let Some(id)=remove{sessions.remove(&id);}Ok(None)}else{Ok(Some(command))}}
+struct Presentation {
+    ticket: Ticket,
+    background: bool,
+}
+
+impl Presentation {
+    fn update(&mut self, ticket: Ticket, foreground: bool) -> bool {
+        if self.ticket != ticket || self.background == !foreground { return false; }
+        self.background = !foreground;
+        true
+    }
+}
+
+/// Scope visibility to the admitted search generation. A delayed callback from
+/// a former tab or window cannot pause a replacement query. The queue is only
+/// a wake-up hint; a full queue never loses the latest presentation state.
+pub fn present_search(ticket: Ticket, foreground: bool) {
+    let Some(client) = CLIENT.get().filter(|c| c.native) else { return; };
+    let Ok(mut sessions) = client.sessions.lock() else { return; };
+    if sessions.get_mut(&ticket.session).is_some_and(|s| s.update(ticket, foreground)) {
+        let _ = client.tx.try_send(Work::PresentationChanged);
+    }
+}
+
+fn background(ticket: Ticket) -> bool {
+    CLIENT.get().and_then(|client| client.sessions.lock().ok()).is_some_and(|sessions| {
+        sessions.get(&ticket.session).is_some_and(|s| s.ticket == ticket && s.background)
+    })
+}
+
+pub(crate) fn route(command: Command) -> Result<Option<Command>, String> {
+    let Some(c) = CLIENT.get() else { return Ok(Some(command)); };
+    let mut sessions = c.sessions.lock().map_err(|e| e.to_string())?;
+    let (dispatch, add, remove) = match &command {
+        Command::Search { ticket, .. } => (true, Some(*ticket), None),
+        Command::Directory(D::Close(id)) => (sessions.contains_key(id), None, Some(*id)),
+        Command::Directory(d) => (ticket(d).is_some_and(|t| sessions.contains_key(&t.session)), None, None),
+        _ => (false, None, None),
+    };
+    if !dispatch { return Ok(Some(command)); }
+    c.tx.try_send(Work::Command(command)).map_err(|e| format!("搜索后台忙：{e}"))?;
+    if let Some(ticket) = add {
+        sessions.insert(ticket.session, Presentation { ticket, background: false });
+    }
+    if let Some(id) = remove { sessions.remove(&id); }
+    Ok(None)
+}
 
 fn ticket(d:&D)->Option<Ticket>{match d{D::AlphabetJump{ticket,..}|D::SelectVisibleRow{ticket,..}|D::ToggleVisibleRow{ticket,..}|D::Page{ticket,..}|D::Select{ticket,..}|D::Anchor{ticket,..}|D::Capture{ticket,..}|D::CaptureSelection{ticket,..}|D::Details{ticket,..}|D::Options{ticket,..}|D::Refresh{ticket,..}|D::CaptureMemory{ticket,..}|D::RestoreMemory{ticket,..}|D::RestoreSelectionMemory{ticket,..}|D::CaptureOpenDirectory{ticket,..}=>Some(*ticket),_=>None}}
 struct Panel{authority_epoch:u64,ticket:Ticket,qg:u64,revision:u64,host_revision:u64,matched:Option<usize>,cancel:Cancel,reply:SyncSender<DirectoryUpdate>,rows:Rows,selected:HashSet<RowId>,primary:Option<RowId>,selection_revision:u64,failed:bool,options:ViewOptions,offset:usize,viewport_top:Option<usize>,pending:VecDeque<DirectoryUpdate>,stale:bool,refresh:Option<refresh_policy::Refresh>,source_transition:Option<fanout::Reissue>,

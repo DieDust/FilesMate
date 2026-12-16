@@ -80,10 +80,30 @@ fn slug(value: &str) -> String {
     }
     slug
 }
+// A Skill's YAML delimiters otherwise turn its description into a Setext
+// heading. Keep source offsets intact for the source view and outline links.
+fn skill_body(source: &str) -> usize {
+    let mut lines = source.split_inclusive('\n');
+    let Some(first) = lines.next() else { return 0 };
+    if first.trim_start_matches('\u{feff}').trim_end() != "---" { return 0; }
+    let (mut name, mut description, mut offset) = (false, false, first.len());
+    for line in lines.take(128) {
+        offset += line.len();
+        if offset > 16 * 1024 { break; }
+        if line.trim_end() == "---" {
+            return if name && description && !source[offset..].trim().is_empty() { offset } else { 0 };
+        }
+        name |= line.starts_with("name:");
+        description |= line.starts_with("description:");
+    }
+    0
+}
 pub(super) fn parse(source: Arc<str>, source_truncated: bool, cancelled: &impl Fn() -> bool) -> io::Result<Document> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
     let mut state = Adapter::new();
-    for (event_index, (event, range)) in Parser::new_ext(&source, options).into_offset_iter().enumerate() {
+    let start = skill_body(&source);
+    for (event_index, (event, range)) in Parser::new_ext(&source[start..], options).into_offset_iter().enumerate() {
+        let range = range.start + start .. range.end + start;
         if cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
         if event_index >= MAX_EVENTS || state.truncated || state.blocks.len() >= MAX_BLOCKS { state.truncated = true; break; }
         match event {

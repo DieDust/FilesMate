@@ -5,9 +5,9 @@
 <p align="center">An open-source file manager for Windows 11 x64, built with Rust.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Rust-Polish397-Upgrade-x64.exe">Installer</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261215.polish397/FilesMate-Polish397-Portable-x64.zip">Portable ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261215.polish397.md#english">What’s new</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish398/FilesMate-Rust-Polish398-Upgrade-x64.exe">Installer</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish398/FilesMate-Polish398-Portable-x64.zip">Portable ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261216.polish398.md#english">What’s new</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">Releases</a> ·
   <a href="#download-and-build">Build</a>
 </p>
@@ -76,6 +76,8 @@ Press <kbd>Ctrl+L</kbd> to edit the full path or paste a location. Use the mouse
 Remember a sentence but forgot the filename? Search document text, filenames or both. Global search highlights matching passages in supported documents so you can pick the right result before opening it.
 
 <a href="docs/screenshots/en-US/global-search.png"><img src="docs/screenshots/en-US/global-search.png" alt="Global search with filename matches and highlighted excerpts from matching documents" width="100%"></a>
+
+**Switching windows**  Once a global filename search finishes, switching tabs or windows pauses automatic refreshes of the results. Indexing continues. When you return, the list catches up without running a new search for every file change.
 
 **Local drives and NAS.** The file manager and launcher share an NTFS filename index and a local content index. They reuse indexed text across queries and restarts. You can search indexed filenames on SMB shares and mapped drives while offline. FilesMate checks the actual path when you open a result.
 
@@ -248,6 +250,8 @@ Drag in files from several folders or add the current selection. Go to the desti
 
 Open a remote pane from Home or a folder. Browse a connected device, WebDAV or SFTP alongside local files. In a narrow pane, type, size and date move below the filename.
 
+Paste a remote file path into the remote address bar and press Enter to download it to the current local folder. Folder paths still open folders.
+
 </td>
 </tr>
 </table>
@@ -309,9 +313,16 @@ FilesMate has no built-in AI. It provides local file tools through MCP. No exter
 
 In **Settings → MCP connections**, select a client and choose **Connect selected**. Restart the client and follow its permission prompts. Make requests in that client. The client and model decide when to call a tool.
 
+Some clients start a background process (`filesmate-rust.exe --mcp --read-only`) when a session opens so they can list the tools. Listing the tools does not scan your drives. The first tool call or resource read triggers the installed app’s integrity check. The connection reuses that result and waits quietly between requests. Setup disconnects this copy’s MCP sessions during upgrades. If your client stays disconnected afterward, reconnect it or restart the client.
+
+**Skill updates.** On the first launch after an in-place upgrade, FilesMate updates its unmodified Skill for clients still connected to this installation. It keeps the original language and leaves custom or disconnected setups alone. Restart the client to load the new guide.
+
 - **Find and inspect.** Try “Find the final exams in Documents” or “Which downloads have identical contents?” Search names and text, browse a directory tree, check disk usage, compare SHA-256 hashes and inspect file locks.
+- **Combined search.** Try “Find history exams in Downloads and Documents, exclude mock exams and count matches by folder.” Name queries prefer the existing index. Use `use_index:false` to check unindexed paths. Compact trees keep names and byte counts and flag partial samples.
+- **Document text.** Narrow the scope first. Search UTF-8 text, DOCX, XLSX, PPTX, PDF text and bookmarks. Matches include snippets and PDF page numbers when available. Local Windows OCR is optional for scans. Check skipped files for extraction gaps.
+- **Disk usage.** Get cleanup candidates with a single scan. Search and space snapshots last 30, 60 or 120 seconds by size. Check estimated memory and lifetime, then call `release_snapshot` when finished. Low memory can evict snapshots earlier.
 - **Use the desktop.** With window integration enabled, ask about open tabs, reveal a file or preview it. You can also look up tags, the Collection and the Recycle Bin.
-- **Search by tag.** Try “Find files tagged Revision.” `tags_manage` supports paginated results. `search_files` walks the requested folder without using the desktop index. Local copy and move previews cannot send files to remote devices.
+- **Search by tag.** Try “Find files tagged Revision.” `tags_manage` supports paginated results. Local copy and move previews cannot send files to remote devices.
 - **Preview changes.** Automatic setup uses `--mcp --read-only`. Plan copies, moves, renames, grouping and recycling. The server blocks writes. Read-only clients can still read files accessible to your account. Set `--allowed-root` manually to limit scope. Existing writable configurations stay unchanged.
 
 **Detected client types**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
@@ -377,7 +388,7 @@ FilesMate runs on **Windows 11 x64**.
 
 FilesMate is written in Rust and uses GPUI for GPU-accelerated rendering.
 
-[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261215.polish397.md#english)
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261216.polish398.md#english)
 
 ## Credits
 

@@ -95,3 +95,19 @@ fn long_markdown_retains_headings_links_and_body_after_the_old_read_boundary() {
     let last_heading = document.anchor_index("#尾章").unwrap();
     assert!(document.blocks[last_heading + 1].spans.iter().any(|span| span.text.as_ref() == "Exactly at EOF"));
 }
+
+#[test]
+fn skill_metadata_is_not_a_heading_and_source_ranges_survive() {
+    for nl in ["\n", "\r\n"] {
+        let source = "---\nname: filesmate\ndescription: 搜索\n---\n\n# FilesMate\n\n## Usage\n".replace('\n', nl);
+        let doc = parse(&source, false, || false).unwrap();
+        assert_eq!(&*doc.source, source);
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.blocks[0].range.start, source.find("# FilesMate").unwrap());
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Heading(1)));
+    }
+    for source in ["---\nHeading\n---\nBody", "---\nname: example\ndescription: open\n"] {
+        let doc = parse(source, false, || false).unwrap();
+        assert_eq!(doc.blocks[0].range.start, 0);
+    }
+}
