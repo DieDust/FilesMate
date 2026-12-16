@@ -425,3 +425,91 @@ fn directory_sort_access_only_snapshot_change_is_retained_without_retrying_faile
         assert!(c.page(1, 0).unwrap()[0].selected);
     }
 }
+
+#[test]
+fn subtree_search_matches_direct_order_and_paging_for_every_sort() {
+    let fixture = Fixture::new("subtree-sort");
+    let _tags = tag_writer(&fixture.0);
+    let mut catalog = Catalog::open_with_tag_catalog(
+        Path::new(":memory:"), Some(fixture.0.clone()),
+    ).unwrap();
+    let mut entries = samples(&fixture.0);
+    for (i, item) in entries.iter_mut().enumerate() {
+        item.name = format!("苏一-{i}.txt");
+    }
+    entries.push(entry(42, fixture.0.join("other.txt"), false));
+    seed(&catalog, &fixture.0, &entries);
+    for sort in SortKey::ALL {
+        for descending in [false, true] {
+            let mut options = ViewOptions {
+                query: Some("苏一".into()),
+                show_hidden: true,
+                sort,
+                descending,
+                ..Default::default()
+            };
+            catalog.project(1, &options, None, 0).unwrap();
+            let names = |c: &Catalog| c.page(1, 0).unwrap().into_iter()
+                .map(|row| row.entry.name).collect::<Vec<_>>();
+            let expected = names(&catalog);
+            assert_eq!(expected.len(), entries.len() - 1);
+            options.query_subtree = true;
+            for offset in [0, 1] {
+                options.query_offset = offset;
+                catalog.project(1, &options, None, 0)
+                    .unwrap_or_else(|e| panic!("{sort:?} descending={descending}: {e}"));
+                assert_eq!(names(&catalog), expected[offset..], "{sort:?} descending={descending}");
+            }
+        }
+    }
+}
+
+#[test]
+fn folder_filters_precede_sort_count_and_page_even_with_a_blank_keyword() {
+    let fixture = Fixture::new("folder-conditions");
+    let _tags = tag_writer(&fixture.0);
+    let mut catalog = Catalog::open_with_tag_catalog(Path::new(":memory:"), Some(fixture.0.clone())).unwrap();
+    let entries: Vec<_> = ["苏一-10.PNG", "苏一-2.png", "苏一-3.jpg", "苏二.png", "苏一.txt", "苏一.png"]
+        .iter().enumerate().map(|(i,name)| {
+            let mut file = entry(20+i as u64, fixture.0.join(name), i == 5);
+            file.name = name.to_string();
+            file.size = (i as u64+1)*1_048_576;
+            file
+        }).collect();
+    seed(&catalog, &fixture.0, &entries);
+    let images = fm_query::categories::Builtin::Images;
+    let mut snapshot = SearchSnapshot::default();
+    snapshot.category = SearchCategorySnapshot {
+        id: images.id().into(), builtin: Some(images.id().into()), name: images.label().into(),
+        ..Default::default()
+    };
+    for query_subtree in [false, true] {
+        let mut options = ViewOptions {
+            query: Some("苏一".into()), query_subtree, show_hidden: true, sort: SortKey::Size,
+            descending: true, search: Some(snapshot.clone()), ..Default::default()
+        };
+        let mut check = |options:&ViewOptions, expected:&[&str]| {
+            let (rows,total,_,_) = catalog.project(1, options, None, 0).unwrap();
+            assert_eq!(rows,expected.len().saturating_sub(options.query_offset));
+            assert_eq!(total, expected.len());
+            let names = catalog.page(1,0).unwrap().into_iter().map(|r|r.entry.name).collect::<Vec<_>>();
+            assert_eq!(names, &expected[options.query_offset.min(expected.len())..]);
+        };
+        check(&options,&["苏一-3.jpg", "苏一-2.png", "苏一-10.PNG"]);
+        options.search.as_mut().unwrap().conditions.extensions="png".into();
+        options.query_offset=1;
+        check(&options,&["苏一-2.png", "苏一-10.PNG"]);
+        options.query_offset=0;
+        options.search.as_mut().unwrap().conditions.size=">1mb".into();
+        check(&options,&["苏一-2.png"]);
+        options.query=Some(String::new());
+        check(&options,&["苏二.png","苏一-2.png"]);
+        options.search.as_mut().unwrap().hidden.push(entries[3].file.id);
+        check(&options,&["苏一-2.png"]);
+        options.search.as_mut().unwrap().conditions.modified="7days".into();
+        check(&options,&[]);
+        options.search=None;
+        options.query=Some("苏二".into());
+        check(&options,&["苏二.png"]);
+    }
+}

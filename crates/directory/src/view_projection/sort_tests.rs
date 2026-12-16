@@ -20,6 +20,12 @@ fn directory_sort_ids_cover_all_fields() {
             "name_length",
             "read_only",
             "compressed",
+            "folder_name",
+            "path_length",
+            "hidden",
+            "system",
+            "archive_flag",
+            "encrypted",
         ]
     );
     for key in SortKey::ALL {

@@ -98,6 +98,13 @@ impl Tab {
     fn memory_view_close_ready(&self,saved_revision:u64)->bool {
         if self.unavailable || self.root_file.is_none()
             || (self.sleeping && self.directory_ticket.is_none()) {return true;}
+        // A terminated folder query has no actor revision left to capture.
+        // Keep the last committed reference. Pending writes and the settings
+        // publication ACK still have to finish before either close path proceeds.
+        if self.options.query.is_some() && matches!(self.session.state, LoadState::Failed(_) | LoadState::Cancelled)
+            && (self.directory_ticket.is_none() || !self.directory_projection_current()) {
+            return self.memory_pending.is_none();
+        }
         self.memory_pending.is_none() && self.anchor_retry.is_none() && self.scroll_restore.is_none()
             && (self.initial_navigation_close_current(saved_revision) || self.committed_unpresented_restore()
                 || (!self.restored_viewport_pending() && self.memory_loaded

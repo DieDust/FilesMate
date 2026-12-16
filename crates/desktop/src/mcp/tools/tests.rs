@@ -7,6 +7,7 @@ fn context(base: &Path, read_only: bool) -> ToolContext {
         fs::create_dir_all(base.join(name)).unwrap();
     }
     ToolContext {
+        auth:crate::mcp::policy::Session::default(),
         data_dir: base.join("data"),
         settings_dir: base.join("settings"),
         allowed_roots: vec![base.join("root")],

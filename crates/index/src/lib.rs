@@ -230,14 +230,7 @@ fn error(e: impl std::fmt::Display) -> String {
 fn scope_key(path: &Path) -> Vec<u8> {
     path_storage::key(path)
 }
-fn key(path: &Path) -> String {
-    path.to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .replace('/', "\\")
-        .to_lowercase()
-        .trim_end_matches('\\')
-        .to_owned()
-}
+use fm_directory::entry_predicate::key;
 fn raw(path: &Path) -> Vec<u8> {
     #[cfg(windows)]
     {
@@ -4646,12 +4639,12 @@ mod scan_work_batch_tests {
 #[cfg(all(windows, any(test, feature = "experimental-compact-index")))]
 mod compact_contract_adapter;
 #[cfg(windows)]
-mod entry_predicate;
+use fm_directory::entry_predicate;
 #[cfg(windows)]
 pub use entry_predicate::EntryPredicate;
 #[cfg(all(windows, feature = "experimental-compact-index", feature = "experimental-native-filename-index"))]
 pub use compact_contract_adapter::{
-    NativeEntryOrder, NativeEntryPredicate, native_entry_order, native_entry_plan, native_entry_plan_terms,
+    NativeEntryOrder, NativeEntryPredicate, native_entry_order, native_entry_order_with_tags, native_entry_plan, native_entry_plan_terms,
     native_entry_predicate,
 };
 #[cfg(all(test, windows))]

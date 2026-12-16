@@ -1,5 +1,15 @@
 //! One in-memory matcher for indexed candidates and hydrated listings.
-use super::{Compare, Entry, Expr, Field, Numeric, Term, error, key, path_storage, scope_key};
+use fm_contracts::{Entry, path_key};
+use fm_query::syntax::{Compare, Expr, Field, Numeric, Term};
+fn error(e: impl std::fmt::Display) -> String { e.to_string() }
+pub fn key(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
+        .to_lowercase()
+        .trim_end_matches('\\')
+        .to_owned()
+}
 use fm_query::conditions::SearchQuery;
 use std::{borrow::Cow, collections::BTreeMap, path::{Path, PathBuf}};
 
@@ -14,6 +24,8 @@ impl EntryPredicate {
         prepare(expression, Some(&calendar)).map(Self)
     }
 
+    pub fn needs_path(&self) -> bool { self.0.needs_path() }
+
     pub fn matches_metadata(&self, name: &str, path: Option<&Path>, directory: Option<bool>,
         size: Option<u64>, modified_ms: Option<u64>) -> bool {
         self.0.evaluate(PredicateFields { name, path, directory, size, modified_ms }).unwrap_or(false)
@@ -24,9 +36,9 @@ impl EntryPredicate {
 /// Preserve the already converted UTC boundaries as well as the query input:
 /// a timezone change cannot silently change membership under an issued token.
 #[derive(Clone,Debug,PartialEq)]
-pub(super) struct CapturedCalendar{pub(super) query:SearchQuery,windows:BTreeMap<String,(i64,i64)>}
+pub struct CapturedCalendar{pub query:SearchQuery,windows:BTreeMap<String,(i64,i64)>}
 impl CapturedCalendar{
- pub(super) fn capture(query:&SearchQuery,today:&str)->Result<Self,String>{
+ pub fn capture(query:&SearchQuery,today:&str)->Result<Self,String>{
   fn collect(expr:&Expr,today:&str,out:&mut BTreeMap<String,(i64,i64)>)->Result<(),String>{
    match expr{
     Expr::And(a,b)|Expr::Or(a,b)=>{collect(a,today,out)?;collect(b,today,out)?;},Expr::Not(a)=>collect(a,today,out)?,
@@ -40,12 +52,12 @@ impl CapturedCalendar{
   let mut windows=BTreeMap::new();collect(&query.compile()?,today,&mut windows)?;Ok(Self{query:query.clone(),windows})
  }
 }
-pub(super) enum Prepared {
+pub enum Prepared {
     All,And(Box<Self>,Box<Self>),Or(Box<Self>,Box<Self>),Not(Box<Self>),
     Text(Field,String,bool,bool),Regex(Field,regex::Regex),Kind(bool),
     Number(Numeric,Compare,i64),Scope(PathBuf,bool),LocalWindow(i64,i64),
 }
-pub(super) fn prepare(e:Expr,calendar:Option<&CapturedCalendar>)->Result<Prepared,String>{Ok(match e {
+pub fn prepare(e:Expr,calendar:Option<&CapturedCalendar>)->Result<Prepared,String>{Ok(match e {
     Expr::All=>Prepared::All,
     Expr::And(a,b)=>Prepared::And(Box::new(prepare(*a,calendar)?),Box::new(prepare(*b,calendar)?)),
     Expr::Or(a,b)=>Prepared::Or(Box::new(prepare(*a,calendar)?),Box::new(prepare(*b,calendar)?)),
@@ -65,12 +77,17 @@ pub(super) fn prepare(e:Expr,calendar:Option<&CapturedCalendar>)->Result<Prepare
     },
 })}
 fn compare(a:i64,op:Compare,b:i64)->bool{match op{Compare::Eq=>a==b,Compare::Lt=>a<b,Compare::Le=>a<=b,Compare::Gt=>a>b,Compare::Ge=>a>=b}}
-pub(super) fn inside(path:&Path,root:&Path,recursive:bool)->bool{
-    if recursive{let(lo,hi)=path_storage::subtree(root);let p=scope_key(path);p>=lo&&p<hi}
-    else{scope_key(path.parent().unwrap_or(Path::new("")))==scope_key(root)}
+pub fn inside(path:&Path,root:&Path,recursive:bool)->bool{
+    if recursive {
+        // path_key encodes each UTF-16 unit as four digits. Require the whole separator.
+        let mut prefix = path_key(root);
+        prefix.push_str("005c");
+        path_key(path).starts_with(&prefix)
+    }
+    else{path_key(path.parent().unwrap_or(Path::new("")))==path_key(root)}
 }
 #[derive(Clone, Copy)]
-pub(super) struct PredicateFields<'a> {
+pub struct PredicateFields<'a> {
     pub name: &'a str,
     pub path: Option<&'a Path>,
     pub directory: Option<bool>,
@@ -89,11 +106,11 @@ impl PredicateFields<'_> {
 
 
 impl Prepared {
- pub(super) fn needs_path(&self)->bool{match self{
+ pub fn needs_path(&self)->bool{match self{
   Self::Scope(..)|Self::Text(Field::Path,..)|Self::Regex(Field::Path,..)=>true,
   Self::And(a,b)|Self::Or(a,b)=>a.needs_path()||b.needs_path(),Self::Not(a)=>a.needs_path(),_=>false,
  }}
-    pub(super) fn matches(&self, entry: &Entry) -> bool {
+    pub fn matches(&self, entry: &Entry) -> bool {
         self.evaluate(PredicateFields {
             name: &entry.name,
             path: Some(&entry.file.path),
@@ -103,7 +120,7 @@ impl Prepared {
         }).unwrap_or(false)
     }
 
-    pub(super) fn evaluate(&self, fields: PredicateFields<'_>) -> Option<bool> {
+    pub fn evaluate(&self, fields: PredicateFields<'_>) -> Option<bool> {
         Some(match self {
             Self::All => true,
             Self::And(left, right) => return match left.evaluate(fields) {

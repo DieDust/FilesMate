@@ -144,7 +144,7 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
     let requested=body(s.panes,"fn request_layout(")?;
     require(requested,"cx.defer(","embedded pane layout lost borrow-safe owner dispatch")?;
     require(requested,"set_layout(s,s.active,layout,cx)","primary layout no longer reaches the current tab")?;
-    require(body(s.panes,"fn set_layout(")?,"apply_layout(s,index,layout,None,cx)","layout entry lost real dispatch")?;
+    require(body(s.panes,"fn set_layout(")?,"apply_layout(s,index,layout,None,None,cx)","layout entry lost real dispatch")?;
     let apply=body(s.panes,"fn apply_layout(")?;
     require(apply,"!s.is_primary || s.session_closing.is_some()","layout lost primary/closing admission")?;
     require(apply,"make_peer(s,index,initial_path,initial_bound,initial_home,cx)","layout lost peer construction")?;

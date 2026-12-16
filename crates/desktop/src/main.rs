@@ -336,6 +336,7 @@ struct OperationHub {
     shell: host_context_menu::Hub,
     runtime: Runtime,
     recycle: host_recycle_page::Coordinator,
+    mcp_recycle: Option<u64>,
     recycle_receipt: Option<(fm_operations::coordinator::history::RecycleReceipt, fm_contracts::operation_preferences::OperationPreferences)>,
     roots: Vec<PathBuf>,
     user_operations: bool,
@@ -383,6 +384,8 @@ impl OperationHub {
         if record_enabled() {
             record(serde_json::json!({"event":"file_operation_terminal","report":report}));
         }
+        let from_mcp=self.mcp_recycle==Some(report.operation);
+        if from_mcp{self.mcp_recycle=None;mcp::review::finished(&report);}
         self.finish_native_move(&report,&history);
         self.operation_completions.push_back(clipboard_paste::Completion::from_report(&report));
         while self.operation_completions.len()>16 {self.operation_completions.pop_front();}
@@ -423,7 +426,7 @@ impl OperationHub {
             if !attention.is_empty() { self.message=format!("{} · {attention}",self.message); }
             self.terminal_message=None;
             #[cfg(windows)]
-            if attachment_staging.is_none() && !fm_platform_windows::elevation::is_elevated()
+            if !from_mcp && attachment_staging.is_none() && !fm_platform_windows::elevation::is_elevated()
                 && fm_platform_windows::elevation::is_access_denied_error(&errors)
                 && let Some(req) = &submitted_request
                 && let Some(op) = elevated_op_from_request(req, Some(&report))
@@ -672,6 +675,7 @@ impl OperationHub {
             shell: Default::default(),
             runtime,
             recycle,
+            mcp_recycle: None,
             recycle_receipt: None,
             roots,
             user_operations,
@@ -978,6 +982,24 @@ struct Tab {
     forward: Vec<fm_settings::SavedTab>,
 }
 impl Tab {
+    /// Escape dismisses the current gesture. A committed listing must remain
+    /// usable for paging, filtering and sorting, including on global tabs.
+    fn keep_listing_on_escape(&self) -> bool {
+        // The index can keep the last committed rows visible while staging the
+        // next request. Escape must still reach that pending request.
+        #[cfg(feature="experimental-compact-index")]
+        if self.experimental.as_ref().is_some_and(|route| route.busy()) { return false; }
+        let search_page = self.kind == TabKind::Search;
+        if search_page && self.directory_ticket.is_none() && self.view.is_none()
+            && self.search_draft.as_ref().is_some_and(|s| search_ui::quick_scope::idle(true, s)) {
+            return true;
+        }
+        directory_cancel_policy::keep_idle_directory_live(
+            self.kind == TabKind::Directory || search_page,
+            self.directory_projection_current(), self.task.is_cancelled(),
+            self.view.as_ref().map(|view| &view.state),
+        )
+    }
     fn folder_view_path(&self, primary: bool) -> Option<&std::path::Path> {
         (primary && self.kind == TabKind::Directory && self.options.query.is_none()
             && self.options.search.is_none() && self.session.directory.is_absolute())
@@ -1052,7 +1074,8 @@ impl Tab {
     /// Stale sort rows are paint only and belong to this exact directory ticket.
     fn retained_sort_frame(&self) -> bool {
         if self.search_page.as_ref().is_some_and(|page| page.retaining_order) { return true; }
-        if self.kind!=TabKind::Directory || self.options.query.is_some() || self.options.search.is_some()
+        if self.kind!=TabKind::Directory
+            || (self.search_scope==SearchScope::Global && self.options.query.is_some())
             || self.navigation_frame.is_some() || self.sleeping || self.unavailable || self.relocating {return false;}
         let (Some(v),Some(intent))=(&self.view,&self.sort_viewport) else{return false;};
         intent.origin==sort_viewport_intent::Origin::ExplicitSort
@@ -1596,7 +1619,7 @@ impl Browser {
                         let effective = crate::search_order_bridge::read_effective(p);
                         s.search_panel.update(cx, |panel,cx| panel.accept_app_query(saved, include, effective, cx));
                     }
-                    if s.is_primary && s.search_panel.read(cx).is_folder_filter() {
+                    if s.is_primary && s.listing_filter_active(cx) {
                         s.request_instant_main_filter(saved.clone(),cx);
                     } else {
                         let started = (!s.is_primary).then(std::time::Instant::now);
@@ -1620,8 +1643,9 @@ impl Browser {
                         s.quick_folder.content.edit();
                         s.quick_folder.cancel_path();
                     }
-                    if s.is_primary && s.search_panel.read(cx).is_folder_filter() {s.invalidate_instant_main_filter(cx);}
-                    else {s.cancel_search_only(cx);}
+                    if s.is_primary && s.search_panel.read(cx).is_folder_filter() {
+                        if s.listing_filter_active(cx) { s.invalidate_instant_main_filter(cx); }
+                    } else {s.stop_search_for_edit("draft_changed",cx);}
                 }
                 search_ui::SearchEvent::ClearHistory => s.clear_query_history(cx),
             },
@@ -2484,8 +2508,22 @@ impl Browser {
                     t.query_generation,cancel,self.directories.reply.clone())
             };
             if let Err(e)=submitted {
+                record(serde_json::json!({"event":"folder_search_rejected","ticket":ticket,
+                    "query_generation":t.query_generation,"scope":format!("{:?}", t.search_scope),
+                    "filtered":t.options.search.is_some(),"error":e}));
                 t.session.state=LoadState::Failed(e);
                 t.directory_ticket=None;
+                t.view=None;
+                t.total=0;
+                t.cache.clear();
+            } else if record_enabled() {
+                let filter=t.options.search.as_ref();
+                record(serde_json::json!({"event":"folder_search_submitted","ticket":ticket,
+                    "generation":t.query_generation,"scope":format!("{:?}",t.search_scope),
+                    "query_chars":t.options.query.as_deref().unwrap_or_default().chars().count(),
+                    "extension_filter":filter.is_some_and(|s|!s.conditions.extensions.is_empty()),
+                    "category_filter":filter.is_some_and(|s|s.category.id!="All"),
+                    "sort":format!("{:?}",t.options.sort),"descending":t.options.descending}));
             }
             cx.notify();
             return;
@@ -3119,6 +3157,33 @@ impl Browser {
                     query: t.options.query.clone(),
                     sort: format!("{:?}", t.options.sort),
                     blank_cache_anomaly,
+                    stale_search_anomaly: debug_console::stale_search(
+                        matches!(t.kind, TabKind::Directory | TabKind::Search) && t.options.query.is_some() && !t.sleeping
+                            && !t.relocating && t.navigation_frame.is_none(),
+                        projection_current, matches!(t.session.state,LoadState::Cancelled|LoadState::Failed(_)),view_rows),
+                    search: (t.kind==TabKind::Directory || t.kind==TabKind::Search).then(|| {
+                        let accepted=t.options.search.as_ref();
+                        // A global tab owns a separate editor, including its visible text-search input.
+                        let (editor_query,editor_extensions)=if t.kind==TabKind::Search {
+                            t.search_page.as_ref().map(|binding| {
+                                let page=binding.editor.read(cx);
+                                (Some(page.visible_query(cx).read(cx).buffer.text.clone()),
+                                 Some(page.panel().read(cx).draft_extensions(cx)))
+                            }).unwrap_or_default()
+                        } else if index==self.active {
+                            (Some(self.query_input.read(cx).buffer.text.clone()),
+                             Some(self.search_panel.read(cx).draft_extensions(cx)))
+                        } else {(None,None)};
+                        debug_console::SearchState {
+                            scope:format!("{:?}",t.search_scope),descending:t.options.descending,
+                            extensions:accepted.map(|s|s.conditions.extensions.clone()).unwrap_or_default(),
+                            category:accepted.map(|s|s.category.id.clone()).unwrap_or_else(||"All".into()),
+                            size_filter:accepted.is_some_and(|s|!s.conditions.size.is_empty()),
+                            date_filter:accepted.is_some_and(|s|!s.conditions.modified.is_empty()),
+                            editor_query,editor_extensions,
+                            filter_phase:self.approved_chrome.filter.phase(t.session.id),
+                        }
+                    }),
                 }
             })
             .collect();
@@ -3886,6 +3951,17 @@ impl Browser {
                         t.fractional_offset = 0.;
                         t.scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
                     }
+                    if record_enabled() && t.options.query.is_some() && !matches!(v.state,LoadState::Loading|LoadState::Unknown)
+                        && t.view.as_ref().is_none_or(|prev|prev.ticket!=ticket || prev.query_generation!=v.query_generation
+                            || prev.state!=v.state || prev.total!=v.total) {
+                        let state=match v.state {
+                            LoadState::Complete=>"complete",LoadState::Empty=>"empty",LoadState::Partial(_)=>"partial",
+                            LoadState::Failed(_)=>"failed",LoadState::Cancelled=>"cancelled",_=>"loading",
+                        };
+                        record(serde_json::json!({"event":if state=="failed" {"folder_search_failed"} else {"folder_search_result"},
+                            "ticket":ticket,"generation":v.query_generation,"scope":format!("{:?}",t.search_scope),
+                            "state":state,"rows":v.rows,"total":v.total}));
+                    }
                     t.session.state = v.state.clone();
                     t.total = v.total;
                     t.offset = t.options.query_offset;
@@ -4131,6 +4207,8 @@ impl Browser {
                     t.media = None;
                     crate::preview_images::replace(&mut t.image, None, cx);
                     t.session.state = LoadState::Failed(message.clone());
+                    t.total = 0;
+                    t.offset = 0;
                     t.unavailable = true;
                     t.navigation_frame = None;
                     t.directory_ticket = None;
@@ -4422,6 +4500,9 @@ impl Browser {
         self.refresh_tab_search_ranking(self.active, cx);
         self.accessibility_epoch += 1;
         let t = &mut self.tabs[self.active];
+        let retry_local = t.kind == TabKind::Directory && t.options.query.is_some()
+            && (t.directory_ticket.is_none_or(|ticket| !t.session.accepts(ticket))
+                || matches!(t.session.state, LoadState::Cancelled | LoadState::Failed(_)));
         let (query, _) = t.session.begin(Lane::Query);
         if let Some(intent)=&mut t.sort_viewport {intent.bind_query(t.query_generation,query.generation);record(serde_json::json!({"event":"sort_viewport_bind","ticket":intent.ticket,"old_query":t.query_generation,"submitted_query":query.generation,"intent_query":intent.query,"awaiting":intent.awaiting_query}));}
         t.query_generation = query.generation;
@@ -4434,6 +4515,14 @@ impl Browser {
         t.preview.clear();
         crate::preview_images::replace(&mut t.image, None, cx);
         t.media = None;
+        if retry_local {
+            // Never send an order change into a cancelled or unadmitted search.
+            t.directory_ticket = None;
+            t.view = None;
+            t.total = 0;
+            self.reload(self.active, cx);
+            return;
+        }
         if let Some(ticket) = t.directory_ticket {
             let query_generation=t.query_generation; let options=t.options.clone();
             let preseed=self.send_size_sort_from_existing_proof(ticket,query_generation,&options,cx);
@@ -4442,8 +4531,13 @@ impl Browser {
                 ticket,query_generation,options,
             }, cx));
             if let Err(e) = submitted {
-                t.preview = e.into();
+                t.preview = e.clone().into();
                 t.sort_viewport=None;t.cache.clear();
+                if t.kind == TabKind::Directory && t.options.query.is_some() {
+                    t.view = None;
+                    t.total = 0;
+                    t.session.state = LoadState::Failed(e);
+                }
             }
         }
         cx.notify();
@@ -4467,6 +4561,10 @@ impl Browser {
         let was_search = t.options.query.is_some();
         t.options.query = (!text.is_empty() || t.options.search.is_some()).then_some(text);
         t.options.query_offset = offset;
+        if self.is_primary && t.kind == TabKind::Directory {
+            t.view = None;
+            t.total = 0;
+        }
         t.cache.clear();
         t.pending_pages.clear();
         t.primary = None;
@@ -5534,7 +5632,11 @@ impl Browser {
         self.workspace_policy.cancel_rename();
         if self.tabs[self.active].kind == TabKind::Recycle {self.cancel_recycle(cx);return;}
         if self.clear_focused_file_selection(cx) {return;}
-        if self.tabs[self.active].kind == TabKind::Search {
+        // Decide before dispatch. Cancelling the page revokes its ticket and
+        // would make a completed projection look obsolete to the shared path.
+        let idle_directory = self.tabs[self.active].keep_listing_on_escape();
+        let page_cancel = !idle_directory && self.tabs[self.active].kind == TabKind::Search;
+        if page_cancel {
             self.search_page_event(search_ui::SearchPageEvent {
                 session: self.tabs[self.active].session.id,
                 action: search_ui::SearchPageAction::Search(search_ui::SearchEvent::Cancel),
@@ -5543,9 +5645,6 @@ impl Browser {
         let t = &mut self.tabs[self.active];
         // Escape cancels a gesture, not the lifetime of an already loaded directory.
         // Keep the task token live for subsequent independently captured drags.
-        let idle_directory = directory_cancel_policy::keep_idle_directory_live(
-            t.kind == TabKind::Directory, t.directory_projection_current(), t.task.is_cancelled(),
-            t.view.as_ref().map(|v| &v.state));
         if idle_directory {
             t.source_intent.cancel();
             t.source_intent = Cancel::default();
@@ -5556,7 +5655,13 @@ impl Browser {
         if let Some(media) = &t.media {
             media.update(cx, |m, cx| m.deactivate(cx));
         }
-        if !idle_directory { t.session.state = LoadState::Cancelled; }
+        if !idle_directory {
+            if !page_cancel && record_enabled() && t.options.query.is_some() {
+                record(serde_json::json!({"event":"folder_search_cancelled","session":t.session.id,
+                    "scope":format!("{:?}",t.search_scope),"generation":t.query_generation,"reason":"escape"}));
+            }
+            t.session.state = LoadState::Cancelled;
+        }
         let navigating = t.navigation_frame.take().is_some();
         let pending_projection = t.directory_ticket.is_some_and(|ticket| t.view.as_ref().is_none_or(|view|
             view.ticket != ticket || (view.rows == 0 && matches!(view.state, LoadState::Loading | LoadState::Unknown))));
@@ -5682,7 +5787,8 @@ impl Browser {
         let enabled = state.enabled;
         let checked = state.checked;
         let expansion = self.toolbar_menu_expanded(id, cx);
-        let active = checked || expansion == Some(true);
+        let active = checked || expansion == Some(true)
+            || (id == "filter-menu" && self.search_filter_applied());
         // Preserve the primary action's surface during temporary disablement.
         // The command and accessibility route still use the authoritative gate.
         let tab = &self.tabs[self.active];
@@ -8496,6 +8602,9 @@ fn main() {
     // Share exact legacy Shell decoding with integration status; retain all admission below.
     debug_console::init();
     let args = fm_platform_windows::system_integration::registered_launch_args();
+    // A managed MCP write can request a short-lived confirmation host. No
+    // commands, file paths or authorization decisions come from this flag.
+    let review_only = args.len() == 2 && args[1] == "--mcp-review-only";
     #[cfg(windows)]
     if args.len() == 2 && args[1] == "--restore-default-folders" {
         let result = fm_platform_windows::system_integration::restore_default_folders_for_uninstall();
@@ -8639,7 +8748,7 @@ fn main() {
         fm_platform_windows::elevation::wait_for_pid_exit(wait_pid, 10_000);
     }
     let instance = {
-        let coordination = if compact_launch.is_some() {
+        let coordination = if compact_launch.is_some() || review_only {
             fm_settings::single_instance::coordinate(&profile, false)
         } else {
             fm_settings::single_instance::coordinate_target(&profile, &launch_target)
@@ -8725,7 +8834,7 @@ fn main() {
     } else {
         Ok(None)
     };
-    if loaded.writable && normal_read_scope && compact_launch.is_none()
+    if !review_only && loaded.writable && normal_read_scope && compact_launch.is_none()
         && loaded.snapshot.preferences.navigation.pins.iter().any(|pin| pin.default_folder.is_some())
         && let Some(revision) = loaded.snapshot.revision.checked_add(1)
     {
@@ -8735,9 +8844,9 @@ fn main() {
             if store.save(&redirected).is_ok() { loaded.snapshot = redirected; }
         }
     }
-    if loaded.writable {diagnostics::schedule_cleanup(&loaded.snapshot.preferences);}
+    if !review_only && loaded.writable {diagnostics::schedule_cleanup(&loaded.snapshot.preferences);}
     #[cfg(windows)]
-    if normal_read_scope && compact_launch.is_none() && loaded.writable
+    if !review_only && normal_read_scope && compact_launch.is_none() && loaded.writable
         && matches!(profile.mode, fm_settings::profile_paths::Mode::Installed | fm_settings::profile_paths::Mode::Portable)
     {
         let choice = loaded.snapshot.preferences.desktop_recycle_bin();
@@ -8828,7 +8937,7 @@ fn main() {
     // Main settings Store/Loaded are retained by the existing preferences owner below.
     #[cfg(all(windows, feature = "native-search-default"))]
     let native_runtime = {
-        let native_default = native_snapshot.is_none() && normal_read_scope
+        let native_default = !review_only && native_snapshot.is_none() && normal_read_scope
             && compact_launch.is_none() && native_search_launch::ordinary_index_allowed(&args);
         if native_default {
             native_search_runtime::enable();
@@ -8855,7 +8964,7 @@ fn main() {
         record(serde_json::json!({"event":"native_filename_snapshot_ready", "elapsed_ms":started.elapsed().as_millis()}));
     }
     #[cfg(feature="experimental-compact-index")]
-    let product_index = if compact_product_startup::enabled(&args,compact_launch.is_some()) {
+    let product_index = if !review_only && compact_product_startup::enabled(&args,compact_launch.is_some()) {
         match {
             #[cfg(all(windows, feature = "experimental-native-filename-index"))]
             let external = (cfg!(feature = "native-search-default") || native_snapshot.is_some())
@@ -8927,10 +9036,10 @@ fn main() {
         };
         workspace_policy::install_initial_launch(launch_target, cx);
         updates::install(update_owner, ops.clone(), cx);
-        app_lifecycle::install(ops.clone(),activation,cx);
+        app_lifecycle::install(ops.clone(),activation,review_only,cx);
         app_lifecycle::install_mcp_bridge(&mcp_settings_dir, &mcp_data_dir, cx);
         quick_hotkey::install(root.clone(),target.clone(),folder_default,theme.clone(),ops.clone(),display,cx);
-        {
+        if !review_only {
             let (explicit, auto) = {
                 let prefs = &shared_preferences::entity(cx).read(cx).prefs;
                 (prefs.dialog_companion_explicit(), prefs.dialog_companion_auto_handoff())
@@ -8972,6 +9081,10 @@ fn main() {
             operations: ops.clone(),
             display,
         });
+        if review_only {
+            cx.on_window_closed(app_lifecycle::after_window_closed).detach();
+            return Ok(());
+        }
         open_browser(path, root, target, theme, ops, false, position, display, Some(initial_directories), cx);
         if first_use {
             if let Some(primary) = cx.try_global::<PrimaryWindow>().map(|p| p.0) {

@@ -66,10 +66,11 @@ impl SearchPanel {
                 let mut extensions=Vec::new();
                 match self.configured_extensions(&saved,cx){
                     Ok(candidates)=>{
-                        let selected=filter_facets::normalize_extensions(&saved.query.conditions.extensions).unwrap_or_default();
-                        for (index,suffix) in candidates.into_iter().enumerate(){
-                            extensions.push(command(54600+index as u64,format!(".{suffix}"),
-                                Action::Extension{value:suffix.clone(),toggle:true},Some(selected.contains(&suffix)),&mut commands));
+                        for (id, suffix, selected) in crate::chrome_ui::menu::extension_choices(
+                            54600, candidates, &saved.query.conditions.extensions,
+                        ) {
+                            extensions.push(command(id, format!(".{suffix}"),
+                                Action::Extension{value:suffix,toggle:true},Some(selected),&mut commands));
                         }
                         if extensions.is_empty(){extensions.push(Item::heading(tr("尚未添加扩展名候选，可在上方输入")));}
                     }
@@ -184,9 +185,9 @@ impl SearchPanel {
             if kind==Flyout::Matching{
                 for (owner,placeholder,empty,submit_text,hint)in [
                     (54141,"搜索类别","没有匹配的类别",false,None),
-                    (54144,"搜索扩展名","没有匹配的扩展名，可在高级条件直接填写",false,Some(filter_facets::EXTENSION_INPUT_HINT)),
+                    (54144,"搜索扩展名，如 png pdf","没有匹配的扩展名，可在高级条件直接填写",false,None),
                     (54143,"搜索日期","没有匹配的日期",false,None),(54142,"搜索大小","没有匹配的大小",false,None),
-                ]{specs.push(crate::chrome_ui::menu::SecondaryPanel{owner,placeholder:tr(placeholder),empty:tr(empty),hint,submit_text});}
+                ]{specs.push(crate::chrome_ui::menu::SecondaryPanel{owner,placeholder:tr(placeholder),empty:tr(empty),hint,submit_text,extension_badges:owner==54144});}
             }
             menu.configure_secondary(specs,input_theme,cx);
             if let Some(frame)=frame{

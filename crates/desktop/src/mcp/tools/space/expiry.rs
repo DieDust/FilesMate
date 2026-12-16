@@ -153,7 +153,8 @@ mod tests {
     fn memory_signal_wakes_an_idle_cache() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::mcp::tools::ToolContext {
-            data_dir: dir.path().to_owned(),
+            auth:crate::mcp::policy::Session::default(),
+        data_dir: dir.path().to_owned(),
             settings_dir: dir.path().to_owned(),
             allowed_roots: vec![dir.path().to_owned()],
             read_only: true,

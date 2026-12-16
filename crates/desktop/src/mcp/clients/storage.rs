@@ -11,7 +11,7 @@ use windows::{
 };
 
 // Never follow an unexpected junction from an integration directory to another profile.
-fn check(path: &Path) -> Result<()> {
+pub(crate) fn check(path: &Path) -> Result<()> {
     if !detect::local(path) {
         return Err(Problem::Location);
     }

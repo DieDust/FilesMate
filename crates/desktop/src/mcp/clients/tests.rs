@@ -31,7 +31,9 @@ fn all_formats_link_and_unlink_in_each_language() {
             assert_eq!(t.inspect(EXE), Status::Available);
             t.apply(EXE, Status::Available, true, lang).unwrap();
             let text = fs::read_to_string(&t.config).unwrap();
-            assert!(text.contains("--read-only") && text.contains("--mcp"));
+            assert!(text.contains("--mcp-link=") && !text.contains("--read-only"));
+            let id=t.plan(EXE).unwrap().link.unwrap();
+            assert_eq!(access::load(&id,EXE,true).unwrap().grant,Grant::default());
             assert!(
                 fs::read_to_string(&t.skill)
                     .unwrap()
@@ -258,5 +260,54 @@ fn upgrade_preserves_manual_missing_modified_and_disconnected_skills() {
         assert!(!t.upgrade_skill(EXE).unwrap_or(false));
         assert_eq!(fs::read_to_string(&t.skill).unwrap(), old);
         assert_eq!(fs::read_to_string(&t.config).unwrap(), config);
+    }
+}
+
+#[test]
+fn managed_clients_are_independent_and_reconnecting_cannot_revive_grants() {
+    let a=tempdir().unwrap(); let b=tempdir().unwrap();
+    let codex=client(a.path(),Client::Codex);
+    let cursor=client(b.path(),Client::Cursor);
+    for t in [&codex,&cursor]{t.apply(EXE,Status::Available,true,Language::En).unwrap();}
+    let first=codex.plan(EXE).unwrap().link.unwrap();
+    let second=cursor.plan(EXE).unwrap().link.unwrap();
+    assert_ne!(first,second);
+    let grant=Grant{recycle:true,..Grant::default()};
+    codex.change(EXE,Some(&first),&Grant::default(),&grant).unwrap();
+    assert_eq!(access::load(&first,EXE,true).unwrap().grant,grant);
+    assert_eq!(access::load(&second,EXE,true).unwrap().grant,Grant::default());
+    assert!(access::load(&first,"foreign",true).is_err());
+    assert_eq!(codex.change(EXE,Some(&first),&Grant::default(),&Grant::read_only()),Err(Problem::Changed));
+    assert!(cursor.change(EXE,Some(&first),&grant,&Grant::read_only()).is_err());
+    codex.apply(EXE,Status::Linked,false,Language::En).unwrap();
+    assert!(access::load(&first,EXE,false).is_err());
+    codex.apply(EXE,Status::Available,true,Language::En).unwrap();
+    let fresh=codex.plan(EXE).unwrap().link.unwrap();
+    assert_ne!(first,fresh);
+    assert_eq!(access::load(&fresh,EXE,true).unwrap().grant,Grant::default());
+    for t in [&codex,&cursor]{t.apply(EXE,Status::Linked,false,Language::En).unwrap();}
+}
+
+#[test]
+fn legacy_links_require_explicit_migration_and_invalid_grants_fail_closed(){
+    for c in [Client::Codex,Client::Cursor,Client::Kivio,Client::OpenCode,Client::DeepSeek]{
+        let dir=tempdir().unwrap();let t=client(dir.path(),c);
+        let Server::Absent(old)=config::plan(c,"",EXE).unwrap() else{panic!()};
+        fs::write(&t.config,&old).unwrap();
+        fs::create_dir_all(t.skill.parent().unwrap()).unwrap();
+        fs::write(&t.skill,skill_397(Language::ZhTw)).unwrap();
+        assert!(t.upgrade_skill(EXE).unwrap());
+        assert_eq!(fs::read_to_string(&t.config).unwrap(),old);
+        assert!(t.plan(EXE).unwrap().link.is_none());
+        t.change(EXE,None,&Grant::read_only(),&Grant::default()).unwrap();
+        let id=t.plan(EXE).unwrap().link.unwrap();
+        for bad in [Grant{recycle:true,..Grant::read_only()},Grant{mode:Mode::Automatic,..Grant::default()}]{
+            assert_eq!(t.change(EXE,Some(&id),&Grant::default(),&bad),Err(Problem::Invalid));
+        }
+        let value=access::load(&id,EXE,true).unwrap();
+        assert_eq!(value.grant,Grant::default());
+        fs::write(&t.config,old).unwrap();
+        assert!(access::load(&id,EXE,true).is_err());
+        access::revoke(&id).unwrap();
     }
 }

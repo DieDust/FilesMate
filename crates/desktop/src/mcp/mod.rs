@@ -8,6 +8,8 @@ pub(crate) mod bridge;
 pub(crate) mod clients;
 mod connect_ui;
 mod readonly;
+mod policy;
+pub(crate) mod review;
 #[cfg(windows)]
 mod setup_exit;
 pub(crate) mod tools;
@@ -57,6 +59,7 @@ pub(crate) fn run_if_requested() -> Option<i32> {
 
 #[derive(Default)]
 struct ServerOptions {
+    link: Option<String>,
     read_only: bool,
     settings_override: Option<PathBuf>,
     data_override: Option<PathBuf>,
@@ -69,6 +72,10 @@ fn parse_options(args: &[String]) -> Result<ServerOptions, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--read-only" => options.read_only = true,
+            flag if flag.starts_with(clients::access::PREFIX)=>{
+                let key=&flag[clients::access::PREFIX.len()..];
+                if !clients::access::valid(key) || options.link.replace(key.to_owned()).is_some(){return Err("Invalid MCP registration".into())}
+            }
             "--settings-dir" | "--data-dir" | "--allowed-root" => {
                 let path = PathBuf::from(args.next().ok_or_else(|| format!("Missing value for {arg}"))?);
                 match arg.as_str() {
@@ -84,7 +91,7 @@ fn parse_options(args: &[String]) -> Result<ServerOptions, String> {
 }
 
 fn resolve_context(options: ServerOptions) -> Result<ToolContext, String> {
-    let ServerOptions { read_only, settings_override, data_override, allowed_roots } = options;
+    let ServerOptions { link,read_only, settings_override, data_override, allowed_roots } = options;
     let (settings_dir, data_dir) = if let (Some(s), Some(d)) = (settings_override.clone(), data_override.clone()) {
         (s, d)
     } else {
@@ -100,6 +107,7 @@ fn resolve_context(options: ServerOptions) -> Result<ToolContext, String> {
     };
 
     Ok(ToolContext {
+        auth:policy::Session::new(link,read_only),
         space: Default::default(), cancel: Default::default(),
         settings_dir,
         data_dir,
@@ -121,7 +129,8 @@ fn run_stdio(options: ServerOptions) -> i32 {
     use std::sync::{Arc, Mutex, mpsc};
     // Discovery uses static metadata. Resolve the profile (including the installed
     // executable hash) once, before any tool or resource can access user data.
-    let read_only = options.read_only;
+    let forced = options.read_only;
+    let link=options.link.clone();
     let mut context = std::cell::LazyCell::new(|| resolve_context(options));
     let (tx, rx) = mpsc::sync_channel(16);
     let tx = Arc::new(tx);
@@ -133,9 +142,7 @@ fn run_stdio(options: ServerOptions) -> i32 {
         let calls = pending.clone();
         setup_exit::listen(move || {
             let Some(tx) = stop.upgrade() else { return };
-            if read_only {
-                for (_, token) in calls.lock().unwrap().iter() { token.cancel(); }
-            }
+            for (_, token) in calls.lock().unwrap().iter() { token.cancel(); }
             let _ = tx.send(None);
         });
     }
@@ -166,6 +173,8 @@ fn run_stdio(options: ServerOptions) -> i32 {
             }
             if tx.send(Some((Ok(msg), framing, token))).is_err() { break; }
         }
+        // Never leave a pending consent prompt executable after the client disconnects.
+        for (_,token) in active.lock().unwrap().iter(){ token.cancel(); }
     });
     if input.is_err() { return 2; }
     let mut writer = io::stdout().lock();
@@ -175,10 +184,15 @@ fn run_stdio(options: ServerOptions) -> i32 {
                 let result = if token.is_cancelled() {
                     None
                 } else {
+                    let read_only=forced || link.as_ref().is_some_and(|id| {
+                        matches!(msg["method"].as_str(),Some("initialize"|"tools/list"|"prompts/list"|"prompts/get"))
+                        && clients::access::load(id,&ui::exe_path_string(),false).map_or(true,|b|b.grant.mode==clients::Mode::ReadOnly)
+                    });
                     dispatch_jsonrpc(read_only, &msg, || {
                         let ctx = std::cell::LazyCell::force_mut(&mut context)
                             .as_mut().map_err(|err| err.clone())?;
                         ctx.cancel = token.clone();
+                        ctx.read_only=ctx.auth.refresh()?;
                         Ok(&*ctx)
                     })
                 };
@@ -291,7 +305,7 @@ fn dispatch_jsonrpc<'a>(
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION
                 },
-                "instructions": if read_only { "Read only. Check coverage and cursors. Reuse IDs, release_snapshot when done. Never poll or execute changes." } else { "Check coverage and cursors. Reuse IDs, release_snapshot when done. Preview changes first and obtain confirmation." }
+                "instructions": if read_only { "Read only. Check coverage and cursors. Reuse IDs, release_snapshot when done. Never poll or execute changes." } else { "Reuse IDs and check coverage. Check workspace_status(view=permissions) before changes. Preview first. Only FilesMate can collect user approval. If recycling is disabled relay the settings hint once on request. Never bypass a refusal." }
             }))
         }
         "ping" => Ok(json!({})),
@@ -353,6 +367,21 @@ pub(crate) fn dispatch_gui_call(call: PendingBridgeCall, cx: &mut App) {
         call.respond(BridgeResponse::err("Request expired"));
         return;
     }
+    // Review dialogs belong to the application, independent of file tabs.
+    // In tray mode there is no Browser entity. Keep using the same operation
+    // hub for identity checks, history, and undo.
+    if matches!(&call.request, BridgeRequest::Review{..}|BridgeRequest::ReviewCheck{..}) {
+        let Some(services)=cx.try_global::<crate::PickerAppServices>().cloned() else{
+            call.respond(BridgeResponse::err("FilesMate services are unavailable")); return;
+        };
+        let response=match &call.request {
+            BridgeRequest::Review{request}=>review::open(services.theme,request.clone(),cx),
+            BridgeRequest::ReviewCheck{id,commit,abandon}=>review::check(services.operations,id,*commit,*abandon,cx),
+            _=>unreachable!(),
+        };
+        call.respond(response);
+        return;
+    }
     let Some((window_handle, browser)) = crate::app_lifecycle::active_browser_window(cx) else {
         call.respond(BridgeResponse::err("No live FilesMate window is open"));
         return;
@@ -394,6 +423,7 @@ fn execute_on_browser(
     cx: &mut gpui::App,
 ) -> BridgeResponse {
     match request {
+        BridgeRequest::Review{..} | BridgeRequest::ReviewCheck{..}=>BridgeResponse::err("Review requires the application dispatcher"),
         BridgeRequest::WorkspaceStatus => browser.read_with(cx, |b, cx| {
             let tabs: Vec<Value> = b
                 .tabs
@@ -655,6 +685,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&work).unwrap();
         ToolContext {
+            auth:{let mut a=policy::Session::new(None,read_only);a.review_stub=true;a},
             space: Default::default(), cancel: Default::default(),
             settings_dir: settings,
             data_dir: data,
@@ -891,7 +922,7 @@ mod tests {
         fs::write(&b, "beta").unwrap();
         let transfer = |mode: &str, source: &std::path::Path, destination: &std::path::Path, conflict: &str| {
             tools::call_tool(&ctx, "batch_transfer", &json!({
-                "mode":mode, "conflict":conflict, "operations":[{"source":source, "destination":destination}]
+                "mode":mode, "conflict":conflict, "dry_run":false, "operations":[{"source":source, "destination":destination}]
             })).unwrap()
         };
         assert_eq!(transfer("move", &a, &a, "overwrite")["failed"], 1);

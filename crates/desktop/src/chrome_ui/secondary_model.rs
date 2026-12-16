@@ -2,22 +2,43 @@
 use super::{Item, Kind, Model, Navigation};
 use std::collections::BTreeMap;
 
+/// Multiple extension fragments narrow the choices without changing which
+/// filters are applied. Category labels and keyboard shortcuts stay literal.
+pub(super) fn search_terms(input: &str, extensions: bool) -> Vec<String> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    if extensions {
+        if let Ok(values) = fm_query::filter_facets::normalize_extensions(input) {
+            return values;
+        }
+    }
+    vec![input.to_owned()]
+}
+
 pub(super) fn filtered(
     source: &Model,
-    queries: &BTreeMap<u64, String>,
+    queries: &BTreeMap<u64, Vec<String>>,
     empty: &BTreeMap<u64, String>,
 ) -> Model {
-    fn visit(items: &mut [Item], queries: &BTreeMap<u64, String>, empty: &BTreeMap<u64, String>) {
+    fn visit(
+        items: &mut [Item],
+        queries: &BTreeMap<u64, Vec<String>>,
+        empty: &BTreeMap<u64, String>,
+    ) {
         for item in items {
             if let Kind::Submenu(children) = &mut item.kind {
-                if let Some(query) = queries.get(&item.id).filter(|query| !query.is_empty()) {
+                if let Some(terms) = queries.get(&item.id).filter(|terms| !terms.is_empty()) {
                     children.retain(|child| {
-                        !child.choice
-                            || child.label.to_lowercase().contains(query)
-                            || child
-                                .shortcut
-                                .as_ref()
-                                .is_some_and(|text| text.to_lowercase().contains(query))
+                        if !child.choice {
+                            return true;
+                        }
+                        let label = child.label.to_lowercase();
+                        let shortcut = child.shortcut.as_ref().map(|s| s.to_lowercase());
+                        terms.iter().any(|term| {
+                            label.contains(term)
+                                || shortcut.as_ref().is_some_and(|s| s.contains(term))
+                        })
                     });
                     if !children.iter().any(|child| child.choice) {
                         children.insert(
@@ -39,6 +60,7 @@ pub(super) fn extent(
     row: f32,
     input: f32,
     gap: f32,
+    padding: f32,
     hint: bool,
     viewport: (f32, f32),
 ) -> (f32, f32) {
@@ -46,8 +68,10 @@ pub(super) fn extent(
     let gap = if gap.is_finite() { gap.max(4.) } else { 8. };
     let width = (row * 9.).clamp(260., 360.).min((viewport.0 - 16.).max(1.));
     let header = row + gap + input.max(row) + gap + if hint { row + gap } else { 0. };
-    let height =
-        (header + rows.clamp(1, 8) as f32 * row + gap * 2. + 2.).min((viewport.1 - 16.).max(1.));
+    // The scroll viewport starts inside the popup padding and border. The
+    // smaller gap between the heading and search field is independent.
+    let height = (header + rows.clamp(1, 8) as f32 * row + padding * 2. + 2.)
+        .min((viewport.1 - 16.).max(1.));
     (width, height)
 }
 pub(super) fn choice_at_cursor(model: &Model, navigation: &Navigation) -> bool {
@@ -76,11 +100,35 @@ mod tests {
         ])
     }
     #[test]
+    fn multiple_extensions_filter_by_union_without_selecting_or_reordering() {
+        let source = Model::plain(vec![Item::submenu(
+            1,
+            "Ext",
+            vec![
+                Item::command(2, ".pdf").selected(false),
+                Item::command(3, ".md").selected(true),
+                Item::command(4, ".png").selected(true),
+            ],
+        )]);
+        for input in ["png pdf", ".PNG;pdf", "*.png；pdf PNG"] {
+            let terms = search_terms(input, true);
+            let after = filtered(&source, &BTreeMap::from([(1, terms)]), &BTreeMap::new());
+            let shown = after
+                .at(&[0])
+                .iter()
+                .map(|v| (v.id, v.selected))
+                .collect::<Vec<_>>();
+            assert_eq!(shown, vec![(2, false), (4, true)]);
+        }
+        assert_eq!(search_terms("raw photos", false), ["raw photos"]);
+        assert!(search_terms("", true).is_empty());
+    }
+    #[test]
     fn search_keeps_ids_order_disabled_matches_and_source_immutable() {
         let before = source();
         let after = filtered(
             &before,
-            &BTreeMap::from([(1, "photo".into())]),
+            &BTreeMap::from([(1, vec!["photo".into()])]),
             &BTreeMap::new(),
         );
         assert_eq!(
@@ -101,7 +149,7 @@ mod tests {
         assert_eq!(
             filtered(
                 &before,
-                &BTreeMap::from([(1, String::new())]),
+                &BTreeMap::from([(1, Vec::new())]),
                 &BTreeMap::new()
             )
             .items,
@@ -109,22 +157,33 @@ mod tests {
         );
         let after = filtered(
             &before,
-            &BTreeMap::from([(1, "missing".into())]),
+            &BTreeMap::from([(1, vec!["missing".into()])]),
             &BTreeMap::from([(1, "Empty".into())]),
         );
         assert_eq!(after.at(&[0]).len(), 1);
         assert!(!after.at(&[0])[0].focusable());
     }
     #[test]
+    fn last_extension_row_fits_when_popup_padding_exceeds_the_header_gap() {
+        for padding in [6., 8.] {
+            let (_, single) = extent(1, 27., 34., 6., padding, false, (1120., 700.));
+            let grid_height = 7. * 34.;
+            let panel = single - 27. + grid_height;
+            let header = 27. + 6. + 34. + 6.;
+            assert_eq!(panel - 2. * padding - 2. - header, grid_height);
+        }
+    }
+
+    #[test]
     fn long_lists_large_fonts_and_small_viewports_are_bounded() {
         for viewport in [(1280., 800.), (580., 260.), (180., 120.)] {
             for rows in [0, 7, 32, 64] {
                 for row in [28., 44., 72.] {
-                    let (w, h) = extent(rows, row, row, 8., true, viewport);
+                    let (w, h) = extent(rows, row, row, 8., 8., true, viewport);
                     assert!(w > 0. && h > 0. && w <= viewport.0 - 16. && h <= viewport.1 - 16.);
                     assert_eq!(
-                        extent(64, row, row, 8., true, viewport),
-                        extent(8, row, row, 8., true, viewport)
+                        extent(64, row, row, 8., 8., true, viewport),
+                        extent(8, row, row, 8., 8., true, viewport)
                     );
                 }
             }
@@ -138,7 +197,7 @@ mod tests {
         }
         let after = filtered(
             &before,
-            &BTreeMap::from([(1, "missing".into())]),
+            &BTreeMap::from([(1, vec!["missing".into()])]),
             &BTreeMap::from([(1, "Empty".into())]),
         );
         let nav = Navigation {

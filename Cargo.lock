@@ -1576,7 +1576,9 @@ version = "0.1.0"
 dependencies = [
  "fm-contracts",
  "fm-platform-windows",
+ "fm-query",
  "notify",
+ "regex",
  "rusqlite",
  "serde_json",
 ]

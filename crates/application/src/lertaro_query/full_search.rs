@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Batch = Result<(u64, Rows, Option<usize>), String>;
+pub(super) type Batch = Result<(u64, Rows, Option<usize>, fm_index::NativeEntryOrder), String>;
 const RETRY: Duration = Duration::from_secs(1);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -124,7 +124,7 @@ fn start(query: wire::Query, revision: u64, parent: &Cancel, cached: &mut Option
 }
 
 fn reorder(query: &wire::Query, cancel: &Cancel, cached: Cached) -> Batch {
-    let order = super::native::entry_order(query)?;
+    let order = super::native::entry_order(query, cancel)?;
     let mut sorter = super::search_rows::Sorter::new(&order);
     const BATCH: usize = 1024;
     // Descending name views use an indirect display order. Keep paging
@@ -143,11 +143,11 @@ fn reorder(query: &wire::Query, cancel: &Cancel, cached: Cached) -> Batch {
         }
     }
     let rows = sorter.finish(cancel).map_err(|error| error.to_string())?;
-    Ok((cached.revision, rows, cached.matched))
+    Ok((cached.revision, rows, cached.matched, order))
 }
 
 fn settle(panel: &mut Panel, outcome: Batch, requested: u64, now: Instant) {
-    let (revision, rows, matched) = match outcome {
+    let (revision, rows, matched, order) = match outcome {
         Ok(batch) => batch,
         Err(error) => {
             if panel.host_revision == 0 && panel.rows.is_empty() {
@@ -172,16 +172,14 @@ fn settle(panel: &mut Panel, outcome: Batch, requested: u64, now: Instant) {
     }
     panel.revision = REVISIONS.fetch_add(1, Ordering::Relaxed);
     let top = panel.viewport_top.filter(|index| *index > 0);
-    let order = (top.is_some() || !panel.selected.is_empty()).then(|| {
-        validate(fm_index::Scope::Global, &panel.options)
-            .and_then(|query| super::native::entry_order(&query)).ok()
-    }).flatten();
+    // Use the worker's exact sort snapshot for relocation. No second catalog
+    // read on the interactive actor, even if assignments changed mid-query.
     // At the top, show newly arrived results. Below it, keep the file the user
     // was reading in place. The desktop still rejects anchors after a newer scroll.
     let mut shift = 0;
-    if let (Some(index), Some(order)) = (top, &order)
+    if let Some(index) = top
         && let Some(old) = panel.rows.at(index)
-        && let Some((new, _)) = rows.relocate(&old, index, order)
+        && let Some((new, _)) = rows.relocate(&old, index, &order)
     {
         panel.viewport_top = Some(new);
         shift = new as isize - index as isize;
@@ -192,7 +190,7 @@ fn settle(panel: &mut Panel, outcome: Batch, requested: u64, now: Instant) {
         let mut primary = None;
         let retained = panel.selected.iter().filter_map(|id| {
             let (index, old) = panel.rows.find(*id)?;
-            let (new, replacement) = rows.relocate(&old, index.saturating_add_signed(shift), order.as_ref()?)?;
+            let (new, replacement) = rows.relocate(&old, index.saturating_add_signed(shift), &order)?;
             shift = new as isize - index as isize;
             if Some(*id) == panel.primary { primary = Some(replacement); }
             Some(replacement)

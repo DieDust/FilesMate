@@ -23,3 +23,37 @@ fn mode(root:&std::path::Path,recursive:bool){let end=Instant::now()+Duration::f
 #[test]fn cancelling_started_subtree_never_commits_late_io_as_complete(){let(root,c,t,rx,cancel)=fixture();let(entered,g)=crate::io_pool::block_test_scan(root.join("branch/deep"));let release=ScanRelease(Some(g));c.send(Command::Options{ticket:t,query_generation:1,options:options(true)}).unwrap();entered.recv_timeout(Duration::from_secs(10)).expect("subtree native job actually entered");cancel.cancel();drop(release);let v=terminal(&rx,t,1);assert!(!matches!(v.state,LoadState::Complete|LoadState::Empty));c.send(Command::Close(t.session)).unwrap();}
 #[test]fn injected_read_refusal_is_not_a_complete_subtree(){let(root,c,t,rx,_cancel)=fixture();let fault=crate::io_pool::fail_test_scan(root.join("branch/deep"));c.send(Command::Options{ticket:t,query_generation:1,options:options(true)}).unwrap();fault.recv_timeout(Duration::from_secs(10)).expect("owned synthetic refusal reached actual IO queue");let v=terminal(&rx,t,1);assert!(!matches!(v.state,LoadState::Complete|LoadState::Empty));assert!(!names(&c,&rx,&v).iter().any(|n|n=="needle-deep.txt"));c.send(Command::Close(t.session)).unwrap();}
 #[test]fn owned_junction_is_not_followed_outside_requested_root(){use std::os::windows::process::CommandExt;let(root,c,t,rx,_cancel)=fixture();let outside=root.parent().unwrap().join("outside");std::fs::create_dir(&outside).unwrap();std::fs::write(outside.join("needle-outside.txt"),b"owned outside requested source").unwrap();let link=root.join("escape-junction");let made=std::process::Command::new("cmd.exe").args(["/D","/C","mklink","/J"]).arg(&link).arg(&outside).creation_flags(0x08000000).output().unwrap();assert!(made.status.success(),"owned normal-token junction setup failed; no privilege retry");c.send(Command::Options{ticket:t,query_generation:1,options:options(true)}).unwrap();let v=terminal(&rx,t,1);assert!(!matches!(v.state,LoadState::Complete|LoadState::Empty));assert!(!names(&c,&rx,&v).iter().any(|n|n=="needle-outside.txt"));c.send(Command::Close(t.session)).unwrap();}
+
+#[test]
+fn folder_filter_reorders_and_clears_without_cancelling_the_live_ticket() {
+    let (_root, client, ticket, rx, _cancel) = fixture();
+    let mut opts = options(true);
+    let mut detail = SearchSnapshot::default();
+    detail.conditions.extensions = "txt".into();
+    for (generation, sort) in [SortKey::Name, SortKey::Size, SortKey::Modified, SortKey::Type, SortKey::Name]
+        .into_iter().enumerate() {
+        let generation = generation as u64 + 1;
+        opts.sort = sort;
+        opts.descending = generation == 5;
+        detail.sort = sort.id().into();
+        detail.descending = opts.descending;
+        opts.search = Some(detail.clone());
+        client.send(Command::Options {ticket, query_generation:generation, options:opts.clone()}).unwrap();
+        let v = terminal(&rx,ticket,generation);
+        assert_eq!(v.state, LoadState::Complete);
+        assert_eq!(v.total, 2);
+        let rows = names(&client,&rx,&v);
+        assert_eq!(rows.len(),2);
+        if generation == 5 {assert_eq!(rows[0],"needle-root.txt");}
+    }
+    detail.conditions.extensions = "pdf".into();
+    opts.search = Some(detail);
+    client.send(Command::Options{ticket,query_generation:6,options:opts}).unwrap();
+    let v = terminal(&rx,ticket,6);
+    assert_eq!(v.total,0);
+    assert!(matches!(v.state,LoadState::Empty|LoadState::Complete));
+    client.send(Command::Options{ticket,query_generation:7,options:options(true)}).unwrap();
+    let v=terminal(&rx,ticket,7);
+    assert_eq!(names(&client,&rx,&v).len(),2);
+    client.send(Command::Close(ticket.session)).unwrap();
+}

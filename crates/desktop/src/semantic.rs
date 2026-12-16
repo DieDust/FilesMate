@@ -78,6 +78,44 @@ pub struct FrameData {
     pub theme: fm_contracts::ThemeSnapshot,
     pub focus_visibility: Option<FocusVisibility>,
 }
+// A search refresh may unmount a group for a frame while its visible
+// descendants still have bounds. Resolve links after *all* prepaint calls,
+// not while visiting children. Only the current frame contributes routes.
+fn link_visible_nodes(nodes: &mut BTreeMap<NodeId, (Node, NodeId)>) {
+    let root = NodeId(1);
+    let children: Vec<_> = nodes.iter().filter(|(id, _)| **id != root)
+        .map(|(id, (_, parent))| (*id, *parent)).collect();
+    for (id, parent) in children {
+        if let Some((node, _)) = nodes.get_mut(&parent) {
+            append_semantic_child_once(node, id);
+        } else if let Some((window, _)) = nodes.get_mut(&root) {
+            append_semantic_child_once(window, id);
+            if let Some((_, owner)) = nodes.get_mut(&id) { *owner = root; }
+            if crate::record_enabled() {
+                crate::record(serde_json::json!({"event":"semantic_parent_clipped","node":id.0,"parent":parent.0}));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod visible_node_tests {
+    use super::{BTreeMap, Node, NodeId, Role, link_visible_nodes};
+
+    #[test]
+    fn search_refresh_keeps_visible_children_when_group_is_absent() {
+        let mut nodes = BTreeMap::from([
+            (NodeId(1), (Node::new(Role::Window), NodeId(1))),
+            (NodeId(9), (Node::new(Role::Group), NodeId(7))),
+            (NodeId(5), (Node::new(Role::Button), NodeId(9))),
+        ]);
+        link_visible_nodes(&mut nodes);
+        assert_eq!(nodes[&NodeId(1)].0.children(), &[NodeId(9)]);
+        assert_eq!(nodes[&NodeId(9)].0.children(), &[NodeId(5)]);
+        assert_eq!(nodes[&NodeId(9)].1, NodeId(1));
+    }
+}
+
 pub fn frame(epoch: u64, theme: fm_contracts::ThemeSnapshot) -> Frame {
     Rc::new(RefCell::new(FrameData {
         nodes: BTreeMap::new(),
@@ -350,17 +388,7 @@ impl Element for Semantic {
             return;
         }
         let mut f = self.frame.borrow_mut();
-        let children: Vec<_> = f
-            .nodes
-            .iter()
-            .filter(|(id, _)| **id != NodeId(1))
-            .map(|(id, (_, p))| (*id, *p))
-            .collect();
-        for (id, parent) in children {
-            if let Some((node, _)) = f.nodes.get_mut(&parent) {
-                fm_platform_windows::accessibility::append_semantic_child_once(node,id);
-            }
-        }
+        link_visible_nodes(&mut f.nodes);
         if !f.nodes.contains_key(&f.focus) {
             f.focus = NodeId(1);
         }

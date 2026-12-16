@@ -119,7 +119,7 @@ fn encode_path(path: &Path, bytes: &mut Vec<u8>) {
     bytes.extend(path.as_os_str().encode_wide().flat_map(u16::to_le_bytes));
 }
 #[cfg(windows)]
-fn path(bytes: Vec<u8>) -> PathBuf {
+pub(crate) fn path(bytes: Vec<u8>) -> PathBuf {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     PathBuf::from(OsString::from_wide(
         &bytes
@@ -134,7 +134,7 @@ fn encode_path(path: &Path, bytes: &mut Vec<u8>) {
     bytes.extend_from_slice(path.to_string_lossy().as_bytes());
 }
 #[cfg(not(windows))]
-fn path(bytes: Vec<u8>) -> PathBuf {
+pub(crate) fn path(bytes: Vec<u8>) -> PathBuf {
     String::from_utf8_lossy(&bytes).into_owned().into()
 }
 /// Natural ordering without integer parsing/overflow, including arbitrarily long digit runs.
@@ -1313,6 +1313,7 @@ impl Catalog {
         let mut retained=None;
         let mut observed=None;
         let mut reused=false;
+        let filter = crate::local_filter::bind(&tx, options)?;
         let result:rusqlite::Result<(usize,usize,usize,usize)> = {
         let _progress=projection_control::Guard::install(&tx,control,yielded.clone()).map_err(err)?;
         (|| {
@@ -1338,24 +1339,30 @@ impl Catalog {
         if reused {
             rows = tx.execute("INSERT INTO visible SELECT ?1,seq,node,depth FROM projection_reuse ORDER BY seq",[panel as i64])?;
             total = rows;
-        } else if options.query_subtree && options.query.is_some() {
-            // UNION deduplicates identity rows/cycles. Never descend through reparse nodes.
-            // Only matching descendants are rows; ancestors are not context results.
-            let q=options.query.as_ref().unwrap().to_lowercase();
-            let cte="WITH RECURSIVE descendants(id) AS(SELECT id FROM node WHERE parent=?1 UNION SELECT n.id FROM node n JOIN descendants d ON n.parent=d.id JOIN node p ON p.id=d.id WHERE p.dir=1 AND p.link=0) ";
-            let selected="SELECT n.* FROM node n JOIN descendants d ON n.id=d.id WHERE instr(n.key,?2)>0 AND (?3 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0) AND (?4='' OR fm_matches_patterns(n.dir,n.key,?4))";
-            total=tx.query_row(&format!("{cte}SELECT count(*) FROM ({selected})"),params![root.0,q,options.show_hidden,&patterns_arg],|r|r.get(0))?;
-            rows = tx.execute(&format!("{cte}INSERT INTO visible SELECT ?5,row_number() OVER(ORDER BY {order})-1,id,0 FROM ({selected} ORDER BY {order} LIMIT ?6 OFFSET ?7)"),params![root.0,q,options.show_hidden,&patterns_arg,panel as i64,MAX_PAGE as i64,options.query_offset as i64])?;
-        } else if let Some(q) = &options.query {
-            total = tx
-                .query_row(
-                    "SELECT count(*) FROM node WHERE parent=? AND instr(key,?)>0 AND (? OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0) AND (?='' OR fm_matches_patterns(dir,key,?))",
-                    params![root.0, q.to_lowercase(), options.show_hidden, &patterns_arg, &patterns_arg],
-                    |r| r.get(0),
-                )
-                ?;
-            rows = tx.execute(&format!("INSERT INTO visible SELECT ?,row_number() OVER(ORDER BY {order})-1,id,0 FROM
-                (SELECT * FROM node WHERE parent=? AND instr(key,?)>0 AND (? OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0) AND (?='' OR fm_matches_patterns(dir,key,?)) ORDER BY {order} LIMIT ? OFFSET ?)"),params![panel as i64,root.0,q.to_lowercase(),options.show_hidden,&patterns_arg,&patterns_arg,MAX_PAGE as i64,options.query_offset as i64])?;
+        } else if let Some(text) = &options.query {
+            // Apply every constraint before counting, sorting or paging. Never
+            // traverse reparse points. Both depths share the very same WHERE.
+            let (cte, source) = if options.query_subtree {
+                ("WITH RECURSIVE descendants(descendant_id) AS (
+                    SELECT id FROM node WHERE parent=?1
+                    UNION SELECT n.id FROM node n
+                    JOIN descendants d ON n.parent=d.descendant_id
+                    JOIN node p ON p.id=d.descendant_id WHERE p.dir=1 AND p.link=0
+                ) ", "JOIN descendants d ON n.id=d.descendant_id WHERE 1")
+            } else { ("", "WHERE n.parent=?1") };
+            let literal = if filter.is_none() || crate::local_filter::literal(options) {text.to_lowercase()} else {String::new()};
+            let extra = if filter.is_some() {
+                " AND fm_folder_result(n.name,n.dir,n.size,n.modified,n.volume,n.object,n.path)"
+            } else {""};
+            let selected = format!("FROM node n {source}
+                AND (?2='' OR instr(n.key,?2)>0) AND (?3 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0)
+                AND (?4='' OR fm_matches_patterns(n.dir,n.key,?4)){extra}");
+            total=tx.query_row(&format!("{cte}SELECT count(*) {selected}"),params![root.0,literal,options.show_hidden,&patterns_arg],|r|r.get(0))?;
+            rows = if total <= options.query_offset { 0 } else {
+                tx.execute(&format!("{cte}INSERT INTO visible SELECT ?5,row_number() OVER(ORDER BY {order})-1,id,0 FROM
+                    (SELECT n.* {selected} ORDER BY {order} LIMIT ?6 OFFSET ?7)"),
+                    params![root.0,literal,options.show_hidden,&patterns_arg,panel as i64,MAX_PAGE as i64,options.query_offset as i64])?
+            };
         } else if direct_children {
             // An ordinary directory has no visible descendants. Do not visit,
             // rank or construct recursive ord strings for its cached subtrees.
@@ -1450,6 +1457,7 @@ impl Catalog {
         Self::summarize_visible(&tx, panel, anchor, fallback, total, rows)
         })()
         }; // unregister callback before commit or rollback, including errors
+        drop(filter);
         match result {
             Ok(value)=>{
                 if options.sort==SortKey::Size && !crate::folder_size_order::still_valid(&size_values) {drop(tx);return Ok(None);}

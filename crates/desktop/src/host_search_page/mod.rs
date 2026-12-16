@@ -78,7 +78,7 @@ fn actor_scope(scope: fm_settings::SearchScope) -> SearchScope {
         fm_settings::SearchScope::Global => SearchScope::Global,
     }
 }
-fn status(tab: &Tab) -> PageStatus<'_> {
+pub(super) fn status(tab: &Tab) -> PageStatus<'_> {
     PageStatus {
         session: tab.session.id,
         query_generation: tab.query_generation,
@@ -366,6 +366,13 @@ impl Browser {
         let Some(index) = self.search_target(event.session, cx) else {
             return;
         };
+        match &event.action {
+            SearchPageAction::Search(search_ui::SearchEvent::Cancel)
+                if self.tabs[index].keep_listing_on_escape() => return,
+            SearchPageAction::Search(search_ui::SearchEvent::Edited) => self.trace_search_stop(index,"draft_changed"),
+            SearchPageAction::Search(search_ui::SearchEvent::Cancel) => self.trace_search_stop(index,"cancel"),
+            _ => {}
+        }
         #[cfg(feature="experimental-compact-index")]
         if self.experimental_active(cx) {
             match &event.action {
@@ -415,10 +422,13 @@ impl Browser {
         }
     }
     fn submit_search_page_at(&mut self, index: usize, saved: SavedSearch, cx: &mut Context<Self>) {
+        self.trace_search_request(index, &saved);
         let prefs = self.preferences.read(cx).prefs.search.clone();
         let prepared = match PreparedQuery::new(&saved, &prefs) {
             Ok(value) => value,
             Err(error) => {
+                record(serde_json::json!({"event":"folder_filter_rejected","session":self.tabs[index].session.id,
+                    "scope":saved.scope_id,"reason":"validation"}));
                 #[cfg(feature="experimental-compact-index")]
                 if self.experimental_active(cx) {
                     self.experimental_search_page_error(index,Some(error),cx); return;

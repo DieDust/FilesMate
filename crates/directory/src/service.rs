@@ -3509,7 +3509,11 @@ fn handle_queued(
                     if query_generation != p.query_generation || options.query.is_some() || options.search.is_some() {
                         p.file_focus = None;
                     }
-                    if options.query_subtree && (options.query.is_none() || options.search.is_some() || !options.filter.is_empty() || options.query_case || options.query_path || options.query_regex || options.query_extended) {return Err("Unsupported local subtree query semantics".into());}
+                    if options.search.is_some() {
+                        crate::local_filter::validate(&options)?;
+                    } else if options.query_subtree && (options.query.is_none() || !options.filter.is_empty() || !crate::local_filter::literal(&options)) {
+                        return Err("Unsupported local subtree query semantics".into());
+                    }
                     let enter_subtree=options.query_subtree && !p.options.query_subtree;
                     let leave_subtree=!options.query_subtree && p.options.query_subtree;
                     // Initial Options travel with Open. Later option changes

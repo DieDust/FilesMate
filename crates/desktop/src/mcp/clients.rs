@@ -1,4 +1,5 @@
 //! Opt-in client setup. Worker snapshots keep paths and state only, never client secrets.
+pub(super) mod access;
 mod config;
 mod detect;
 mod storage;
@@ -6,10 +7,11 @@ mod storage;
 mod tests;
 
 use config::Server;
+pub(super) use access::{Grant,Mode};
 use fm_settings::localization::{self, Language};
 use std::{path::PathBuf, sync::Mutex};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Client {
     Codex,
     Claude,
@@ -94,6 +96,9 @@ pub(crate) struct Row {
     pub status: Status,
     pub selected: bool,
     pub failure: Option<Problem>,
+    pub(super) link: Option<String>,
+    pub(super) grant: Option<Grant>,
+    pub(super) proposed: Option<Grant>,
 }
 #[derive(Default)]
 pub(crate) struct Setup {
@@ -101,6 +106,7 @@ pub(crate) struct Setup {
     pub initialized: bool,
     pub busy: bool,
     pub confirm: Option<Client>,
+    pub(super) editing: Option<(Client,Grant)>,
     pub message: Option<&'static str>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,6 +114,7 @@ pub(crate) enum Action {
     Scan,
     Connect,
     Disconnect(Client),
+    Permissions(Client),
 }
 
 // The four original resource strings are frozen. Equality is intentionally
@@ -144,11 +151,16 @@ fn legacy_language(old: &str) -> Option<Language> {
         "acd51079626a2f707afb328f80b5a6f440e47f3e9cf1b237d3c0f6465d4208fb" => Some(Language::En),
         "fd8c5152e9d1cbc5b87027d5ec38d0bf380c82eed7d9c236c8fa623760d7a651" => Some(Language::Ja),
         "799d133a703617199d68d44d19284eaefb739e43e10e49a0fcd5d89fa8a9e036" => Some(Language::ZhTw),
+        "ba072bb207a29981e84388ba1d1e5e85e4ea93431968507dc7413e4ff01f8610" => Some(Language::ZhCn),
+        "582945d139e4d1662682a3c9861c28885cdbbc793fae5c7290f0d1e3b95c4bc3" => Some(Language::ZhTw),
+        "bcf1a786e2977c629eea892714d7343ceb12c15c70892cff9a10bd6f2e8d9a28" => Some(Language::En),
+        "fde049ec75f018bb3c1b4e7580f3b9246542fef16272d82b34735232f90318cb" => Some(Language::Ja),
         _=>None,
     }
 }
 
 struct Plan {
+    link: Option<String>,
     before: Option<String>,
     previous_skill: Option<String>,
     server: Server,
@@ -157,7 +169,7 @@ struct Plan {
 impl Target {
     fn plan(&self, exe: &str) -> Result<Plan> {
         let before = storage::read(&self.config)?;
-        let server = config::plan(self.client, before.as_deref().unwrap_or(""), exe)?;
+        let (server, link) = config::registration(self.client, before.as_deref().unwrap_or(""), exe)?;
         let previous_skill = storage::read(&self.skill)?;
         if let Some(old) = previous_skill.as_ref() {
             if !Language::ALL.iter().any(|&lang| skill(lang) == *old)
@@ -178,6 +190,7 @@ impl Target {
             _ => Status::Repair,
         };
         Ok(Plan {
+            link,
             before,
             previous_skill,
             server,
@@ -194,7 +207,7 @@ impl Target {
         let Some(config) = storage::read(&self.config)? else {
             return Ok(false);
         };
-        if !matches!(config::plan(self.client, &config, exe)?, Server::Owned(_)) {
+        if !matches!(config::registration(self.client, &config, exe)?.0, Server::Owned(_)) {
             return Ok(false);
         }
         let new = skill(lang);
@@ -207,6 +220,7 @@ impl Target {
         }
         Ok(true)
     }
+    #[cfg(test)]
     fn inspect(&self, exe: &str) -> Status {
         self.plan(exe)
             .map(|p| p.status)
@@ -224,19 +238,15 @@ impl Target {
             return Err(Problem::Changed);
         }
         let before = plan.before.as_deref();
+        let new_link = if connect && matches!(plan.server,Server::Absent(_)) {
+            Some(self.register(before.unwrap_or(""),exe,&Grant::default())?)
+        }else{None};
         let next = match (&plan.server, connect) {
-            (Server::Absent(s), true) | (Server::Owned(s), false) => Some(s.as_str()),
+            (Server::Absent(_), true) => new_link.as_ref().map(|(_,s)|s.as_str()),
+            (Server::Owned(s), false) => Some(s.as_str()),
             _ => before,
         };
-        if next != before {
-            let check = config::plan(self.client, next.unwrap_or(""), exe)?;
-            if !matches!(
-                (check, connect),
-                (Server::Owned(_), true) | (Server::Absent(_), false)
-            ) {
-                return Err(Problem::Invalid);
-            }
-        }
+        let result=(|| {
         let old = plan.previous_skill.as_deref();
         let legacy = old.and_then(legacy_language);
         let installed = skill(legacy.unwrap_or(lang));
@@ -254,7 +264,12 @@ impl Target {
             storage::swap(&self.skill, new, old).map_err(|_| Problem::Rollback)?;
             return Err(err);
         }
+        Ok(())
+        })();
+        if result.is_err() && let Some((id,_))=new_link {access::revoke(&id)?;}
+        result?;
         if !connect {
+            if let Some(id)=&plan.link {access::revoke(id)?;}
             // Never recurse into a skill directory or remove user-added files.
             if let Some(folder) = self.skill.parent() {
                 let _ = std::fs::remove_dir(folder);
@@ -284,10 +299,15 @@ pub(crate) fn run(
     let exe = super::ui::exe_path_string();
     let mut failures = Vec::new();
     for row in chosen {
-        if let Err(p) = row
-            .target
-            .apply(&exe, row.status, action == Action::Connect, lang)
-        {
+        let result = match action {
+            Action::Permissions(_) => match (&row.grant,&row.proposed) {
+                (Some(old),Some(new))=>row.target.change(&exe,row.link.as_deref(),old,new),
+                _=>Err(Problem::Changed),
+            },
+            Action::Scan=>continue,
+            _=>row.target.apply(&exe,row.status,action==Action::Connect,lang),
+        };
+        if let Err(p) = result {
             failures.push((row.target, p));
         }
     }
@@ -304,8 +324,20 @@ pub(crate) fn run(
             if action == Action::Scan && target.skill.is_file() {
                 let _ = target.upgrade_skill(&exe);
             }
-            let status = target.inspect(&exe);
+            let (status,link,grant)=match target.plan(&exe){
+                Ok(plan)=>{
+                    let grant=if matches!(plan.server,Server::Owned(_)){
+                        match plan.link.as_deref(){
+                            None=>Some(Grant::read_only()),
+                            Some(id)=>access::load(id,&exe,false).ok().filter(|b|b.client==target.client && b.config==target.config).map(|b|b.grant)
+                        }
+                    }else{None};
+                    (plan.status,plan.link,grant)
+                }
+                Err(e)=>(Status::Blocked(e),None,None),
+            };
             Row {
+                grant,link,proposed:None,
                 target,
                 status,
                 selected: false,
@@ -319,6 +351,7 @@ pub(crate) fn run(
         match action {
             Action::Scan => None,
             Action::Connect => Some("mcp.client.connected"),
+            Action::Permissions(_) => Some("mcp.access.saved"),
             Action::Disconnect(_) => Some("mcp.client.removed"),
         }
     };

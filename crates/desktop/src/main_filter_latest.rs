@@ -22,6 +22,9 @@ impl<T> Latest<T> {
         self.pending = Some(value);
         true
     }
+    pub(super) fn has_pending(&self) -> bool {
+        self.enabled && self.pending.is_some()
+    }
     pub(super) fn take(&mut self) -> Option<(u64, T)> {
         if !self.enabled { return None; }
         Some((self.epoch, self.pending.take()?))
@@ -42,7 +45,9 @@ mod tests {
         gate.queue("first");
         gate.invalidate();
         gate.queue("second");
+        assert!(gate.has_pending());
         assert_eq!(gate.take(),Some((2,"second")));
+        assert!(!gate.has_pending());
         assert_eq!(gate.take(),None);
     }
     #[test]

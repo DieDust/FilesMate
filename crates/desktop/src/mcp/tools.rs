@@ -11,6 +11,7 @@
 //! - Live FilesMate GUI collaboration (Collection, Tags, Space Analyzer, Preview, Reveal, Split)
 
 use super::bridge::{self, BridgeRequest};
+use super::policy::{self, Item as ReviewItem, Kind as Change};
 use crate::columns::format_size;
 use fm_contracts::Cancel;
 use fm_recycle_bin::Provider as RecycleProvider;
@@ -32,6 +33,7 @@ mod tree;
 mod tests;
 
 pub(crate) struct ToolContext {
+    pub(super) auth:super::policy::Session,
     pub(super) space: space::Session,
     pub(super) cancel: Cancel,
     pub settings_dir: PathBuf,
@@ -103,7 +105,7 @@ impl ToolContext {
         Ok(())
     }
 
-    fn bridge_call(&self, req: &BridgeRequest) -> Result<Option<Value>, String> {
+    pub(super) fn bridge_call(&self, req: &BridgeRequest) -> Result<Option<Value>, String> {
         match bridge::send(&self.settings_dir, &self.data_dir, req) {
             Ok(Some(resp)) if resp.ok => Ok(Some(resp.data.unwrap_or(Value::Null))),
             Ok(Some(resp)) => Err(resp.error.unwrap_or_else(|| "FilesMate UI bridge error".into())),
@@ -215,9 +217,9 @@ pub(crate) fn list_tools() -> Value {
     json!([
         {
             "name": "workspace_status",
-            "description":"Read workspace or one view. Page collection via offset.",
+            "description":"Workspace, client permissions or one view. Page collection via offset.",
             "inputSchema":{"type":"object","properties":{
-                "view":{"type":"string","enum":["all","active","drives","bookmarks","collection","snapshots"]},
+                "view":{"type":"string","enum":["all","active","drives","bookmarks","collection","snapshots","permissions"]},
                 "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500},
                 "snapshot_only":{"type":"boolean"}
             },"additionalProperties":false}
@@ -375,7 +377,7 @@ pub(crate) fn list_tools() -> Value {
                     },
                     "conflict": { "type": "string", "enum": ["skip", "rename", "overwrite"], "default": "skip" },
                     "create_parents": { "type": "boolean", "default": true },
-                    "dry_run": { "type": "boolean", "default": false }
+                    "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["mode", "operations"]
             }
@@ -420,18 +422,18 @@ pub(crate) fn list_tools() -> Value {
                     "suffix": { "type": "string" },
                     "numbering_start": { "type": "integer" },
                     "numbering_pad": { "type": "integer", "minimum": 1, "maximum": 8, "default": 3 },
-                    "dry_run": { "type": "boolean", "default": false }
+                    "dry_run": { "type": "boolean", "default": true }
                 }
             }
         },
         {
             "name": "recycle_files",
-            "description": "Safely move files or folders to the Windows Recycle Bin (reversible! NEVER permanently deletes). Supports dry_run preview and refuses drive roots or protected system folders.",
+            "description": "Preview first. For execution check workspace_status(view=permissions). Relay recycle_hint once if disabled. Requires explicit dry_run=false and local approval each time. Never permanently deletes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 256 },
-                    "dry_run": { "type": "boolean", "default": false }
+                    "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["paths"]
             }
@@ -634,9 +636,13 @@ pub(crate) fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn call_tool(ctx: &ToolContext, name: &str, args: &Value) -> Result<Value, String> {
+    if name=="recycle_files" && args["dry_run"]==false && !ctx.auth.recycling(ctx.read_only){
+        return Err(super::policy::disabled(ctx));
+    }
     if ctx.read_only && !super::readonly::permits(name, args) {
         return Err("FilesMate is read-only. Changes are blocked. Use dry_run=true for supported previews.".into());
     }
+    if !ctx.read_only && !super::readonly::permits(name,args){policy::current(ctx,true)?;}
     // A failed batch may have made partial changes.
     if !ctx.read_only && !super::readonly::permits(name, args)
         && matches!(name, "create_directory" | "batch_transfer" | "batch_organize"
@@ -695,7 +701,7 @@ fn read_drives() -> Vec<Value> {
     drives
 }
 
-fn read_settings_snapshot(ctx: &ToolContext) -> Result<fm_settings::Preferences, String> {
+pub(super) fn read_settings_snapshot(ctx: &ToolContext) -> Result<fm_settings::Preferences, String> {
     let dir = &ctx.settings_dir;
     if !dir
         .join("settings.json")
@@ -717,6 +723,7 @@ fn tool_workspace_status(ctx: &ToolContext, args: &Value) -> Result<Value, Strin
     let view = args["view"].as_str().unwrap_or("all");
     match view {
         "drives" => return Ok(json!({"drives":read_drives()})),
+        "permissions"=>return Ok(super::policy::status(ctx)),
         "snapshots" => return Ok(ctx.space.status()),
         "bookmarks" => return tool_ui_action(ctx, &json!({"action":"bookmarks_list"})),
         "collection" => {
@@ -766,6 +773,7 @@ fn tool_workspace_status(ctx: &ToolContext, args: &Value) -> Result<Value, Strin
         return Ok(out);
     }
     out["read_only"] = json!(ctx.read_only);
+    if view=="all"{out["permissions"]=super::policy::status(ctx);}
     out["drives"] = json!(read_drives());
     if !ctx.allowed_roots.is_empty() {
         out["allowed_roots"] = json!(ctx.allowed_roots);
@@ -1271,11 +1279,22 @@ fn tool_find_duplicates(ctx: &ToolContext, args: &Value) -> Result<Value, String
 fn tool_create_directory(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
     let paths = args.get("paths").and_then(Value::as_array).ok_or("Missing 'paths'")?;
     let parents = args.get("parents").and_then(Value::as_bool).unwrap_or(true);
+    let mut pending=Vec::new();
+    for raw in paths {
+        let path=ctx.validate_path(raw.as_str().ok_or("Invalid path")?,true)?;
+        if !path.try_exists().map_err(|e|e.to_string())?{pending.push(ReviewItem::destination(ctx,&path)?);}
+    }
+    policy::approve(ctx,Change::Mkdir,&pending)?;
     let mut results = Vec::new();
     for v in paths {
         let s = v.as_str().ok_or("Path must be a string")?;
         let p = ctx.validate_path(s, true)?;
         let existed = p.exists();
+        if !existed{
+            let entry=pending.iter().find(|v|v.path==p).ok_or("Directory changed")?;
+            policy::current(ctx,false)?;
+            entry.verify(ctx)?;
+        }
         let res = if existed {
             Ok(())
         } else if parents {
@@ -1351,8 +1370,9 @@ fn validate_transfer_pair(ctx: &ToolContext, src: &Path, dst: &Path, write: bool
     Ok(())
 }
 
-fn transfer_item(src: &Path, dst: &Path, copy: bool, overwrite: bool) -> std::io::Result<()> {
+fn transfer_item(src: &Path, dst: &Path, copy: bool, overwrite: bool, check:impl Fn()->std::io::Result<()>) -> std::io::Result<()> {
     let publish = |file: &Path| {
+        check()?;
         if overwrite {
             // Windows can replace a regular file during rename. A sharing error
             // or unsupported move must leave both original paths intact.
@@ -1435,13 +1455,14 @@ fn tool_batch_transfer(ctx: &ToolContext, args: &Value) -> Result<Value, String>
         return Err(format!("Unsupported conflict policy: {conflict}"));
     }
     let create_parents = args.get("create_parents").and_then(Value::as_bool).unwrap_or(true);
-    let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
 
     let mut results = Vec::new();
     let mut succeeded = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
+    let mut pending=Vec::new();
     for op in ops {
         let src_s = op.get("source").and_then(Value::as_str).ok_or("Missing operation 'source'")?;
         let dst_s = op.get("destination").and_then(Value::as_str).ok_or("Missing operation 'destination'")?;
@@ -1502,6 +1523,21 @@ fn tool_batch_transfer(ctx: &ToolContext, args: &Value) -> Result<Value, String>
             continue;
         }
 
+        pending.push((ReviewItem::pair(ctx,&src,Some(&final_dest))?,overwrite));
+    }
+    let replacing=pending.iter().any(|(_,replace)|*replace);
+    let kind=match (mode,replacing){
+        ("copy",true)=>Change::OverwriteCopy,("copy",false)=>Change::Copy,
+        (_,true)=>Change::OverwriteMove,(_,false)=>Change::Move,
+    };
+    let plan=pending.iter().map(|(item,_)|item.clone()).collect::<Vec<_>>();
+    policy::approve(ctx,kind,&plan)?;
+    for (entry,overwrite) in pending{
+        let src=entry.path.clone();
+        let final_dest=entry.to.clone().unwrap();
+        if let Err(error)=policy::current(ctx,false).and_then(|_|entry.verify(ctx)){
+            failed+=1;results.push(json!({"source":src,"destination":final_dest,"status":"error","error":error}));continue;
+        }
         if create_parents
             && let Some(parent) = final_dest.parent()
             && !parent.exists()
@@ -1512,7 +1548,7 @@ fn tool_batch_transfer(ctx: &ToolContext, args: &Value) -> Result<Value, String>
             continue;
         }
 
-        let outcome = transfer_item(&src, &final_dest, mode == "copy", overwrite);
+        let outcome = transfer_item(&src, &final_dest, mode == "copy", overwrite,||policy::current(ctx,false).and_then(|_|entry.verify(ctx)).map_err(std::io::Error::other));
         match outcome {
             Ok(()) => {
                 succeeded += 1;
@@ -1602,6 +1638,8 @@ fn tool_batch_organize(ctx: &ToolContext, args: &Value) -> Result<Value, String>
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
+    let mut pending=Vec::new();
+    let mut buckets=Vec::new();
     for (src, bucket, size) in plan {
         let Some(fname) = src.file_name() else { continue };
         validate_filename(&bucket)?;
@@ -1640,6 +1678,17 @@ fn tool_batch_organize(ctx: &ToolContext, args: &Value) -> Result<Value, String>
             continue;
         }
 
+        pending.push(ReviewItem::pair(ctx,&src,Some(&final_dest))?);
+        buckets.push(bucket);
+    }
+    policy::approve(ctx,Change::Organize,&pending)?;
+    for (entry,bucket) in pending.into_iter().zip(buckets){
+        let src=&entry.path;
+        let final_dest=entry.to.as_ref().unwrap();
+        let bucket_dir=final_dest.parent().ok_or("Invalid destination")?;
+        if let Err(error)=policy::current(ctx,false).and_then(|_|entry.verify(ctx)){
+            failed+=1;items.push(json!({"from":src,"to":final_dest,"status":"error","error":error}));continue;
+        }
         if !bucket_dir.exists()
             && let Err(e) = fs::create_dir_all(&bucket_dir)
         {
@@ -1706,7 +1755,7 @@ fn validate_filename(name: &str) -> Result<(), String> {
 }
 
 fn tool_batch_rename(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
-    let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
     let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     if let Some(mappings) = args.get("mappings").and_then(Value::as_array) {
@@ -1820,7 +1869,12 @@ fn tool_batch_rename(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
 
     let mut renamed = 0usize;
     let planned = plan.len();
-    for (src, dst) in plan {
+    let check=plan.iter().map(|(a,b)|ReviewItem::pair(ctx,a,Some(b))).collect::<Result<Vec<_>,_>>()?;
+    policy::approve(ctx,Change::Rename,&check)?;
+    for ((src, dst),entry) in plan.into_iter().zip(check) {
+        if let Err(error)=policy::current(ctx,false).and_then(|_|entry.verify(ctx)){
+            items.push(json!({"from":src,"to":dst,"status":"error","error":error}));continue;
+        }
         let result = if src == dst { Ok(()) } else { fm_platform_windows::publish_no_replace(&src, &dst) };
         match result {
             Ok(()) => {
@@ -1837,52 +1891,38 @@ fn tool_batch_rename(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
 
 fn tool_recycle_files(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
     let raw_paths = args.get("paths").and_then(Value::as_array).ok_or("Missing 'paths'")?;
-    let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-    let cancel = Cancel::default();
-    let mut results = Vec::new();
-    let mut recycled = 0usize;
-
-    for v in raw_paths {
-        let s = v.as_str().ok_or("Path must be a string")?;
-        let path = ctx.validate_path(s, !dry_run)?;
+    let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+    let mut results=Vec::new();
+    let mut plan=Vec::new();
+    let mut seen=HashSet::new();
+    for raw in raw_paths{
+        let path=ctx.validate_path(raw.as_str().ok_or("Path must be a string")?,!dry_run)?;
         ctx.guard_destructive(&path)?;
-        if !path.exists() {
-            results.push(json!({ "path": path.display().to_string(), "status": "error", "error": "Path does not exist" }));
-            continue;
-        }
-        if dry_run {
-            let size = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
-            results.push(json!({
-                "path": path.display().to_string(),
-                "status": "planned_recycle",
-                "size_bytes": size,
-                "size_human": format_size(size),
-            }));
-            continue;
-        }
-        let located = match fm_platform_windows::locate(&path) {
-            Ok(l) => l,
-            Err(e) => {
-                results.push(json!({ "path": path.display().to_string(), "status": "error", "error": e.to_string() }));
-                continue;
+        if !seen.insert(normalize_cmp(&path)){return Err("Duplicate recycle path".into())}
+        if dry_run{
+            match fs::symlink_metadata(&path){
+                Ok(m)=>results.push(json!({"path":path,"status":"planned_recycle","directory":m.is_dir(),
+                    "size_bytes":(!m.is_dir()).then_some(m.len()),"size_human":(!m.is_dir()).then(||format_size(m.len()))})),
+                Err(e)=>results.push(json!({"path":path,"status":"error","error":e.to_string()})),
             }
-        };
-        match fm_platform_windows::mutations::recycle(&located, &cancel) {
-            Ok(_) => {
-                recycled += 1;
-                results.push(json!({ "path": path.display().to_string(), "status": "recycled" }));
-            }
-            Err(e) => {
-                results.push(json!({ "path": path.display().to_string(), "status": "error", "error": e.to_string() }));
-            }
+        }else{
+            plan.push(ReviewItem::pair(ctx,&path,None)?);
         }
     }
-
-    Ok(json!({
-        "dry_run": dry_run,
-        "recycled_count": recycled,
-        "results": results,
-    }))
+    if !dry_run{
+        if !ctx.auth.recycling(ctx.read_only){return Err(policy::disabled(ctx))}
+        if plan.iter().any(|row|row.path.ancestors().skip(1).any(|p|seen.contains(&normalize_cmp(p)))){
+            return Err("Overlapping recycle paths".into());
+        }
+        if let Some(receipt)=policy::approve(ctx,Change::Recycle,&plan)?{return Ok(receipt)}
+    }
+    let mut preview=json!({"dry_run":dry_run,"recycled_count":0,"results":results});
+    if dry_run {
+        let enabled=ctx.auth.recycling(ctx.read_only);
+        preview["recycle_enabled"]=json!(enabled);
+        if !enabled {preview["recycle_hint"]=json!(policy::disabled(ctx));}
+    }
+    Ok(preview)
 }
 
 fn tool_recycle_bin_manage(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
@@ -1952,6 +1992,8 @@ fn tool_recycle_bin_manage(ctx: &ToolContext, args: &Value) -> Result<Value, Str
                 })
                 .map_err(|e| format!("Recycle Bin scan failed: {}", e.message))?;
             let matched: Vec<_> = latest_by_path.into_values().collect();
+            let plan=matched.iter().map(|id|ReviewItem::destination(ctx,&id.original_path)).collect::<Result<Vec<_>,_>>()?;
+            policy::approve(ctx,Change::Restore,&plan)?;
             if !matched.is_empty() {
                 provider
                     .prepare_restore(&matched, &cancel, &mut || {})
@@ -1959,7 +2001,9 @@ fn tool_recycle_bin_manage(ctx: &ToolContext, args: &Value) -> Result<Value, Str
             }
             let mut results = Vec::new();
             let mut restored = 0usize;
-            for id in matched {
+            for (id,entry) in matched.into_iter().zip(plan) {
+                policy::current(ctx,false)?;
+                entry.verify(ctx)?;
                 let report = provider.restore(&id, &cancel, &mut || {});
                 let ok = report.error.is_none();
                 if ok {
@@ -2032,6 +2076,11 @@ fn tool_collection_manage(ctx: &ToolContext, args: &Value) -> Result<Value, Stri
         return Err("MCP server is running in --read-only mode; collection mutation refused".into());
     }
 
+    if matches!(action,"remove"|"clear"){
+        let mut items=paths.iter().map(|p|ReviewItem::reference(p.into())).collect::<Vec<_>>();
+        if action=="clear" {items=vec![ReviewItem::reference("FilesMate".into())];}
+        policy::approve(ctx,if action=="clear"{Change::Clear}else{Change::Remove},&items)?;
+    }
     let req = match action {
         "list" => BridgeRequest::CollectionList,
         "add" => BridgeRequest::CollectionAdd { paths: paths.clone(), open_drawer },
@@ -2201,6 +2250,10 @@ fn tool_tags_manage(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
                     fm_platform_windows::locate(&p)
                         .map_err(|e| format!("Cannot locate {}: {e}", p.display()))?,
                 );
+            }
+            if action=="remove" {
+                let plan=located.iter().map(|f|ReviewItem::reference(f.path.clone())).collect::<Vec<_>>();
+                policy::approve(ctx,Change::Untag,&plan)?;
             }
             let mode = if action == "assign" {
                 fm_application::tag_metadata::Assignment::Add

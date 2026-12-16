@@ -8,7 +8,9 @@ pub(crate) struct Spec {
     pub empty: &'static str,
     pub hint: Option<&'static str>,
     pub submit_text: bool,
+    pub extension_badges: bool,
 }
+
 pub(super) struct State {
     pub spec: Spec,
     pub input: Entity<crate::input::Input>,
@@ -101,7 +103,10 @@ impl MenuView {
         let queries = self
             .secondary
             .iter()
-            .map(|(id, state)| (*id, state.query.clone()))
+            .map(|(id, state)| {
+                let terms = secondary_model::search_terms(&state.query, state.spec.extension_badges);
+                (*id, terms)
+            })
             .collect();
         let empty = self
             .secondary

@@ -239,6 +239,26 @@ mod tests {
         out.sort(); out
     }
     #[test]
+    fn extension_filters_localize_both_search_and_folder_prompts() {
+        for language in Language::ALL {
+            for key in [
+                fm_query::filter_facets::EXTENSION_INPUT_HINT,
+                "搜索扩展名",
+                "没有匹配的扩展名，可在高级条件直接填写",
+                "搜索或输入扩展名",
+                "没有匹配的扩展名，按 Enter 应用输入",
+            ] {
+                let value = lookup(language, key)
+                    .unwrap_or_else(|| panic!("Missing extension prompt in {}: {key}", language.tag()));
+                assert!(!value.trim().is_empty());
+                if language != Language::ZhCn {
+                    assert_ne!(value, key, "Untranslated prompt in {}", language.tag());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dialog_companion_settings_have_translations() {
         let labels_and_details = [
             "系统文件对话框助手",

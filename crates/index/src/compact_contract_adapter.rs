@@ -196,6 +196,8 @@ pub fn native_entry_plan_terms(
 
 #[cfg(feature = "experimental-native-filename-index")]
 pub struct NativeEntryOrder {
+    // None is distinct from an attached catalog with no assignments.
+    tags: Option<std::collections::HashMap<FileId, Vec<u16>>>,
     primary: SearchSort,
     secondary: Option<SearchSort>,
     rank: Option<SmartRank>,
@@ -251,7 +253,14 @@ impl NativeEntryOrder {
     }
 
     pub fn primary_order(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
-        compare_primary(a, b, self.primary)
+        self.column_order(a, b, self.primary)
+    }
+
+    fn column_order(&self, a: &Entry, b: &Entry, sort: SearchSort) -> std::cmp::Ordering {
+        if sort.column != SortColumn::Tags { return compare_primary(a, b, sort); }
+        let tags = self.tags.as_ref().expect("tag order validated at construction");
+        let ordering = tags.get(&a.file.id).cmp(&tags.get(&b.file.id));
+        if sort.descending { ordering.reverse() } else { ordering }
     }
 
     pub fn compare(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
@@ -266,8 +275,8 @@ impl NativeEntryOrder {
 
     fn compare_with_primary(&self, a: &Entry, b: &Entry, primary: SearchSort) -> std::cmp::Ordering {
         self.fixed_order(a, b)
-            .then_with(|| compare_primary(a, b, primary))
-            .then_with(|| self.secondary.map_or(std::cmp::Ordering::Equal, |sort| compare_primary(a, b, sort)))
+            .then_with(|| self.column_order(a, b, primary))
+            .then_with(|| self.secondary.map_or(std::cmp::Ordering::Equal, |sort| self.column_order(a, b, sort)))
             .then_with(|| fm_directory::catalog::natural(&a.name.to_lowercase(), &b.name.to_lowercase()))
             .then_with(|| key(&a.file.path).cmp(&key(&b.file.path)))
             .then_with(|| a.file.id.volume.cmp(&b.file.id.volume))
@@ -278,10 +287,17 @@ impl NativeEntryOrder {
 /// Use the same column, grouping and relevance rules for bounded and complete results.
 #[cfg(feature = "experimental-native-filename-index")]
 pub fn native_entry_order(options: &ViewOptions, query: &SearchQuery) -> Result<NativeEntryOrder, String> {
+    native_entry_order_with_tags(options, query, None)
+}
+
+#[cfg(feature = "experimental-native-filename-index")]
+pub fn native_entry_order_with_tags(
+    options: &ViewOptions, query: &SearchQuery, tags: Option<std::collections::HashMap<FileId, Vec<u16>>>,
+) -> Result<NativeEntryOrder, String> {
     let search = options.search.as_ref().ok_or("Native search options are absent")?;
     let parse = |name: &str, descending| -> Result<SearchSort, String> {
         let column = SortColumn::from_id(name).ok_or("Unknown search sort")?;
-        if matches!(column, SortColumn::Tags | SortColumn::Priority) {
+        if column == SortColumn::Priority || (column == SortColumn::Tags && tags.is_none()) {
             return Err("此排序需要当前索引未绑定的标签或应用投影".into());
         }
         Ok(SearchSort { column, descending })
@@ -292,6 +308,7 @@ pub fn native_entry_order(options: &ViewOptions, query: &SearchQuery) -> Result<
             .map(|name| parse(name, search.ranking.secondary_descending)).transpose()?,
         rank: SmartRank::new(query, search),
         grouping: options.grouping,
+        tags,
     })
 }
 #[cfg(test)]

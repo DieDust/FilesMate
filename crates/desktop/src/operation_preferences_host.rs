@@ -63,6 +63,32 @@ impl OperationHub {
         cx.notify();
         accepted
     }
+    // The MCP card just approved these exact file identities. Keep the normal
+    // coordinator, journaling and undo, but do not inherit permanent deletion.
+    pub(crate) fn start_mcp_recycle(&mut self,id:u64,sources:Vec<LocatedFile>,cx:&mut Context<Self>)->bool{
+        if !self.settings_delete_available() || self.operation_policy.pending_delete().is_some() || self.pending_elevation.is_some() {return false}
+        let run=||->Result<Admitted,String>{
+            let parent=sources.first().and_then(|f|f.path.parent()).ok_or("Invalid source")?;
+            let target=fm_platform_windows::locate(parent).map_err(|e|e.to_string())?;
+            let request=FileRequest{schema:OPERATION_SCHEMA,command:FileCommand::Recycle,
+                captured:OperationIntent{id,origin:CommandOrigin::List,kind:OperationKind::Copy,sources,target}};
+            let mut preferences=snapshot(cx);
+            preferences.operations.permanent_delete=false;
+            let mut gate=fm_application::operation_policy::Gate::default();
+            gate.apply(preferences)?;
+            let admitted=match gate.prepare(request)?{
+                Some(a)=>a,
+                None=>gate.confirm_delete(id)?,
+            };
+            if !matches!(admitted.request.command,FileCommand::Recycle){return Err("Recycle only".into())}
+            Ok(admitted)
+        };
+        let Ok(admitted)=run() else{return false};
+        if self.start_preference_request(admitted,None).is_err(){return false}
+        self.mcp_recycle=Some(id);
+        cx.notify();
+        true
+    }
     fn start_preference_request(&mut self, admitted: Admitted, content: Option<Vec<u8>>) -> Result<(), String> {
         let recycle = matches!(admitted.request.command, FileCommand::Recycle);
         let deletes_network = matches!(admitted.request.command, FileCommand::DeleteNetwork { .. });

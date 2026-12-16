@@ -17,15 +17,36 @@ pub(super) enum Server {
     Manual,
 }
 
+#[cfg(test)]
 pub(super) fn plan(client: Client, text: &str, exe: &str) -> Result<Server> {
+    plan_with(client, text, exe, "--read-only")
+}
+
+// Recognize only an exact, owned server entry. A flag elsewhere in a client's
+// document (e.g. a comment or another server) never proves ownership.
+pub(super) fn registration(client: Client, text: &str, exe: &str) -> Result<(Server, Option<String>)> {
+    let legacy = plan_with(client, text, exe, "--read-only");
+    if !matches!(legacy, Err(Problem::Conflict)) { return legacy.map(|s|(s,None)); }
+    for rest in text.split(super::access::PREFIX).skip(1).take(8) {
+        if let Some(id) = rest.get(..32).filter(|s| super::access::valid(s)) {
+            let flag = format!("{}{id}",super::access::PREFIX);
+            if let Ok(s @ Server::Owned(_)) = plan_with(client,text,exe,&flag) {
+                return Ok((s,Some(id.to_owned())))
+            }
+        }
+    }
+    Err(Problem::Conflict)
+}
+
+pub(super) fn plan_with(client: Client, text: &str, exe: &str, flag:&str) -> Result<Server> {
     let (bom, text) = text
         .strip_prefix('\u{feff}')
         .map_or(("", text), |s| ("\u{feff}", s));
     let mut server = match client {
-        Client::Codex => codex(text, exe)?,
-        Client::Kivio => kivio(text, exe)?,
-        Client::DeepSeek => deepseek(text, exe)?,
-        _ => json_plan(client, text, exe)?,
+        Client::Codex => codex(text, exe, flag)?,
+        Client::Kivio => kivio(text, exe, flag)?,
+        Client::DeepSeek => deepseek(text, exe, flag)?,
+        _ => json_plan(client, text, exe, flag)?,
     };
     if let Server::Absent(s) | Server::Owned(s) = &mut server {
         s.insert_str(0, bom)
@@ -33,7 +54,7 @@ pub(super) fn plan(client: Client, text: &str, exe: &str) -> Result<Server> {
     Ok(server)
 }
 
-fn codex(text: &str, exe: &str) -> Result<Server> {
+fn codex(text: &str, exe: &str, flag: &str) -> Result<Server> {
     let mut doc = text.parse::<DocumentMut>().map_err(|_| Problem::Invalid)?;
     let item = doc.entry("mcp_servers").or_insert_with(|| {
         let mut table = Table::new();
@@ -49,12 +70,12 @@ fn codex(text: &str, exe: &str) -> Result<Server> {
             && t.get("args").and_then(Item::as_array).is_some_and(|a| {
                 a.iter()
                     .map(|s| s.as_str())
-                    .eq([Some("--mcp"), Some("--read-only")])
+                    .eq([Some("--mcp"), Some(flag)])
             });
         if !same {
             return Err(Problem::Conflict);
         }
-        if t.len() == 2 {
+        if t.len() == 2 && flag=="--read-only" {
             return Ok(Server::Manual);
         }
         if t.len() != 3
@@ -72,7 +93,7 @@ fn codex(text: &str, exe: &str) -> Result<Server> {
         t.insert(
             "args",
             value(
-                ["--mcp", "--read-only"]
+                ["--mcp", flag]
                     .into_iter()
                     .collect::<toml_edit::Array>(),
             ),
@@ -171,7 +192,7 @@ fn span_input(text: &str) -> Result<std::borrow::Cow<'_, str>> {
         .map_err(|_| Problem::Invalid)
 }
 
-fn json_plan(client: Client, text: &str, exe: &str) -> Result<Server> {
+fn json_plan(client: Client, text: &str, exe: &str, flag: &str) -> Result<Server> {
     let text = if text.trim().is_empty() { "{}" } else { text };
     let bad = |_| Problem::Invalid;
     let source = span_input(text)?;
@@ -185,13 +206,13 @@ fn json_plan(client: Client, text: &str, exe: &str) -> Result<Server> {
     let section = root.0.iter().find(|f| f.0 == key).map(|f| f.2);
     let mut definition = match client {
         Client::OpenCode => {
-            json!({"type":"local","command":[exe,"--mcp","--read-only"],"enabled":true})
+            json!({"type":"local","command":[exe,"--mcp",flag],"enabled":true})
         }
-        Client::Claude => json!({"type":"stdio","command":exe,"args":["--mcp","--read-only"]}),
+        Client::Claude => json!({"type":"stdio","command":exe,"args":["--mcp",flag]}),
         Client::Copilot => {
-            json!({"type":"stdio","command":exe,"args":["--mcp","--read-only"],"tools":["*"]})
+            json!({"type":"stdio","command":exe,"args":["--mcp",flag],"tools":["*"]})
         }
-        _ => json!({"command":exe,"args":["--mcp","--read-only"]}),
+        _ => json!({"command":exe,"args":["--mcp",flag]}),
     };
     let manual = definition.clone();
     definition[if client == Client::OpenCode {
@@ -212,7 +233,7 @@ fn json_plan(client: Client, text: &str, exe: &str) -> Result<Server> {
     if let Some(i) = owned {
         let (_, k, v) = &fields[i];
         let saved: Value = serde_json_lenient::from_str(v).map_err(bad)?;
-        if saved == manual {
+        if saved == manual && flag=="--read-only" {
             return Ok(Server::Manual);
         }
         if saved != definition {
@@ -285,7 +306,7 @@ fn separator(mut gap: &str) -> Option<usize> {
 
 // Kivio's settings document can contain unrelated credentials. Edit only the
 // chatTools.servers array and leave both global and assistant permissions alone.
-fn kivio(text: &str, exe: &str) -> Result<Server> {
+fn kivio(text: &str, exe: &str, flag: &str) -> Result<Server> {
     let text = if text.trim().is_empty() { "{}" } else { text };
     let invalid = |_| Problem::Invalid;
     let mut expected: Value = serde_json::from_str(text).map_err(invalid)?;
@@ -294,7 +315,7 @@ fn kivio(text: &str, exe: &str) -> Result<Server> {
     let at = |s: &str| s.as_ptr() as usize - text.as_ptr() as usize;
     let entry = json!({
         "id":NAME, "name":"FilesMate", "enabled":true, "transport":"stdio",
-        "command":exe, "args":["--mcp","--read-only"], "env":{(OWNER):NAME},
+        "command":exe, "args":["--mcp",flag], "env":{(OWNER):NAME},
         "headers":{}, "url":"", "cwd":null, "enabledTools":[]
     });
     let mut owned = false;
@@ -382,12 +403,12 @@ fn kivio(text: &str, exe: &str) -> Result<Server> {
 
 // DSH applies an ordered list of Cordis patches. Never re-emit other patches,
 // especially tagged values such as !!js, or replace a profile's settings.
-fn deepseek(text: &str, exe: &str) -> Result<Server> {
+fn deepseek(text: &str, exe: &str, flag: &str) -> Result<Server> {
     use yaml_serde::Value as Yaml;
     let row = json!({"insert":[{
         "id":"filesmate-mcp", "name":"@deepseek-ai/dsh-mcp-client",
         "config":{"serverName":NAME, "transport":"stdio","command":exe,
-                  "args":["--mcp","--read-only"], "env":{(OWNER):NAME}}
+                  "args":["--mcp",flag], "env":{(OWNER):NAME}}
     }]});
     // A JSON flow mapping is a single YAML node, including Windows paths with
     // spaces, quotes or non-ASCII characters. Only this exact row is removable.

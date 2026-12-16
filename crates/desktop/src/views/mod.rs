@@ -340,9 +340,12 @@ impl Browser {
         let active = &self.tabs[self.active];
         let body_projection = self.body_results(cx).is_some();
         let result_table = active.kind == crate::TabKind::Search || body_projection;
+        // Folder results use the same catalog order and click path as their parent.
+        // A literal query has no SearchSnapshot and used to lose every header action.
+        let folder = self.is_primary && active.kind == crate::TabKind::Directory && !body_projection;
         self.render_details_header(&self.view_columns(cx),
-            search.filter(|_| !body_projection && active.options.query.is_some()), result_table,
-            !body_projection && active.options.query.is_none(), true, frame, cx)
+            search.filter(|_| !folder && !body_projection && active.options.query.is_some()), result_table,
+            folder || (!body_projection && active.options.query.is_none()), true, frame, cx)
     }
 
     pub(crate) fn render_tag_result_header(&self, layout: &columns::Layout,
@@ -377,7 +380,10 @@ impl Browser {
                 let content_width = (width - crate::workspace_host::COLUMN_RESIZE_HIT_WIDTH).max(1.);
                 let cell = div().relative().w(px(content_width)).max_w(px(content_width)).h_full().min_w_0().flex_shrink_0()
                     .overflow_hidden().flex().items_center();
-                let sort = header_columns::id(column).and_then(SortKey::from_id).filter(|sort|crate::directory_sort::available(sort.id()));
+                let sort = header_columns::id(column).and_then(SortKey::from_id)
+                    .filter(|sort| crate::directory_sort::available(sort.id())
+                        && (self.tabs[self.active].options.query.is_none()
+                            || fm_query::ordering::SortColumn::from_id(sort.id()).is_some()));
                 let header = if let Some(search) = search
                     .as_ref()
                     .filter(|_| fm_query::ordering::SortColumn::from_id(column.id()).is_some()
@@ -1239,7 +1245,11 @@ impl Browser {
         if tab.view.is_none() {
             if let LoadState::Failed(reason) = &tab.session.state {
                 let theme = self.view_presentation_theme(cx);
-                let label = crate::directory_read_status::directory_label(reason);
+                let label = if tab.options.query.is_some() && reason.starts_with("catalog.project: ") {
+                    "搜索暂不可用"
+                } else {
+                    crate::directory_read_status::directory_label(reason)
+                };
                 let detail = crate::directory_read_status::directory_message(reason);
                 #[cfg(windows)]
                 let can_elevate = !fm_platform_windows::elevation::is_elevated()
@@ -1248,6 +1258,8 @@ impl Browser {
                         || fm_platform_windows::elevation::is_access_denied_error(&detail));
                 #[cfg(not(windows))]
                 let can_elevate = false;
+                let label = fm_settings::localization::tr(label);
+                let detail = (!detail.is_empty() && detail != label).then_some(detail);
                 let body = div()
                     .id("directory-read-error")
                     .size_full()
@@ -1257,8 +1269,8 @@ impl Browser {
                     .flex()
                     .flex_col()
                     .gap(px(theme.gap))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(fm_settings::localization::tr(label)))
-                    .when(!detail.is_empty(), |d| {
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                    .when_some(detail.clone(), |d, detail| {
                         d.child(
                             div()
                                 .text_size(px(theme.details_font_size))
@@ -1293,8 +1305,8 @@ impl Browser {
                         )
                     });
                 return semantic::element(body, 69614, 1, fm_platform_windows::accessibility::Role::Group,
-                    fm_settings::localization::tr(label), None, None, frame)
-                    .description(Some(detail)).into_any_element();
+                    label, None, None, frame)
+                    .description(detail).into_any_element();
             }
         }
         let g = self.tabs[self.active].geometry;
@@ -1398,6 +1410,8 @@ impl Browser {
             t.view.as_ref().and_then(|view| t.hidden_visibility.deadline(view.ticket, view.query_generation))
         } else { None };
         let current = t.navigation_frame.is_none();
+        let no_matches = current && count == 0 && t.kind == crate::TabKind::Directory
+            && t.options.query.is_some() && crate::host_search_page::status(t).no_matches(t.session.id);
         let progress_marker=self.directory_progress_paint.clone();
         let interaction=if current&&crate::interaction_timing::enabled(){t.view.as_ref().map(|v|(v.ticket,v.revision,t.cache.contains_key(&t.top),t.cache.get(&t.top).is_some_and(|r|r.available&&r.entry.details.verification.verified())))}else{None};
         let projection=if current && fm_contracts::directory_timing::enabled(){t.view.as_ref().map(|v|(v.ticket,v.revision,t.total,t.session.directory.clone(),matches!(t.session.state,LoadState::Complete|LoadState::Empty),t.cache.contains_key(&t.top),t.cache.get(&t.top).is_some_and(|r|r.available&&r.entry.details.verification.verified()),t.session.state.clone(),std::time::Instant::now()))}else{None};
@@ -1436,6 +1450,13 @@ impl Browser {
                 });
             }).absolute().size_full())
             .child(list)
+            .when(no_matches, |surface| {
+                let theme = self.view_presentation_theme(cx);
+                let caption = crate::host_search_page::status(t).caption(t.session.id);
+                surface.child(crate::search_ui::empty_search_message(&theme,
+                    fm_settings::localization::tr("没有匹配项"), caption, false, frame, true)
+                    .absolute().size_full())
+            })
             .child(canvas({let owner=cx.weak_entity();move|bounds,window,cx|{
                 let clipped=bounds.intersect(&window.content_mask().bounds);
                 let _=owner.update(cx,|s,cx|s.confirm_restored_viewport(clipped,cx));bounds

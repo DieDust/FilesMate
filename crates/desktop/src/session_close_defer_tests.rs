@@ -60,7 +60,7 @@ fn compact_session_memory_defer_keeps_last_window_until_real_drained(){
                         let host=cx.new(|cx|Browser::for_tab_gpui_fixture(root.clone(),root.clone(),base.join("target"),theme.clone(),ops.clone(),None,true,None,Some(directories),Some(initial),cx));
                         let mounted=host.clone();let w=cx.open_window(WindowOptions{focus:false,show:true,..Default::default()},move|_,_|mounted).map_err(|e|e.to_string())?;
                         w.update(cx,|s,w,cx|{s.session_window=Some(w.window_handle());s.native_handle=host_search::native_window_handle(w);}).map_err(|e|e.to_string())?;
-                        crate::app_lifecycle::install(ops,activation.take(),cx);
+                        crate::app_lifecycle::install(ops,activation.take(),false,cx);
                         let hwnd=host.read(cx).native_handle;crate::app_lifecycle::register(w.into(),hwnd,cx);
                         browser=Some(host);window=Some(w);
                         crate::app_lifecycle::request_exit_until(cx,deadline);

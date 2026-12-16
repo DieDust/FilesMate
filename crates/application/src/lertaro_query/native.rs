@@ -1,7 +1,7 @@
 //! A warm read-only snapshot owned by the launcher. The manager uses its broker.
 use super::{Cancel, Config, wire};
 use fm_contracts::{Entry, LocatedFile, ViewOptions, path_on_volume, volume_reads};
-use fm_index::{native_entry_order, native_entry_plan_terms, native_filename_index::{LiveChanges, Match, MemoryBaseline, Snapshot}};
+use fm_index::{native_entry_order_with_tags, native_entry_plan_terms, native_filename_index::{LiveChanges, Match, MemoryBaseline, Snapshot}};
 use fm_query::{categories::{Builtin, Category}, conditions::{Conditions, SearchQuery}, syntax::Flags};
 use std::{
     cmp::Ordering,
@@ -167,14 +167,21 @@ impl Source {
         Ok(slot.as_ref().expect("opened durable snapshot"))
     }
 
-    pub(super) fn query(&self, query: &wire::Query, cancel: &Cancel, lease: &Cancel)
+    #[cfg(test)]
+    fn query(&self, query: &wire::Query, cancel: &Cancel, lease: &Cancel)
+        -> Result<(u64, Vec<Entry>, Option<usize>), String>
+    {
+        self.query_ordered(query, cancel, lease, &entry_order(query, cancel)?)
+    }
+
+    pub(super) fn query_ordered(&self, query: &wire::Query, cancel: &Cancel, lease: &Cancel,
+                                order: &fm_index::NativeEntryOrder)
         -> Result<(u64, Vec<Entry>, Option<usize>), String>
     {
         let max_limit = if query.document_candidates { fm_contracts::DOCUMENT_CANDIDATE_LIMIT as u32 } else { 1000 };
         if !(1..=max_limit).contains(&query.limit) {
             return Err("Unsupported native search query budget".into());
         }
-        let order = entry_order(query)?;
         let compare = |a: &Entry, b: &Entry| order.compare(a, b);
         let limit = query.limit as usize;
         let mut hits = BinaryHeap::with_capacity(limit);
@@ -567,9 +574,17 @@ fn inspect_batch(
     })
 }
 
-pub(super) fn entry_order(query: &wire::Query) -> Result<fm_index::NativeEntryOrder, String> {
+pub(super) fn entry_order(query: &wire::Query, cancel: &Cancel) -> Result<fm_index::NativeEntryOrder, String> {
     let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
-    native_entry_order(options, &search_query(query, options)?)
+    let search = options.search.as_ref().ok_or("Native search filters are absent")?;
+    let tags = if search.sort == "tags" || search.ranking.secondary_sort.as_deref() == Some("tags") {
+        if crate::INDEX_READ_SCOPE.get().is_some_and(|scope| !scope.volume_allowed()) {
+            return Err("Private index cannot attach a tag catalog".into());
+        }
+        let root = crate::data_paths::configured_directory().ok_or("标签排序未绑定应用标签仓库")?;
+        Some(crate::tag_metadata::search_tag_keys(&root, cancel)?)
+    } else { None };
+    native_entry_order_with_tags(options, &search_query(query, options)?, tags)
 }
 
 fn search_query(query: &wire::Query, options: &ViewOptions) -> Result<SearchQuery, String> {
@@ -607,15 +622,14 @@ impl Eq for Ranked<'_> {}
 
 pub(super) struct TopHits {
     limit: usize,
-    order: Box<dyn Fn(&Entry, &Entry) -> Ordering>,
+    pub(super) order: std::sync::Arc<fm_index::NativeEntryOrder>,
     entries: Vec<Entry>,
 }
 
 impl TopHits {
-    pub(super) fn new(query: &wire::Query) -> Result<Self, String> {
-        let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
-        let order = native_entry_order(options, &search_query(query, options)?)?;
-        Ok(Self { limit: query.limit as usize, order: Box::new(move |a, b| order.compare(a, b)), entries: Vec::new() })
+    pub(super) fn new(query: &wire::Query, cancel: &Cancel) -> Result<Self, String> {
+        let order = std::sync::Arc::new(entry_order(query, cancel)?);
+        Ok(Self { limit: query.limit as usize, order, entries: Vec::new() })
     }
 
     pub(super) fn add(&mut self, hits: Vec<Entry>) {
@@ -629,7 +643,7 @@ impl TopHits {
         let mut unique = HashSet::with_capacity(capacity);
         while merged.len() < self.limit {
             let next = match (prior.peek(), incoming.peek()) {
-                (Some(left), Some(right)) if (self.order)(left, right).is_gt() => incoming.next(),
+                (Some(left), Some(right)) if self.order.compare(left, right).is_gt() => incoming.next(),
                 (Some(_), _) => prior.next(),
                 (None, Some(_)) => incoming.next(),
                 (None, None) => break,

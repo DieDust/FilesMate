@@ -50,6 +50,7 @@ use ::core::prelude::v1::test;
 pub use layout::{Flyout, Surface};
 pub(crate) const QUICK_FILE_LIMIT: usize = 50;
 use layout::{Metrics, QueryGate, format_selected};
+pub(crate) use page::empty_search_message;
 pub use page::{SearchPage, SearchPageAction, SearchPageEvent};
 pub use page_state::{
     PageOpenPlan, PageOpenRequest, PageStatus, ResultIdentity, plan_page_open,
@@ -1849,11 +1850,21 @@ impl SearchPanel {
     /// The same validation/publication path, with a retained popup for radio changes.
     fn submit_query(&mut self, close_popup: bool, cx: &mut Context<Self>) {
         if self.composing(cx) || self.typed_quick_path(cx) {
+            if crate::record_enabled() {
+                crate::record(serde_json::json!({"event":"folder_filter_deferred","scope":self.draft.scope_id,
+                    "reason":if self.composing(cx) {"ime_composition"} else {"path_input"}}));
+            }
             return;
         }
         self.debounce = None;
         self.reset_edit_gate(cx);
-        let mut saved = match self.candidate(cx) { Ok(saved)=>saved, Err(error)=>{self.notice=error;cx.notify();return;} };
+        let mut saved = match self.candidate(cx) {
+            Ok(saved)=>saved,
+            Err(error)=>{
+                if crate::record_enabled() {crate::record(serde_json::json!({"event":"folder_filter_rejected","scope":self.draft.scope_id,"reason":"incomplete_fields"}));}
+                self.notice=error;cx.notify();return;
+            }
+        };
         let extensions=saved.query.conditions.extensions.clone();
         let result=filter_facets::edit_extensions(&mut saved,&extensions,&self.categories)
             .map_err(|error|error.to_string()).and_then(|_|self.validate_search(&saved));
@@ -1871,7 +1882,10 @@ impl SearchPanel {
                     cx.emit(SearchEvent::Submit(saved));
                 }
             }
-            Err(error) => self.notice = error,
+            Err(error) => {
+                if crate::record_enabled() {crate::record(serde_json::json!({"event":"folder_filter_rejected","scope":self.draft.scope_id,"reason":"validation"}));}
+                self.notice = error;
+            }
         }
         cx.notify();
     }

@@ -37,6 +37,23 @@ pub struct SearchPage {
     admission_error: Option<String>,
     subscriptions: Vec<Subscription>,
 }
+pub(crate) fn empty_search_message(
+    theme: &ThemeSnapshot, title: &'static str, caption: String, failure: bool,
+    frame: &semantic::Frame, local: bool,
+) -> Div {
+    let gap = ui_style::Metrics::new(theme).gap;
+    let (id, parent) = if local { (69615, 2) } else { (55001, 55000) };
+    let label = div().text_color(rgb(if failure { theme.danger } else { theme.muted }))
+        .whitespace_normal().text_center().child(caption.clone());
+    div().flex_1().min_h_0().min_w_0().flex().flex_col().items_center().justify_center()
+        .p(px(gap * 2.))
+        .child(div().max_w(px(420.)).min_w_0().flex().flex_col().items_center().gap(px(gap))
+            .child(div().text_size(px(theme.details_font_size + 5.)).font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(if failure { theme.danger } else { theme.text })).child(title))
+            .child(semantic::element(label, id, parent, fm_platform_windows::accessibility::Role::Label,
+                caption, None, None, frame)))
+}
+
 impl EventEmitter<SearchPageEvent> for SearchPage {}
 impl SearchPage {
     /// Allocate a new host Session before this entity; never reuse a directory's session ID.
@@ -376,18 +393,13 @@ impl SearchPage {
         } else {
             // Retain the actual header widths/order, but mount no result body or old selection.
             // The host supplies a read-only header, so an idle sort cannot dispatch directory commands.
-            let title=if failure{fm_settings::localization::tr("搜索暂不可用")}else if idle{fm_settings::localization::tr("搜索文件")}else if matches!(status.state,LoadState::Loading){fm_settings::localization::tr("正在搜索")}else{fm_settings::localization::tr("没有匹配项")};
+            let title=if failure{fm_settings::localization::tr("搜索暂不可用")}else if idle{fm_settings::localization::tr("搜索文件")}else if status.no_matches(owner){fm_settings::localization::tr("没有匹配项")}else if matches!(status.state,LoadState::Loading | LoadState::Unknown){fm_settings::localization::tr("正在搜索")}else{fm_settings::localization::tr("搜索文件")};
             let empty=div().flex().flex_col().flex_1().min_h_0().min_w_0()
                 .mx(px(theme.gap)).mb(px(theme.gap)).rounded(px(metrics.card_radius))
                 .overflow_hidden().bg(ui_style::surface(&theme,theme.panel))
                 .border_1().border_color(rgba((theme.border<<8)|0x45))
                 .child(div().id("search-empty-columns").w_full().min_w_0().overflow_x_scroll().child(empty_header))
-                .child(div().flex_1().min_h_0().min_w_0().flex().flex_col().items_center().justify_center().p(px(metrics.gap*2.))
-                    .child(div().max_w(px(420.)).min_w_0().flex().flex_col().items_center().gap(px(metrics.gap))
-                        .child(div().text_size(px(theme.details_font_size+5.)).font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if failure{theme.danger}else{theme.text})).child(title))
-                        .child(label(div().text_color(rgb(if failure{theme.danger}else{theme.muted}))
-                            .whitespace_normal().child(caption.clone()).into_any_element()))));
+                .child(empty_search_message(&theme, title, caption.clone(), failure, frame, false));
             body=body.child(empty);
         }
         let (previous, next) = status.page_offsets(owner);

@@ -5,9 +5,9 @@
 <p align="center">用 Rust 编写的 Windows 11 x64 开源文件管理器</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish398/FilesMate-Rust-Polish398-Upgrade-x64.exe">安装版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish398/FilesMate-Polish398-Portable-x64.zip">便携版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261216.polish398.md#简体中文">更新日志</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Rust-Polish408-Upgrade-x64.exe">安装版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Polish408-Portable-x64.zip">便携版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261216.polish408.md#简体中文">更新日志</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a> ·
   <a href="#下载与构建">构建指南</a>
 </p>
@@ -76,6 +76,8 @@
 只记得文档里的一句话时，可以直接搜正文。也可以只搜文件名，或同时搜索两者。结果会高亮显示受支持文档中的匹配段落，方便在打开前判断是哪一份。
 
 <a href="docs/screenshots/zh-CN/global-search.png"><img src="docs/screenshots/zh-CN/global-search.png" alt="全局搜索同时显示文件名匹配和高亮的正文命中片段" width="100%"></a>
+
+**筛选搜索结果**　文件夹和全局搜索都支持多选扩展名。在「筛选 → 扩展名」输入 `png pdf`，再点击需要的格式。菜单会显示已选项。点 **×** 只清空关键词，点「清除筛选」则保留关键词。
 
 **切换窗口后**　全局文件名搜索完成后，切换到其他窗口或标签页会暂停结果列表的自动刷新。索引继续记录文件变化，切回来时再一起更新，无需重新输入关键词。
 
@@ -313,7 +315,7 @@ FilesMate 不内置 AI，也不会自动为客户端添加配置。需要时，�
 
 打开 **设置 → MCP 接入**，勾选客户端，点击 **接入所选**。重启所选客户端并按提示授权，然后在那个客户端中提出需求。客户端和模型决定何时调用工具。
 
-有些客户端会在会话开始时启动后台进程 `filesmate-rust.exe --mcp --read-only`，用于获取工具列表。列出工具不会扫描磁盘。首次调用工具或读取资源时才校验已安装的主程序。同一连接复用校验结果，空闲时只等待请求。升级时安装程序会断开当前副本的 MCP 连接。如果客户端没有自动重连，可以重新连接或重启客户端。
+有些客户端会在会话开始时启动后台进程 `filesmate-rust.exe --mcp`，用于获取工具列表。列出工具不会扫描磁盘。首次调用工具或读取资源时才校验已安装的主程序。同一连接复用校验结果，空闲时只等待请求。升级时安装程序会断开当前副本的 MCP 连接。如果客户端没有自动重连，可以重新连接或重启客户端。
 
 **Skill 更新**　原地升级后首次启动 FilesMate，会为仍由本安装管理的客户端更新未经修改的 Skill，保留原语言。自行修改过的内容和已断开的接入保持原样。重启客户端即可重新加载。
 
@@ -323,13 +325,14 @@ FilesMate 不内置 AI，也不会自动为客户端添加配置。需要时，�
 - **分析占用**　一次扫描可同时列出清理候选。同一连接中，搜索和空间快照按大小保留 30、60 或 120 秒，可查看预计占用和剩余时间。任务结束时可用 `release_snapshot` 主动释放，内存不足时也会提前回收。
 - **联动窗口**　允许窗口联动后，可以询问当前标签页、定位文件或打开预览。也可查询标签、收纳箱和回收站。
 - **按标签查找**　试试“找出带有复习标签的文件”。`tags_manage` 支持分页查询。预演本地复制和移动时不会向远端发送文件。
-- **预演整理**　一键接入使用 `--mcp --read-only`。可以预演复制、移动、重命名、按类别归档和移入回收站。服务端拒绝实际写入。只读仍可读取本账户有权访问的本地文件。手动配置可用 `--allowed-root` 限定目录，旧的可写配置不会自动改变。
+- **客户端权限**　新连接默认使用安全操作。进入「设置 → MCP 接入」，点客户端旁边的「权限」，分别选择只读、安全操作或自动操作。自动操作只在指定目录内新建文件夹和复制文件，不覆盖同名文件。旧只读连接保持不变。这些权限只约束 FilesMate 提供的工具。
+- **确认回收**　删除默认关闭。先让客户端预演清理，确有需要时再为它打开「允许移入回收站」。在 FilesMate 核对路径，取消勾选要保留的项目。即使开启自动操作，每次回收也需要本人确认。结果及可用的撤销操作见操作记录。手动配置的 `--read-only` 禁止修改，可用 `--allowed-root` 限定文件操作范围。
 
 **可检测的客户端**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
 
 请先退出 Kivio。接入后重启 Kivio，如有需要，在其中开启工具。 DeepSeek Harness 的接入对当前用户的所有配置档生效。
 
-[![选择外部客户端和只读权限](docs/screenshots/zh-CN/ai-clients.png)](docs/screenshots/zh-CN/ai-clients.png)
+[![外部客户端与权限设置](docs/screenshots/zh-CN/ai-clients.png)](docs/screenshots/zh-CN/ai-clients.png)
 
 <a id="git-workspace"></a>
 
@@ -388,7 +391,7 @@ FilesMate 不内置 AI，也不会自动为客户端添加配置。需要时，�
 
 FilesMate 使用 Rust 开发，通过 GPUI 提供 GPU 加速界面。
 
-[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261216.polish398.md#简体中文)
+[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261216.polish408.md#简体中文)
 
 ## 致谢
 

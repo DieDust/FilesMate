@@ -22,6 +22,7 @@ struct Coordinator {
     operations: Entity<OperationHub>,
     windows: BTreeMap<isize, AnyWindowHandle>,
     registered_window: bool,
+    review_deadline: Option<Instant>,
     memory_release_at: Option<Instant>,
     next_memory_check: Instant,
     was_actively_shown: bool,
@@ -46,16 +47,17 @@ fn tray_text() -> tray::Text {
         exit: fm_settings::localization::tr("退出 FilesMate"),
     }
 }
-pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<fm_settings::single_instance::Primary>>, cx: &mut App) {
+pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<fm_settings::single_instance::Primary>>, review_only:bool, cx: &mut App) {
     // The coordinator can serve tray/hotkey/activation requests with no GPUI windows.
     cx.set_quit_on_last_window_closed(false);
-    let show_tray_icon = settings::entity(cx).read(cx).prefs.runtime.show_tray_icon;
+    let show_tray_icon = !review_only && settings::entity(cx).read(cx).prefs.runtime.show_tray_icon;
     let tray = match Tray::start_visible(tray_text(), show_tray_icon) {
         Ok(tray) => { let _ = NATIVE_STATUS.set(tray.status()); Some(tray) }
         Err(error) => { record(serde_json::json!({"event":"tray_start_failed","error":error.to_string()})); None }
     };
     cx.set_global(Coordinator { activation, mcp_profile: None, mcp_bridge: None, tray, operations, windows: BTreeMap::new(),
-        registered_window: false, last: None, exit_started: None, observed: None, last_tray_config: None, memory_release_at: None,
+        review_deadline: review_only.then(||Instant::now()+Duration::from_secs(12)),
+        registered_window: review_only, last: None, exit_started: None, observed: None, last_tray_config: None, memory_release_at: None,
         next_memory_check: Instant::now() + Duration::from_secs(2),
         was_actively_shown: true,
         last_visible_trim: None,
@@ -71,7 +73,9 @@ pub(crate) fn install_mcp_bridge(settings_dir: &std::path::Path, data_dir: &std:
     cx.global_mut::<Coordinator>().mcp_profile = Some((settings_dir.to_path_buf(), data_dir.to_path_buf()));
     let enabled = crate::mcp::bridge::bridge_enabled_in_prefs(&settings::entity(cx).read(cx).prefs);
     set_mcp_bridge_enabled(enabled, cx);
-    cx.background_executor().spawn(async { crate::mcp::clients::upgrade_managed() }).detach();
+    if cx.global::<Coordinator>().review_deadline.is_none() {
+        cx.background_executor().spawn(async { crate::mcp::clients::upgrade_managed() }).detach();
+    }
 }
 pub(crate) fn set_mcp_bridge_enabled(enabled: bool, cx: &mut App) {
     let Some(c) = cx.try_global::<Coordinator>() else { return; };
@@ -151,6 +155,8 @@ pub(super) fn register(window: AnyWindowHandle, hwnd: isize, cx: &mut App) {
     let c = cx.global_mut::<Coordinator>();
     c.windows.insert(hwnd, window);
     c.registered_window = true;
+    // A normal activation during a prompt transfers lifetime to the user.
+    c.review_deadline=None;
     c.last = Some(hwnd);
     if LAUNCHER_ONLY.swap(false, Ordering::AcqRel) {
         record(serde_json::json!({"event":"launcher_residency_ended","hwnd":hwnd}));
@@ -347,8 +353,16 @@ fn poll(cx: &mut App) {
             crate::mcp::dispatch_gui_call(call, cx);
         }
     }
+    if let Some(deadline)=cx.global::<Coordinator>().review_deadline && !exiting() {
+        if crate::mcp::review::in_progress() || cx.global::<Coordinator>().operations.read(cx).busy {
+            cx.global_mut::<Coordinator>().review_deadline=Some(Instant::now()+Duration::from_secs(2));
+        } else if Instant::now()>=deadline {
+            request_exit(cx);
+            return;
+        }
+    }
     let preferences = &settings::entity(cx).read(cx).prefs;
-    let show_tray_icon = preferences.runtime.show_tray_icon;
+    let show_tray_icon = cx.global::<Coordinator>().review_deadline.is_none() && preferences.runtime.show_tray_icon;
     let left_action = match preferences.tray_left_action() {
         TrayLeftAction::RestoreWindow => tray::LeftAction::RestoreWindow,
         TrayLeftAction::OpenLauncher => tray::LeftAction::OpenLauncher,
@@ -577,6 +591,9 @@ pub(super) fn after_window_closed(cx: &mut App) {
         cx.remove_global::<IndependentSearchWindow>();
     }
     if exiting() || !no_file_windows(cx) { return; }
+    // The decision may have closed its window before the MCP peer has
+    // checked the user's selection or received the operation receipt.
+    if cx.global::<Coordinator>().review_deadline.is_some() {return;}
     match last_file_window_closed(cx) {
         LastWindowClosed::KeepBackground => {
             if !LAUNCHER_ONLY.swap(true, Ordering::AcqRel) {

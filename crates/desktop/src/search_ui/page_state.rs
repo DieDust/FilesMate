@@ -120,6 +120,13 @@ impl<'a> PageStatus<'a> {
         let start = self.offset.min(view.total);
         Some(start..start.saturating_add(view.rows).min(view.total))
     }
+    /// A blank page while refreshing, or an offset past the last row, is not a failed match.
+    pub(crate) fn no_matches(self, owner: u64) -> bool {
+        matches!(self.state, LoadState::Empty | LoadState::Complete)
+            && self.bound_view(owner).is_some_and(|v| {
+                v.total == 0 && v.rows == 0 && matches!(v.state, LoadState::Empty | LoadState::Complete)
+            })
+    }
     pub fn has_rows(self, owner: u64) -> bool {
         self.range(owner).is_some_and(|r| !r.is_empty())
     }
@@ -409,6 +416,29 @@ mod tests {
         assert_eq!(empty.range(9), Some(0..0));
         assert!(!empty.has_rows(9));
         assert!(empty.caption(9).contains("未找到结果"));
+    }
+    #[test]
+    fn only_the_accepted_complete_query_can_show_no_matches() {
+        let mut rows = view(9);
+        rows.total = 0;
+        rows.rows = 0;
+        rows.state = LoadState::Empty;
+        let status = PageStatus {
+            session: 9, query_generation: 2, ticket: Some(rows.ticket),
+            state: &LoadState::Empty, view: Some(&rows), offset: 0,
+        };
+        assert!(status.no_matches(9));
+        assert!(!status.no_matches(10));
+        assert!(!PageStatus { query_generation: 3, ..status }.no_matches(9));
+        assert!(!PageStatus { ticket: None, ..status }.no_matches(9));
+        for state in [LoadState::Unknown, LoadState::Loading, LoadState::Cancelled,
+                      LoadState::Failed("error".into()), LoadState::Partial("partial".into())] {
+            assert!(!PageStatus { state: &state, ..status }.no_matches(9));
+            let partial = ViewSummary { state, ..rows.clone() };
+            assert!(!PageStatus { view: Some(&partial), ..status }.no_matches(9));
+        }
+        let past = ViewSummary { total: 1, ..rows.clone() };
+        assert!(!PageStatus { view: Some(&past), offset: 100, ..status }.no_matches(9));
     }
     #[test]
     fn idle_surface_is_instruction_not_a_successful_empty_search() {

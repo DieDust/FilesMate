@@ -108,6 +108,31 @@ pub(crate) struct TabSnapshot {
     pub query: Option<String>,
     pub sort: String,
     pub blank_cache_anomaly: bool,
+    pub stale_search_anomaly: bool,
+    pub search: Option<SearchState>,
+}
+
+/// Keep the visible draft separate from the accepted query. Event history
+/// stores counts only. Text below participates in the report's privacy switch.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SearchState {
+    pub scope: String,
+    pub descending: bool,
+    pub extensions: String,
+    pub category: String,
+    pub size_filter: bool,
+    pub date_filter: bool,
+    pub editor_query: Option<String>,
+    pub editor_extensions: Option<String>,
+    pub filter_phase: Option<&'static str>,
+}
+
+pub(crate) fn stale_search(active_query:bool,current:bool,stopped:bool,rows:usize)->bool {
+    active_query && !current && stopped && rows>0
+}
+
+impl TabSnapshot {
+    fn anomalous(&self)->bool {self.blank_cache_anomaly || self.stale_search_anomaly}
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -479,14 +504,37 @@ pub(crate) fn ingest_verbose_json(value: &serde_json::Value) {
     } else {
         Category::Window
     };
-    let mut detail = serde_json::to_string(value).unwrap_or_default();
+    let label = match event_name {
+        "folder_filter_edited" => Some("搜索条件已更改"),
+        "folder_filter_requested" => Some("已收到搜索条件"),
+        "folder_filter_capture_failed" => Some("无法恢复之前的选择，将继续筛选"),
+        "folder_filter_deferred" => Some("正在等待输入完成"),
+        "search_clear" => Some("已清除搜索词"),
+        "folder_search_failed" => Some("搜索失败"),
+        "folder_search_submitted" => Some("已提交搜索"),
+        "folder_search_result" => Some("已收到搜索结果"),
+        "folder_search_rejected" | "folder_filter_rejected" => Some("搜索未提交"),
+        "folder_search_cancelled" => Some("已取消搜索"),
+        _ => None,
+    };
+    let category=if category!=Category::Anomaly && (label.is_some() || event_name.starts_with("instant_filter_")) {
+        Category::Directory
+    } else {category};
+    // Preferences include search roots and history. Never put them into a
+    // truncated trace string, where export-time redaction cannot identify them.
+    let mut detail = if event_name == "settings_changed" {
+        format!("revision={}", value.get("revision").and_then(|n| n.as_u64()).unwrap_or_default())
+    } else {
+        serde_json::to_string(value).unwrap_or_default()
+    };
     if let Some((end, _)) = detail.char_indices().nth(360) {
         detail.truncate(end);
         detail.push('…');
     }
     let target = (event_name == "file_operation_captured").then(||
         value.pointer("/request/captured/target/path").and_then(|p| p.as_str()).map(str::to_owned)).flatten();
-    emit(category, event_name, format!("[trace] {event_name}"), detail, target);
+    let summary = label.map(|key|tr(key).to_owned()).unwrap_or_else(||format!("[trace] {event_name}"));
+    emit(category, event_name, summary, detail, target);
 }
 
 pub(crate) fn snapshot_events() -> Vec<DiagEvent> {
@@ -548,6 +596,9 @@ fn sanitize_event(ev: &DiagEvent, mask: bool) -> DiagEvent {
         return ev.clone();
     }
     let mut out = ev.clone();
+    if matches!(out.event.as_str(), "diagnostics.debug_mode" | "settings_changed") {
+        out.detail.clear();
+    }
     if let Some(p) = out.path.as_ref() {
         let masked = mask_path_string(p);
         out.summary = out.summary.replace(p, &masked);
@@ -580,6 +631,12 @@ fn sanitize_windows(windows: &[WindowSnapshot], mask: bool) -> Vec<WindowSnapsho
                     if c.query.is_some() {
                         c.query = Some("[masked]".into());
                     }
+                    if let Some(search)=&mut c.search {
+                        for value in [Some(&mut search.extensions),Some(&mut search.category),
+                            search.editor_query.as_mut(),search.editor_extensions.as_mut()].into_iter().flatten() {
+                            if !value.is_empty() { *value="[masked]".into(); }
+                        }
+                    }
                     c
                 })
                 .collect(),
@@ -610,6 +667,8 @@ pub(crate) fn export_report_to(
         .map(|e| sanitize_event(e, mask_paths))
         .collect();
     let windows = sanitize_windows(live_windows, mask_paths);
+    let stale: Vec<_> = windows.iter().flat_map(|w|&w.tabs)
+        .filter(|tab|tab.stale_search_anomaly).collect();
     let anomalies: Vec<&DiagEvent> = events
         .iter()
         .filter(|e| e.category == Category::Anomaly)
@@ -634,7 +693,9 @@ pub(crate) fn export_report_to(
         "debug_mode": is_debug_mode(),
         "masked_paths": mask_paths,
         "event_count": events.len(),
-        "anomaly_count": anomalies.len(),
+        "anomaly_count": anomalies.len()+stale.len(),
+        "event_anomaly_count": anomalies.len(),
+        "stale_search_count": stale.len(),
         "windows": windows,
     });
     let state_path = dir.join("live-state.json");
@@ -650,10 +711,16 @@ pub(crate) fn export_report_to(
     md.push_str(&localize("- **运行权限**：{}\n", &[("0", (if is_elevated_safe() { tr("管理员") } else { tr("标准用户") }).to_string())]));
     md.push_str(&localize("- **详细调试落盘**：{}\n", &[("0", (if is_debug_mode() { tr("已开启") } else { tr("已关闭") }).to_string())]));
     md.push_str(&localize("- **路径隐私脱敏**：{}\n", &[("0", (if mask_paths { tr("已脱敏") } else { tr("保留原始路径") }).to_string())]));
-    md.push_str(&localize("- **已记录事件**：{} 条（异常告警 **{}** 条）\n\n", &[("0", (events.len()).to_string()), ("1", (anomalies.len()).to_string())]));
+    md.push_str(&localize("- **已记录事件**：{} 条（异常告警 **{}** 条）\n\n", &[("0", (events.len()).to_string()), ("1", (anomalies.len()+stale.len()).to_string())]));
 
     md.push_str(tr("## 1. 异常告警汇总\n\n"));
-    if anomalies.is_empty() {
+    for tab in &stale {
+        let detail=localize("搜索已停止，列表仍保留上一次的 {rows} 项。请重新搜索。",
+            &[("rows",tab.view_rows.to_string())]);
+        md.push_str(&format!("- {} · {} (session={}, generation={})\n",
+            tr("⚠ 搜索结果已失效"),detail,tab.session_id,tab.query_generation));
+    }
+    if anomalies.is_empty() && stale.is_empty() {
         md.push_str(tr("（本轮未检测到异常告警）\n\n"));
     } else {
         for a in anomalies.iter().rev().take(30) {
@@ -678,7 +745,8 @@ pub(crate) fn export_report_to(
             md.push_str("|---|---|---|---|---:|---:|---|---|---|---|\n");
             for t in &w.tabs {
                 let mark = if t.active { "★" } else { "" };
-                let anomaly_flag = if t.blank_cache_anomaly { tr("⚠ 空白缓存") } else { tr("正常") };
+                let anomaly_flag = if t.stale_search_anomaly { tr("⚠ 搜索结果已失效") }
+                    else if t.blank_cache_anomaly { tr("⚠ 空白缓存") } else { tr("正常") };
                 md.push_str(&format!(
                     "| {}{} | {} | `{}` | {} | {} | {} | {:?} | {} | {} | {} |\n",
                     mark,
@@ -718,7 +786,7 @@ pub(crate) fn export_report_to(
     emit(
         Category::Action,
         "diagnostics.export",
-        localize("已导出诊断报告（{} 条事件，{} 条异常）", &[("0", (events.len()).to_string()), ("1", (anomalies.len()).to_string())]),
+        localize("已导出诊断报告（{} 条事件，{} 条异常）", &[("0", (events.len()).to_string()), ("1", (anomalies.len()+stale.len()).to_string())]),
         format!("path={} masked={mask_paths}", dir.display()),
         Some(dir.display().to_string()),
     );
@@ -853,10 +921,10 @@ impl DiagnosticsView {
         }
         let snap = collect_workspace_snapshot(cx);
         let tab_count: usize = snap.iter().map(|w| w.tabs.len()).sum();
-        let blank_tabs: usize = snap
+        let affected_tabs: usize = snap
             .iter()
             .flat_map(|w| &w.tabs)
-            .filter(|t| t.blank_cache_anomaly)
+            .filter(|t| t.anomalous())
             .count();
         let summary_bits: Vec<String> = snap
             .iter()
@@ -879,13 +947,13 @@ impl DiagnosticsView {
             })
             .collect();
         emit(
-            if blank_tabs > 0 {
+            if affected_tabs > 0 {
                 Category::Anomaly
             } else {
                 Category::Action
             },
             "user.mark_issue",
-            localize("★ 用户标记问题时刻（{} 个窗口 / {} 个标签，异常空白标签 {}）", &[("0", (snap.len()).to_string()), ("1", (tab_count).to_string()), ("2", (blank_tabs).to_string())]),
+            localize("★ 用户标记问题时刻（{} 个窗口 / {} 个标签，异常标签 {}）", &[("0", (snap.len()).to_string()), ("1", (tab_count).to_string()), ("2", (affected_tabs).to_string())]),
             summary_bits.join(" | "),
             None,
         );
@@ -949,10 +1017,10 @@ impl Render for DiagnosticsView {
 
         let live_windows = collect_workspace_snapshot(cx);
         let live_tab_count: usize = live_windows.iter().map(|w| w.tabs.len()).sum();
-        let live_blank_count: usize = live_windows
+        let live_issue_count: usize = live_windows
             .iter()
             .flat_map(|w| &w.tabs)
-            .filter(|tab| tab.blank_cache_anomaly)
+            .filter(|tab| tab.anomalous())
             .count();
 
         let make_filter_pill = |id: &'static str, label: String, target: Option<Category>| {
@@ -1397,7 +1465,7 @@ impl Render for DiagnosticsView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .when(live_blank_count > 0, |d| {
+                            .when(live_issue_count > 0, |d| {
                                 d.child(
                                     div()
                                         .px(px(8.))
@@ -1406,7 +1474,7 @@ impl Render for DiagnosticsView {
                                         .bg(rgba((0xef4444 << 8) | 0x20))
                                         .text_size(px(11.5))
                                         .text_color(rgb(0xdc2626))
-                                        .child(localize("检测到 {live_blank_count} 个空白缓存标签", &[("live_blank_count", live_blank_count.to_string())])),
+                                        .child(localize("检测到 {count} 个异常标签页", &[("count", live_issue_count.to_string())])),
                                 )
                             })
                             .when(debug_on, |row| row.child(
@@ -1689,6 +1757,16 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn cancelled_search_with_cached_rows_is_stale_only_when_detached() {
+        // A full row cache can still belong to a previous query.
+        assert!(stale_search(true, false, true, 31));
+        assert!(!stale_search(true, true, true, 31));
+        assert!(!stale_search(true, false, false, 31));
+        assert!(!stale_search(true, false, true, 0));
+        assert!(!stale_search(false, false, true, 31));
+    }
+
+    #[::core::prelude::v1::test]
     fn privacy_mask_preserves_drive_and_extension_deterministically() {
         let a = mask_path_string(r"D:\机密项目\2025.12.27 叶片\250919-063386_叶片及进口罩.dwg");
         let b = mask_path_string(r"D:\机密项目\2025.12.27 叶片\250919-063386_叶片及进口罩.dwg");
@@ -1723,6 +1801,11 @@ mod tests {
             "rows=4 cache=0 path=D:\\Secret\\drawing.dwg",
             Some(r"D:\Secret\drawing.dwg".into()),
         );
+        ingest_verbose_json(&serde_json::json!({
+            "event":"settings_changed","revision":7,
+            "preferences":{"native_filename_roots_v1":["SecretSearchRoot"]}
+        }));
+        emit(Category::Directory,"diagnostics.debug_mode","test","dir=SecretDebugDir",None);
         DEBUG_MODE.store(was_enabled, Ordering::Release);
         let snap = vec![WindowSnapshot {
             hwnd: 12345,
@@ -1755,16 +1838,23 @@ mod tests {
                 query: None,
                 sort: "Name".into(),
                 blank_cache_anomaly: true,
+                stale_search_anomaly:false,
+                search:Some(SearchState {scope:"Subtree".into(),descending:true,extensions:"SecretExt".into(),
+                    category:"SecretCategory".into(),size_filter:false,date_filter:true,
+                    editor_query:Some("SecretKeyword".into()),editor_extensions:Some("SecretFilter".into()),
+                    filter_phase:Some("capture")}),
             }],
         }];
         let out = export_report_to(&tmp, true, &snap).expect("export should succeed");
         let summary = fs::read_to_string(out.join("SUMMARY.md")).expect("SUMMARY.md");
         let events = fs::read_to_string(out.join("events.jsonl")).expect("events.jsonl");
         let state = fs::read_to_string(out.join("live-state.json")).expect("live-state.json");
-        assert!(summary.contains("空白缓存"));
+        assert!(summary.contains(tr("⚠ 空白缓存")));
+        assert!(state.contains("editor_query") && state.contains("[masked]"));
         assert!(!summary.contains("Secret"));
         assert!(!state.contains("Secret"));
         assert!(events.contains("test.blank_cache"));
+        assert!(events.contains("settings_changed") && events.contains("diagnostics.debug_mode"));
         assert!(!events.contains("Secret"));
         let _ = fs::remove_dir_all(&tmp);
     }

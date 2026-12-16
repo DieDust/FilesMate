@@ -603,8 +603,11 @@ pub fn navigation_with_sidebar(
                         .h(px(m.input_height * 0.5))
                         .bg(rgb(t.border)),
                 )
-                  .child(div().flex_1().min_w_0().h(px(m.input_height - 2.)).child(query))
-                  .children(submit.map(|button|div().flex_shrink_0().child(button)))
+                // Keep the scope gutters, but let Clear and Search share a
+                // boundary. Their full button hit regions stay independent.
+                .child(div().flex_1().min_w_0().flex().items_center()
+                    .child(div().flex_1().min_w_0().h(px(m.input_height - 2.)).child(query))
+                    .children(submit.map(|button| div().flex_shrink_0().child(button))))
                   .into_any_element();
     navigation_row(controls, path, Some(search), sidebar_width, t)
 }

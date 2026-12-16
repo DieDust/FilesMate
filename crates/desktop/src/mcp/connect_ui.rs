@@ -1,5 +1,5 @@
 //! Connection state is local to an open Settings tab. No startup scan or background polling.
-use super::clients::{self, Action, Status};
+use super::clients::{self, Action, Grant, Mode, Status};
 use crate::{
     Browser,
     settings_tab::appearance::{SettingsActionState, SettingsUi},
@@ -21,11 +21,20 @@ fn start(page: &Entity<SettingsUi>, action: Action, cx: &mut Context<Browser>) {
         .filter(|row| match action {
             Action::Scan => false,
             Action::Connect => row.selected && row.status.selectable(),
+            Action::Permissions(c) => {
+                row.target.client == c && state.editing.as_ref().is_some_and(|(kind, _)| *kind == c)
+            }
             Action::Disconnect(c) => {
                 state.confirm == Some(c) && row.target.client == c && row.status.removable()
             }
         })
         .cloned()
+        .map(|mut row| {
+            if let Action::Permissions(_) = action {
+                row.proposed = state.editing.as_ref().map(|(_, grant)| grant.clone());
+            }
+            row
+        })
         .collect();
     if action != Action::Scan && chosen.is_empty() {
         return;
@@ -33,6 +42,7 @@ fn start(page: &Entity<SettingsUi>, action: Action, cx: &mut Context<Browser>) {
     page.update(cx, |ui, _| {
         let s = &mut ui.mcp_setup;
         s.busy = true;
+        s.editing = None;
         s.initialized = true;
         s.confirm = None;
         s.message = Some(if action == Action::Scan {
@@ -71,6 +81,7 @@ impl Browser {
         }
         let s = &page.read(cx).mcp_setup;
         let rows = s.rows.clone();
+        let editing = s.editing.clone();
         let (busy, confirm, message) = (s.busy, s.confirm, s.message);
         let count = rows.iter().filter(|r| r.selected).count();
         let t = self.theme.read(cx).clone();
@@ -97,6 +108,7 @@ impl Browser {
         for row in rows {
             let client = row.target.client;
             let id = 897710 + (client as u64) * 4;
+            let access_id = 899000 + (client as u64) * 16;
             let selected = row.selected;
             let removable = row.status.removable();
             let color = if selected || removable {
@@ -110,7 +122,11 @@ impl Browser {
             } else {
                 match row.status {
                     Status::Available => "mcp.client.ready",
-                    Status::Linked => "mcp.client.linked",
+                    Status::Linked => row
+                        .grant
+                        .as_ref()
+                        .map(|g| g.mode.key())
+                        .unwrap_or("mcp.client.changed"),
                     Status::Manual => "mcp.client.manual",
                     Status::AddSkill => "mcp.client.add_skill",
                     Status::Repair => "mcp.client.repair",
@@ -238,6 +254,24 @@ impl Browser {
                     cx,
                 ));
             } else {
+                if let Some(grant) = row.grant.clone() {
+                    let pg = page.clone();
+                    let expanded = editing.as_ref().is_some_and(|(who, _)| *who == client);
+                    line = line.child(self.settings_button(
+                        access_id,
+                        tr("mcp.access.title"),
+                        !busy,
+                        move |_, cx| {
+                            pg.update(cx, |ui, cx| {
+                                ui.mcp_setup.confirm = None;
+                                ui.mcp_setup.message = None;
+                                ui.mcp_setup.editing = (!expanded).then(|| (client, grant.clone()));
+                                cx.notify();
+                            })
+                        },
+                        cx,
+                    ));
+                }
                 if removable {
                     let ask = confirm == Some(client);
                     let b = self.settings_button(
@@ -250,6 +284,7 @@ impl Browser {
                         !busy,
                         move |_, cx| {
                             p.update(cx, |ui, cx| {
+                                ui.mcp_setup.editing = None;
                                 ui.mcp_setup.confirm = if ask { None } else { Some(client) };
                                 cx.notify();
                             })
@@ -259,6 +294,19 @@ impl Browser {
                     line = line.child(b);
                 }
                 list = list.child(line);
+                if let Some((who, g)) = &editing
+                    && *who == client
+                {
+                    list = list.child(self.mcp_permissions(
+                        access_id,
+                        client,
+                        g,
+                        row.grant.as_ref(),
+                        row.link.is_none(),
+                        page.clone(),
+                        cx,
+                    ));
+                }
                 if confirm == Some(client) {
                     let p = page.clone();
                     list = list.child(
@@ -334,6 +382,220 @@ impl Browser {
             width,
             body,
             cx,
+        )
+        .into_any_element()
+    }
+}
+
+fn draft(
+    page: &Entity<SettingsUi>,
+    client: clients::Client,
+    cx: &mut Context<Browser>,
+    change: impl FnOnce(&mut Grant),
+) {
+    page.update(cx, |ui, cx| {
+        if let Some((who, g)) = &mut ui.mcp_setup.editing
+            && *who == client
+        {
+            change(g);
+            cx.notify();
+        }
+    })
+}
+
+impl Browser {
+    fn mcp_permissions(
+        &self,
+        id: u64,
+        client: clients::Client,
+        g: &Grant,
+        old: Option<&Grant>,
+        legacy: bool,
+        page: Entity<SettingsUi>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme.read(cx).clone();
+        let mut card = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(ui_style::CornerRadii::new(&t).control))
+            .border_1()
+            .border_color(rgb(t.border))
+            .bg(ui_style::surface(
+                &t,
+                ui_style::blend(t.accent, t.panel, 0.04),
+            ));
+        let row = || {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .items_center()
+        };
+        let mut modes = row();
+        for (i, mode) in [Mode::ReadOnly, Mode::Safe, Mode::Automatic]
+            .into_iter()
+            .enumerate()
+        {
+            let pg = page.clone();
+            let select = move |_: &mut Browser, cx: &mut Context<Browser>| {
+                draft(&pg, client, cx, |g| {
+                    g.mode = mode;
+                    if mode == Mode::ReadOnly {
+                        g.recycle = false;
+                    }
+                    if mode != Mode::Automatic {
+                        g.folder = None;
+                    }
+                })
+            };
+            let key = id + 1 + i as u64;
+            if g.mode == mode {
+                modes = modes.child(self.settings_primary_button(
+                    key,
+                    tr(mode.key()),
+                    true,
+                    select,
+                    cx,
+                ));
+            } else {
+                modes = modes.child(self.settings_button(key, tr(mode.key()), true, select, cx));
+            }
+        }
+        card = card.child(modes).child(self.settings_note(
+            tr(match g.mode {
+                Mode::ReadOnly => "mcp.access.read_note",
+                Mode::Safe => "mcp.access.safe_note",
+                Mode::Automatic => "mcp.access.auto_note",
+            }),
+            cx,
+        ));
+        if g.mode == Mode::Automatic {
+            let pg = page.clone();
+            let choose = self.settings_button(
+                id + 4,
+                tr("mcp.access.pick"),
+                true,
+                move |_, cx| {
+                    let response = crate::file_dialog::prompt_for_paths(
+                        PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some(tr("mcp.access.pick").into()),
+                        },
+                        cx,
+                    );
+                    let pg = pg.clone();
+                    cx.spawn(async move |_, cx| {
+                        if let Ok(Ok(Some(paths))) = response.await
+                            && let Some(path) = paths.first().cloned()
+                        {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move { Grant::folder(&path) })
+                                .await;
+                            let _ = pg.update(cx, |ui, cx| {
+                                if let Some((who, g)) = &mut ui.mcp_setup.editing
+                                    && *who == client
+                                    && g.mode == Mode::Automatic
+                                {
+                                    match result {
+                                        Ok(f) => {
+                                            g.folder = Some(f);
+                                            ui.mcp_setup.message = None;
+                                        }
+                                        Err(_) => {
+                                            ui.mcp_setup.message = Some("mcp.access.folder_error")
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                },
+                cx,
+            );
+            let mut line = row().child(choose);
+            if let Some(folder) = &g.folder {
+                line = line.child(
+                    self.settings_note(&folder.path.display().to_string(), cx)
+                        .flex_1()
+                        .min_w_0(),
+                );
+            }
+            card = card.child(line);
+        }
+        let pg = page.clone();
+        let toggle = self.settings_toggle_available(
+            id + 5,
+            tr("mcp.access.recycle"),
+            g.recycle,
+            g.mode != Mode::ReadOnly,
+            move |_, cx| {
+                draft(&pg, client, cx, |g| {
+                    if g.mode != Mode::ReadOnly {
+                        g.recycle = !g.recycle
+                    }
+                })
+            },
+            cx,
+        );
+        let d = self.settings_design(cx);
+        card = card.child(self.settings_divider(cx)).child(
+            row()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(d.field))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(tr("mcp.access.recycle")),
+                        )
+                        .child(self.settings_note(tr("mcp.access.recycle_note"), cx)),
+                )
+                .child(toggle),
+        );
+        if legacy {
+            card = card.child(self.settings_note(tr("mcp.access.migrate"), cx));
+        }
+        let can_save = Some(g) != old && (g.mode != Mode::Automatic || g.folder.is_some());
+        let pg = page.clone();
+        card.child(
+            row()
+                .justify_end()
+                .child(self.settings_button(
+                    id + 6,
+                    tr("mcp.client.cancel"),
+                    true,
+                    move |_, cx| {
+                        pg.update(cx, |ui, cx| {
+                            ui.mcp_setup.editing = None;
+                            cx.notify();
+                        })
+                    },
+                    cx,
+                ))
+                .child(self.settings_primary_button(
+                    id + 7,
+                    tr("mcp.access.save"),
+                    can_save,
+                    move |_, cx| start(&page, Action::Permissions(client), cx),
+                    cx,
+                )),
         )
         .into_any_element()
     }

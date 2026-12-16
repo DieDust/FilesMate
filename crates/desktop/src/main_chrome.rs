@@ -250,7 +250,8 @@ impl Browser {
             fm_platform_windows::accessibility::Role::TextInput, title,
             Some(semantic::Route::InputEntity(editor.clone())), Some(field.focus.clone()), frame)
             .value(field.buffer.text.clone()).into_any_element();
-        let submit = (!field.focus.is_focused(w)).then(|| {
+        let query = self.with_search_clear(query, editor.clone(), frame, &theme, cx);
+        let submit = (!editor.read(cx).focus.is_focused(w)).then(|| {
             self.icon_button("search", tr("查询"), move |host, cx| {
                 if host.tabs[host.active].session.id == owner {
                     host.submit_page_global_search(&editor, cx);
@@ -345,6 +346,7 @@ impl Browser {
             Some(semantic::Route::Input(semantic::InputKind::Query)),
             Some(self.query_input.read(cx).focus.clone()),frame)
             .value(self.query_input.read(cx).buffer.text.clone()).into_any_element();
+        let query = self.with_search_clear(query, self.query_input.clone(), frame, &theme, cx);
         let submit = Some(self.icon_button("search",fm_settings::localization::tr("查询"),|s,cx|s.submit_search_panel(cx),cx));
         chrome::navigation_with_sidebar(controls, self.render_path_surface(frame,w,cx),
             self.render_main_search_scope(frame,cx),
@@ -497,6 +499,9 @@ impl Browser {
         } else {
             search_ui::SearchPanel::page_header_query(&panel,frame,w,cx)
         };
+        let query = if let Some(page) = page {
+            self.with_search_clear(query, page.read(cx).visible_query(cx), frame, &theme, cx)
+        } else {query};
         let query_focused = page.is_some_and(|page| page.read(cx).visible_query(cx).read(cx).focus.is_focused(w));
         let mode = page.map(|page| {
             let current = page.read(cx).content_mode(cx);
@@ -548,6 +553,61 @@ impl Browser {
             .when(query_focused, |field| field.border_color(rgb(theme.accent)));
         self.render_query_navigation(self.main_navigation_controls(cx),
             self.main_sidebar_width(width,Density::for_width(width),cx), editor, prefix, query, mode, submit, &theme)
+    }
+    fn with_search_clear(&self, field: AnyElement, editor: Entity<input::Input>,
+        frame: &semantic::Frame, theme: &ThemeSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let tab = &self.tabs[self.active];
+        let session = tab.session.id;
+        let folder = tab.kind == TabKind::Directory;
+        let input = editor.read(cx);
+        if input.buffer.marked.is_some() || (input.buffer.text.is_empty()
+            && !(folder && tab.options.query.as_ref().is_some_and(|query| !query.is_empty()))) {
+            return field;
+        }
+        let clear = self.search_page_action("clear-search", fm_settings::localization::tr("清除搜索"),
+            ui_catalog::Glyph::Close, frame, theme, std::rc::Rc::new(move |host, cx| {
+                if host.tabs[host.active].session.id != session || editor.read(cx).buffer.marked.is_some() { return; }
+                let focus = editor.read(cx).focus.clone();
+                let filtered = host.search_filter_applied();
+                if record_enabled() {
+                    record(serde_json::json!({"event":"search_clear","session":session,
+                        "scope":format!("{:?}",host.tabs[host.active].search_scope),"keep_filters":filtered}));
+                }
+                if folder && !filtered && (host.tabs[host.active].options.query.is_some()
+                    || host.search_panel.read(cx).owns_folder_filter(session)) {
+                    host.clear_search(cx);
+                } else {
+                    // Dedicated global and text search inputs own cancellation and debounce.
+                    editor.update(cx, |input, cx| {
+                        input.buffer = TextBuffer::default();
+                        cx.notify();
+                    });
+                    // Folder editors can be Enter-only. Submit the remaining
+                    // conditions now, using the same validation as typing Enter.
+                    if folder && filtered { host.submit_search_panel(cx); }
+                }
+                // The button disappears during this update. Return focus on the next
+                // frame for pointer, keyboard and accessibility invocation alike.
+                host.restore_list_focus = false;
+                if let Some(handle) = host.session_window {
+                    let owner = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = cx.update_window(handle, |_, window, _| {
+                            window.on_next_frame(move |window, cx| {
+                                if let Some(host) = owner.upgrade() {
+                                    let host = host.read(cx);
+                                    if host.tabs[host.active].session.id == session {
+                                        window.focus(&focus);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+            }), cx);
+        div().size_full().min_w_0().flex().items_center()
+            .child(div().flex_1().min_w_0().h_full().child(field))
+            .child(div().flex_none().child(clear)).into_any_element()
     }
     fn search_page_action(&self, id: &'static str, label: &'static str, icon: ui_catalog::Glyph,
         frame: &semantic::Frame, theme: &ThemeSnapshot, run: semantic::Command, cx: &mut Context<Self>) -> AnyElement {

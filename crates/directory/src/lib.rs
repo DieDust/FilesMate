@@ -1,6 +1,8 @@
 pub mod alphabet_jump;
 use fm_contracts::*;
 pub mod catalog;
+pub mod entry_predicate;
+pub mod local_filter;
 pub mod comparison;
 pub mod folder_size;
 pub mod folder_size_order;

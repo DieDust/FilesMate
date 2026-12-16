@@ -127,6 +127,7 @@ pub fn node(id: &str) -> u64 {
         "theme" => 16,
         "search" => 17,
         "page-clear-folder" => 54150,
+        "clear-search" => 54151,
         "alphabet-locator" => crate::alphabet_rail::TOOLBAR_NODE,
         "scope-dir" => 60,
         "scope-tree" => 61,
@@ -276,6 +277,7 @@ mod tests {
             "Browser source scan did not cover the real host modules"
         );
         assert!(keys.contains("new-tab"));
+        assert!(keys.contains("clear-search"));
         assert!(keys.contains("page-clear-folder"), "the scoped search action must be registered");
         let page = include_str!("host_search_page/mod.rs");
         assert!(page.contains("key: \"search-page-open\"") && page.contains("host.open_global_search_page(cx)"));

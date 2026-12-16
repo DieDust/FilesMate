@@ -15,6 +15,14 @@ fn toolbar_popup_anchor(key: &str, bounds: Bounds<Pixels>) -> Point<Pixels> {
 }
 
 impl Browser {
+    /// Applied filters and an open popup are independent. In particular global
+    /// results remain filtered after dismissing the popup or clearing the text.
+    pub(crate) fn search_filter_applied(&self) -> bool {
+        let tab = &self.tabs[self.active];
+        matches!(tab.kind, TabKind::Directory | TabKind::Search)
+            && tab.options.search.as_ref().is_some_and(|s|
+                s.category.id != "All" || s.conditions != Default::default())
+    }
     pub(crate) fn toolbar_menu_expanded(&self, key: &str, cx: &App) -> Option<bool> {
         if !self.is_primary { return None; }
         let current = self.approved_chrome.current_main == Some(key)

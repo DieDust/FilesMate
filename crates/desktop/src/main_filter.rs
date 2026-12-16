@@ -5,7 +5,7 @@ mod presets;
 #[path="main_filter_latest.rs"]
 mod latest;
 use presets::{SIZE,DATE,clear_visible_filters,preset_label};
-use fm_query::{conditions::{Conditions, SearchQuery}, ordering::{SearchSort, SortColumn}, suggestions::SavedSearch};
+use fm_query::{conditions::{Conditions, SearchQuery}, suggestions::SavedSearch};
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -13,6 +13,21 @@ pub(crate) struct State {
     transition: Option<Transition>,
     compact: BTreeMap<u64,PathBuf>,
     instant: Option<InstantFilter>,
+}
+impl State {
+    pub(crate) fn phase(&self,session:u64)->Option<&'static str> {
+        let state=self.instant.as_ref().filter(|s|s.owner==session)?;
+        Some(match state.phase {
+            InstantPhase::Idle=>"editing", InstantPhase::Readback{..}=>"readback",
+            InstantPhase::Capturing{..}=>"capture", InstantPhase::Waiting{..}=>"results",
+            InstantPhase::Restoring{..}=>"restore",
+        })
+    }
+    pub(crate) fn detach_editor(&mut self) {
+        self.instant = None;
+        self.transition = None;
+        self.draft = None;
+    }
 }
 struct Draft { owner: u64, directory: PathBuf, saved: SavedSearch, adjustment:String }
 struct Transition {
@@ -34,6 +49,7 @@ struct InstantFilter {
 #[derive(Clone)]
 enum InstantPhase {
     Idle,
+    Readback {request:u64,ticket:Ticket},
     Capturing {request:u64,ticket:Ticket,revision:u64,options:ViewOptions},
     Waiting {request:u64,ticket:Ticket,epoch:u64,options:ViewOptions,query_generation:u64},
     Restoring {request:u64,ticket:Ticket,epoch:u64},
@@ -42,7 +58,7 @@ impl InstantPhase {
     fn request(&self)->Option<u64> {
         match self {
             Self::Idle=>None,
-            Self::Capturing{request,..}|Self::Waiting{request,..}|Self::Restoring{request,..}=>Some(*request),
+            Self::Readback{request,..}|Self::Capturing{request,..}|Self::Waiting{request,..}|Self::Restoring{request,..}=>Some(*request),
         }
     }
 }
@@ -58,14 +74,19 @@ fn saved_from_view(tab: &Tab, keyword: String) -> SavedSearch {
                 size:s.conditions.size.clone(),modified:s.conditions.modified.clone()}).unwrap_or_default(),
         },
         category_id:detail.map(|s|s.category.id.clone()).unwrap_or_else(||"All".into()),
-        sort:detail.map(|s|SearchSort {column:SortColumn::from_id(&s.sort).unwrap_or_default(),descending:s.descending})
-            .unwrap_or_else(||SearchSort {column:SortColumn::from_id(options.sort.id()).unwrap_or_default(),descending:options.descending}),
+        sort:crate::directory_sort::folder_order(options),
         scope_id:match tab.search_scope {SearchScope::Directory=>"directory",SearchScope::Subtree=>"subtree",SearchScope::Global=>"global"}.into(),
         directory:tab.session.directory.to_string_lossy().into(),
     }
 }
 
 impl Browser {
+    pub(crate) fn reset_folder_filter_for_clear(&mut self, cx: &mut Context<Self>) {
+        let filter = &mut self.approved_chrome.filter;
+        filter.detach_editor();
+        filter.compact.remove(&self.tabs[self.active].session.id);
+        self.search_panel.update(cx, |panel, cx| panel.end_folder_filter(cx));
+    }
     pub(crate) fn main_filter_is_compact(&self)->bool {
         let tab=&self.tabs[self.active];
         self.approved_chrome.filter.compact.get(&tab.session.id)==Some(&tab.session.directory)
@@ -158,10 +179,11 @@ impl Browser {
         })();
         match candidates {
             Ok(candidates)=>{
-                let selected=fm_query::filter_facets::normalize_extensions(&saved.query.conditions.extensions).unwrap_or_default();
-                for (index,suffix)in candidates.into_iter().enumerate(){let value=suffix.clone();
-                    extensions.push(b.item(69400+index as u64,format!(".{suffix}"),Icon::Tag,true,
-                        Some(selected.contains(&suffix)),move|browser,cx|browser.edit_main_filter_extensions(&value,true,cx)));
+                for (id, suffix, selected) in crate::chrome_ui::menu::extension_choices(
+                    69400, candidates, &saved.query.conditions.extensions,
+                ) {
+                    extensions.push(b.item(id,format!(".{suffix}"),Icon::Tag,true,
+                        Some(selected),move|browser,cx|browser.edit_main_filter_extensions(&suffix,true,cx)));
                 }
                 if extensions.is_empty(){
                     let unknown_legacy = fm_settings::filter_sort_settings::extension_intent(&self.preferences.read(cx).prefs)
@@ -354,10 +376,12 @@ impl Browser {
         self.flush_memory_anchors(cx);
         let tab=&mut self.tabs[self.active];
         tab.cancel_instant_filter_delivery();
-        if tab.cancelled_filter_restoring || tab.cancelled_filter_live {cx.notify();return;}
-        if self.approved_chrome.filter.instant.as_ref().is_some_and(|state|
-            state.memory.is_none() && matches!(state.phase,InstantPhase::Idle)) {
-            self.capture_instant_main_filter(cx);
+        // Do not capture on each IME edit. A complete, validated request
+        // decides whether there is a selection or position worth carrying over.
+        if record_enabled() {
+            record(serde_json::json!({"event":"folder_filter_edited","session":owner,
+                "previous_generation":tab.query_generation,"rows":tab.view.as_ref().map(|v|v.rows),
+                "reason":"draft_changed","scope":format!("{:?}",tab.search_scope),"restore":tab.cancelled_filter_restoring,"readback":tab.cancelled_filter_live}));
         }
         cx.notify();
     }
@@ -366,6 +390,7 @@ impl Browser {
     pub(crate) fn request_instant_main_filter(&mut self,saved:SavedSearch,cx:&mut Context<Self>) {
         let tab=&self.tabs[self.active];
         if !self.search_panel.read(cx).owns_folder_filter(tab.session.id) { return; }
+        self.trace_search_request(self.active, &saved);
         if tab.kind == TabKind::Recycle {
             self.apply_recycle_filter(saved, cx);
             return;
@@ -373,6 +398,7 @@ impl Browser {
         if tab.kind!=TabKind::Directory || tab.sleeping || tab.unavailable {return;}
         if !matches!(saved.scope_id.as_str(),"directory"|"subtree")
             || PathBuf::from(&saved.directory)!=tab.session.directory {
+            record(serde_json::json!({"event":"folder_filter_rejected","session":tab.session.id,"reason":"scope_changed"}));
             self.operation_error(fm_settings::localization::tr("文件夹筛选仅作用于当前栏，请重新打开筛选").into(),cx);
             return;
         }
@@ -387,20 +413,51 @@ impl Browser {
         if !state.latest.queue(saved) {
             self.operation_error(fm_settings::localization::tr("筛选编辑代次已耗尽，请重新打开窗口").into(),cx);return;
         }
-        if self.tabs[self.active].cancelled_filter_restoring || self.tabs[self.active].cancelled_filter_live {return;}
-        if matches!(state.phase,InstantPhase::Idle) {self.submit_instant_main_filter(cx);}
+        self.resume_instant_main_filter(cx);
     }
 
-    /// Resume only the matching, completed control. This does not start a timer or
-    /// submit an invalid editor; a queued valid snapshot still uses Latest::take.
+    /// A pending selection can delay a valid query, never consume it. Re-check
+    /// even after a readback failed or lost its binding (no permit in that case).
     pub(crate) fn resume_instant_main_filter(&mut self,cx:&mut Context<Self>) {
         let tab=&self.tabs[self.active];
-        if tab.cancelled_filter_live || !tab.cancelled_filter_readback_current() {return;}
-        let Some(state)=self.approved_chrome.filter.instant.as_ref().filter(|state|
+        let Some(state)=self.approved_chrome.filter.instant.as_mut().filter(|state|
             state.owner==tab.session.id && state.directory==tab.session.directory
-                && matches!(state.phase,InstantPhase::Idle)) else{return;};
-        if state.memory.is_none() {self.capture_instant_main_filter(cx);}
+                && state.latest.has_pending()
+                && matches!(state.phase,InstantPhase::Idle|InstantPhase::Readback{..})) else{return;};
+        if tab.cancelled_filter_live || tab.cancelled_filter_restoring {
+            if let (InstantPhase::Idle,Some(ticket))=(&state.phase,tab.directory_ticket) {
+                let request=next();
+                state.phase=InstantPhase::Readback{request,ticket};
+                self.instant_main_filter_timeout(request,2,cx);
+            }
+            return;
+        }
+        if let InstantPhase::Readback{ticket,..}=state.phase {
+            if Some(ticket)!=tab.directory_ticket {self.approved_chrome.filter.instant=None;return;}
+            state.phase=InstantPhase::Idle;
+        }
+        let capture=state.memory.is_none() && tab.view.as_ref().is_some_and(|v|
+            Some(v.ticket)==tab.directory_ticket && v.query_generation==tab.query_generation
+            && needs_capture(tab.options.query.is_some(),v.selected,tab.top,tab.memory_selection_queued.is_some()));
+        if capture {self.capture_instant_main_filter(cx);}
         else {self.submit_instant_main_filter(cx);}
+    }
+
+    // Do not replay an expired selection. The same tab, path and source ticket
+    // can still run their newest validated filter without that optional state.
+    fn apply_without_selection(&mut self,ticket:Ticket,reason:&'static str,cx:&mut Context<Self>) {
+        let tab=&self.tabs[self.active];
+        let Some(state)=self.approved_chrome.filter.instant.as_mut() else{return;};
+        if tab.session.id!=state.owner || tab.session.directory!=state.directory
+            || tab.directory_ticket!=Some(ticket) || !state.latest.has_pending() {
+            self.approved_chrome.filter.instant=None;
+            return;
+        }
+        state.memory=None;
+        state.phase=InstantPhase::Idle;
+        record(serde_json::json!({"event":"folder_filter_capture_failed","ticket":ticket,
+            "reason":reason,"recovery":"submit_without_selection"}));
+        self.submit_instant_main_filter(cx);
     }
 
     fn capture_instant_main_filter(&mut self,cx:&mut Context<Self>) {
@@ -409,8 +466,7 @@ impl Browser {
         let Some(state)=self.approved_chrome.filter.instant.as_ref() else{return;};
         if state.owner!=tab.session.id || state.directory!=tab.session.directory {return;}
         let Some(view)=tab.view.as_ref().filter(|view|Some(view.ticket)==tab.directory_ticket) else {
-            // There is no accepted visible selection to preserve during an initial load.
-            // A later valid snapshot can start a fresh query without a restore phase.
+            self.submit_instant_main_filter(cx);
             return;
         };
         let request=next();let ticket=view.ticket;let revision=view.revision;
@@ -427,12 +483,9 @@ impl Browser {
             Ok(())=>{
                 self.approved_chrome.filter.instant.as_mut().unwrap().phase=
                     InstantPhase::Capturing{request,ticket,revision,options};
-                self.instant_main_filter_timeout(request,10,cx);
+                self.instant_main_filter_timeout(request,2,cx);
             }
-            Err(error)=>{
-                self.approved_chrome.filter.instant=None;
-                self.operation_error(fm_settings::localization::validation_error(&error),cx);
-            }
+            Err(_)=>self.apply_without_selection(ticket,"capture_unavailable",cx),
         }
     }
 
@@ -443,21 +496,17 @@ impl Browser {
         let tab=&self.tabs[self.active];
         let state=self.approved_chrome.filter.instant.as_ref().unwrap();
         if state.owner!=tab.session.id || state.directory!=tab.session.directory
-            || tab.directory_ticket!=Some(ticket) || tab.options!=options
-            || tab.view.as_ref().is_none_or(|view|view.ticket!=ticket || view.revision!=revision) {
+            || tab.directory_ticket!=Some(ticket) || tab.options!=options {
             self.approved_chrome.filter.instant=None;
             record(serde_json::json!({"event":"instant_filter_capture_discarded","reason":"context_changed","ticket":ticket,"request":request}));
             return true;
         }
         let memory=match result {
-            Ok(memory) if memory.options==options && memory.root.path==state.directory=>memory.clone(),
-            Ok(_)=>{
-                self.approved_chrome.filter.instant=None;
-                self.operation_error(fm_settings::localization::tr("选择快照与当前目录不一致，筛选未应用").into(),cx);return true;
-            }
-            Err(error)=>{
-                self.approved_chrome.filter.instant=None;
-                self.operation_error(fm_settings::localization::validation_error(error),cx);return true;
+            Ok(memory) if memory.options==options && memory.root.path==state.directory
+                && tab.view.as_ref().is_some_and(|v|v.ticket==ticket && v.revision==revision) => memory.clone(),
+            _=>{
+                self.apply_without_selection(ticket,if result.is_err() {"capture_rejected"} else {"stale_selection"},cx);
+                return true;
             }
         };
         let state=self.approved_chrome.filter.instant.as_mut().unwrap();
@@ -467,17 +516,17 @@ impl Browser {
     }
 
     fn submit_instant_main_filter(&mut self,cx:&mut Context<Self>) {
-        if self.tabs[self.active].cancelled_filter_restoring || self.tabs[self.active].cancelled_filter_live {return;}
         let Some(mut state)=self.approved_chrome.filter.instant.take() else{return;};
         if !matches!(state.phase,InstantPhase::Idle) {
             self.approved_chrome.filter.instant=Some(state);return;
         }
-        let Some((epoch,saved))=state.latest.take() else {
+        let Some((epoch,mut saved))=state.latest.take() else {
             self.approved_chrome.filter.instant=Some(state);return;
         };
         let tab=&self.tabs[self.active];
         if tab.session.id!=state.owner || tab.session.directory!=state.directory
             || tab.kind!=TabKind::Directory || tab.sleeping || tab.unavailable {return;}
+        saved.sort = crate::directory_sort::folder_order(&tab.options);
         // Every accepted edit must create a fresh delivery generation, including a
         // return to identical conditions after an invalid draft cancelled the query.
         self.tabs[self.active].directory_ticket=None;
@@ -569,11 +618,15 @@ impl Browser {
             Timer::after(Duration::from_secs(seconds)).await;
             let _=host.update(cx,|host,cx| {
                 if host.approved_chrome.filter.instant.as_ref().is_some_and(|state|state.phase.request()==Some(request)) {
+                    if let Some(InstantPhase::Capturing{ticket,..}|InstantPhase::Readback{ticket,..})=
+                        host.approved_chrome.filter.instant.as_ref().map(|s|&s.phase) {
+                        host.apply_without_selection(*ticket,"capture_timeout",cx);
+                        return;
+                    }
                     let state=host.approved_chrome.filter.instant.take().unwrap();
                     if host.tabs[host.active].session.id==state.owner
                         && host.tabs[host.active].session.directory==state.directory {
                         host.operation_error(fm_settings::localization::tr(match state.phase {
-                            InstantPhase::Capturing{..}=>"选择快照超时，筛选未应用",
                             InstantPhase::Waiting{..}=>"筛选已提交，结果尚未就绪，未恢复旧选择",
                             _=>"筛选已提交，但选择恢复尚未确认",
                         }).into(),cx);
@@ -581,5 +634,23 @@ impl Browser {
                 }
             });
         }).detach();
+    }
+}
+
+// A flat search at the first row has neither expanded branches nor a position
+// to restore. Never wait for the old actor just to capture an empty selection.
+fn needs_capture(search:bool, selected:usize, top:usize, queued:bool)->bool {
+    !search || selected!=0 || top!=0 || queued
+}
+
+#[cfg(test)]
+mod instant_tests {
+    #[test]
+    fn no_selection_at_search_start_can_submit_even_after_cancellation() {
+        assert!(!super::needs_capture(true,0,0,false));
+        assert!(super::needs_capture(true,1,0,false));
+        assert!(super::needs_capture(true,0,7,false));
+        assert!(super::needs_capture(true,0,0,true));
+        assert!(super::needs_capture(false,0,0,false));
     }
 }

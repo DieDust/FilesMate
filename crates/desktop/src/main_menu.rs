@@ -285,10 +285,10 @@ impl Browser {
                 if key=="filter-menu" {
                     for (owner,placeholder,empty,submit_text,hint) in [
                         (69201,"搜索类别","没有匹配的类别",false,None),
-                        (69206,"搜索或输入扩展名","没有匹配的扩展名，按 Enter 应用输入",true,Some(fm_query::filter_facets::EXTENSION_INPUT_HINT)),
+                        (69206,"输入扩展名，如 png pdf","没有匹配的扩展名，按 Enter 应用输入",true,None),
                         (69202,"搜索大小","没有匹配的大小",false,None),
                         (69203,"搜索日期","没有匹配的日期",false,None),
-                    ]{specs.push(chrome_ui::menu::SecondaryPanel{owner,placeholder:fm_settings::localization::tr(placeholder),empty:fm_settings::localization::tr(empty),hint,submit_text});}
+                    ]{specs.push(chrome_ui::menu::SecondaryPanel{owner,placeholder:fm_settings::localization::tr(placeholder),empty:fm_settings::localization::tr(empty),hint,submit_text,extension_badges:owner==69206});}
                 }
                 menu.configure_secondary(specs,theme,cx);
             });

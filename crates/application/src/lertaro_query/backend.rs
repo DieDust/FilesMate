@@ -639,7 +639,9 @@ pub(super)fn query(_c:&Config,q:&wire::Query,_revision:u64,cancel:&Cancel,intent
  let each = if native || q.directory.is_some() { q.limit } else { (q.limit as usize).div_ceil(sources.len()).max(1) as u32 };
  let per=wire::Query{limit:each,..q.clone()};
  #[cfg(feature = "experimental-native-filename-index")]
- let mut top_hits = native.then(|| super::native::TopHits::new(q)).transpose()?;
+ let mut top_hits = native.then(|| super::native::TopHits::new(q, cancel)).transpose()?;
+ #[cfg(feature = "experimental-native-filename-index")]
+ let order = top_hits.as_ref().map(|top| top.order.clone());
  let results = parallel_reduce(&sources, cancel, |v, stop| {
      let source = key(&v.c);
      let rev = before.iter().find(|stamp| stamp.source == source).ok_or("Source stamp absent")?.revision;
@@ -649,7 +651,8 @@ pub(super)fn query(_c:&Config,q:&wire::Query,_revision:u64,cancel:&Cancel,intent
              return Err("索引已更新，请重新从结果选择范围".into());
          }
      }
-     let Some((revision, hits, matched)) = query_one(&v.c, &per, rev, stop, intent)? else { return Ok(None); };
+     let Some((revision, hits, matched)) = query_one(&v.c, &per, rev, stop, intent,
+         #[cfg(feature = "experimental-native-filename-index")] order.as_deref())? else { return Ok(None); };
      if q.directory.is_some() && revision != rev && !native {
          return Err("目录查询世代已变更，请重新选择范围".into());
      }
@@ -703,8 +706,8 @@ static QUERY:AtomicU64=AtomicU64::new(1);
 #[cfg(feature = "experimental-native-filename-index")]
 pub(super) fn collect_full_query(
     query: &wire::Query, cancel: &Cancel,
-) -> Result<(u64, super::search_rows::Rows, Option<usize>), String> {
-    let order = super::native::entry_order(query)?;
+) -> super::full_search::Batch {
+    let order = super::native::entry_order(query, cancel)?;
     let mut sorter = super::search_rows::Sorter::new(&order);
     let authority = epoch();
     let (sources, before) = statuses(cancel)?;
@@ -752,14 +755,15 @@ pub(super) fn collect_full_query(
     let batch = catalog.history.record(stamps)?;
     catalog.history.verify(batch, &now)?;
     let matched = complete.then(|| rows.len());
-    Ok((batch, rows, matched))
+    Ok((batch, rows, matched, order))
 }
 
-fn query_one(c:&Config,q:&wire::Query,revision:u64,cancel:&Cancel,intent:QueryIntent)->Result<Option<(u64,SourceRows,Option<usize>)>,String>{let(mode,lease,e)=selected(c)?;let answer=match mode{
+fn query_one(c:&Config,q:&wire::Query,revision:u64,cancel:&Cancel,intent:QueryIntent,
+    #[cfg(feature="experimental-native-filename-index")] order:Option<&fm_index::NativeEntryOrder>)->Result<Option<(u64,SourceRows,Option<usize>)>,String>{let(mode,lease,e)=selected(c)?;let answer=match mode{
  Mode::Snapshot=>(revision,SourceRows::Wire(super::transport::query(c,q,revision,cancel)?),None),
  #[cfg(feature="experimental-native-filename-index")]
  Mode::Native(source)=>{
-    let (revision, entries, matched) = source.as_ref().ok_or("Native source is broker-owned")?.query(q,cancel,&lease)?;
+    let (revision, entries, matched) = source.as_ref().ok_or("Native source is broker-owned")?.query_ordered(q,cancel,&lease,order.ok_or("Native query source changed")?)?;
     (revision, SourceRows::Native(entries), matched)
  },
  Mode::Unavailable=>return Err("实时来源不可用，未退回旧索引".into()),

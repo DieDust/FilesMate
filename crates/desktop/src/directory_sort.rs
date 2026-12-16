@@ -1,8 +1,37 @@
 //! UI admission/identity only; complete-set sorting stays in the directory actor.
-use fm_contracts::SortKey;
-use fm_query::ordering::SortColumn;
+use fm_contracts::{SortKey, ViewOptions};
+use fm_query::ordering::{SearchSort, SortColumn};
 use fm_settings::{Column, Preferences};
 use std::path::{Component, Path, Prefix};
+
+// The displayed folder order can change while a filter is open or while
+// its view memory is being captured. A filter must never replay an old sort.
+pub(crate) fn folder_order(options: &ViewOptions) -> SearchSort {
+    SearchSort {
+        column: SortColumn::from_id(options.sort.id()).unwrap_or_default(),
+        descending: options.descending,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn filter_keeps_the_visible_order_after_back_navigation() {
+    let mut options = ViewOptions {
+        sort: SortKey::Size,
+        descending: true,
+        search: Some(fm_contracts::SearchSnapshot {
+            sort: "modified".into(), descending: false, ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(folder_order(&options).column.id(), "size");
+    assert!(folder_order(&options).descending);
+    options.search = None;
+    options.sort = SortKey::Type;
+    options.descending = false;
+    assert_eq!(folder_order(&options).column.id(), "type");
+    assert!(!folder_order(&options).descending);
+}
 
 pub(crate) fn configured(preferences: &Preferences, recursive: bool, search: bool) -> Vec<SortKey> {
     preferences.directory_columns(recursive).iter().copied()
@@ -184,9 +213,10 @@ impl crate::Browser {
             search.sort = sort.id().into();
             search.descending = descending;
         }
-        if let Some(draft) = &mut tab.search_draft {
-            draft.sort.column = fm_query::ordering::SortColumn::from_id(sort.id()).unwrap_or_default();
-            draft.sort.descending = descending;
+        let order = folder_order(&tab.options);
+        if let Some(draft) = &mut tab.search_draft { draft.sort = order; }
+        if tab.kind == crate::TabKind::Directory {
+            self.search_panel.update(cx, |panel, _| panel.sync_folder_order(order));
         }
         self.commit_directory_sort(cx);
     }

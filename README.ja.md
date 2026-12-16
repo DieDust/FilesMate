@@ -5,9 +5,9 @@
 <p align="center">Rust で開発した Windows 11 x64 向けのオープンソースファイルマネージャー</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish398/FilesMate-Rust-Polish398-Upgrade-x64.exe">インストーラー</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish398/FilesMate-Polish398-Portable-x64.zip">ZIP 版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261216.polish398.md#日本語">更新履歴</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Rust-Polish408-Upgrade-x64.exe">インストーラー</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Polish408-Portable-x64.zip">ZIP 版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261216.polish408.md#日本語">更新履歴</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全リリース</a> ·
   <a href="#ダウンロードとビルド">ビルド手順</a>
 </p>
@@ -76,6 +76,8 @@
 ファイル名を忘れても、覚えている一文から探せます。ファイル名、文書の本文、またはその両方を検索すると、対応する文書の抜粋に一致箇所が強調表示されます。
 
 <a href="docs/screenshots/ja-JP/global-search.png"><img src="docs/screenshots/ja-JP/global-search.png" alt="ファイル名の一致と強調表示された本文の抜粋が並ぶ全体検索の結果" width="100%"></a>
+
+**検索結果の絞り込み**　フォルダー内検索と全体検索で「フィルター → 拡張子」を開き、`png pdf` と入力して必要な形式をクリックします。複数選択でき、選んだ形式はメニューに表示されます。**×** でキーワードだけを消せます。「フィルターを解除」を押すとキーワードが残ります。
 
 **ウィンドウの切り替え**　全体検索でファイル名の検索が完了した後、別のウィンドウやタブに切り替えると結果一覧の自動更新を一時停止します。インデックスの更新は続き、戻ったときに変更がまとめて反映されます。
 
@@ -313,7 +315,7 @@ FilesMate に AI は内蔵されていません。必要な場合のみ、選択
 
 **設定 → MCP 連携** でクライアントを選び、接続を確定します。クライアントを再起動して必要な権限を確認し、そのクライアントで依頼してください。ツールを呼び出すかどうかはクライアントとモデルが判断します。
 
-ツール一覧を取得するために、セッションの開始時に `filesmate-rust.exe --mcp --read-only` を起動するクライアントがあります。ツールの一覧を取得してもディスクはスキャンされません。最初のツール呼び出しまたはリソースの読み込み時にインストール済みの実行ファイルを検証します。同じ接続では検証結果を再利用し、待機中はリクエストを待つだけです。更新中は対象の MCP 接続が切断されます。自動で再接続されない場合は、手動で接続し直すかクライアントを再起動してください。
+ツール一覧を取得するために、セッションの開始時に `filesmate-rust.exe --mcp` を起動するクライアントがあります。ツールの一覧を取得してもディスクはスキャンされません。最初のツール呼び出しまたはリソースの読み込み時にインストール済みの実行ファイルを検証します。同じ接続では検証結果を再利用し、待機中はリクエストを待つだけです。更新中は対象の MCP 接続が切断されます。自動で再接続されない場合は、手動で接続し直すかクライアントを再起動してください。
 
 **Skill の更新**　上書きアップグレード後に初めて FilesMate を起動すると、このインストールで管理中のクライアントにある未編集の Skill が元の言語で更新されます。編集済みの内容や解除した接続は変更しません。クライアントを再起動すると反映されます。
 
@@ -323,13 +325,14 @@ FilesMate に AI は内蔵されていません。必要な場合のみ、選択
 - **容量の分析**　一度のスキャンで整理候補も取得できます。検索結果と容量分析の保持時間はサイズに応じて 30、60、120 秒です。推定メモリ使用量と残り時間を確認でき、作業後は `release_snapshot` で解放できます。メモリ不足時には早めに解放されます。
 - **ウィンドウ連携**　連携を許可すると、開いているタブの確認、ファイルの場所の表示、プレビューができます。タグ、コレクション、ごみ箱も確認できます。
 - **タグ検索**　「復習タグの付いたファイルを探して」と頼んでみましょう。`tags_manage` はページ単位で結果を取得できます。ローカルのコピーや移動のプレビューでリモート端末にファイルを送ることはできません。
-- **変更のプレビュー**　自動設定は `--mcp --read-only` を使います。コピー、移動、名前変更、分類、ごみ箱への移動を事前に確認でき、サーバーが書き込みを拒否します。現在のアカウントで読み取れるファイルにはアクセスできます。範囲を限定する場合は手動で `--allowed-root` を指定してください。既存の書き込み可能な設定は変わりません。
+- **クライアント別の権限**　新しい接続は安全操作が既定です。「設定 → MCP 連携」の「権限」で読み取り専用、安全操作、自動操作を選べます。自動操作は指定フォルダー内でのフォルダー作成と上書きなしのファイルコピーに限ります。既存の読み取り専用接続はそのままです。この権限は FilesMate のツールにのみ適用されます。
+- **ごみ箱への移動**　削除は既定でオフです。整理候補をプレビューし、必要に応じて対象クライアントの「ごみ箱への移動を許可」をオンにします。FilesMate でパスを確認し、残す項目のチェックを外します。自動操作でも毎回確認が必要です。結果と元に戻せる操作は操作履歴で確認できます。手動設定の `--read-only` では変更できません。`--allowed-root` で対象範囲を制限できます。
 
 **検出対象のクライアント**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
 
 連携前に Kivio を終了してください。連携後に再起動し、必要に応じて Kivio 側でツールを有効にしてください。 DeepSeek Harness の連携は、現在のユーザーの全プロファイルに適用されます。
 
-[![外部クライアントの選択と読み取り専用の権限](docs/screenshots/ja-JP/ai-clients.png)](docs/screenshots/ja-JP/ai-clients.png)
+[![外部クライアントと権限設定](docs/screenshots/ja-JP/ai-clients.png)](docs/screenshots/ja-JP/ai-clients.png)
 
 <a id="git-workspace"></a>
 
@@ -388,7 +391,7 @@ Git をインストールし、**設定 → 全般** で **Git 連携を有効�
 
 Rust で開発し、GPU アクセラレーション対応の GPUI で画面を描画します。
 
-[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261216.polish398.md#日本語)
+[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261216.polish408.md#日本語)
 
 ## 謝辞
 

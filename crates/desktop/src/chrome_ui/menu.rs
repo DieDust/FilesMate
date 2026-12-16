@@ -16,6 +16,9 @@ pub(crate) use popup_labels::direction_labels;
 mod refresh;
 #[path = "menu_selection.rs"]
 mod selection;
+#[path = "extension_grid.rs"]
+mod extension_grid;
+pub(crate) use extension_grid::extension_choices;
 #[path="secondary_model.rs"]mod secondary_model;
 #[path="menu_secondary.rs"]mod secondary;
 pub(crate) use secondary::Spec as SecondaryPanel;
@@ -103,9 +106,16 @@ pub struct MenuView {
     filter_text: String,
     context_filter: bool,
     filter_subscriptions: Vec<Subscription>,
-    pointer_motion: [Option<Point<Pixels>>; 2],
+    aim: super::menu_aim::Aim,
     panel_regions: Vec<Rect>,
-    deferred_hover: Option<(u64, std::time::Instant)>,
+    deferred_hover: Option<SiblingHover>,
+}
+
+struct SiblingHover{
+    parent:Vec<usize>,owner:usize,index:usize,id:u64,stamp:std::time::Instant,
+}
+fn pointer_rect(b:Bounds<Pixels>)->Rect{
+    Rect{x:b.left().into(),y:b.top().into(),width:b.size.width.into(),height:b.size.height.into()}
 }
 
 // Logical-pixel widths, scoped to this popup. Font, fallbacks, theme revision and DPI invalidate.
@@ -217,7 +227,7 @@ impl MenuView {
             filter_text: String::new(),
             context_filter: false,
             filter_subscriptions: Vec::new(),
-            pointer_motion: [None, None],
+            aim:Default::default(),
             panel_regions: Vec::new(),
             deferred_hover: None,
         }
@@ -329,6 +339,7 @@ impl MenuView {
         self.filter_subscriptions.clear();
         self.panel_tools.clear();self.secondary.clear();self.secondary_source=None;
         self.header_focus=None;self.search_focus=None;
+        self.deferred_hover=None;self.aim.reset();
         self.pointer_tracking=false;
         self.navigation.reset(&self.model);
         self.rows.borrow_mut().clear();
@@ -343,6 +354,7 @@ impl MenuView {
     pub fn replace_commands(&mut self, model: Model, icons: BTreeMap<u64, Icon>, cx: &mut Context<Self>) {
         self.model = model;
         self.icons = icons;
+        self.deferred_hover=None;self.aim.reset();
         self.pointer_tracking=false;
         self.navigation.reset(&self.model);
         self.rows.borrow_mut().clear();
@@ -428,44 +440,42 @@ impl MenuView {
         }
         cx.notify();
     }
-    // Briefly keep the open child while the pointer moves toward its opening.
-    // This only handles moves across another row of the child's owning panel.
-    fn defer_sibling_hover(&mut self, parent: &[usize], index: usize, id: u64, cx: &mut Context<Self>) -> bool {
-        if !self.navigation.branch.starts_with(parent) {
-            return false;
-        }
-        let Some(&owner_index) = self.navigation.branch.get(parent.len()) else { return false; };
-        if owner_index == index {
-            return false;
-        }
-        let mut owner_path = parent.to_vec();
-        owner_path.push(owner_index);
-        let Some(owner) = self.rows.borrow().get(&owner_path).copied() else { return false; };
-        let Some(&child) = self.panel_regions.get(owner_path.len()) else { return false; };
-        let [Some(from), Some(to)] = self.pointer_motion else { return false; };
-        let xy = |p: Point<Pixels>| (f32::from(p.x), f32::from(p.y));
-        let owner = Rect { x: owner.left().into(), y: owner.top().into(), width: owner.size.width.into(), height: owner.size.height.into() };
-        if !super::layout::approaches_open_submenu(xy(from), xy(to), owner, child) {
-            return false;
-        }
-
-        let started = std::time::Instant::now();
-        self.deferred_hover = Some((id, started));
-        let parent = parent.to_vec();
-        cx.spawn(async move |weak, cx| {
-            Timer::after(std::time::Duration::from_millis(200)).await;
-            let _ = weak.update(cx, |menu, cx| {
-                if menu.deferred_hover != Some((id, started)) {
-                    return;
-                }
-                menu.deferred_hover = None;
-                if menu.navigation.branch.get(parent.len()) == Some(&owner_index)
-                    && menu.navigation.branch.starts_with(&parent)
-                {
-                    let outcome = menu.navigation.hover_expected(&menu.model, &parent, index, id, menu.open);
-                    menu.accept(outcome, cx);
-                }
-            });
+    fn finish_sibling(&mut self,cx:&mut Context<Self>){
+        let Some(p)=self.deferred_hover.take() else{return};
+        if !self.open || !self.navigation.branch.starts_with(&p.parent)
+            || self.navigation.branch.get(p.parent.len())!=Some(&p.owner){return}
+        let mut target=p.parent.clone();target.push(p.index);
+        if !self.rows.borrow().get(&target).is_some_and(|bounds|self.aim.over(pointer_rect(*bounds))){return}
+        self.aim.reset();
+        self.navigation_active=false;
+        self.pointer_tracking=self.plain_pointer_enabled();
+        let outcome=self.navigation.hover_expected(&self.model,&p.parent,p.index,p.id,self.open);
+        self.accept(outcome,cx);
+    }
+    fn defer_sibling_hover(&mut self,parent:&[usize],index:usize,id:u64,cx:&mut Context<Self>)->bool{
+        self.deferred_hover=None;
+        if !self.navigation.branch.starts_with(parent){return false}
+        let Some(&owner)=self.navigation.branch.get(parent.len()) else{return false};
+        if owner==index{return false}
+        let path=&self.navigation.branch[..=parent.len()];
+        let Some(bounds)=self.rows.borrow().get(path).copied() else{return false};
+        let Some(&child)=self.panel_regions.get(path.len()) else{return false};
+        let stamp=std::time::Instant::now();
+        if !self.aim.toward(pointer_rect(bounds),child,stamp){return false}
+        self.deferred_hover=Some(SiblingHover{parent:parent.to_vec(),owner,index,id,stamp});
+        // One timer per candidate. Motion extends it without spawning per pixel.
+        cx.spawn(async move|weak,cx|{
+            let mut wait=super::menu_aim::SETTLE;
+            loop{
+                Timer::after(wait).await;
+                let Ok(Some(delay))=weak.update(cx,|menu,cx|{
+                    if !menu.deferred_hover.as_ref().is_some_and(|p|p.stamp==stamp && p.id==id){return None}
+                    if let Some(left)=menu.aim.remaining(std::time::Instant::now()){return Some(left)}
+                    menu.finish_sibling(cx);
+                    None
+                }) else{break};
+                wait=delay;
+            }
         }).detach();
         true
     }
@@ -481,8 +491,15 @@ impl MenuView {
         true
     }
 
+    fn extension_grid(&self, owner: u64, items: &[Item], width: f32) -> Option<extension_grid::Grid> {
+        self.secondary.get(&owner).filter(|s| s.spec.extension_badges).map(|_| {
+            let inner = width - 2. * (super::metrics::popup_padding(&self.theme) + 1.);
+            extension_grid::Grid::new(items, inner, super::metrics(&self.theme).menu_height)
+        })
+    }
+
     fn key(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.deferred_hover = None;
+        self.deferred_hover=None;self.aim.reset();
         self.pointer_tracking=false;
         self.navigation_active=true;
         let owner=self.active_secondary_owner().unwrap_or(0);
@@ -504,7 +521,14 @@ impl MenuView {
             .filter(|_| self.navigation.branch.is_empty() && self.navigation.quick_cursor.is_none())
             .and_then(|index| self.model.items.get(index))
             .and_then(|item| self.presentation_layout().horizontal_target(item.id, key));
-        let outcome = if let Some(id) = horizontal {
+        let items = self.model.at(&self.navigation.branch);
+        let grid = self.panel_regions.get(previous_depth)
+            .and_then(|rect| self.extension_grid(owner, items, rect.width));
+        let target = grid.as_ref().and_then(|g| g.target(items, self.navigation.cursor?, key));
+        let outcome = if let Some(index) = target {
+            self.navigation.cursor = Some(index);
+            Outcome::Changed
+        } else if let Some(id) = horizontal {
             if let Some(index) = self
                 .model
                 .items
@@ -542,7 +566,9 @@ impl MenuView {
                         scroll.set_offset(offset);
                     }
                 } else {
-                    scroll.scroll_to_item(index);
+                    let row = grid.as_ref().filter(|_| self.navigation.branch.len() == previous_depth)
+                        .map_or(index, |g| g.row_index(index));
+                    scroll.scroll_to_item(row);
                 }
             }
         }
@@ -555,6 +581,7 @@ impl MenuView {
     /// Route accessibility Invoke through the exact same enabled-state gate and
     /// submenu state transition as mouse/keyboard. IDs must be unique per model.
     pub fn activate_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.deferred_hover=None;self.aim.reset();
         if !self.open {
             return;
         }
@@ -701,7 +728,17 @@ impl MenuView {
                     return (body_width + m.gap * 2. + 2., body_height + m.gap * 2. + 2.);
                 }
                 RootLayout::Filter { fields, chips, .. } => {
-                    let width = (width + m.gap * 2.).clamp(300., 312.);
+                    // The localized title and scope share one line. Measure them
+                    // together before wrapping chips or placing the child panel.
+                    let header = self.heading.as_ref().map_or(0., |(title, scope)| {
+                        let title = measure(title, super::MenuRoles::LABEL);
+                        let scope = scope.as_deref().map_or(0., |s| {
+                            m.gap + measure(s, super::MenuRoles::SECONDARY)
+                        });
+                        title + scope + 2. * (m.gap + super::metrics::popup_row_padding(t) + 1.)
+                            + m.gap // allow for the semibold title
+                    });
+                    let width = (width + m.gap * 2.).clamp(300., 312.).max(header.ceil().min(400.));
                     // Field wrappers contain full menu rows, which can be taller than chrome inputs.
                     let mut height = fields.len() as f32 * (m.menu_height + m.gap*2.).max(m.input_height)
                         + m.menu_height.max(m.control_height+m.gap)
@@ -817,16 +854,26 @@ impl MenuView {
                 self.submenu_titles.get(&item.id).cloned().map(|title|(title,None)))
         };
         let owner=self.secondary_owner(&path).unwrap_or(0);
+        let grid = self.extension_grid(owner, items, rect.width);
         if let Some((title,subtitle))=heading {
-            content=content.child(div().flex_shrink_0().h(px(m.menu_height+m.gap)).px(px(super::metrics::popup_row_padding(t)))
-                .flex().items_center().gap(px(m.gap)).child(div().min_w_0().flex_1().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+            let count = grid.as_ref()
+                .and_then(|_| self.model.items.iter().find(|i| i.id == owner))
+                .and_then(extension_grid::selection)
+                .map(|values| values.len());
+            content=content.child(div().flex_shrink_0().h(px(m.menu_height+m.gap)).px(px(if grid.is_some() { 2. } else { super::metrics::popup_row_padding(t) }))
+                .flex().items_center().gap(px(m.gap)).child(div().min_w_0()
+                    .when(grid.is_none(), |d| d.flex_1()).truncate().font_weight(FontWeight::SEMIBOLD).child(title))
                 .children(subtitle.map(|text|div().min_w_0().truncate().text_size(px(super::MenuRoles::SECONDARY)).text_color(rgb(t.muted)).child(text)))
+                .when_some(count, |d, count| d.child(div().flex_shrink_0()
+                    .text_size(px(super::MenuRoles::SECONDARY)).text_color(rgb(t.muted))
+                    .child(format!("{} {count}", fm_settings::localization::tr("已选")))))
+                .when(grid.is_some(), |d| d.child(div().flex_1()))
                 .children(self.header_tool(owner,show_tooltips,cx)));
         }
         if let Some(state)=self.secondary.get(&owner){
             content=content.child(div().flex_shrink_0().mb(px(m.gap)).child(state.input.clone()));
             if let Some(hint)=state.spec.hint{content=content.child(div().min_w_0().flex_shrink_0().mb(px(m.gap))
-                .text_size(px(super::MenuRoles::SECONDARY)).text_color(rgb(t.muted)).child(hint));}
+                .text_size(px(super::MenuRoles::SECONDARY)).text_color(rgb(t.muted)).child(fm_settings::localization::tr(hint)));}
         }
         if root {
             if let Some(input) = &self.filter {
@@ -883,7 +930,13 @@ impl MenuView {
                     RootLayout::Filter{fields,..}=>fields.iter().enumerate().find(|(_,(_,id))|*id==item.id)
                         .map(|(index,(label,_))|(index,*label)),_=>None
                 }}else{None};
-                let filter_value = self.search_filter_cards && !root && item.choice;
+                // Only extension choices change their presentation. Command
+                // labels (including the dot) remain intact for filtering and UIA.
+                let extension = grid.as_ref().and_then(|_| extension_grid::suffix(item));
+                let summary = field_label.and_then(|_| self.secondary.get(&item.id))
+                    .filter(|s| s.spec.extension_badges)
+                    .and_then(|_| extension_grid::selection(item));
+                let filter_value = self.search_filter_cards && !root && item.choice && extension.is_none();
                 let filter_field = self.search_filter_cards && field_label.is_some();
                 let direction=root && match &self.root_layout {RootLayout::Sort{directions,..}=>directions.contains(&item.id),_=>false};
                 let footer=root && match &self.root_layout{RootLayout::Filter{reset,apply,..}=>item.id==*reset||item.id==*apply,_=>false};
@@ -897,8 +950,14 @@ impl MenuView {
                     .relative()
                     .h(px(height))
                     .flex_shrink_0()
-                    .w_full()
-                    .px(px(super::metrics::popup_row_padding(t)))
+                    .w_full();
+                let row = if let Some(suffix) = extension {
+                    let focus = self.navigation_active && self.navigation.branch == path
+                        && self.navigation.cursor == Some(index);
+                    let hover = !self.navigation_active;
+                    extension_grid::badge(row, item, suffix, focus, hover, height, t)
+                } else {
+                    row.px(px(super::metrics::popup_row_padding(t)))
                     .flex()
                     .items_center()
                     .gap(px(m.gap))
@@ -962,10 +1021,14 @@ impl MenuView {
                             )
                         })
                         .when_some(field_label,|d,(_,label)|d.child(div().flex_1().min_w(px(super::MenuRoles::LABEL*4.)).truncate().font_weight(FontWeight::MEDIUM).child(label)))
-                        .child(div().when(field_label.is_none(),|d|d.flex_1()).when(field_label.is_some(),|d|d.max_w(px(super::MenuRoles::LABEL*9.))).min_w_0().truncate().when(footer || filter_value,|d|d.text_center())
+                        .child(if let Some(values) = summary.as_deref() {
+                            extension_grid::summary(values, t)
+                        } else {
+                            div().when(field_label.is_none(),|d|d.flex_1()).when(field_label.is_some(),|d|d.max_w(px(super::MenuRoles::LABEL*9.))).min_w_0().truncate().when(footer || filter_value,|d|d.text_center())
                             .when(filter_value && has_icons, |d| d.mr(px(m.glyph_slot + m.gap)))
                             .when(filter_value && !has_icons, |d| d.mx(px(m.command_icon_size + m.gap)))
-                            .child(item.label.clone()))
+                            .child(item.label.clone())
+                        })
                         .when(item.show_choice_mark&&item.choice&&item.selected&&!submenu&&!direction&&field_label.is_none(),|d|
                             d.child(ui_style::glyph(Glyph::Check,m.command_icon_size,t.accent)
                                 .when(filter_value, |g| g.absolute().right(px(super::metrics::popup_row_padding(t)))
@@ -986,19 +1049,22 @@ impl MenuView {
                             ))
                         })
                     })
-                    .child(
+                };
+                let row = row.child(
                         canvas(
                             move |bounds, _, _| {
                                 positions.borrow_mut().insert(capture_path, bounds);
                             },
                             |_, _, _, _| {},
                         )
-                        .absolute()
+                        // Anchor in the row's border box. The default flex
+                        // origin starts after padding and shifts the hit area.
+                        .absolute().left_0().top_0()
                         .size_full(),
                     )
                     .on_hover(cx.listener(move |s, hovered: &bool, _, cx| {
                         if !*hovered {
-                            if s.deferred_hover.is_some_and(|(id, _)| id == click_id) {
+                            if s.deferred_hover.as_ref().is_some_and(|p|p.id == click_id) {
                                 s.deferred_hover = None;
                             }
                             return;
@@ -1037,6 +1103,10 @@ impl MenuView {
                     }))
                     .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
                         s.deferred_hover = None;
+                        s.aim.reset();
+                        if submenu && let Some(pos) = event.mouse_position() {
+                            s.aim.sample((pos.x.into(), pos.y.into()), std::time::Instant::now());
+                        }
                         s.navigation_active = event.is_keyboard();
                         let outcome = s.navigation.invoke_expected(&s.model, &click_path, index, click_id, s.open);
                         s.accept(outcome, cx);
@@ -1086,6 +1156,8 @@ impl MenuView {
                     ),
             );
         }
+        // Put the rail in the popup padding so filtering never shifts the columns.
+        let rail_offset = if grid.is_some() && padding >= 5. { 2. } else { -3. };
         let mut list =
             div()
                 .id(("menu-panel-scroll", panel_index))
@@ -1095,16 +1167,12 @@ impl MenuView {
                 .track_scroll(&self.scrolls[panel_index])
                 .flex()
                 .flex_col()
-                .children(super::popovers::compose_rows(
-                    if root {
-                        self.presentation_layout()
-                    } else {
-                        &RootLayout::Commands
-                    },
-                    items,
-                    rendered,
-                    t,
-                )).into_any_element();
+                .children(if let Some(grid) = grid {
+                    grid.compose(items, rendered)
+                } else {
+                    let layout = if root { self.presentation_layout() } else { &RootLayout::Commands };
+                    super::popovers::compose_rows(layout, items, rendered, t)
+                }).into_any_element();
         for (_,group) in radio_groups {list=group.finish(list);}
         content=content.child(list);
         // Paint a visible scroll rail from the actual laid-out viewport. Reading
@@ -1130,7 +1198,7 @@ impl MenuView {
             if !rail { return; }
             let geometry = crate::scrollbar::Geometry::new(view, view + overflow);
             let top = geometry.thumb_top(-f32::from(scroll.offset().y));
-            let left = bounds.right() - px(3.);
+            let left = bounds.right() + px(rail_offset);
             let rail_bounds=Bounds::new(point(left,bounds.top()),size(px(3.),bounds.size.height));
             let alpha = crate::scrollbar::quiet_opacity(("menu-rail-fade", panel_index),
                 bounds, reduce_motion, window, cx);
@@ -1262,7 +1330,17 @@ impl Render for MenuView {
             let owner=at.and_then(|at|self.model.at(&parent_path).get(at)).map(|item|item.id);
             let managed=owner.and_then(|owner|self.secondary.get(&owner));
             let desired=if let Some(state)=managed{let m=super::metrics(&self.theme);
-                secondary_model::extent(self.model.at(&path).len(),m.menu_height,m.input_height,m.gap,state.spec.hint.is_some(),viewport)
+                let items = self.model.at(&path);
+                let extent = |count, bounds| secondary_model::extent(count, m.menu_height,
+                    m.input_height, m.gap, super::metrics::popup_padding(&self.theme),
+                    state.spec.hint.is_some(), bounds);
+                let (width, one) = extent(1, (viewport.0, f32::MAX));
+                if let Some(grid) = self.extension_grid(state.spec.owner, items, width) {
+                    let height = one - m.menu_height + grid.body_height();
+                    (width, height.min((viewport.1 - 16.).max(1.)))
+                } else {
+                    extent(items.len(), viewport)
+                }
             }else{(width+delta,height+delta+if has_heading{super::metrics(&self.theme).menu_height+super::metrics(&self.theme).gap}else{0.})};
             let rect = if let (true, Some(owner)) = (self.stable_root_position, owner) {
                 let level = path.len() - 1;
@@ -1339,8 +1417,12 @@ impl Render for MenuView {
                 let pointer_owner = pointer_owner.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
-                        let _ = pointer_owner.update(cx, |menu, _| {
-                            menu.pointer_motion = [menu.pointer_motion[1], Some(event.position)];
+                        let _ = pointer_owner.update(cx, |menu, cx| {
+                            let now=std::time::Instant::now();
+                            menu.aim.sample((event.position.x.into(),event.position.y.into()),now);
+                            if menu.deferred_hover.is_some() && menu.aim.remaining(now).is_none(){
+                                menu.finish_sibling(cx);
+                            }
                         });
                     }
                 });

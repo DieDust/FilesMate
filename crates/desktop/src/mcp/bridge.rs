@@ -39,6 +39,8 @@ pub(crate) fn bridge_enabled_in_prefs(prefs: &fm_settings::Preferences) -> bool 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum BridgeRequest {
+    Review{request:super::policy::Review},
+    ReviewCheck{id:String,commit:bool,abandon:bool},
     WorkspaceStatus,
     OpenFolder { path: String, split: bool },
     RevealFile { path: String },

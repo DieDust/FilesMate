@@ -8,6 +8,25 @@ impl SearchPanel {
         if unchanged && self.gate.retarget_presentation(before,&after,marked,pending) {cx.notify();}
         else {self.stage_or_submit(cx);}
     }
+    pub(crate) fn end_folder_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_only = false;
+        self.recycle_filter = false;
+        self.local_scope_owner = None;
+        self.filter_checkpoint = None;
+        self.set_active(false, cx);
+        self.debounce = None;
+        self.gate.invalidate();
+    }
+
+    pub(crate) fn sync_folder_order(&mut self, sort: fm_query::ordering::SearchSort) {
+        self.draft.sort = sort;
+        if let Some(accepted) = &mut self.committed { accepted.sort = sort; }
+        if let Some(checkpoint) = &mut self.filter_checkpoint { checkpoint.sort = sort; }
+    }
+
+    pub(crate) fn draft_extensions(&self,cx:&App)->String {
+        self.extensions.read(cx).buffer.text.clone()
+    }
     pub(crate) fn is_folder_filter(&self)->bool {self.filter_only}
     pub(crate) fn folder_popup_open(&self)->bool {self.filter_only && self.popup.is_some()}
     pub(crate) fn preserves_folder_editor(&self,session:u64,directory:&std::path::Path)->bool {

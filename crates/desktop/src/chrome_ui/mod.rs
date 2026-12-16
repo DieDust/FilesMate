@@ -8,6 +8,7 @@ pub(crate) mod key_policy;
 pub mod drive_identity;
 pub mod layout;
 pub mod menu;
+mod menu_aim;
 mod metrics;
 pub(crate) use metrics::address_bookmark_fits;
 pub mod model;

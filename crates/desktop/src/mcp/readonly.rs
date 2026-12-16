@@ -25,7 +25,7 @@ fn access(name: &str) -> Access {
         "batch_transfer" => Preview("Preview a copy or move. No files will change."),
         "batch_organize" => Preview("Plan folder organization without moving any files."),
         "batch_rename" => Preview("Preview new names and conflicts without renaming files."),
-        "recycle_files" => Preview("Preview recycling without deleting or moving files."),
+        "recycle_files" => Preview("Preview only. For requested deletion, relay recycle_hint from workspace_status(view=permissions). Never bypass the restriction."),
         "recycle_bin_manage" => Actions(&["list"], "List items in the Recycle Bin."),
         "collection_manage" => Actions(&["list"], "List items in the FilesMate Collection."),
         "tags_manage" => Actions(

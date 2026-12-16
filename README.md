@@ -5,9 +5,9 @@
 <p align="center">An open-source file manager for Windows 11 x64, built with Rust.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish398/FilesMate-Rust-Polish398-Upgrade-x64.exe">Installer</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish398/FilesMate-Polish398-Portable-x64.zip">Portable ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261216.polish398.md#english">What’s new</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Rust-Polish408-Upgrade-x64.exe">Installer</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Polish408-Portable-x64.zip">Portable ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261216.polish408.md#english">What’s new</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">Releases</a> ·
   <a href="#download-and-build">Build</a>
 </p>
@@ -76,6 +76,8 @@ Press <kbd>Ctrl+L</kbd> to edit the full path or paste a location. Use the mouse
 Remember a sentence but forgot the filename? Search document text, filenames or both. Global search highlights matching passages in supported documents so you can pick the right result before opening it.
 
 <a href="docs/screenshots/en-US/global-search.png"><img src="docs/screenshots/en-US/global-search.png" alt="Global search with filename matches and highlighted excerpts from matching documents" width="100%"></a>
+
+**Filter search results**  In a folder or global search, open **Filters → Extension** and type `png pdf` to find both formats. Click either or both to apply them. The menu shows your selections. Use **×** to clear the keywords and keep the filters, or **Clear filters** to keep the keywords.
 
 **Switching windows**  Once a global filename search finishes, switching tabs or windows pauses automatic refreshes of the results. Indexing continues. When you return, the list catches up without running a new search for every file change.
 
@@ -313,7 +315,7 @@ FilesMate has no built-in AI. It provides local file tools through MCP. No exter
 
 In **Settings → MCP connections**, select a client and choose **Connect selected**. Restart the client and follow its permission prompts. Make requests in that client. The client and model decide when to call a tool.
 
-Some clients start a background process (`filesmate-rust.exe --mcp --read-only`) when a session opens so they can list the tools. Listing the tools does not scan your drives. The first tool call or resource read triggers the installed app’s integrity check. The connection reuses that result and waits quietly between requests. Setup disconnects this copy’s MCP sessions during upgrades. If your client stays disconnected afterward, reconnect it or restart the client.
+Some clients start a background process (`filesmate-rust.exe --mcp`) when a session opens so they can list the tools. Listing the tools does not scan your drives. The first tool call or resource read triggers the installed app’s integrity check. The connection reuses that result and waits quietly between requests. Setup disconnects this copy’s MCP sessions during upgrades. If your client stays disconnected afterward, reconnect it or restart the client.
 
 **Skill updates.** On the first launch after an in-place upgrade, FilesMate updates its unmodified Skill for clients still connected to this installation. It keeps the original language and leaves custom or disconnected setups alone. Restart the client to load the new guide.
 
@@ -323,13 +325,14 @@ Some clients start a background process (`filesmate-rust.exe --mcp --read-only`)
 - **Disk usage.** Get cleanup candidates with a single scan. Search and space snapshots last 30, 60 or 120 seconds by size. Check estimated memory and lifetime, then call `release_snapshot` when finished. Low memory can evict snapshots earlier.
 - **Use the desktop.** With window integration enabled, ask about open tabs, reveal a file or preview it. You can also look up tags, the Collection and the Recycle Bin.
 - **Search by tag.** Try “Find files tagged Revision.” `tags_manage` supports paginated results. Local copy and move previews cannot send files to remote devices.
-- **Preview changes.** Automatic setup uses `--mcp --read-only`. Plan copies, moves, renames, grouping and recycling. The server blocks writes. Read-only clients can still read files accessible to your account. Set `--allowed-root` manually to limit scope. Existing writable configurations stay unchanged.
+- **Client permissions**　New connections start in Safe mode. Under **Settings → MCP connections → Permissions**, choose read-only, Safe or Automatic for each client. Automatic mode only creates folders and copies files without overwriting within a folder you choose. Existing read-only links stay read-only. These settings govern FilesMate tools, not other access the client has on your computer.
+- **Recycle with confirmation**　Deletion starts off. Ask the client to preview a cleanup first. Enable **Allow moving to Recycle Bin** for that client to proceed. Check the paths in FilesMate and uncheck anything to keep. Each request needs your confirmation, even in Automatic mode. Check operation history for results and available undo actions. Manual `--read-only` connections cannot make changes. Use `--allowed-root` to limit the scope of file tools.
 
 **Detected client types**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
 
 Quit Kivio before connecting. Restart it afterward and enable tools in Kivio if needed. Connecting DeepSeek Harness applies to all profiles for the current user.
 
-[![External clients and read-only permissions](docs/screenshots/en-US/ai-clients.png)](docs/screenshots/en-US/ai-clients.png)
+[![External clients and permissions](docs/screenshots/en-US/ai-clients.png)](docs/screenshots/en-US/ai-clients.png)
 
 <a id="git-workspace"></a>
 
@@ -388,7 +391,7 @@ FilesMate runs on **Windows 11 x64**.
 
 FilesMate is written in Rust and uses GPUI for GPU-accelerated rendering.
 
-[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261216.polish398.md#english)
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261216.polish408.md#english)
 
 ## Credits
 

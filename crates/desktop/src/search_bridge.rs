@@ -68,6 +68,9 @@ impl Browser {
         if !self.is_primary || self.tabs[index].kind != TabKind::Directory { return; }
         if index == self.active { self.suspend_view_thumbnails(cx); }
         let folder_scope = self.default_folder_search_scope(cx);
+        if index == self.active {
+            self.reset_folder_filter_for_clear(cx);
+        }
         let t = &mut self.tabs[index];
         let previous_scope = t.search_scope;
         t.task.cancel();
@@ -75,6 +78,11 @@ impl Browser {
         t.session.begin(Lane::Preview);
         t.options.query = None;
         t.options.search = None;
+        t.options.query_subtree = false;
+        t.options.query_case = false;
+        t.options.query_path = false;
+        t.options.query_regex = false;
+        t.options.query_extended = false;
         t.options.query_offset = 0;
         t.search_scope = folder_scope;
         t.search_draft = None;
@@ -115,6 +123,11 @@ impl Browser {
         cx.notify();
     }
     pub(super) fn cancel_search_only(&mut self, cx: &mut Context<Self>) {
+        if self.is_primary && self.tabs[self.active].keep_listing_on_escape() { return; }
+        self.stop_search_for_edit("cancel",cx);
+    }
+    pub(super) fn stop_search_for_edit(&mut self, reason: &'static str, cx: &mut Context<Self>) {
+        self.trace_search_stop(self.active, reason);
         if !self.is_primary {self.quick_folder.cancel_intents();}
         let t = &mut self.tabs[self.active];
         t.task.cancel();
@@ -122,6 +135,24 @@ impl Browser {
         t.session.cancel(Lane::Directory);
         t.session.state = LoadState::Cancelled;
         cx.notify();
+    }
+    pub(super) fn trace_search_stop(&self, index: usize, reason: &'static str) {
+        if !record_enabled() { return; }
+        let tab=&self.tabs[index];
+        record(serde_json::json!({"event":if reason=="draft_changed" {"folder_filter_edited"} else {"folder_search_cancelled"},
+            "session":tab.session.id,"scope":format!("{:?}",tab.search_scope),
+            "previous_generation":tab.query_generation,"reason":reason,
+            "ticket":tab.directory_ticket,"rows":tab.view.as_ref().map(|v|v.rows)}));
+    }
+    pub(super) fn trace_search_request(&self, index: usize, saved: &SavedSearch) {
+        if !record_enabled() { return; }
+        let tab=&self.tabs[index];
+        let conditions=&saved.query.conditions;
+        record(serde_json::json!({"event":"folder_filter_requested","session":tab.session.id,
+            "generation":tab.query_generation,"scope":saved.scope_id,"query_chars":saved.query.text.chars().count(),
+            "extensions":conditions.extensions.split(';').filter(|s|!s.is_empty()).count(),
+            "category":saved.category_id!="All","size":!conditions.size.is_empty(),"date":!conditions.modified.is_empty(),
+            "selected":tab.view.as_ref().map(|v|v.selected)}));
     }
     pub(super) fn stash_search_draft(&mut self, cx: &mut Context<Self>) {
         if self.tabs[self.active].kind == TabKind::Directory {
@@ -170,7 +201,13 @@ impl Browser {
                         column: SortColumn::from_id(&s.sort).unwrap_or_default(),
                         descending: s.descending,
                     })
-                    .unwrap_or_else(|| prefs.sort_value().unwrap_or_default()),
+                    .unwrap_or_else(|| {
+                        if self.is_primary && t.search_scope != SearchScope::Global {
+                            crate::directory_sort::folder_order(&t.options)
+                        } else {
+                            prefs.sort_value().unwrap_or_default()
+                        }
+                    }),
                 scope_id: match t.search_scope {
                     SearchScope::Directory => "directory",
                     SearchScope::Subtree => "subtree",
@@ -180,6 +217,14 @@ impl Browser {
                 directory: t.session.directory.to_string_lossy().into(),
             }
         });
+        // The editor is shared by the whole window. Only its original tab and
+        // directory may keep the live filter transaction (even for identical paths).
+        if self.search_panel.read(cx).is_folder_filter()
+            && !self.search_panel.read(cx).preserves_folder_editor(t.session.id, &t.session.directory)
+        {
+            self.approved_chrome.filter.detach_editor();
+            self.search_panel.update(cx, |panel, cx| panel.end_folder_filter(cx));
+        }
         self.search_panel.update(cx, |panel, cx| {
             let _ = panel.preferences(&prefs, cx);
             panel.restore(search_ui::quick_scope::normalize(!self.is_primary, saved), cx);
@@ -215,6 +260,9 @@ impl Browser {
 
     pub(super) fn submit_search_request(&mut self, saved: SavedSearch, remember: bool, cx: &mut Context<Self>) {
         let saved = search_ui::quick_scope::normalize(!self.is_primary, saved);
+        if !self.is_primary || (saved.scope_id != "global" && !self.listing_filter_active(cx)) {
+            self.trace_search_request(self.active, &saved);
+        }
         // The main folder search box is a directory-name filter unless the user
         // supplies advanced conditions. Global ranking preferences are not an
         // explicit request to change that folder filter's matching or ordering.
@@ -356,7 +404,7 @@ impl Browser {
             t.options.query_path = saved.query.flags.match_path;
             t.options.query_regex = saved.query.flags.regex;
             t.options.query_extended = saved.query.flags.extended;
-            if plain_folder_filter {
+            if self.is_primary && t.kind == TabKind::Directory && requested != SearchScope::Global {
                 t.options.sort = SortKey::from_id(&snapshot.sort).unwrap_or(t.options.sort);
                 t.options.descending = snapshot.descending;
             }

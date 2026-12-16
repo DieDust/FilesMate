@@ -1,13 +1,14 @@
-//! Map only equivalent current-folder semantics to the existing directory actor.
+//! Admit root-bounded folder filters through the ordinary directory actor.
 use fm_contracts::*;
 pub(super) fn prepare(mut o:ViewOptions)->Result<ViewOptions,String>{
- if o.query.as_ref().is_none_or(|q|q.is_empty()) {return Err("请输入当前文件夹搜索词".into());}
- if o.query_case||o.query_path||o.query_regex||o.query_extended||!o.filter.is_empty(){return Err("本地搜索暂不支持这些匹配选项；条件未被忽略".into());}
- if let Some(s)=o.search.take(){
-  if !s.conditions.folder.is_empty()||!s.conditions.extensions.is_empty()||!s.conditions.size.is_empty()||!s.conditions.modified.is_empty()||s.category.builtin.as_deref()!=Some("All")||!s.category.extensions.is_empty()||!s.hidden.is_empty()||!s.include_executables||s.ranking!=SearchRanking::default()||!s.usage.is_empty(){return Err("本地搜索暂不支持这些筛选或排名条件；条件未被忽略".into());}
-  o.sort=SortKey::from_id(&s.sort).ok_or("不支持的本地排序")?;o.descending=s.descending;
+ if let Some(detail)=&o.search {
+  fm_directory::local_filter::validate(&o)?;
+  o.sort=SortKey::from_id(&detail.sort).ok_or("不支持的本地排序")?;
+  o.descending=detail.descending;
+ } else {
+  if o.query.as_ref().is_none_or(|q|q.is_empty()) {return Err("请输入当前文件夹搜索词".into());}
+  fm_directory::service::check_scoped_options(&o)?;
  }
- fm_directory::service::check_scoped_options(&o)?;
  Ok(o)
 }
 #[cfg(test)] mod tests{

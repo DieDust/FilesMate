@@ -14,6 +14,10 @@ use std::{
 };
 
 mod deletion_history;
+#[cfg(all(windows, feature = "experimental-native-filename-index"))]
+mod search_order;
+#[cfg(all(windows, feature = "experimental-native-filename-index"))]
+pub(crate) use search_order::search_tag_keys;
 pub(crate) mod profile_backup;
 pub use deletion_history::TagDeletion;
 
