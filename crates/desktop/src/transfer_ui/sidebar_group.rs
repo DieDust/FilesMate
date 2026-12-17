@@ -92,8 +92,7 @@ impl Browser {
                 );
             })
             .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
-                let paths = s.drag_source_paths(drag);
-                s.quick_drop_paths_to_default_or_hub(paths, cx);
+                    s.quick_drop_selection(drag, cx);
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
@@ -112,8 +111,8 @@ impl Browser {
             for (idx, peer) in snapshot.nearby_peers().enumerate() {
                 let peer_id = peer.id.clone();
                 let source = RemoteSource::FmLink { peer_id: peer.id.clone() };
-                let peer_id_drop = peer.id.clone();
-                let peer_id_ext = peer.id.clone();
+                let drop_target = super::Endpoint::device(peer);
+                let external_target = drop_target.clone();
                 let drag_hint = format!(
                     "{}{}",
                     l10n("发送到 ", "傳送到 ", "Send to ", "送信先: "),
@@ -214,12 +213,12 @@ impl Browser {
                         cx.stop_propagation();
                     }))
                     .on_drop(cx.listener(move |s, drag: &FileDrag, _, cx| {
-                        let paths = s.drag_source_paths(drag);
-                        s.send_paths_to_peer(peer_id_drop.clone(), paths, None, cx);
+                            s.drop_files_to_endpoint(drag, drop_target.clone(), cx);
                         cx.stop_propagation();
                     }))
                     .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                        s.send_paths_to_peer(peer_id_ext.clone(), crate::external_drag::transfer_drop_paths(paths, cx), None, cx);
+                            let files = crate::external_drag::transfer_drop_paths(paths, cx);
+                            s.drop_to_endpoint(external_target.clone(), files, cx);
                         cx.stop_propagation();
                     }));
                 rows.push(
@@ -246,8 +245,8 @@ impl Browser {
             let webdavs = self.preferences.read(cx).prefs.transfer.webdav_servers.clone();
             for (idx, srv) in webdavs.iter().enumerate() {
                 let sid = srv.id.clone();
-                let sid_drop = srv.id.clone();
-                let sid_ext = srv.id.clone();
+                let drop_target = super::Endpoint::dav(srv);
+                let external_target = drop_target.clone();
                 let drag_hint = format!(
                     "{}{} (WebDAV)",
                     l10n("上传到 ", "上傳到 ", "Upload to ", "アップロード先: "),
@@ -317,12 +316,12 @@ impl Browser {
                             cx.stop_propagation();
                         }))
                         .on_drop(cx.listener(move |s, drag: &FileDrag, _, cx| {
-                            let paths = s.drag_source_paths(drag);
-                            s.upload_paths_to_webdav(sid_drop.clone(), paths, None, cx);
+                            s.drop_files_to_endpoint(drag, drop_target.clone(), cx);
                             cx.stop_propagation();
                         }))
                         .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                            s.upload_paths_to_webdav(sid_ext.clone(), crate::external_drag::transfer_drop_paths(paths, cx), None, cx);
+                            let files = crate::external_drag::transfer_drop_paths(paths, cx);
+                            s.drop_to_endpoint(external_target.clone(), files, cx);
                             cx.stop_propagation();
                         }))
                         .into_any_element(),
@@ -333,8 +332,8 @@ impl Browser {
             let sftps = self.preferences.read(cx).prefs.transfer.sftp_servers.clone();
             for (idx, srv) in sftps.iter().enumerate() {
                 let sid = srv.id.clone();
-                let sid_drop = srv.id.clone();
-                let sid_ext = srv.id.clone();
+                let drop_target = super::Endpoint::Sftp(srv.clone());
+                let external_target = drop_target.clone();
                 let drag_hint = format!(
                     "{}{} (SFTP)",
                     l10n("上传到 ", "上傳到 ", "Upload to ", "アップロード先: "),
@@ -404,12 +403,12 @@ impl Browser {
                             cx.stop_propagation();
                         }))
                         .on_drop(cx.listener(move |s, drag: &FileDrag, _, cx| {
-                            let paths = s.drag_source_paths(drag);
-                            s.upload_paths_to_sftp(sid_drop.clone(), paths, None, cx);
+                            s.drop_files_to_endpoint(drag, drop_target.clone(), cx);
                             cx.stop_propagation();
                         }))
                         .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                            s.upload_paths_to_sftp(sid_ext.clone(), crate::external_drag::transfer_drop_paths(paths, cx), None, cx);
+                            let files = crate::external_drag::transfer_drop_paths(paths, cx);
+                            s.drop_to_endpoint(external_target.clone(), files, cx);
                             cx.stop_propagation();
                         }))
                         .into_any_element(),
@@ -487,8 +486,7 @@ impl Browser {
                     cx.stop_propagation();
                 }))
                 .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
-                    let paths = s.drag_source_paths(drag);
-                    s.quick_drop_paths_to_default_or_hub(paths, cx);
+                    s.quick_drop_selection(drag, cx);
                     cx.stop_propagation();
                 }))
                 .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
@@ -620,8 +618,9 @@ impl Browser {
                     cx.stop_propagation();
                 }))
                 .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
-                    let paths = s.drag_source_paths(drag);
-                    s.start_web_drop_with_paths(paths, cx);
+                    s.prepare_transfer(
+                        Ok(Some(super::TransferSource::drag(drag))), cx, Self::start_web_drop_with_paths,
+                    );
                     cx.stop_propagation();
                 }))
                 .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {

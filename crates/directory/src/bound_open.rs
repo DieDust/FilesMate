@@ -20,6 +20,29 @@ mod tests {
     #[test]fn identity_and_path_are_both_required(){let e=entry();for which in 0..3{let mut c=e.clone();match which{0=>c.file.id.object+=1,1=>c.file.id.volume+=1,_=>c.file.path="E:/owned/renamed".into()};assert!(validate(RowId(4),&e,&[(RowId(4),c)]).is_err());}}
     #[test]fn unknown_identity_is_not_an_equal_known_identity(){for which in 0..2{let mut e=entry();if which==0{e.file.id.volume=0}else{e.file.id.object=0};assert!(validate(RowId(4),&e,&[(RowId(4),e.clone())]).is_err());}}
     #[test]fn removal_different_row_multiple_items_and_link_are_rejected(){let e=entry();assert!(validate(RowId(4),&e,&[]).is_err());assert!(validate(RowId(4),&e,&[(RowId(5),e.clone())]).is_err());assert!(validate(RowId(4),&e,&[(RowId(4),e.clone()),(RowId(5),e.clone())]).is_err());let mut c=e.clone();c.is_link=true;assert!(validate(RowId(4),&e,&[(RowId(4),c)]).is_err());}
-    #[test]fn real_metadata_version_changes_are_not_silently_adopted(){let e=entry();for which in 0..5{let mut c=e.clone();match which{0=>c.modified_ms+=1,1=>c.size+=1,2=>c.details.created_ms=Some(5),3=>c.details.attributes=Some(18),_=>c.is_dir=false};assert!(validate(RowId(4),&e,&[(RowId(4),c)]).is_err());}}
+    #[test]
+    fn real_metadata_version_changes_are_not_silently_adopted() {
+        let expected = entry();
+        for which in 0..5 {
+            let mut changed = expected.clone();
+            match which {
+                0 => changed.modified_ms += 1,
+                1 => changed.details.created_ms = None,
+                2 => changed.details.created_ms = Some(5),
+                3 => changed.details.attributes = Some(18),
+                _ => changed.is_dir = false,
+            }
+            assert!(validate(RowId(4), &expected, &[(RowId(4), changed)]).is_err());
+        }
+    }
+
+    #[test]
+    fn handle_allocation_is_not_the_length_of_a_plain_directory() {
+        let expected = entry();
+        let mut observed = expected.clone();
+        observed.size = 4096;
+        observed.details.verification = EntryVerification::HandleVerified;
+        assert!(validate(RowId(4), &expected, &[(RowId(4), observed)]).is_ok());
+    }
     #[test]fn verification_provenance_and_read_access_time_are_not_file_version(){let e=entry();let mut c=e.clone();c.details.verification=EntryVerification::HandleVerified;c.details.accessed_ms=Some(99);assert!(validate(RowId(4),&e,&[(RowId(4),c)]).is_ok());}
 }

@@ -22,13 +22,20 @@ fn fixture()->(tests::Sample,Catalog,RowId,LocatedFile){
 #[test]fn complete_entry_decode_errors_and_recovery_are_preserved(){
  let(_s,c,id,file)=fixture();let original=c.entry(id).unwrap();let mut reader=c.admission_binding_reader().unwrap();assert_eq!(reader.entry(id).unwrap(),original);
  let details:String=c.db.query_row("SELECT details FROM node WHERE id=?",[id.0],|r|r.get(0)).unwrap();
- c.db.execute("UPDATE node SET details='not-json' WHERE id=?",[id.0]).unwrap();let corrupt=c.entry(id).unwrap();assert!(matches!(corrupt.details.verification,EntryVerification::Failed(_)));assert_eq!(reader.entry(id).unwrap(),corrupt);assert_eq!(reader.matches(id,&file),c.entry(id).is_ok_and(|entry|entry.file==file&&entry.is_dir&&!entry.is_link));
+ // Partial JSON indexes reject malformed text before it reaches the reader.
+ // Also inject valid JSON with an invalid entry schema to exercise decode recovery.
+ assert!(c.db.execute("UPDATE node SET details='not-json' WHERE id=?",[id.0]).is_err());
+ assert_eq!(reader.entry(id).unwrap(),original);
+ c.db.execute("UPDATE node SET details='[]' WHERE id=?",[id.0]).unwrap();let corrupt=c.entry(id).unwrap();assert!(matches!(corrupt.details.verification,EntryVerification::Failed(_)));assert_eq!(reader.entry(id).unwrap(),corrupt);assert_eq!(reader.matches(id,&file),c.entry(id).is_ok_and(|entry|entry.file==file&&entry.is_dir&&!entry.is_link));
  c.db.execute("UPDATE node SET size='not-an-integer' WHERE id=?",[id.0]).unwrap();assert!(c.entry(id).is_err());assert!(reader.entry(id).is_err());assert!(!reader.matches(id,&file));
  c.db.execute("UPDATE node SET details=?,size=?,modified=modified+1 WHERE id=?",params![details,original.size+123,id.0]).unwrap();assert_eq!(reader.entry(id).unwrap(),c.entry(id).unwrap());assert!(reader.matches(id,&file));
 }
 #[test]fn externally_changed_catalog_is_observed_between_queries(){
  let(sample,c,id,file)=fixture();let mut reader=c.admission_binding_reader().unwrap();assert!(reader.matches(id,&file));
- let external=Connection::open(sample.0.join("cache.sqlite")).unwrap();external.busy_timeout(std::time::Duration::from_millis(500)).unwrap();
+ let external=crate::sqlite_paths::open(&sample.0.join("cache.sqlite"), rusqlite::OpenFlags::default()).unwrap();// Match the live catalog's persistent rollback journal. A second
+ // writer must not try to delete the still-open journal on Windows.
+ external.pragma_update(None, "journal_mode", "PERSIST").unwrap();
+ external.busy_timeout(std::time::Duration::from_millis(500)).unwrap();
  external.execute("UPDATE node SET object=object+99 WHERE id=?",[id.0]).unwrap();assert!(!reader.matches(id,&file));
  external.execute("UPDATE node SET object=object-99 WHERE id=?",[id.0]).unwrap();assert!(reader.matches(id,&file));
 }

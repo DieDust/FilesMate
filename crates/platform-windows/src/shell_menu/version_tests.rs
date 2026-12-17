@@ -8,7 +8,7 @@ fn valid() -> Request {
 }
 #[test]fn matching_shell_frame_accepts_without_filesystem_or_com(){
     let request=valid();let frame=serde_json::to_vec(&request).unwrap();
-    assert_eq!(VERSION,4);assert!(serde_json::from_slice::<Request>(&frame).unwrap().validate().is_ok());
+    assert_eq!(VERSION,5);assert!(serde_json::from_slice::<Request>(&frame).unwrap().validate().is_ok());
 }
 #[test]fn shell_new_parent_old_host_fails_initial_request_before_ready(){
     let frame=serde_json::to_vec(&valid()).unwrap();
@@ -40,4 +40,11 @@ fn sequential_input_frames_preserve_each_request_and_command_token() {
     assert!(matches!(read_frame(&mut pipe, REQUEST_LIMIT).unwrap(), Input::Open(request)
         if request.token == second.token && request.files == second.files));
     assert!(pipe.is_empty());
+}
+
+#[test]
+fn shell_rejects_a_helper_without_package_preview_identity_checks() {
+    let mut request = valid();
+    request.version = 4;
+    assert!(request.validate().unwrap_err().contains("version mismatch"));
 }

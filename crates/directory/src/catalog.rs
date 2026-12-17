@@ -34,6 +34,8 @@ use std::{
 #[path="tag_projection.rs"] mod tag_projection;
 #[path="projection_control.rs"] pub(crate) mod projection_control;
 #[path="projection_reuse.rs"] pub(crate) mod projection_reuse;
+#[path="resident_projection.rs"] mod resident_projection;
+#[path="expanded_projection.rs"] mod expanded_projection;
 #[path="branch_projection.rs"] pub(crate) mod branch_projection;
 #[path="folder_size_candidates.rs"] mod folder_size_candidates;
 #[cfg(test)] #[path="tree101_projection_tests.rs"] mod tree101_tests;
@@ -435,6 +437,12 @@ impl Catalog {
             CREATE INDEX IF NOT EXISTS visible_node_panel ON visible(node,panel);
             CREATE TABLE IF NOT EXISTS issue(parent INTEGER REFERENCES node ON DELETE CASCADE,name TEXT,message TEXT);
             CREATE TABLE IF NOT EXISTS work(panel INTEGER REFERENCES panel ON DELETE CASCADE,node INTEGER REFERENCES node ON DELETE CASCADE,depth INTEGER,PRIMARY KEY(panel,node));
+            -- Cascades look up children by node alone. Panel-first keys force a
+            -- full scan of every other pane's selection/work for each retired row.
+            CREATE INDEX IF NOT EXISTS expanded_node ON expanded(node);
+            CREATE INDEX IF NOT EXISTS selection_node ON selection(node);
+            CREATE INDEX IF NOT EXISTS issue_parent ON issue(parent);
+            CREATE INDEX IF NOT EXISTS work_node ON work(node);
             CREATE TEMP TABLE stage(base BLOB PRIMARY KEY,path BLOB,name TEXT,key TEXT,kind TEXT,volume INTEGER,object INTEGER,dir INTEGER,link INTEGER,size INTEGER,modified INTEGER,details TEXT);
             CREATE INDEX stage_identity ON stage(volume,object);
             CREATE TEMP TABLE bad(base BLOB PRIMARY KEY,name TEXT,message TEXT);
@@ -445,7 +453,8 @@ impl Catalog {
         // Build metadata indexes after discarding old process cache, not before.
         db.execute_batch("DELETE FROM panel; DELETE FROM node;
             CREATE INDEX IF NOT EXISTS node_metadata_pending ON node(id) WHERE json_extract(details,'$.verification')='DirectorySnapshot' AND json_extract(details,'$.attributes') IS NULL;
-            CREATE INDEX IF NOT EXISTS node_metadata_failed ON node(id) WHERE json_type(details,'$.verification.Failed') IS NOT NULL;")
+            CREATE INDEX IF NOT EXISTS node_metadata_failed ON node(id) WHERE json_type(details,'$.verification.Failed') IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS node_verified_parent ON node(parent) WHERE coalesce(json_extract(details,'$.verification'),'HandleVerified')='HandleVerified' AND json_type(details)='object';")
             .map_err(err)?;
         // temp_store must be configured before installing TEMP tag tables/views.
         db.execute_batch(crate::folder_size_order::SCHEMA).map_err(err)?;
@@ -489,6 +498,15 @@ impl Catalog {
         self.open_panel_entry(panel, &fm_platform_windows::inspect(root).map_err(err)?)
     }
     pub fn open_panel_entry(&self, panel: u64, entry: &Entry) -> Result<RowId> {
+        self.install_panel_entry(panel, entry, None)
+    }
+
+    /// Only the replacement Open that displaced this panel carries its predecessor.
+    /// Native root inspection has completed. The old panel, options, selections,
+    /// expanded paths and work queue are gone even when membership can be reused.
+    pub(crate) fn install_panel_entry(
+        &self, panel: u64, entry: &Entry, predecessor: Option<RowId>,
+    ) -> Result<RowId> {
         if !entry.is_dir {
             return Err("panel root is not a directory".into());
         }
@@ -505,7 +523,28 @@ impl Catalog {
             )
             .optional()
             .map_err(err)?;
-        let (id, retired_at_path) = if let Some(id) = id {
+        let mut handoff = None;
+        if id.is_none() && !entry.is_link
+            && let Some(old) = predecessor
+            && self.untouched(old, file)
+        {
+            // Recheck identity and ownership in the panel transaction. Abort
+            // leaves both the marker and the original retirement job intact.
+            let took = tx.execute(
+                "DELETE FROM navigation_retiring WHERE root=?1
+                 AND NOT EXISTS(SELECT 1 FROM panel WHERE root=?1)
+                 AND EXISTS(SELECT 1 FROM node WHERE id=?1 AND parent IS NULL
+                    AND path=?2 AND volume=?3 AND object=?4 AND dir=1 AND link=0
+                    AND state IN (?5, ?6))",
+                params![old.0, raw(root), file.id.volume as i64, file.id.object as i64,
+                    state_text(&LoadState::Complete), state_text(&LoadState::Empty)],
+            ).map_err(err)?;
+            if took == 1 {
+                Self::prepare_navigation_refresh(&tx, old)?;
+                handoff = Some(old);
+            }
+        }
+        let (id, retired_at_path) = if let Some(id) = id.or_else(|| handoff.map(|old| old.0)) {
             (id, Vec::new())
         } else {
             // Stale identity is not reused. Preserve roots owned by other live panels;
@@ -535,6 +574,13 @@ impl Catalog {
             )
             .map_err(err)?;
         tx.commit().map_err(err)?;
+        if let Some(old) = handoff {
+            self.finish_handoff(old);
+            if fm_contracts::directory_timing::enabled() {
+                fm_contracts::directory_timing::emit("directory_membership_handoff", root,
+                    serde_json::json!({"panel":panel,"root":old.0}));
+            }
+        }
         for retired in retired_at_path {
             self.navigation_roots.borrow_mut().activate(retired);
         }
@@ -685,6 +731,14 @@ impl Catalog {
             state,
         };
         let mut builder = ViewMemoryBuilder::new(memory)?;
+        // Probe indexed identities only. A guaranteed overflow must not
+        // decode and serialize thousands of paths on the directory actor.
+        let oversized: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM selection WHERE panel=?1 LIMIT 1 OFFSET ?2)
+                 OR EXISTS(SELECT 1 FROM expanded WHERE panel=?1 LIMIT 1 OFFSET ?2)",
+            params![panel as i64, fm_contracts::VIEW_MEMORY_ITEMS], |row| row.get(0),
+        ).map_err(err)?;
+        if oversized { return Err(fm_contracts::VIEW_MEMORY_CAPACITY.into()); }
         for (sql, kind) in [
             (
                 "SELECT node FROM selection WHERE panel=? ORDER BY node",
@@ -963,24 +1017,56 @@ impl Catalog {
                 #[cfg(test)]if matches!(outcome,ScanPublication::Applied(_)){crate::commit_test_gate::hit(&stage.entry.file.path,&stage.file,crate::commit_test_gate::Point::AfterCommit,!self.db.is_autocommit());}
                 return Ok(outcome);
             }
-            if !inline && before > 0 && unknown_count == 0 && unknown.is_empty() && !current.is_link
-                && let Some(changed) = snapshot_refresh::apply(&tx, id, before)?
-            {
+            let refresh = if before > 0 && unknown_count == 0 && unknown.is_empty() && !current.is_link {
+                if !inline {
+                    snapshot_refresh::apply(&tx, id, before)?
+                } else {
+                    #[cfg(windows)]
+                    if let Some(payload) = &stage.packed {
+                        match payload.rows.unchanged(&tx, &stage.entry.file, cancel, id, before) {
+                            Ok(true) => Some(0),
+                            Ok(false) => None,
+                            Err(_) if cancel.is_cancelled() => {
+                                tx.rollback().map_err(err)?;
+                                return Ok(ScanPublication::Cancelled);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else { None }
+                    #[cfg(not(windows))]
+                    { None }
+                }
+            } else { None };
+            if let Some(changed) = refresh {
                 steps.mark(4);
                 steps.membership_noop(changed == 0);
                 if fm_contracts::directory_timing::enabled() {
                     fm_contracts::directory_timing::emit("catalog_snapshot_refresh", &stage.entry.file.path,
                         serde_json::json!({"entries":before,"updated":changed}));
                 }
+                let revision_before = self.projection_reuse.node_revision();
                 let outcome = pristine229::finish_complete(tx, id, &stage, false, cancel,
                     work, frontier, &mut steps, before as usize, changed != 0)?;
+                #[cfg(windows)]
+                if changed == 0 && stage.packed.is_some() && matches!(outcome, ScanPublication::Applied(_)) {
+                    let revision = self.projection_reuse.node_revision();
+                    if let Some(proof) = &mut self.projection_reuse.resident {
+                        proof.confirm(id, revision_before, revision);
+                    }
+                }
                 #[cfg(test)]if matches!(outcome,ScanPublication::Applied(_)){crate::commit_test_gate::hit(&stage.entry.file.path,&stage.file,crate::commit_test_gate::Point::AfterCommit,!self.db.is_autocommit());}
                 return Ok(outcome);
             }
             #[cfg(windows)]
             let copied_packed = if let Some(payload) = &stage.packed {
                 tx.execute_batch("DELETE FROM stage; DELETE FROM bad;").map_err(err)?;
-                payload.rows.select_into(&tx, &stage.entry.file, cancel, None)?;
+                if let Err(error) = payload.rows.select_into(&tx, &stage.entry.file, cancel, None) {
+                    if cancel.is_cancelled() {
+                        tx.rollback().map_err(err)?;
+                        return Ok(ScanPublication::Cancelled);
+                    }
+                    return Err(error);
+                }
                 true
             } else { false };
             #[cfg(not(windows))]
@@ -1176,11 +1262,14 @@ impl Catalog {
         result.and_then(|changed| detached.map(|_| changed))
     }
 
+    // Materialized membership can belong only to directories. Walk every
+    // directory, even if hidden, collapsed, unavailable or linked. Apply
+    // the original eligibility checks only when producing the watch list.
     // Bounded monitor optimization, never a read admission/identity proof.
     // Include cached collapsed memberships so later expansion cannot reuse stale
     // children after their notifications were silently omitted.
     pub(crate) fn watch_interest_paths(&self,root:RowId)->Result<Vec<PathBuf>>{
-        let mut statement=self.db.prepare("WITH RECURSIVE scope(id) AS(VALUES(?1) UNION SELECT n.id FROM node n JOIN scope s ON n.parent=s.id) SELECT n.path FROM scope s JOIN node n ON n.id=s.id WHERE n.dir=1 AND n.link=0 AND(n.state!=?2 OR EXISTS(SELECT 1 FROM node child WHERE child.parent=n.id)) LIMIT 8193").map_err(err)?;
+        let mut statement=self.db.prepare("WITH RECURSIVE scope(id) AS(VALUES(?1) UNION SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1) SELECT n.path FROM scope s JOIN node n ON n.id=s.id WHERE n.dir=1 AND n.link=0 AND(n.state!=?2 OR EXISTS(SELECT 1 FROM node child WHERE child.parent=n.id)) LIMIT 8193").map_err(err)?;
         let rows=statement.query_map(params![root.0,state_text(&LoadState::Unknown)],|r|r.get::<_,Vec<u8>>(0)).map_err(err)?;
         let(mut out,mut bytes)=(Vec::new(),0usize);
         for row in rows{let raw=row.map_err(err)?;bytes+=raw.len();if out.len()>=8192||bytes>4*1024*1024{return Err("watch interest snapshot budget; retain native coverage".into());}out.push(path(raw));}
@@ -1250,7 +1339,7 @@ impl Catalog {
     }
     pub fn resync_queue(&self, panel: u64) -> Result<()> {
         let root = self.root(panel)?;
-        self.db.execute("WITH RECURSIVE t(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN t ON n.parent=t.id) INSERT OR IGNORE INTO work SELECT ?2,n.id,0 FROM node n WHERE n.id IN(SELECT id FROM t) AND n.dir=1 AND (n.state!=?3 OR EXISTS(SELECT 1 FROM node child WHERE child.parent=n.id))",params![root.0,panel as i64,state_text(&LoadState::Unknown)]).map(|_|()).map_err(err)
+        self.db.execute("WITH RECURSIVE t(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN t ON n.parent=t.id WHERE n.dir=1) INSERT OR IGNORE INTO work SELECT ?2,n.id,0 FROM node n WHERE n.id IN(SELECT id FROM t) AND n.dir=1 AND (n.state!=?3 OR EXISTS(SELECT 1 FROM node child WHERE child.parent=n.id))",params![root.0,panel as i64,state_text(&LoadState::Unknown)]).map(|_|()).map_err(err)
     }
     /// Fresh-root-only proof: no descendant directory membership was ever
     /// reusable or materialized, including unavailable cached children. Metadata alone
@@ -1261,7 +1350,7 @@ impl Catalog {
     pub(crate) fn reconcile_outside_subtree(&self,panel:u64,target:RowId)->Result<()> {
         let root=self.root(panel)?;
         if root==target || !self.contains(root,target)? {return Err("invalid descendant coverage target".into());}
-        self.db.execute("WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id), excluded(id) AS(VALUES(?2) UNION ALL SELECT n.id FROM node n JOIN excluded x ON n.parent=x.id) INSERT OR IGNORE INTO work SELECT ?3,n.id,0 FROM node n WHERE n.id IN(SELECT id FROM scope) AND n.id NOT IN(SELECT id FROM excluded) AND n.dir=1 AND (n.state!=?4 OR EXISTS(SELECT 1 FROM node child WHERE child.parent=n.id))",params![root.0,target.0,panel as i64,state_text(&LoadState::Unknown)]).map(|_|()).map_err(err)
+        self.db.execute("WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1), excluded(id) AS(VALUES(?2) UNION ALL SELECT n.id FROM node n JOIN excluded x ON n.parent=x.id WHERE n.dir=1) INSERT OR IGNORE INTO work SELECT ?3,n.id,0 FROM node n WHERE n.id IN(SELECT id FROM scope) AND n.id NOT IN(SELECT id FROM excluded) AND n.dir=1 AND (n.state!=?4 OR EXISTS(SELECT 1 FROM node child WHERE child.parent=n.id))",params![root.0,target.0,panel as i64,state_text(&LoadState::Unknown)]).map(|_|()).map_err(err)
     }
     pub(crate) fn fresh_discovery_root(&self,root:RowId)->Result<bool>{
         self.db.query_row("SELECT NOT EXISTS(SELECT 1 FROM node c WHERE c.parent=?1 AND ((c.dir=1 AND c.state!=?2) OR EXISTS(SELECT 1 FROM node g WHERE g.parent=c.id)))",params![root.0,state_text(&LoadState::Unknown)],|r|r.get(0)).map_err(err)
@@ -1313,6 +1402,9 @@ impl Catalog {
         let mut retained=None;
         let mut observed=None;
         let mut reused=false;
+        let mut resident = None;
+        let previous = self.projection_reuse.resident.take();
+        let revision = self.projection_reuse.node_revision();
         let filter = crate::local_filter::bind(&tx, options)?;
         let result:rusqlite::Result<(usize,usize,usize,usize)> = {
         let _progress=projection_control::Guard::install(&tx,control,yielded.clone()).map_err(err)?;
@@ -1321,6 +1413,13 @@ impl Catalog {
             if let Some(total) = branch.apply(&tx, panel, options, self.projection_reuse.node_revision())? {
                 return Self::summarize_selection(&tx, panel, anchor, fallback, total);
             }
+        }
+        if let Some(mut current) = previous
+            && let Some((rows, total)) = current.counts_if_current(&tx, panel, root, revision, options)?
+        {
+            let _phase = fm_contracts::directory_timing::Span::new("project_confirmed", Path::new(""));
+            resident = Some(current);
+            return Self::summarize_visible(&tx, panel, anchor, fallback, total, rows);
         }
         let candidate=if options.sort==SortKey::Size {None}else{self.projection_reuse.candidate(&tx,panel,root,options)?};
         reused=candidate.is_some() && candidate==self.projection_reuse.key;
@@ -1343,12 +1442,13 @@ impl Catalog {
             // Apply every constraint before counting, sorting or paging. Never
             // traverse reparse points. Both depths share the very same WHERE.
             let (cte, source) = if options.query_subtree {
-                ("WITH RECURSIVE descendants(descendant_id) AS (
-                    SELECT id FROM node WHERE parent=?1
-                    UNION SELECT n.id FROM node n
-                    JOIN descendants d ON n.parent=d.descendant_id
-                    JOIN node p ON p.id=d.descendant_id WHERE p.dir=1 AND p.link=0
-                ) ", "JOIN descendants d ON n.id=d.descendant_id WHERE 1")
+                // Only directories can own children. Keep the recursive set
+                // small even on an unfiltered search with many thousands of
+                // files. Links themselves may match, their targets never do.
+                ("WITH RECURSIVE folders(folder_id) AS (
+                    VALUES(?1) UNION SELECT n.id FROM node n
+                    JOIN folders f ON n.parent=f.folder_id WHERE n.dir=1 AND n.link=0
+                ) ", "WHERE n.parent IN (SELECT folder_id FROM folders)")
             } else { ("", "WHERE n.parent=?1") };
             let literal = if filter.is_none() || crate::local_filter::literal(options) {text.to_lowercase()} else {String::new()};
             let extra = if filter.is_some() {
@@ -1357,12 +1457,50 @@ impl Catalog {
             let selected = format!("FROM node n {source}
                 AND (?2='' OR instr(n.key,?2)>0) AND (?3 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0)
                 AND (?4='' OR fm_matches_patterns(n.dir,n.key,?4)){extra}");
-            total=tx.query_row(&format!("{cte}SELECT count(*) {selected}"),params![root.0,literal,options.show_hidden,&patterns_arg],|r|r.get(0))?;
-            rows = if total <= options.query_offset { 0 } else {
-                tx.execute(&format!("{cte}INSERT INTO visible SELECT ?5,row_number() OVER(ORDER BY {order})-1,id,0 FROM
-                    (SELECT n.* {selected} ORDER BY {order} LIMIT ?6 OFFSET ?7)"),
-                    params![root.0,literal,options.show_hidden,&patterns_arg,panel as i64,MAX_PAGE as i64,options.query_offset as i64])?
+            // temp_store is MEMORY. Bound the transient ID list, not the
+            // results. A larger source uses the same exact WHERE twice.
+            let large_source = if options.query_subtree {
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM node LIMIT 1 OFFSET 65536)",
+                    [], |r| r.get::<_,bool>(0))?
+            } else {
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM node WHERE parent=? LIMIT 1 OFFSET 65536)",
+                    [root.0], |r| r.get::<_,bool>(0))?
             };
+            if large_source {
+                total=tx.query_row(&format!("{cte}SELECT count(*) {selected}"),params![root.0,literal,options.show_hidden,&patterns_arg],|r|r.get(0))?;
+                rows = if total <= options.query_offset { 0 } else {
+                    tx.execute(&format!("{cte}INSERT INTO visible SELECT ?5,row_number() OVER(ORDER BY {order})-1,id,0 FROM
+                        (SELECT n.* {selected} ORDER BY {order} LIMIT ?6 OFFSET ?7)"),
+                        params![root.0,literal,options.show_hidden,&patterns_arg,panel as i64,MAX_PAGE as i64,options.query_offset as i64])?
+                };
+            } else {
+                // Keep only the matched IDs for this transaction. Counting and
+                // paging must agree even if the requested offset is past the end.
+                // Re-evaluating an extension or regex predicate on every file costs
+                // more than sorting the page itself.
+                let prefix = if cte.is_empty() { "WITH " } else { ", " };
+                let sql = format!("{cte}{prefix} hits(hit) AS MATERIALIZED (SELECT n.id {selected}),
+                    page AS (SELECT id,row_number() OVER(ORDER BY {order})-1 AS seq FROM
+                      (SELECT * FROM node WHERE id IN (SELECT hit FROM hits) ORDER BY {order} LIMIT ?5 OFFSET ?6))
+                    SELECT c.total, page.id FROM (SELECT count(*) AS total FROM hits) c
+                    LEFT JOIN page ON 1 ORDER BY page.seq");
+                let mut stmt = tx.prepare(&sql)?;
+                let mut found = stmt.query(params![root.0, literal, options.show_hidden, &patterns_arg,
+                    MAX_PAGE as i64,options.query_offset as i64])?;
+                let first = found.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                total = first.get(0)?;
+                let mut count = 0usize;
+                if let Some(first_id) = first.get::<_,Option<i64>>(1)? {
+                    let mut insert = tx.prepare("INSERT INTO visible VALUES(?1,?2,?3,0)")?;
+                    insert.execute(params![panel as i64, 0_i64, first_id])?;
+                    count += 1;
+                    while let Some(row) = found.next()? {
+                        insert.execute(params![panel as i64, count as i64, row.get::<_, i64>(1)?])?;
+                        count += 1;
+                    }
+                }
+                rows = count;
+            }
         } else if direct_children {
             // An ordinary directory has no visible descendants. Do not visit,
             // rank or construct recursive ord strings for its cached subtrees.
@@ -1406,24 +1544,33 @@ impl Catalog {
             }
             total = rows;
         } else if options.filter.is_empty() {
-            // Build the hierarchy from expanded directories, not every file leaf.
-            // Rank direct children with the unchanged comparator; directory prefixes
-            // produce exactly the existing depth-first order without per-file
-            // recursive traversal or expanded-membership probes.
-            let sql=format!("WITH RECURSIVE parents(id) AS(VALUES(?1) UNION ALL
-                SELECT n.id FROM node n JOIN parents p ON n.parent=p.id
-                WHERE n.dir=1 AND EXISTS(SELECT 1 FROM expanded WHERE panel=?2 AND node=n.id)
-                  AND (?3 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0)),
-                ranked AS(SELECT id,parent,dir,row_number() OVER(PARTITION BY parent ORDER BY {order}) rn
-                FROM node WHERE parent IN(SELECT id FROM parents)
-                  AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)
-                  AND (?4='' OR fm_matches_patterns(dir,key,?4))),
-                dirs(id,depth,ord) AS(SELECT ?1,-1,'' UNION ALL
-                SELECT n.id,d.depth+1,d.ord||printf('%012d',n.rn)||'/' FROM ranked n JOIN dirs d ON n.parent=d.id
-                WHERE n.dir=1 AND EXISTS(SELECT 1 FROM expanded WHERE panel=?2 AND node=n.id))
-                INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY d.ord||printf('%012d',n.rn))-1,n.id,d.depth+1
-                FROM ranked n JOIN dirs d ON n.parent=d.id");
-            rows = tx.execute(&sql,params![root.0,panel as i64,options.show_hidden,&patterns_arg])?;
+            let append = || expanded_projection::append(&tx, panel, root, options, &patterns_arg, &order, _progress.as_ref());
+            #[cfg(test)]
+            let tree_rows = if self.projection_reuse.enabled { append()? } else { None };
+            #[cfg(not(test))]
+            let tree_rows = append()?;
+            if let Some(count) = tree_rows {
+                rows = count;
+            } else {
+                // Build the hierarchy from expanded directories, not every file leaf.
+                // Rank direct children with the unchanged comparator; directory prefixes
+                // produce exactly the existing depth-first order without per-file
+                // recursive traversal or expanded-membership probes.
+                let sql=format!("WITH RECURSIVE parents(id) AS(VALUES(?1) UNION ALL
+                    SELECT n.id FROM node n JOIN parents p ON n.parent=p.id
+                    WHERE n.dir=1 AND EXISTS(SELECT 1 FROM expanded WHERE panel=?2 AND node=n.id)
+                      AND (?3 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0)),
+                    ranked AS(SELECT id,parent,dir,row_number() OVER(PARTITION BY parent ORDER BY {order}) rn
+                    FROM node WHERE parent IN(SELECT id FROM parents)
+                      AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)
+                      AND (?4='' OR fm_matches_patterns(dir,key,?4))),
+                    dirs(id,depth,ord) AS(SELECT ?1,-1,'' UNION ALL
+                    SELECT n.id,d.depth+1,d.ord||printf('%012d',n.rn)||'/' FROM ranked n JOIN dirs d ON n.parent=d.id
+                    WHERE n.dir=1 AND EXISTS(SELECT 1 FROM expanded WHERE panel=?2 AND node=n.id))
+                    INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY d.ord||printf('%012d',n.rn))-1,n.id,d.depth+1
+                    FROM ranked n JOIN dirs d ON n.parent=d.id");
+                rows = tx.execute(&sql,params![root.0,panel as i64,options.show_hidden,&patterns_arg])?;
+            }
             total = rows;
         } else {
             // Without a filter, only expanded parents contribute visible rows.
@@ -1453,6 +1600,7 @@ impl Catalog {
         // Neither an intermediate/fallback projection nor a failed transaction
         // may admit a complete input. Record only after summary and commit succeed.
         if total<=projection_reuse::MAX_ROWS {observed=candidate;}
+        resident = resident_projection::Resident::remember(&tx, root, panel, revision, options, rows, total)?;
         let _summary=fm_contracts::directory_timing::Span::new("project_summary",Path::new(""));
         Self::summarize_visible(&tx, panel, anchor, fallback, total, rows)
         })()
@@ -1462,6 +1610,7 @@ impl Catalog {
             Ok(value)=>{
                 if options.sort==SortKey::Size && !crate::folder_size_order::still_valid(&size_values) {drop(tx);return Ok(None);}
                 tx.commit().map_err(err)?;
+                self.projection_reuse.resident = resident;
                 if let Some(key)=observed {self.projection_reuse.seen=Some(key);}
                 if let Some(key)=retained {self.projection_reuse.key=Some(key);}
                 #[cfg(test)] if reused {self.projection_reuse.hits+=1;}
@@ -1571,19 +1720,41 @@ impl Catalog {
     /// Read the selected catalog rows only. No enumeration, metadata demand or
     /// filesystem work is started by footer presentation, including Select All.
     pub fn selection_size(&self, panel: u64) -> Result<SelectionSize> {
-        let mut statement=self.db.prepare("SELECT n.size,n.dir,n.link,n.available,coalesce(json_extract(n.details,'$.verification'),'HandleVerified'),n.volume,n.object FROM selection s JOIN node n ON n.id=s.node WHERE s.panel=?").map_err(err)?;
-        let rows=statement.query_map([panel as i64],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).map_err(err)?;
-        let mut total=SelectionSize::default();
-        for row in rows {
-            let (bytes,directory,link,available,verification,volume,object)=row.map_err(err)?;
-            let verified=available && !link && verification=="HandleVerified";
+        let mut statement = self.db.prepare(
+            "SELECT n.size,n.dir,n.link,n.available,n.details,n.volume,n.object
+             FROM selection s JOIN node n ON n.id=s.node WHERE s.panel=?",
+        ).map_err(err)?;
+        let mut rows = statement.query([panel as i64]).map_err(err)?;
+        let mut total = SelectionSize::default();
+        while let Some(row) = rows.next().map_err(err)? {
+            let directory: bool = row.get(1).map_err(err)?;
+            let link: bool = row.get(2).map_err(err)?;
+            let available: bool = row.get(3).map_err(err)?;
+            let raw = row.get_ref(4).map_err(err)?.as_str().map_err(err)?;
+            let details = raw.trim_start().starts_with('{')
+                .then(|| serde_json::from_str::<EntryDetails>(raw).ok()).flatten();
             if directory {
-                total.folders+=1;
-                if verified && total.folder_ids.len()<64 {total.folder_ids.push(FileId {volume:volume as u64,object:object as u64});}
-            } else if verified {
-                total.files+=1;
-                if let Some(sum)=total.bytes.checked_add(bytes as u64) {total.bytes=sum;} else {total.overflow=true;}
-            } else {total.unknown_files+=1;}
+                total.folders += 1;
+                // Automatic folder measurements still require a verified identity.
+                if total.folder_ids.len() < 64 && available && !link
+                    && details.is_some_and(|d| d.verification.verified())
+                {
+                    total.folder_ids.push(FileId {
+                        volume: row.get::<_, i64>(5).map_err(err)? as u64,
+                        object: row.get::<_, i64>(6).map_err(err)? as u64,
+                    });
+                }
+            } else if details.as_ref().is_some_and(|d| SelectionSize::has_display_size(d, available, link)) {
+                total.files += 1;
+                let bytes = row.get::<_, i64>(0).map_err(err)? as u64;
+                if let Some(sum) = total.bytes.checked_add(bytes) {
+                    total.bytes = sum;
+                } else {
+                    total.overflow = true;
+                }
+            } else {
+                total.unknown_files += 1;
+            }
         }
         Ok(total)
     }
@@ -1804,8 +1975,16 @@ impl Catalog {
 }
 fn entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
-        details: serde_json::from_str::<EntryDetails>(&r.get::<_, String>("details")?)
-            .unwrap_or_else(|_| EntryDetails {verification:EntryVerification::Failed("缓存信息损坏，请刷新".into()),..Default::default()}),
+        // Older object records can omit fields. Serde also accepts sequences
+        // for structs, so [] would otherwise default to HandleVerified.
+        details: {
+            let json: String = r.get("details")?;
+            json.trim_start().starts_with('{').then(|| serde_json::from_str(&json).ok())
+                .flatten().unwrap_or_else(|| EntryDetails {
+                    verification: EntryVerification::Failed("缓存信息损坏，请刷新".into()),
+                    ..Default::default()
+                })
+        },
         file: LocatedFile {
             path: path(r.get(0)?),
             id: FileId {
@@ -1992,6 +2171,35 @@ mod tests {
         c.db.execute("UPDATE node SET details=? WHERE id=(SELECT node FROM selection WHERE panel=1 AND node IN(SELECT id FROM node WHERE dir=0) LIMIT 1)",[r#"{"verification":"DirectorySnapshot"}"#]).unwrap();
         let total=c.selection_size(1).unwrap();assert_eq!(total.unknown_files,1);assert_eq!(total.files,DIRECTORY_PAGE+2);assert_eq!(total.bytes,4*(DIRECTORY_PAGE+2) as u64);
         c.select(1,SelectionCommand::Clear).unwrap();let total=c.selection_size(1).unwrap();assert_eq!(total.bytes,0);assert_eq!(total.files+total.folders+total.unknown_files,0);
+    }
+    #[test]
+    fn selection_size_uses_displayable_snapshot_lengths_without_granting_authority() {
+        let sample = Sample::new();
+        let path = sample.root();
+        for i in 0..(DIRECTORY_PAGE + 1) {
+            fs::write(path.join(format!("item-{i}.txt")), b"view").unwrap();
+        }
+        fs::create_dir(path.join("folder")).unwrap();
+        let mut c = sample.catalog();
+        let id = c.open_panel(1, &path).unwrap();
+        c.scan(id, &Cancel::default()).unwrap();
+        c.project(1, &ViewOptions::default(), None, 0).unwrap();
+        c.select(1, SelectionCommand::All).unwrap();
+        let snapshot = r#"{"verification":"DirectorySnapshot","attributes":32}"#;
+        c.db.execute("UPDATE node SET details=? WHERE parent=?", params![snapshot,id.0]).unwrap();
+        let total = c.selection_size(1).unwrap();
+        assert_eq!(total.bytes, 4 * (DIRECTORY_PAGE + 1) as u64);
+        assert_eq!((total.files, total.unknown_files, total.folders), (DIRECTORY_PAGE + 1, 0, 1));
+        assert!(total.folder_ids.is_empty());
+        c.db.execute("UPDATE node SET link=1 WHERE name='item-0.txt'",[]).unwrap();
+        c.db.execute("UPDATE node SET available=0 WHERE name='item-1.txt'",[]).unwrap();
+        c.db.execute("UPDATE node SET details=? WHERE name='item-2.txt'",
+            [r#"{"verification":{"Failed":"offline"},"attributes":32}"#]).unwrap();
+        c.db.execute("UPDATE node SET details='[]' WHERE name='item-3.txt'",[]).unwrap();
+        let total = c.selection_size(1).unwrap();
+        assert_eq!(total.unknown_files, 4);
+        assert_eq!(total.files, DIRECTORY_PAGE-3);
+        assert_eq!(total.bytes, 4 * (DIRECTORY_PAGE-3) as u64);
     }
     #[test]
     fn selection_size_overflow_never_wraps_and_folder_payload_is_bounded() {

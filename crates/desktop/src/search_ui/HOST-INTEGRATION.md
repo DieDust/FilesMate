@@ -95,7 +95,7 @@ let status = search_ui::PageStatus {
     offset: tab.offset,
 };
 let body = search_ui::SearchPage::render_in_frame(
-    &page, &frame, body.into_any_element(), status, w, cx,
+    &page, &frame, body.into_any_element(), empty_header, status, self.empty_filter_recovery(cx), w, cx,
 );
 ```
 

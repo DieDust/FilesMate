@@ -134,3 +134,65 @@ fn fg_retire_older_cache_victim_is_quarantined_before_reopen() {
  for _ in 0..100 {if !c.foreground_retirement_pending(){break;}c.pump_foreground_retirement().unwrap();assert_eq!(snapshot(),before);assert_eq!(c.root(2).unwrap(),other);}
  assert!(!c.foreground_retirement_pending());assert!(c.entry(root).is_err());fk(&c);
 }
+
+
+#[test]
+fn replacement_reuses_only_intact_membership_and_forces_revalidation() {
+    let (c, root, other) = setup(300);
+    let entry = c.entry(root).unwrap();
+    c.db.execute("INSERT INTO selection SELECT 1, id FROM node WHERE parent=?", [root.0]).unwrap();
+    c.close_panel(1).unwrap();
+    assert!(c.foreground_retirement_pending());
+    assert!(c.ensure_not_retiring(root).is_err());
+    let next = c.install_panel_entry(1, &entry, Some(root)).unwrap();
+    assert_eq!(next, root);
+    assert_eq!(c.root(2).unwrap(), other);
+    assert!(!c.foreground_retirement_pending());
+    assert!(c.navigation_refresh_pending(root).unwrap());
+    assert_eq!(c.state(root).unwrap(), LoadState::Unknown);
+    assert_eq!(c.db.query_row("SELECT count(*) FROM selection", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(c.db.query_row("SELECT count(*) FROM node WHERE parent=? AND json_extract(details,'$.verification')='DirectorySnapshot'", [root.0], |r|r.get::<_, i64>(0)).unwrap(), 300);
+    c.discard_failed_navigation_refresh(root).unwrap();
+    assert_eq!(c.db.query_row("SELECT count(*) FROM node WHERE parent=?", [root.0], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    fk(&c);
+}
+
+#[test]
+fn replacement_rejects_started_batches_identity_changes_and_incomplete_roots() {
+    for case in 0..5 {
+        let (c, root, other) = setup(300);
+        let mut entry = c.entry(root).unwrap();
+        if case == 3 { c.set_state(root, LoadState::Partial("incomplete".into())).unwrap(); }
+        c.close_panel(1).unwrap();
+        match case {
+            0 => c.pump_foreground_retirement().unwrap(),
+            1 => entry.file.id.object += 1,
+            2 => entry.file.path.push("elsewhere"),
+            4 => entry.is_link = true,
+            _ => (),
+        }
+        let next = c.install_panel_entry(1, &entry, Some(root)).unwrap();
+        assert_ne!(root, next);
+        drain(&c);
+        assert_eq!(c.root(1).unwrap(), next);
+        assert_eq!(c.root(2).unwrap(), other);
+        assert!(c.entry(root).is_err());
+        fk(&c);
+    }
+}
+
+#[test]
+fn replacement_failure_keeps_quarantine_and_drainable_job() {
+    let (c, root, _) = setup(30);
+    let entry = c.entry(root).unwrap();
+    c.close_panel(1).unwrap();
+    c.db.execute_batch("CREATE TEMP TRIGGER reject_panel BEFORE INSERT ON panel
+                       BEGIN SELECT raise(ABORT, 'test'); END;").unwrap();
+    assert!(c.install_panel_entry(1, &entry, Some(root)).is_err());
+    assert!(c.ensure_not_retiring(root).is_err());
+    assert!(c.foreground_retirement_pending());
+    assert_eq!(c.state(root).unwrap(), LoadState::Complete);
+    drain(&c);
+    assert!(c.entry(root).is_err());
+    fk(&c);
+}

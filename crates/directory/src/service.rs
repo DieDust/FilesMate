@@ -489,7 +489,8 @@ impl Client {
         Self::start_mode(cache, tag_root, false, true, Some(wake))
     }
     /// Notify an interactive viewport after delivering both its first content
-    /// and later rows. Notification follows the existing bounded queue.
+    /// and later rows, and after completing selection checks. Notification
+    /// follows delivery to the existing bounded reply channel.
     pub fn start_for_browsing_with_delivery(
         cache: PathBuf, tag_root: Option<PathBuf>, notify: impl Fn(u64) + Send + Sync + 'static,
     ) -> Result<Self, String> {
@@ -892,6 +893,9 @@ impl Drop for CacheLease {
     }
 }
 struct PendingOpen {
+    /// Same-session, exact-path hint only. An OS read and identity check are
+    /// mandatory, including for edits that supersede a queued replacement.
+    predecessor: Option<RowId>,
     id: u64,
     ticket: Ticket,
     path: PathBuf,
@@ -3207,6 +3211,12 @@ fn handle_queued(
             });
             return;
         }
+        let predecessor = panels.get(&ticket.session)
+            .filter(|panel| panel.path.as_os_str() == path.as_os_str() && !panel.dead)
+            .map(|panel| panel.root)
+            .or_else(|| reads.waiting.get(&ticket.session).or_else(|| reads.opens.get(&ticket.session))
+                .filter(|open| open.path.as_os_str() == path.as_os_str())
+                .and_then(|open| open.predecessor));
         handle(
             Command::Close(ticket.session),
             c,
@@ -3221,6 +3231,7 @@ fn handle_queued(
         reads.waiting.insert(
             ticket.session,
             PendingOpen {
+                predecessor,
                 id: 0,
                 ticket,
                 path,
@@ -3856,7 +3867,7 @@ fn install_panel(
     reads: &mut Reads,
 ) -> Vec<QueuedCommand> {
     if let Some(w)=watcher.as_ref(){w.begin_interests();}
-    match c.open_panel_entry(open.ticket.session, &entry) {
+    match c.install_panel_entry(open.ticket.session, &entry, open.predecessor) {
         Ok(root) => {
             let PendingOpen {
                 ticket,

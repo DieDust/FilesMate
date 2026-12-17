@@ -244,21 +244,24 @@ pub struct Hint {
 }
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        div()
-            .max_w(px(360.))
-            .px(px(t.gap.max(6.)))
-            .py(px((t.gap * 0.65).max(4.)))
-            .rounded(px(CornerRadii::new(t).control))
-            .bg(floating_material(t))
-            .shadow(elevation::shadows(t, elevation::Elevation::Popover))
-            .border_1()
-            .border_color(rgb(t.border))
-            .font(font(t))
-            .text_size(px(t.details_font_size))
-            .text_color(rgb(t.text))
-            .child(self.text.clone())
+        hint_body(self.text.clone(), &self.theme)
     }
+}
+
+pub(crate) fn hint_body(text: String, t: &ThemeSnapshot) -> Div {
+    div()
+        .max_w(px(360.))
+        .px(px(t.gap.max(6.)))
+        .py(px((t.gap * 0.65).max(4.)))
+        .rounded(px(CornerRadii::new(t).control))
+        .bg(floating_material(t))
+        .shadow(elevation::shadows(t, elevation::Elevation::Popover))
+        .border_1()
+        .border_color(rgb(t.border))
+        .font(font(t))
+        .text_size(px(t.details_font_size))
+        .text_color(rgb(t.text))
+        .child(text)
 }
 
 pub fn checkbox(checked: bool, t: &ThemeSnapshot) -> Div {

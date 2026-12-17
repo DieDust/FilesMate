@@ -318,7 +318,8 @@ impl Browser {
             self.release_file_context_warmth();
             return;
         }
-        if self.preferences.read(cx).prefs.context_menu.windows_native_menu {
+        let prefs = &self.preferences.read(cx).prefs.context_menu;
+        if prefs.windows_native_menu || !self.file_context_layout.get(prefs).shows_shell_items {
             self.file_context_warm.clear();
             return;
         }
@@ -394,7 +395,9 @@ impl Browser {
                 operation_wake.notify();
             }),
         );
-        if prepare == Prepare::Selection && let Ok(helper) = super::helper_path() {
+        // A direct right click can arrive without any prior selection. Create
+        // the empty STA in parallel with root capture, never run handlers on hover.
+        if prepare != Prepare::Hover && let Ok(helper) = super::helper_path() {
             shell_menu::prewarm_helper(&helper);
         }
     }

@@ -37,21 +37,62 @@ pub struct SearchPage {
     admission_error: Option<String>,
     subscriptions: Vec<Subscription>,
 }
-pub(crate) fn empty_search_message(
-    theme: &ThemeSnapshot, title: &'static str, caption: String, failure: bool,
+pub(crate) fn empty_folder_message(
+    theme: &ThemeSnapshot,
+    empty: bool,
+    hidden: bool,
+    frame: &semantic::Frame,
+) -> Div {
+    let title = fm_settings::localization::tr(if empty {
+        "此文件夹为空"
+    } else {
+        "没有可显示的文件"
+    });
+    let hint = if hidden && !empty {
+        fm_settings::localization::tr("开启“显示隐藏文件”即可查看隐藏项目")
+    } else { "" };
+    empty_message(theme, crate::ui_catalog::Glyph::Folder, title, hint, false, frame, true)
+}
+
+pub(crate) fn no_matches_message(
+    theme: &ThemeSnapshot, frame: &semantic::Frame, local: bool, recovery: Option<(String, AnyElement)>,
+) -> Div {
+    use fm_settings::localization::tr;
+    let hint = recovery.as_ref().map_or_else(|| tr("试试其他关键词或减少筛选条件"), |(summary, _)| summary.as_str());
+    let message = empty_message(theme, crate::ui_catalog::Glyph::Search, tr("没有匹配项"), hint, false, frame, local);
+    match recovery {
+        Some((_, action)) => message.gap(px(ui_style::Metrics::new(theme).gap * 1.5))
+            .child(div().max_w_full().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(action)),
+        None => message,
+    }
+}
+
+fn empty_message(
+    theme: &ThemeSnapshot, glyph: crate::ui_catalog::Glyph, title: &'static str, caption: &str, failure: bool,
     frame: &semantic::Frame, local: bool,
 ) -> Div {
-    let gap = ui_style::Metrics::new(theme).gap;
+    let metrics = ui_style::Metrics::new(theme);
     let (id, parent) = if local { (69615, 2) } else { (55001, 55000) };
-    let label = div().text_color(rgb(if failure { theme.danger } else { theme.muted }))
-        .whitespace_normal().text_center().child(caption.clone());
+    let side = (theme.details_font_size * 2.8).clamp(32., 48.);
+    let tone = if failure { theme.danger } else { theme.accent };
+    let fill = if failure { super::quick_mix(theme.canvas, tone, 1, 9) } else { super::quick_accent_fill(theme) };
+    let ink = if super::quick_contrast(tone, fill) >= 3. { tone } else { theme.text };
+    let icon = div().size(px(side)).flex_none().flex().items_center().justify_center()
+        .bg(rgb(fill)).rounded(px(metrics.card_radius.min(side / 3.)))
+        .child(ui_style::glyph(glyph, (side * 0.58).round(), ink));
+    let text = if caption.is_empty() { title.to_owned() } else { format!("{title} · {caption}") };
+    let message = div().max_w(px(420.)).min_w_0().flex().flex_col().items_center()
+        .gap(px(metrics.gap)).child(icon)
+        .child(div().text_center().whitespace_normal().text_size(px(theme.details_font_size + 3.))
+            .font_weight(FontWeight::SEMIBOLD).text_color(rgb(if failure { theme.danger } else { theme.text })).child(title))
+        .when(!caption.is_empty(), |body| body.child(
+            div().min_w_0().whitespace_normal().text_center().text_size(px(theme.details_font_size))
+                .text_color(rgb(theme.muted)).child(caption.to_owned())
+        ));
     div().flex_1().min_h_0().min_w_0().flex().flex_col().items_center().justify_center()
-        .p(px(gap * 2.))
-        .child(div().max_w(px(420.)).min_w_0().flex().flex_col().items_center().gap(px(gap))
-            .child(div().text_size(px(theme.details_font_size + 5.)).font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(if failure { theme.danger } else { theme.text })).child(title))
-            .child(semantic::element(label, id, parent, fm_platform_windows::accessibility::Role::Label,
-                caption, None, None, frame)))
+        .p(px(metrics.gap * 2.))
+        .child(semantic::element(message, id, parent, fm_platform_windows::accessibility::Role::Label,
+            text, None, None, frame))
 }
 
 impl EventEmitter<SearchPageEvent> for SearchPage {}
@@ -306,6 +347,7 @@ impl SearchPage {
         results: AnyElement,
         empty_header: AnyElement,
         status: PageStatus<'_>,
+        recovery: Option<(String, AnyElement)>,
         window: &mut Window,
         cx: &mut App,
     ) -> semantic::Semantic {
@@ -393,13 +435,29 @@ impl SearchPage {
         } else {
             // Retain the actual header widths/order, but mount no result body or old selection.
             // The host supplies a read-only header, so an idle sort cannot dispatch directory commands.
-            let title=if failure{fm_settings::localization::tr("搜索暂不可用")}else if idle{fm_settings::localization::tr("搜索文件")}else if status.no_matches(owner){fm_settings::localization::tr("没有匹配项")}else if matches!(status.state,LoadState::Loading | LoadState::Unknown){fm_settings::localization::tr("正在搜索")}else{fm_settings::localization::tr("搜索文件")};
+            use crate::ui_catalog::Glyph;
+            use fm_settings::localization::tr;
+            let feedback = if failure {
+                empty_message(&theme, Glyph::Info, tr("搜索暂不可用"), &caption, true, frame, false)
+            } else if idle {
+                empty_message(&theme, Glyph::Search, tr("搜索文件"), &caption, false, frame, false)
+            } else if status.no_matches(owner) {
+                no_matches_message(&theme, frame, false, recovery)
+            } else {
+                let (glyph, title, hint) = match status.state {
+                    LoadState::Loading | LoadState::Unknown => (Glyph::Refresh, tr("正在搜索"), ""),
+                    LoadState::Cancelled => (Glyph::Info, tr("搜索已停止"), ""),
+                    LoadState::Partial(_) => (Glyph::Info, tr("搜索范围暂不完整"), caption.as_str()),
+                    _ => (Glyph::Search, tr("搜索文件"), caption.as_str()),
+                };
+                empty_message(&theme, glyph, title, hint, false, frame, false)
+            };
             let empty=div().flex().flex_col().flex_1().min_h_0().min_w_0()
                 .mx(px(theme.gap)).mb(px(theme.gap)).rounded(px(metrics.card_radius))
                 .overflow_hidden().bg(ui_style::surface(&theme,theme.panel))
                 .border_1().border_color(rgba((theme.border<<8)|0x45))
                 .child(div().id("search-empty-columns").w_full().min_w_0().overflow_x_scroll().child(empty_header))
-                .child(empty_search_message(&theme, title, caption.clone(), failure, frame, false));
+                .child(feedback);
             body=body.child(empty);
         }
         let (previous, next) = status.page_offsets(owner);

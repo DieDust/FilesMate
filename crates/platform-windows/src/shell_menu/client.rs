@@ -4,7 +4,7 @@ use std::{
     io::Read,
     os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command as ProcessCommand, Stdio},
+    process::{Child, Command as ProcessCommand, Stdio},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -22,7 +22,26 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
 static PREWARM_QUEUED: AtomicBool = AtomicBool::new(false);
 static SUPERVISOR: OnceLock<Result<SyncSender<SupervisorRequest>, String>> = OnceLock::new();
+static SUPERVISOR_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
 const IDLE_LIFETIME: Duration = Duration::from_secs(4);
+const USED_HELPER_IDLE: Duration = Duration::from_secs(12);
+
+fn wake_supervisor() {
+    if let Some(thread) = SUPERVISOR_THREAD.get() {
+        thread.unpark();
+    }
+}
+
+// An idle helper has acknowledged Close and dropped all menu/selection leases.
+// Only retain the STA for a short second click when memory headroom allows it.
+fn idle_budget(used: bool, memory: Option<(usize, u64, u32)>) -> Duration {
+    if !used { return IDLE_LIFETIME; }
+    match memory {
+        Some((private, free, load)) if private <= 64 * 1024 * 1024 && free >= 2 * 1024 * 1024 * 1024 && load < 85 => USED_HELPER_IDLE,
+        Some((private, free, load)) if private > 96 * 1024 * 1024 || free < 1024 * 1024 * 1024 || load >= 90 => Duration::ZERO,
+        _ => IDLE_LIFETIME,
+    }
+}
 const WORKER_LIFETIME: Duration = Duration::from_secs(45);
 const WORKER_INVENTORIES: usize = 16;
 
@@ -30,17 +49,31 @@ pub fn helper_slot_busy() -> bool {
     BUSY.load(Ordering::Acquire)
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn PeekNamedPipe(
-        handle: *mut std::ffi::c_void,
-        buffer: *mut std::ffi::c_void,
-        size: u32,
-        read: *mut u32,
-        available: *mut u32,
-        left: *mut u32,
-    ) -> i32;
+// The Shell pipe is synchronous. One reader owned by the isolated worker
+// wakes the supervisor on output without a timer per menu frame. The
+// supervisor retains command, deadline and authorization decisions.
+type Chunk = Result<Vec<u8>, String>;
+
+fn read_output(mut pipe: impl Read, chunks: SyncSender<Chunk>, supervisor: std::thread::Thread) {
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let chunk = match pipe.read(&mut buf) {
+            Ok(0) => Err("Native menu helper closed its output".to_owned()),
+            Ok(n) => Ok(buf[..n].to_vec()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => Err(e.to_string()),
+        };
+        let done = chunk.is_err();
+        if chunks.send(chunk).is_err() {
+            return;
+        }
+        supervisor.unpark();
+        if done {
+            break;
+        }
+    }
 }
+
 struct Job(HANDLE);
 impl Job {
     fn bind(child: &Child) -> Result<Self, String> {
@@ -133,6 +166,53 @@ mod invocation_tests {
     use super::*;
 
     #[test]
+    fn the_pipe_reader_drains_the_last_bytes_before_reporting_exit() {
+        let bytes: Vec<_> = (0..90_000).map(|n| (n % 251) as u8).collect();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let parent = std::thread::current();
+        let input = bytes.clone();
+        let reader = std::thread::spawn(move || read_output(input.as_slice(), tx, parent));
+        let mut output = Vec::new();
+        while let Ok(piece) = rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            assert!(!piece.is_empty() && piece.len() <= 32 * 1024);
+            output.extend(piece);
+        }
+        assert_eq!(output, bytes);
+        reader.join().unwrap();
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn abandoning_a_pending_shell_read_releases_backpressure() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (exit, stopped) = mpsc::channel();
+        let parent = std::thread::current();
+        let reader = std::thread::spawn(move || {
+            read_output(std::io::repeat(0), tx, parent);
+            let _ = exit.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
+        drop(rx);
+        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn only_a_used_small_helper_keeps_a_longer_idle_budget() {
+        let mib = 1024 * 1024;
+        let ample = Some((24 * mib, 4096 * mib as u64, 45));
+        assert_eq!(idle_budget(false, ample), IDLE_LIFETIME);
+        assert_eq!(idle_budget(true, ample), USED_HELPER_IDLE);
+        assert_eq!(idle_budget(true, None), IDLE_LIFETIME);
+        for (private, free, load) in [(65, 4096, 50), (26, 1536, 55), (26, 4096, 88)] {
+            assert_eq!(idle_budget(true, Some((private * mib, free * mib as u64, load))), IDLE_LIFETIME);
+        }
+        for (private, free, load) in [(97, 4096, 30), (8, 1023, 65), (24, 4096, 90)] {
+            assert!(idle_budget(true, Some((private * mib, free * mib as u64, load))).is_zero());
+        }
+    }
+
+    #[test]
     fn malformed_response_before_dispatch_keeps_the_command_unstarted() {
         let mut outcome = InvocationOutcome::NotSent;
         outcome.note_event(&Event::Failed {
@@ -178,6 +258,11 @@ pub struct Session {
     stopped: Arc<OnceLock<InvocationOutcome>>,
 }
 impl Session {
+    fn submit(&self, command: Command) -> Result<(), String> {
+        self.tx.try_send(command).map_err(|e| e.to_string())?;
+        wake_supervisor();
+        Ok(())
+    }
     pub fn token(&self) -> u64 {
         self.token
     }
@@ -204,24 +289,18 @@ impl Session {
         // Call from the foreground UI input handler, never a background auto-popup.
         if unsafe { AllowSetForegroundWindow(pid) }.is_err() { let _ = unsafe { AllowSetForegroundWindow(u32::MAX) }; }
         // Best-effort foreground grant: do not fail native menu popup if Windows denies transfer.
-        self.tx
-            .try_send(Command::Show {
-                token: self.token,
-                x,
-                y,
-            })
-            .map_err(|e| e.to_string())
+        self.submit(Command::Show { token: self.token, x, y })
     }
     /// A user chose one entry from this exact constructed menu snapshot.
     pub fn choose(&self,index:u32,x:i32,y:i32)->Result<(),String>{
         if self.mode!=Mode::Interactive || index>=128 {return Err("Audit or invalid index cannot select Shell entries".into())}
         let pid=self.pid.load(Ordering::Acquire);if pid==0{return Err("Native helper is not ready".into())}
         if unsafe { AllowSetForegroundWindow(pid) }.is_err() { let _ = unsafe { AllowSetForegroundWindow(u32::MAX) }; }
-        self.tx.try_send(Command::Choose{token:self.token,index,x,y}).map_err(|e|e.to_string())
+        self.submit(Command::Choose{token:self.token,index,x,y})
     }
     pub fn expand(&self,node:u32)->Result<(),String>{
         if self.mode!=Mode::Interactive || node>=4224{return Err("Invalid projected expansion".into());}
-        self.tx.try_send(Command::Expand{token:self.token,node}).map_err(|e|e.to_string())
+        self.submit(Command::Expand{token:self.token,node})
     }
     pub fn choose_node(&self, node: u32) -> Result<(), String> {
         if self.mode != Mode::Interactive || node >= 4224 {
@@ -234,24 +313,17 @@ impl Session {
         // The FilesMate menu is already visible. Windows can refuse foreground
         // activation even though the selected verb can run normally.
         let _ = unsafe { AllowSetForegroundWindow(pid) };
-        self.tx
-            .try_send(Command::ChooseNode { token: self.token, node })
-            .map_err(|e| e.to_string())
+        self.submit(Command::ChooseNode { token: self.token, node })
     }
     /// Integration calls only after Selected AND a fresh host/context admission.
     pub fn authorize_selected(&self, offset: u32) -> Result<(), String> {
         if self.mode == Mode::Audit {
             return Err("Audit cannot invoke native commands".into());
         }
-        self.tx
-            .try_send(Command::Invoke {
-                token: self.token,
-                offset,
-            })
-            .map_err(|e| e.to_string())
+        self.submit(Command::Invoke { token: self.token, offset })
     }
     pub fn close(&self) {
-        self.cancel.store(true, Ordering::Release);
+        if !self.cancel.swap(true, Ordering::AcqRel) { wake_supervisor(); }
     }
 }
 impl Drop for Session {
@@ -363,7 +435,8 @@ struct Worker {
     inventories: usize,
     child: Child,
     _job: Job,
-    output: ChildStdout,
+    reads: Option<Receiver<Chunk>>,
+    reader: Option<JoinHandle<()>>,
     writes: Option<SyncSender<Input>>,
     write_error: Receiver<String>,
     writer: Option<JoinHandle<()>>,
@@ -384,26 +457,52 @@ impl Worker {
             let output = child.stdout.take().ok_or("Missing helper output")?;
             let (writes, receive) = mpsc::sync_channel::<Input>(4);
             let (write_errors, write_error) = mpsc::sync_channel(1);
+            let supervisor = std::thread::current();
             let writer = std::thread::Builder::new().name("fm-shell-output".into()).spawn(move || {
                 while let Ok(message) = receive.recv() {
                     if let Err(error) = write_frame(&message, &mut input, REQUEST_LIMIT) {
                         let _ = write_errors.try_send(error);
+                        supervisor.unpark();
                         break;
                     }
                 }
             }).map_err(|error| error.to_string())?;
-            Ok::<_, String>((job, output, writes, write_error, writer))
+            let supervisor = std::thread::current();
+            let (chunks, reads) = mpsc::sync_channel(2);
+            let reader = std::thread::Builder::new()
+                .name("fm-shell-input".into())
+                .spawn(move || read_output(output, chunks, supervisor))
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((job, reads, reader, writes, write_error, writer))
         })();
         match pipes {
-            Ok((_job, output, writes, write_error, writer)) => Ok(Self {
+            Ok((_job, reads, reader, writes, write_error, writer)) => Ok(Self {
                 executable: executable.into(), mode, created: Instant::now(), inventories: 0, child, _job,
-                output, writes: Some(writes), write_error, writer: Some(writer),
+                reads: Some(reads), reader: Some(reader), writes: Some(writes), write_error, writer: Some(writer),
             }),
             Err(error) => {
                 if !stop(&mut child) { QUARANTINED.store(true, Ordering::Release); }
                 Err(error)
             }
         }
+    }
+
+    fn idle_lifetime(&self) -> Duration {
+        use windows::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        };
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        counters.cb = std::mem::size_of_val(&counters) as u32;
+        let mut status = MEMORYSTATUSEX::default();
+        status.dwLength = std::mem::size_of_val(&status) as u32;
+        let sample = unsafe {
+            (GlobalMemoryStatusEx(&mut status).is_ok()
+                && GetProcessMemoryInfo(HANDLE(self.child.as_raw_handle()),
+                    &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS, counters.cb).is_ok())
+                .then_some((counters.PrivateUsage, status.ullAvailPhys, status.dwMemoryLoad))
+        };
+        idle_budget(self.inventories > 0, sample).min(WORKER_LIFETIME.saturating_sub(self.created.elapsed()))
     }
 
     fn within_reuse_budget(&self) -> bool {
@@ -425,14 +524,19 @@ impl Worker {
         pid.store(self.child.id(), Ordering::Release);
         self.send(Input::Open(request.clone()))?;
         self.inventories += 1;
+        let reads = self.reads.as_ref().ok_or("Missing menu helper reader")?;
+        let mut exit_seen = None;
         let mut buffer = Vec::new();
         let mut deadline = Instant::now() + Duration::from_secs(15);
+        let assembly_deadline = deadline;
         let mut closing = None;
         let mut ready = false;
         let mut classic_only = false;
+        let mut package_preview: Option<(Snapshot, Vec<PackageBranch>)> = None;
         let mut selected = None;
         let mut terminal = false;
         let mut popup_requested = false;
+        let mut choosing = false;
         loop {
             if let Ok(error) = self.write_error.try_recv() {
                 return Err(format!("Helper input failed: {error}"));
@@ -442,28 +546,23 @@ impl Worker {
             {
                 // A query still inside third-party discovery cannot process Close.
                 // No user verb has been admitted, so release the isolated worker slot now.
-                if request.mode == Mode::Interactive && !ready {
+                if request.mode == Mode::Interactive && (!ready || package_preview.is_some()) {
                     let _ = work.publish(Event::Closed { token });
                     return Ok(false);
                 }
                 self.send(Input::Command(Command::Close { token }))?;
                 closing = Some(Instant::now());
             }
-            let mut available = 0;
-            let peek = unsafe {
-                PeekNamedPipe(
-                    self.output.as_raw_handle(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut available,
-                    std::ptr::null_mut(),
-                )
+            let chunk = match reads.try_recv() {
+                Ok(Ok(bytes)) => Some(bytes),
+                Err(mpsc::TryRecvError::Empty) => None,
+                _ if terminal => return Ok(false),
+                Ok(Err(message)) => return Err(message),
+                Err(mpsc::TryRecvError::Disconnected) => return Err("Shell output reader stopped".into()),
             };
-            if peek != 0 && available > 0 {
-                let mut chunk = vec![0; available.min(64 * 1024) as usize];
-                let count = self.output.read(&mut chunk).map_err(|e| e.to_string())?;
-                buffer.extend_from_slice(&chunk[..count]);
+            let received = chunk.is_some();
+            if let Some(chunk) = chunk {
+                buffer.extend_from_slice(&chunk);
                 while buffer.len() >= 4 {
                     let size = u32::from_le_bytes(buffer[..4].try_into().unwrap()) as usize;
                     if size == 0 || size > RESPONSE_LIMIT {
@@ -491,8 +590,34 @@ impl Worker {
                         *invocation_may_have_started |= *invocation != InvocationOutcome::NotSent;
                     }
                     invocation.note_event(&event);
+                    let after_preview = package_preview.is_some();
+                    if let Event::ClassicReady(live) | Event::Ready(live) = &event
+                        && let Some((first, _)) = package_preview.take()
+                        && !live.binds_package_preview(&first)
+                    {
+                        return Err("Unverified extension preview".into());
+                    }
+                    if package_preview.is_some() && !matches!(event, Event::PackagedReady(..) | Event::Closed {..} | Event::Failed {..}) {
+                        return Err("Expected a verified extension inventory".into());
+                    }
                     match &event {
-                        Event::ClassicReady(_) if !ready && request.mode == Mode::Interactive => {
+                        Event::PackagedReady(snapshot, branches)
+                            if (!ready || after_preview) && request.mode == Mode::Interactive
+                                && request.target == super::Target::Items =>
+                        {
+                            if let Some((old, groups)) = &package_preview
+                                && (snapshot.items.len() <= old.items.len()
+                                    || !snapshot.items.starts_with(&old.items)
+                                    || !branches.starts_with(groups)
+                                    || branches[groups.len()..].iter().any(|b| (b.root as usize) < old.items.len()))
+                            {
+                                return Err("Extension preview changed".into());
+                            }
+                            package_preview = Some((snapshot.clone(), branches.clone()));
+                            ready = true;
+                            classic_only = true;
+                        }
+                        Event::ClassicReady(_) if (!ready || after_preview) && request.mode == Mode::Interactive => {
                             classic_only = true;
                             ready = true;
                             deadline = Instant::now() + Duration::from_secs(120);
@@ -503,9 +628,14 @@ impl Worker {
                         }
                         Event::Ready(_) if classic_only && selected.is_none() => {
                             classic_only = false;
+                            if after_preview && !choosing && !popup_requested {
+                                deadline = Instant::now() + Duration::from_secs(120);
+                            }
                         }
-                        Event::ClassicReady(_) | Event::Ready(_) => return Err("Unexpected inventory response".into()),
-                        Event::Expanded {..} | Event::ExpansionFailed {..} => {deadline=Instant::now()+Duration::from_secs(120);}
+                        Event::PackagedReady(..) | Event::ClassicReady(_) | Event::Ready(_) => return Err("Unexpected inventory response".into()),
+                        Event::Expanded {..} | Event::ExpansionFailed {..} => {
+                            deadline = Instant::now() + Duration::from_secs(120);
+                        }
                         Event::Selected { offset, .. } => {
                             selected = Some(*offset);
                             deadline = Instant::now() + Duration::from_secs(30);
@@ -529,15 +659,19 @@ impl Worker {
                 }
             }
             if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
-                if available > 0 {
+                if received {
                     continue;
                 } // Drain the receipt written immediately before exit.
-                if terminal && status.success() {
-                    return Ok(false);
-                }
                 if terminal {
                     return Ok(false);
                 } // A typed failure already explains this exit.
+                // The last receipt can still be passing through the reader.
+                // Never send a command after observing process exit.
+                let exit = *exit_seen.get_or_insert_with(Instant::now);
+                if exit.elapsed() < Duration::from_millis(250) {
+                    std::thread::park_timeout(Duration::from_millis(20));
+                    continue;
+                }
                 return Err(format!(
                     "Native menu helper exited without a terminal receipt ({status})"
                 ));
@@ -551,12 +685,15 @@ impl Worker {
                         Command::Choose { .. } | Command::Expand { .. } | Command::ChooseNode { .. } if request.mode != Mode::Interactive => {
                             return Err("Native menu projection is not enabled".into());
                         }
-                        Command::Expand {..} => {deadline=Instant::now()+Duration::from_secs(15);}
+                        Command::Expand {..} => {
+                            deadline = Instant::now() + Duration::from_secs(15);
+                        }
                         Command::Show { .. } => {
                             popup_requested = true;
                             deadline = Instant::now() + Duration::from_secs(600);
                         }
                         Command::Choose { .. } | Command::ChooseNode { .. } => {
+                            choosing = true;
                             deadline = Instant::now() + Duration::from_secs(600)
                         }
                         Command::Invoke { offset, .. }
@@ -565,6 +702,11 @@ impl Worker {
                             return Err("No matching user-selected command to authorize".into());
                         }
                         _ => {}
+                    }
+                    // Presentation does not grant a slower handler extra time to
+                    // finish constructing its real menu or grant early authority.
+                    if package_preview.is_some() {
+                        deadline = deadline.min(assembly_deadline);
                     }
                     let dispatch = matches!(command, Command::Invoke { .. });
                     self.send(Input::Command(command))?;
@@ -594,25 +736,32 @@ impl Worker {
                 }
                 .into());
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if !received {
+                // Pipe activity, commands and cancellation wake us directly.
+                // Limit the watchdog to ownership/exit and timeout checks.
+                let watchdog = if closing.is_some() || terminal { 20 } else { 80 };
+                std::thread::park_timeout(deadline.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(watchdog)));
+            }
         }
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.reads.take();
         self.writes.take();
         if !stop(&mut self.child) {
             QUARANTINED.store(true, Ordering::Release);
         }
-        if let Some(writer) = self.writer.take() {
-            let _ = crate::cancel_thread_io(&writer);
+        for thread in [self.writer.take(), self.reader.take()].into_iter().flatten() {
+            let _ = crate::cancel_thread_io(&thread);
             let deadline = Instant::now() + Duration::from_secs(1);
-            while !writer.is_finished() && Instant::now() < deadline {
+            while !thread.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            if writer.is_finished() {
-                let _ = writer.join();
+            if thread.is_finished() {
+                let _ = thread.join();
             } else {
                 QUARANTINED.store(true, Ordering::Release);
             }
@@ -621,9 +770,11 @@ impl Drop for Worker {
 }
 
 fn supervise(queue: Receiver<SupervisorRequest>) {
+    let _ = SUPERVISOR_THREAD.set(std::thread::current());
     let mut worker: Option<Worker> = None;
     loop {
-        let work = match queue.recv_timeout(IDLE_LIFETIME) {
+        let idle = worker.as_ref().map_or(IDLE_LIFETIME, Worker::idle_lifetime);
+        let work = match queue.recv_timeout(idle) {
             Ok(work) => work,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 worker = None;

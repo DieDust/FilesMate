@@ -22,8 +22,11 @@ impl<T> Latest<T> {
         self.pending = Some(value);
         true
     }
+    pub(super) fn pending(&self) -> Option<&T> {
+        if self.enabled { self.pending.as_ref() } else { None }
+    }
     pub(super) fn has_pending(&self) -> bool {
-        self.enabled && self.pending.is_some()
+        self.pending().is_some()
     }
     pub(super) fn take(&mut self) -> Option<(u64, T)> {
         if !self.enabled { return None; }

@@ -23,7 +23,9 @@ fn fixture(descendants:usize)->(Catalog,RowId,RowId) {
 }
 // Frozen pre-175 SQL oracle. It deliberately ranks the whole cached subtree.
 fn reference(c:&Catalog, root:RowId, options:&ViewOptions)->Vec<(i64,i64,i64)> {
-    let order=crate::view_projection::order_clause(options.sort,options.descending,options.grouping);
+    // Compare the two traversal plans with the same ordering policy. An
+    // unmeasured folder must not sort as if its directory stream were file data.
+    let order=crate::view_projection::order_clause_with_folder_sizes(options.sort,options.descending,options.grouping);
     let sql=format!("WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE (?4 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0)),
         keep(id) AS(SELECT id FROM node WHERE id IN(SELECT id FROM scope) AND instr(key,?3)>0 UNION SELECT n.parent FROM node n JOIN keep k ON n.id=k.id WHERE n.parent IS NOT NULL),
         ranked AS(SELECT n.id,n.parent,row_number() OVER(PARTITION BY parent ORDER BY {order}) rn FROM node n WHERE id IN(SELECT id FROM scope)),

@@ -198,13 +198,21 @@ fn serve(
     if closed.load(Ordering::Acquire) {
         return Ok(true);
     }
-    let (mut menu, mut probe) = NativeMenu::build_classic(request.clone(), closed.clone())?;
+    let first=super::early::PreviewSender::default();
+    let progress=(request.mode==Mode::Interactive && request.target==Target::Items).then(||(token,first.clone()));
+    let built=NativeMenu::build_with_progress(request.clone(),closed.clone(),progress);
+    let super::early::Preview { headers: early, branches } = first.finish()?;
+    let (mut menu, mut probe)=built?;
     *control.hwnd.lock().unwrap() = menu.hwnd().0 as isize;
     let _attached = AttachedWindow(control);
     if closed.load(Ordering::Acquire) {
         return Ok(true);
     }
-    if request.mode == Mode::PopupOnly && let Some(probe) = probe.take() {
+    let order=if !early.is_empty() {
+        menu.promote(probe.as_mut().ok_or("Missing package probe")?,&early)?
+    } else {Default::default()};
+    if (request.mode == Mode::PopupOnly || !early.is_empty() && probe.as_mut().is_some_and(super::packaged::Probe::ready))
+        && let Some(probe) = probe.take() {
         // A native popup needs its package commands before Windows displays it.
         menu.populate_packaged(probe);
     }
@@ -216,8 +224,25 @@ fn serve(
     let mut snapshot = if request.mode == Mode::PopupOnly {
         menu.popup_snapshot()
     } else {
-        let snapshot = menu.snapshot()?;
-        menu.begin_projection(&snapshot)?;
+        let snapshot = menu.snapshot_from(0,MENU_ICON_BYTES,order)?;
+        if snapshot.items.len()<early.len() || !early.iter().zip(&snapshot.items)
+            .all(|(header,item)|item.matches_package_header(&header.row)) {
+            return Err("Extension roots changed".into());
+        }
+        menu.begin_projection(&snapshot,order)?;
+        // Only package-owned static submenus can be announced. Project them
+        // first, before any queued user input, then bind every display key to
+        // the corresponding live item. Reject the entire transaction on drift.
+        for branch in branches {
+            let live = menu.expand_projected(branch.root)?;
+            if live.truncated || live.items.len() != branch.items.len()
+                || !live.items.iter().zip(&branch.items).all(|((id, item), (key, header))| {
+                    id == key && item.matches_package_header(header)
+                })
+            {
+                return Err("Extension submenu changed".into());
+            }
+        }
         snapshot
     };
     if request.mode == Mode::Interactive {
@@ -285,7 +310,7 @@ fn serve(
                     if request.mode!=Mode::Interactive || chosen.is_some(){return Err("Native entry choice is not admitted".into())}
                     menu.resume_projection()?;
                     let expected=snapshot.items.get(index as usize).ok_or("Unknown snapshot entry")?;
-                    match menu.choose(index,expected,x,y)? {
+                    match menu.choose(order.position(index),expected,x,y)? {
                         Some(offset)=>{chosen=Some(offset);emit(&Event::Selected{token,offset,native_new_folder:false})?;}
                         None=>{closed.store(true,Ordering::Release);break;}
                     }

@@ -14,7 +14,7 @@ fn root_error_delivery_retries_full_mailbox_without_losing_native_message_or_tic
     let ticket=Ticket{session:431,lane:Lane::Directory,generation:7};
     reply.try_send(DirectoryUpdate::Error{ticket,message:"occupied mailbox fixture".into()}).unwrap();
     let original="root.inspect: C:/owned/root: controlled native failure [raw_os_error=Some(5)]".to_owned();
-    let mut open=PendingOpen{id:0,ticket,path:"C:/owned/root".into(),expected:None,
+    let mut open=PendingOpen{predecessor:None,id:0,ticket,path:"C:/owned/root".into(),expected:None,
         cancel:Cancel::default(),reply,deferred:vec![],pending_error:Some((19,original.clone()))};
     assert!(!retry_root_error(&mut open,true));
     assert_eq!(open.pending_error.as_ref(),Some(&(19,original.clone())));
@@ -34,7 +34,7 @@ fn root_error_delivery_releases_disconnected_pending_response_without_blocking()
     let (reply,rx)=mpsc::sync_channel(1);
     let ticket=Ticket{session:432,lane:Lane::Directory,generation:2};
     reply.try_send(DirectoryUpdate::Error{ticket,message:"occupied mailbox fixture".into()}).unwrap();
-    let mut open=PendingOpen{id:0,ticket,path:"C:/owned/root".into(),expected:None,
+    let mut open=PendingOpen{predecessor:None,id:0,ticket,path:"C:/owned/root".into(),expected:None,
         cancel:Cancel::default(),reply,deferred:vec![],pending_error:Some((20,"native failure fixture".into()))};
     assert!(!retry_root_error(&mut open,true));
     drop(rx);
@@ -66,7 +66,7 @@ fn install_fixture() -> (PathBuf, Reads, Catalog, Entry) {
 }
 
 fn installing(ticket:Ticket, entry:&Entry, reply:SyncSender<DirectoryUpdate>) -> PendingOpen {
-    PendingOpen {id:71,ticket,path:entry.file.path.clone(),expected:Some(entry.file.id),
+    PendingOpen {predecessor:None,id:71,ticket,path:entry.file.path.clone(),expected:Some(entry.file.id),
         cancel:Cancel::default(),reply,pending_error:None,
         deferred:vec![Command::Options {ticket,query_generation:19,
             options:ViewOptions {filter:"keep.txt".into(),..Default::default()}}.into()]}

@@ -5,9 +5,9 @@
 <p align="center">Rust で開発した Windows 11 x64 向けのオープンソースファイルマネージャー</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Rust-Polish408-Upgrade-x64.exe">インストーラー</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Polish408-Portable-x64.zip">ZIP 版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261216.polish408.md#日本語">更新履歴</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Rust-Polish410-Upgrade-x64.exe">インストーラー</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Polish410-Portable-x64.zip">ZIP 版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261217.polish410.md#日本語">更新履歴</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全リリース</a> ·
   <a href="#ダウンロードとビルド">ビルド手順</a>
 </p>
@@ -149,7 +149,7 @@ FilesMate または LocalSend のデバイスを 1 台以上選び、ファイ�
 </tr>
 </table>
 
-PC でファイルを追加すると、スマートフォンのページに自動で反映されます。QR コードを読み取り直す必要はありません。進捗は転送カードで、結果は **操作履歴** で確認できます。
+PC でファイルを追加すると、スマートフォンのページに自動で反映されます。QR コードを読み取り直す必要はありません。進捗は転送カードで、結果は **操作履歴** で確認できます。ファイルが多い場合は、スマートフォンでページをめくったり、ページ番号を指定したりできます。共有中の全ファイルを ZIP でまとめてダウンロードすることもできます。
 
 ## テーマ
 
@@ -259,7 +259,7 @@ PC でファイルを追加すると、スマートフォンのページに自�
 </table>
 
 - **ドロップ先**　強調表示されたフォルダーにドロップするとその中に、一覧の空白にドロップすると現在のフォルダーに保存されます。
-- **デバイスやサーバーの追加**　転送ウィンドウの **＋** から固定 IP アドレス、WebDAV または SFTP サーバーを追加できます。接続後はリモートペインでファイルを閲覧、転送できます。
+- **デバイスやサーバーの追加**　転送ウィンドウの **＋** から固定 IP アドレス、WebDAV または SFTP サーバーを追加できます。接続後はリモートペインでファイルを閲覧、転送できます。アップロード時はフォルダー構成が維持されます。同名のファイルがある場合は、新しいファイルに `報告書 (2).pdf` のように連番が付き、元のファイルも残ります。
 - **リモートパス**　アドレスバーを右クリックすると、パスのコピーや編集、「貼り付けて移動」ができます。長いパスの途中が省略されていても、コピーすると全体を取得できます。
 
 ## メニューとブックマークとタグ
@@ -391,7 +391,7 @@ Git をインストールし、**設定 → 全般** で **Git 連携を有効�
 
 Rust で開発し、GPU アクセラレーション対応の GPUI で画面を描画します。
 
-[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261216.polish408.md#日本語)
+[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261217.polish410.md#日本語)
 
 ## 謝辞
 

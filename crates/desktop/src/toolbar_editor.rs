@@ -396,7 +396,7 @@ impl Browser {
 
 fn toolbar_preview_face(key: &'static str, item: &Item, theme: &ThemeSnapshot) -> AnyElement {
     if key == crate::alphabet_rail::TOOLBAR_KEY {
-        return crate::alphabet_rail::toolbar_face(item, theme, false).into_any_element();
+        return crate::alphabet_rail::toolbar_face(item, theme, false, true).into_any_element();
     }
     let spec = ui_catalog::from_action_key(key).unwrap().spec();
     let label = chrome_ui::toolbar_plan::toolbar_label(key, spec.label, theme, true);

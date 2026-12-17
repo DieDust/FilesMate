@@ -7,7 +7,8 @@ license.workspace = true
 [dependencies]
 fm-contracts.workspace = true
 fm-platform-windows.workspace = true
-serde.workspace = true
+fm-settings.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 async-channel = "=2.5.0"
 base64 = "=0.22.1"

@@ -52,6 +52,7 @@ impl SizeClock {
     fn retired(&self,root:i64) {if let Ok(mut roots)=self.roots.lock(){roots.remove(&root);}}
 }
 pub(super) struct Reuse {
+    pub(super) resident: Option<super::resident_projection::Resident>,
     revision: Arc<AtomicU64>,
     size_revision: SizeClock,
     pub key: Option<Key>,
@@ -87,7 +88,7 @@ impl Reuse {
                 let _ = observed.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(1)));
             }
         })).map_err(err)?;
-        Ok(Self {revision, size_revision, key: None, seen: None, #[cfg(test)] enabled: true, #[cfg(test)] hits: 0})
+        Ok(Self {revision, size_revision, resident: None, key: None, seen: None, #[cfg(test)] enabled: true, #[cfg(test)] hits: 0})
     }
     pub(super) fn node_revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)

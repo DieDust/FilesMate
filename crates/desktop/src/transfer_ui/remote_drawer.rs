@@ -2010,7 +2010,6 @@ impl Browser {
         let selected_one = drawer.selection.len() == 1;
         let entry = selected.as_deref()
             .and_then(|path| drawer.entries.iter().find(|entry| entry.rel_path == path));
-        let selection_available = !self.selected_local_paths_for_transfer().is_empty();
         let bound = |run: fn(&mut Self, &mut Context<Self>)| {
             let selected = selected.clone();
             move |host: &mut Self, cx: &mut Context<Self>| {
@@ -2077,10 +2076,16 @@ impl Browser {
             menu.add(62820, l10n("粘贴本地文件到此处", "貼上本機檔案到此處", "Paste local files here", "ローカルファイルをここに貼り付け"),
                 Glyph::Paste.into(), permission.can_write(), bound(Self::paste_local_files_into_remote));
             menu.shortcut("Ctrl+V");
+            let local = self.transfer_source(cx);
+            let target = self.endpoint_for(&source, cx);
+            let destination = drawer.upload_destination().ok();
             menu.add(62816, l10n("上传本地选中项", "上傳選取的本機項目", "Upload selected local items", "ローカルで選択した項目をアップロード"),
-                Glyph::Upload.into(), permission.can_write() && selection_available, bound(|host, cx| {
-                    host.remote_drawer_upload_local_paths(host.selected_local_paths_for_transfer(), cx);
-                }));
+                Glyph::Upload.into(), permission.can_write() && destination.is_some() && !matches!(local, Ok(None)),
+                move |host, cx| {
+                    if let Some(destination) = destination.clone() {
+                        host.remote_drawer_upload_source(local.clone(), request, None, destination, target.clone(), cx);
+                    }
+                });
             menu.separator();
             menu.add(62817, l10n("刷新目录", "重新整理目錄", "Refresh folder", "フォルダーを更新"),
                 Glyph::Refresh.into(), true, bound(Self::remote_drawer_refresh));

@@ -45,6 +45,16 @@ fn medium_snapshot_stays_inline_and_oversize_scan_spills_without_loss() {
         }
         let scanned = stage(&s, &catalog, root, &pool, 1);
         assert_eq!(scanned.inline.is_some(), inline);
+        #[cfg(windows)]
+        {
+            let stream = scanned.file.with_extension("native");
+            assert_eq!(scanned.packed.is_some(), !inline);
+            assert_eq!(stream.exists(), !inline);
+            if let Some(payload) = &scanned.packed {
+                assert_eq!(payload.rows.count, count);
+            }
+        }
+        #[cfg(not(windows))]
         assert_eq!(scanned.file.exists(), !inline);
         if let Some(payload) = &scanned.inline {
             assert_eq!(payload.rows.len(), count);

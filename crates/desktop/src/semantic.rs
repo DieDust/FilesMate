@@ -83,8 +83,21 @@ pub struct FrameData {
 // not while visiting children. Only the current frame contributes routes.
 fn link_visible_nodes(nodes: &mut BTreeMap<NodeId, (Node, NodeId)>) {
     let root = NodeId(1);
-    let children: Vec<_> = nodes.iter().filter(|(id, _)| **id != root)
-        .map(|(id, (_, parent))| (*id, *parent)).collect();
+    // File IDs survive sorting and filtering. Expose the current logical order to
+    // assistive clients without moving focus or reassigning a command target.
+    // Only mounted items are visited, even for a list with millions of entries.
+    let mut children = Vec::with_capacity(nodes.len());
+    let mut items = Vec::new();
+    for (&id, (node, parent)) in nodes.iter() {
+        if id == root { continue; }
+        if let Some(index) = node.position_in_set() {
+            items.push((index, id, *parent));
+        } else {
+            children.push((id, *parent));
+        }
+    }
+    items.sort_unstable();
+    children.extend(items.into_iter().map(|(_, id, parent)| (id, parent)));
     for (id, parent) in children {
         if let Some((node, _)) = nodes.get_mut(&parent) {
             append_semantic_child_once(node, id);
@@ -101,6 +114,30 @@ fn link_visible_nodes(nodes: &mut BTreeMap<NodeId, (Node, NodeId)>) {
 #[cfg(test)]
 mod visible_node_tests {
     use super::{BTreeMap, Node, NodeId, Role, link_visible_nodes};
+
+    #[test]
+    fn virtual_lists_keep_identity_but_follow_the_current_row_order() {
+        let item = |index| {
+            let mut node = Node::new(Role::ListBoxOption);
+            node.set_position_in_set(index);
+            node
+        };
+        let mut nodes = BTreeMap::from([
+            (NodeId(1), (Node::new(Role::Window), NodeId(1))),
+            (NodeId(2), (Node::new(Role::ListBox), NodeId(1))),
+            (NodeId(6), (Node::new(Role::ListBox), NodeId(1))),
+            (NodeId(8), (item(10_002), NodeId(2))),
+            (NodeId(12), (item(10_000), NodeId(2))),
+            (NodeId(9), (item(10_001), NodeId(2))),
+            (NodeId(11), (item(1), NodeId(6))),
+            (NodeId(16), (item(0), NodeId(6))),
+        ]);
+        link_visible_nodes(&mut nodes);
+        assert_eq!(nodes[&NodeId(1)].0.children(), &[NodeId(2), NodeId(6)]);
+        assert_eq!(nodes[&NodeId(2)].0.children(), &[NodeId(12), NodeId(9), NodeId(8)]);
+        assert_eq!(nodes[&NodeId(6)].0.children(), &[NodeId(16), NodeId(11)]);
+        assert_eq!(nodes[&NodeId(12)].0.position_in_set(), Some(10_000));
+    }
 
     #[test]
     fn search_refresh_keeps_visible_children_when_group_is_absent() {
@@ -249,6 +286,14 @@ impl Semantic {
     }
     pub fn checked(mut self, checked: bool) -> Self {
         self.node.set_toggled(checked.into());
+        self
+    }
+    pub(crate) fn list_item(mut self, index: usize) -> Self {
+        self.node.set_position_in_set(index);
+        self
+    }
+    pub(crate) fn list_size(mut self, count: usize) -> Self {
+        self.node.set_size_of_set(count);
         self
     }
     pub fn list(mut self) -> Self {

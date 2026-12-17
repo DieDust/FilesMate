@@ -1,5 +1,7 @@
 mod cancelled_readback;
 mod live_readback;
+mod large_view;
+mod default_position;
 mod initial_navigation;
 pub(crate) use initial_navigation::InitialNavigation;
 pub(crate) type CancelledFilterMemory = cancelled_readback::Readback<Ticket, (FileId, String), Stamp>;
@@ -39,6 +41,7 @@ impl PartialEq for Stamp {
 pub enum Stage {
     Capture,
     Save,
+    SavePosition,
     Load,
     Restore,
 }
@@ -356,7 +359,7 @@ impl Tab {
         let fresh=pending.as_ref().unwrap().restore_intent().unwrap();
         assert!(!fresh.accepts_reply(Some(Projection::new(ticket,12)),ticket,41));
         assert!(fresh.accepts_reply(Some(Projection::new(ticket,12)),ticket,42));
-        for stage in [Stage::Capture,Stage::Save] {
+        for stage in [Stage::Capture,Stage::Save,Stage::SavePosition] {
             pending=Some(Pending{ticket,query_generation:10,request:43,stage,stamp:None,cancelled_filter_readback:false,live_readback:None});
             assert!(Pending::retire_restore(&mut pending).is_none());
             assert!(pending.as_ref().is_some_and(|p|p.stage==stage && p.request==43),
@@ -452,8 +455,18 @@ impl Browser {
             self.tabs[i].memory_pending = None;
             return;
         }
-        let memory = match result {
-            Ok(v) => v,
+        let (memory, save_stage) = match result {
+            Ok(v) => (v, Stage::Save),
+            Err(e) if view_memory_over_capacity(&e) => {
+                let Some(position) = self.tabs[i].position_after_limit(ticket, revision) else {
+                    self.memory_failed(i, e);
+                    return;
+                };
+                record(serde_json::json!({"event":"session_position_only",
+                    "ticket":ticket,"revision":revision,"request":request,
+                    "selected":self.tabs[i].view.as_ref().map(|v|v.selected)}));
+                (position, Stage::SavePosition)
+            }
             Err(e) => {
                 let budget=self.tabs[i].memory_pending.as_ref().and_then(|p|p.live_readback);
                 if let Some(mut budget)=budget {
@@ -507,7 +520,7 @@ impl Browser {
                 memory,
             })
         }) {
-            Ok(()) => self.tabs[i].memory_pending.as_mut().unwrap().stage = Stage::Save,
+            Ok(()) => self.tabs[i].memory_pending.as_mut().unwrap().stage = save_stage,
             Err(e) => self.memory_failed(i, e),
         }
     }
@@ -693,7 +706,7 @@ impl Browser {
                 } => {
                     let found = self.tabs.iter().position(|t| {
                         t.memory_pending.as_ref().is_some_and(|p| {
-                            p.ticket == ticket && p.request == request && p.stage == Stage::Save
+                            p.ticket == ticket && p.request == request && matches!(p.stage, Stage::Save | Stage::SavePosition)
                         })
                     });
                     let Some(i) = found else {
@@ -710,12 +723,15 @@ impl Browser {
                     }
                     match result {
                         Ok(mut reference) => {
-                            reference.notice = self.tabs[i]
-                                .view_reference
-                                .as_ref()
-                                .and_then(|r| r.notice.clone())
-                                .filter(|s| !fm_settings::localization::has_prefix("会话视图尚未保存：", s));
                             let pending = self.tabs[i].memory_pending.take().unwrap();
+                            reference.notice = if pending.stage == Stage::SavePosition {
+                                Some(fm_settings::localization::tr(large_view::LIMIT_NOTICE).into())
+                            } else {
+                                self.tabs[i].view_reference.as_ref()
+                                    .and_then(|r| r.notice.clone())
+                                    .filter(|s| !fm_settings::localization::has_prefix("会话视图尚未保存：", s)
+                                        && !fm_settings::localization::is_text(large_view::LIMIT_NOTICE, s))
+                            };
                             self.tabs[i].memory_seen = pending.stamp;
                             self.tabs[i].view_reference = Some(reference.clone());
                             self.tabs[i].memory_notice = reference
@@ -790,6 +806,33 @@ impl Browser {
                                 if let Err(error)=self.tabs[i].begin_cancelled_filter_live_readback() {
                                     self.memory_failed(i,error);
                                 }
+                                continue;
+                            }
+                            // Keep a newly enumerated view that is already at the saved
+                            // default. Any actual restore still verifies every saved parent.
+                            let already_current = !controlled && self.owns_directory_ticket(ticket, cx)
+                                && t.at_saved_default(&memory);
+                            if fm_contracts::directory_timing::enabled() {
+                                fm_contracts::directory_timing::emit("ui_session_restore_decision", &t.session.directory,
+                                    serde_json::json!({
+                                        "ticket": ticket, "already_current": already_current,
+                                        "controlled": controlled, "sibling": t.sibling_restore.is_some(),
+                                        "saved_selection": memory.selected.len(), "saved_expanded": memory.expanded.len(),
+                                        "saved_while_loading": matches!(memory.state, LoadState::Loading),
+                                        "first_matches": t.cache.get(&0).is_some_and(|r| Some(&r.entry.file) == memory.anchor.as_ref()),
+                                        "top_matches": t.top_row.is_none_or(|id| t.cache.get(&0).is_some_and(|r| r.id == id)),
+                                        "retry_anchor": t.anchor_retry.is_some(), "user_viewport": t.viewport_control.is_some(),
+                                        "recursive": t.recursive, "memory_revision": t.view.as_ref().map(|v| v.memory_revision),
+                                        "selection_revision": t.view.as_ref().map(|v| v.selection_revision)
+                                    }));
+                            }
+                            if already_current {
+                                let tab = &mut self.tabs[i];
+                                tab.memory_loaded = true;
+                                tab.recursive.get_or_insert(false);
+                                tab.memory_notice.clear();
+                                tab.memory_seen = if matches!(memory.state, LoadState::Loading) { None } else { stamp(tab) };
+                                record(serde_json::json!({"event":"session_memory_already_current","ticket":ticket}));
                                 continue;
                             }
                             // Returning to a child supersedes the saved selection while

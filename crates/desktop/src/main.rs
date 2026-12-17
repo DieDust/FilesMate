@@ -131,6 +131,7 @@ mod new_file_formats;
 mod settings;
 mod ui_scale;
 mod window_title;
+mod tab_hint;
 mod settings_tab;
 mod shortcuts;
 mod shared_preferences;
@@ -1222,6 +1223,7 @@ struct Browser {
     file_context: host_context_menu::State,
     file_context_warm: host_context_menu::WarmMenu,
     file_context_layout: host_context_menu::LayoutCache,
+    file_context_icons: shell_ui::context_menu::editor::library_icons::ArtworkCache,
     recent_actions_hover: Option<(u64, u64)>,
     directory_feedback: host_directory_feedback::State,
     tags: host_tags::State,
@@ -1410,6 +1412,7 @@ impl Browser {
         let history_owner = cx.entity_id().as_u64();
         cx.on_release(move |s, cx| {
             debug_console::unregister_window_snapshot(history_owner);
+            s.file_context_icons.clear(cx);
             for tab in &mut s.tabs { workspace_host::release_inspector(tab,cx); }
             s.cancel_settings_delete(cx);
             s.operations.update(cx, |hub, _| hub.runtime.set_history_checks_visible(history_owner, false));
@@ -1812,8 +1815,6 @@ impl Browser {
         let mut directory_events = directories.event_listener();
         cx.spawn(async move |s, cx| {
             loop {
-                let probe = fm_contracts::directory_timing::enabled()
-                    .then(std::time::Instant::now);
                 let interval = {
                     let idle = s
                         .update(cx, |s, cx| {
@@ -1833,6 +1834,8 @@ impl Browser {
                         .unwrap_or(false);
                     Duration::from_millis(if idle { 250 } else { 25 })
                 };
+                let probe = fm_contracts::directory_timing::enabled()
+                    .then(std::time::Instant::now);
                 let mut wake_sample = None;
                 let maintenance = async {
                     let wake_probe = timer_wake_probe::begin(interval);
@@ -1851,12 +1854,13 @@ impl Browser {
                 if s.update(cx, |s, cx| {
                     let closure_us = wake_sample.as_ref().map(|sample| sample.elapsed_us());
                     if let (operation_wake::Wake::Maintenance, Some(start), Some(tab)) = (wake, probe, s.tabs.get(s.active)) {
-                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
-                        if elapsed_ms >= 50. {
+                        let elapsed = start.elapsed();
+                        if timer_wake_probe::late_drain(interval, elapsed) {
                             fm_contracts::directory_timing::emit("ui_drain_timer_late",
                                 &tab.session.directory, serde_json::json!({
-                                    "ticket": tab.directory_ticket, "requested_ms": 25.,
-                                    "elapsed_ms": elapsed_ms,
+                                    "ticket": tab.directory_ticket, "requested_ms": interval.as_secs_f64() * 1000.,
+                                    "elapsed_ms": elapsed.as_secs_f64() * 1000.,
+                                    "overrun_ms": elapsed.saturating_sub(interval).as_secs_f64() * 1000.,
                                     "clock": "monotonic_wall", "cause": "unclassified"}));
                         }
                     }
@@ -1893,6 +1897,7 @@ impl Browser {
             file_context: Default::default(),
             file_context_warm: Default::default(),
             file_context_layout: Default::default(),
+            file_context_icons: Default::default(),
             recent_actions_hover: None,
             directory_feedback: Default::default(),
             tags: Default::default(),
@@ -5101,6 +5106,10 @@ impl Browser {
                     }
                 }
                 self.pending_operations.insert(request, action);
+                // A request can land just after an idle (250 ms) maintenance
+                // wait begins. Arm the normal active cadence for all routes,
+                // including search providers without a capture notifier.
+                self.directories.wake_handle().notify();
                 if recycle { self.operations.update(cx, |hub,cx| {
                     if !hub.busy {
                         hub.message=fm_settings::localization::tr("正在核对选择，尚未移到回收站").into();
@@ -6398,6 +6407,7 @@ impl Browser {
 impl Render for Browser {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)] real_gpui_tab_tests::observe_render(self,w,cx);
+        self.file_context_icons.trim(w);
         let _ui_build = self.tabs.get(self.active).map(|t|diagnostic_trace::SlowUiSpan::new("ui_slow_render_build",&t.session.directory));
         let _render_build_perf=self.tabs.get(self.active).map(|t|diagnostic_trace::RenderBuildSpan::new(self.native_handle,t.session.id,t.directory_ticket,t.view.as_ref().map(|v|v.revision),t.query_generation));
         w.set_async_external_moves(true);
@@ -6656,13 +6666,7 @@ impl Render for Browser {
         });
         let mut presentations = self.tabs.iter().enumerate().map(|(index, tab)| {
             let pane_labels = workspace_host::group_labels(tab, cx);
-            let mut label = tab.page_label(cx);
-            if tab.pending_tab_admission.is_some() {
-                label = format!("{} · {}", label, fm_settings::localization::tr("正在确认（可关闭取消）"));
-            }
-            if tab.sleeping {
-                label = fm_settings::localization::format("[休眠] {label}", &[("label", label)]);
-            }
+            let mut label = tab.strip_label(cx);
             let display = ui_elided_label::limit_tab_title(&label, title_limit).into_owned();
             let pane_titles = pane_labels.iter().map(|(name, selected)| {
                 let text = ui_elided_label::limit_tab_title(name, title_limit).into_owned();
@@ -6784,17 +6788,6 @@ impl Render for Browser {
                         let decorate = |index, segment| {
                             workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, pinned, t.clone(), &frame, cx)
                         };
-                        let title_hint = if tab.custom_title.is_some() {
-                            let default_label = tab.default_page_label(cx);
-                            if tab.kind == TabKind::Directory && !target.as_os_str().is_empty() {
-                                format!("{label}\n{}", target.display())
-                            } else {
-                                format!("{label}\n{default_label}")
-                            }
-                        } else {
-                            label.clone()
-                        };
-                        let hint_theme = t.clone();
                         let hover_progress = self.tab_hover_progress(tab_session);
                         if let Some((_, position, input, field_width)) = editing.as_ref().filter(|(index, ..)| *index == i) {
                             let input_id = input.entity_id();
@@ -6834,7 +6827,10 @@ impl Render for Browser {
                                             ),
                                     )
                                 })
-                                .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: title_hint.clone(), theme: hint_theme.clone() }).into())
+                                .tooltip(tab_hint::live(cx.weak_entity(), move |browser, cx| {
+                                    browser.tabs.iter().find(|tab| tab.session.id == tab_session)
+                                        .map(|tab| tab.strip_hint(cx))
+                                }))
                                 .when(source_placeholder, |d| {
                                     let lifted = self.functionality.insertion.borrow().source_lifted(2,tab_session);
                                     d.opacity(if lifted { 0. } else { 0.35 })
@@ -7694,7 +7690,7 @@ impl Render for Browser {
                                         6,
                                         1,
                                         fm_platform_windows::accessibility::Role::TextInput,
-                                        "Depth",
+                                        fm_settings::localization::tr("展开层数"),
                                         Some(semantic::Route::Input(semantic::InputKind::Depth)),
                                         Some(self.depth_input.read(cx).focus.clone()),
                                         &frame,

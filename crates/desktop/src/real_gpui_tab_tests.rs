@@ -284,18 +284,20 @@ impl Browser {
             loop {
                 let probe = fm_contracts::directory_timing::enabled()
                     .then(std::time::Instant::now);
-                let wake_probe = timer_wake_probe::begin(Duration::from_millis(25));
+                let interval = Duration::from_millis(25);
+                let wake_probe = timer_wake_probe::begin(interval);
                 let (_, wake_sample) = timer_wake_probe::observe(
-                    Timer::after(Duration::from_millis(25)), wake_probe).await;
+                    Timer::after(interval), wake_probe).await;
                 if s.update(cx, |s, cx| {
                     let closure_us = wake_sample.as_ref().map(|sample| sample.elapsed_us());
                     if let (Some(start), Some(tab)) = (probe, s.tabs.get(s.active)) {
-                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
-                        if elapsed_ms >= 50. {
+                        let elapsed = start.elapsed();
+                        if timer_wake_probe::late_drain(interval, elapsed) {
                             fm_contracts::directory_timing::emit("ui_drain_timer_late",
                                 &tab.session.directory, serde_json::json!({
-                                    "ticket": tab.directory_ticket, "requested_ms": 25.,
-                                    "elapsed_ms": elapsed_ms,
+                                    "ticket": tab.directory_ticket, "requested_ms": interval.as_secs_f64() * 1000.,
+                                    "elapsed_ms": elapsed.as_secs_f64() * 1000.,
+                                    "overrun_ms": elapsed.saturating_sub(interval).as_secs_f64() * 1000.,
                                     "clock": "monotonic_wall", "cause": "unclassified"}));
                         }
                     }
@@ -336,6 +338,7 @@ impl Browser {
             file_context: Default::default(),
             file_context_warm: Default::default(),
             file_context_layout: Default::default(),
+            file_context_icons: Default::default(),
             recent_actions_hover: None,
             directory_feedback: Default::default(),
             tags: Default::default(),

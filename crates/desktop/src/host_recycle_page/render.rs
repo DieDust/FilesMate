@@ -261,12 +261,12 @@ impl Browser {
                         }));
                     let item = semantic::element(row, node, 56501, fm_platform_windows::accessibility::Role::ListBoxOption,
                         accessible, identity.map(|identity| semantic::Route::RecycleRow {session, ticket, identity, revision: stamp.revision, presentation: stamp.presentation}), None, &list_frame)
-                        .selected(selected).disabled(running || entry.identity.is_none()).into_any_element();
+                        .list_item(index).selected(selected).disabled(running || entry.identity.is_none()).into_any_element();
                     views::presentation::details_band(div().child(item), index, column_view.alternating_rows, &t).into_any_element()
                 }).collect()
             })).track_scroll(self.tabs[self.active].scroll.clone()).w(px(extent)).h_full();
         let list = semantic::element(list, 56501, 1, fm_platform_windows::accessibility::Role::ListBox,
-            fm_settings::localization::tr("回收站项目"), Some(semantic::Route::RecycleList {session}), None, frame);
+            fm_settings::localization::tr("回收站项目"), Some(semantic::Route::RecycleList {session}), None, frame).list_size(count);
         let emptying_now = empty_feedback.as_ref().is_some_and(empty_motion::EmptyFeedback::is_emptying);
         let motion_ok = empty_motion::motion_enabled(&theme);
         let list_view = if emptying_now {

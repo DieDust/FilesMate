@@ -187,20 +187,23 @@ fn cancelled_initial_roots_share_the_existing_panel_budget_and_close_releases_it
     let f=Fixture::new();let root=f.root("root");let client=Client::start(f.base.join("cache")).unwrap();
     let(reply,rx)=mpsc::sync_channel(RESPONSE_QUEUE);
     let(started,gate)=crate::io_pool::block_test_root(root.path.clone());let mut release=Release(Some(gate));
-    for session in 2430..2438 {
+    let first = 2430;
+    let extra = first + DIRECTORY_PANELS as u64;
+    for session in first..extra {
         let cancel=Cancel::default();cancel.cancel();open(&client,&reply,ticket(session,1),&root,cancel);
+        // The panel budget is larger than the command queue. Wait for
+        // admission without closing any panels or consuming an I/O slot.
+        barrier(&client, ticket(session, 1));
     }
-    barrier(&client,ticket(2437,1));
     assert!(matches!(started.try_recv(),Err(mpsc::TryRecvError::Empty)),"dormant opens cannot start an OS read");
-    let rejected=ticket(2438,1);open(&client,&reply,rejected,&root,Cancel::default());
+    let rejected=ticket(extra,1);open(&client,&reply,rejected,&root,Cancel::default());
     assert!(error(&rx,rejected).contains("panel budget exhausted"));
-    client.send(Command::Close(2437)).unwrap();barrier(&client,ticket(2437,1));
-    let current=ticket(2438,2);open(&client,&reply,current,&root,Cancel::default());
+    client.send(Command::Close(extra - 1)).unwrap();barrier(&client,ticket(extra - 1,1));
+    let current=ticket(extra,2);open(&client,&reply,current,&root,Cancel::default());
     started.recv_timeout(Duration::from_secs(2)).expect("Close released a logical slot without bypassing IO admission");
     release.release();let view=complete(&rx,current,0,2);assert_eq!(view.root_file.as_ref(),Some(&root));
-    // 2437 was already closed to admit 2438. Close only the eight remaining
-    // logical panels; nine distinct IDs would exceed the existing Close budget.
-    for ticket in (2430..2437).map(|session|ticket(session,1)).chain(std::iter::once(current)) {
+    // The displaced panel is already closed. Only the live IDs remain.
+    for ticket in (first..extra - 1).map(|session|ticket(session,1)).chain(std::iter::once(current)) {
         client.send(Command::Close(ticket.session)).unwrap();
         // Close is out of band. One normal command can share its arrival turn;
         // a second acknowledged command proves the next Close-drain ran.

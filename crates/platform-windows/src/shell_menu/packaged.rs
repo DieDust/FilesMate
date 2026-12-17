@@ -219,6 +219,7 @@ impl Probe {
         prepared: &Prepared,
         target: Target,
         closed: Arc<AtomicBool>,
+        progress: Option<(u64,super::early::PreviewSender)>,
     ) -> Option<Self> {
         let selection = if target == Target::DirectoryBackground {
             vec![SelectionKind::Background]
@@ -241,19 +242,36 @@ impl Probe {
                 let Ok(_apartment) = Apartment::new() else {
                     return;
                 };
-                let mut workers: [Option<mpsc::Sender<GUID>>; WORKERS] = Default::default();
-                let mut index = 0;
-                visit_installed(&selection, deadline, &closed, |clsid| {
-                    let worker = &mut workers[index % WORKERS];
-                    if worker.is_none() {
-                        *worker =
-                            start_worker(paths.clone(), send.clone(), closed.clone(), deadline);
-                    }
-                    if let Some(worker) = worker {
-                        let _ = worker.send(clsid);
-                    }
-                    index += 1;
-                });
+                let (announce, headers) = mpsc::channel();
+                let announce = progress.is_some().then_some(announce);
+                // Only queue class IDs. Each STA owns its own shell array and
+            // command objects. A blocked server must not strand the remaining
+            // registrations assigned to that worker.
+            let (jobs, work) = work_queue();
+            let mut active = 0;
+            visit_installed(&selection, deadline, &closed, |clsid| {
+                if active < WORKERS
+                    && start_worker(
+                        work.clone(),
+                        paths.clone(),
+                        send.clone(),
+                        closed.clone(),
+                        deadline,
+                        announce.clone(),
+                    )
+                    .is_some()
+                {
+                    active += 1;
+                }
+                let _ = jobs.send(clsid);
+            });
+            drop(jobs);
+            drop(work);
+            drop(send);
+                drop(announce);
+                if let Some((token, first)) = progress {
+                    publish_batch(first, token, headers, &closed, deadline);
+                }
             })
             .ok()?;
         Some(Self { received, deadline, entries: Vec::new() })
@@ -269,7 +287,23 @@ impl Probe {
         }
     }
 
-    pub(super) fn populate(mut self, menu: HMENU, allocated: &mut u32) -> Commands {
+    pub(super) fn promote(
+        &mut self, batch: &[super::early::Header], menu: HMENU, allocated: &mut u32, commands: &mut Commands,
+    ) -> Result<(),String> {
+        self.entries.extend(self.received.try_iter());
+        for header in batch {
+            let index=self.entries.iter().position(|(clsid,_)| clsid.to_u128()==header.class)
+                .ok_or("Package command did not complete")?;
+            let (clsid, entry)=self.entries.swap_remove(index);
+            if !entry.display_item(Some(clsid)).matches_package_header(&header.row) {
+                return Err("Package description changed".into());
+            }
+            commands.insert(menu, clsid, &entry, &mut Vec::new(), allocated);
+        }
+        Ok(())
+    }
+
+    pub(super) fn populate(mut self, menu: HMENU, allocated: &mut u32, commands:&mut Commands) {
         while let Ok(entry) = self
             .received
             .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
@@ -282,21 +316,41 @@ impl Probe {
                 .cmp(&rhs.signature.title)
                 .then_with(|| a.to_u128().cmp(&b.to_u128()))
         });
-        let mut commands = Commands::default();
         for (clsid, entry) in self.entries {
             commands.insert(menu, clsid, &entry, &mut Vec::new(), allocated);
         }
-        commands
+    }
+}
+
+#[derive(Clone)]
+struct Work(Arc<Mutex<mpsc::Receiver<GUID>>>);
+
+fn work_queue() -> (mpsc::Sender<GUID>, Work) {
+    let (tx, rx) = mpsc::channel();
+    (tx, Work(Arc::new(Mutex::new(rx))))
+}
+
+impl Work {
+    fn next(&self, deadline: Instant, closed: &AtomicBool) -> Option<GUID> {
+        let rx = self.0.lock().ok()?;
+        if closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let guid = rx
+            .recv_timeout(deadline.checked_duration_since(Instant::now())?)
+            .ok()?;
+        (!closed.load(Ordering::Acquire) && Instant::now() < deadline).then_some(guid)
     }
 }
 
 fn start_worker(
+    work: Work,
     paths: Arc<Vec<PathBuf>>,
     results: mpsc::Sender<(GUID, Entry)>,
     closed: Arc<AtomicBool>,
     deadline: Instant,
-) -> Option<mpsc::Sender<GUID>> {
-    let (send, received) = mpsc::channel();
+    announce: Option<mpsc::Sender<super::early::Header>>,
+) -> Option<()> {
     std::thread::Builder::new()
         .name("fm-packaged-command".into())
         .spawn(move || {
@@ -306,23 +360,20 @@ fn start_worker(
             let Ok(items) = item_array(&paths) else {
                 return;
             };
-            while let Ok(clsid) =
-                received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                if closed.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    break;
-                }
+            while let Some(clsid) = work.next(deadline, &closed) {
                 let mut remaining = 48;
                 if let Ok(root) = create(clsid)
                     && let Some(entry) = describe(&root, &items, 0, deadline, &mut remaining)
-                    && results.send((clsid, entry)).is_err()
                 {
-                    break;
+                    let header=announce.as_ref().map(|_|entry.header(clsid));
+                    // Announcements may only describe entries already delivered to the STA.
+                    if results.send((clsid, entry)).is_err() { break; }
+                    if let (Some(tx),Some(row))=(&announce,header) {let _=tx.send(row);}
                 }
             }
         })
         .ok()?;
-    Some(send)
+    Some(())
 }
 
 fn item_array(paths: &[PathBuf]) -> Result<IShellItemArray, String> {
@@ -426,7 +477,7 @@ fn describe(
 #[derive(Default)]
 pub(super) struct Commands {
     links: BTreeMap<u32, Command>,
-    pub(super) submenus: BTreeMap<usize, Option<GUID>>,
+    pub(super) submenus: BTreeMap<usize, (GUID, Option<GUID>)>,
 }
 
 pub(super) struct Command {
@@ -484,7 +535,7 @@ impl Commands {
             .is_ok()
             {
                 let canonical = entry.signature.canonical.or_else(|| (route.len() == 1).then_some(clsid));
-                self.submenus.insert(submenu.0 as usize, canonical);
+                self.submenus.insert(submenu.0 as usize, (clsid, canonical));
                 for child in &entry.children {
                     self.insert(submenu, clsid, child, route, allocated);
                 }
@@ -499,8 +550,9 @@ impl Commands {
         self.links.get(&id)
     }
 
-    pub(super) fn submenu_verb(&self, submenu: HMENU) -> Option<String> {
-        self.submenus.get(&(submenu.0 as usize)).copied().flatten().map(canonical_verb)
+    pub(super) fn submenu_identity(&self, submenu: HMENU) -> Option<(u128, String)> {
+        let &(class, canonical) = self.submenus.get(&(submenu.0 as usize))?;
+        Some((class.to_u128(), canonical_verb(canonical.unwrap_or(class))))
     }
 }
 
@@ -509,6 +561,9 @@ fn canonical_verb(id: GUID) -> String {
 }
 
 impl Command {
+    pub(super) fn class(&self) -> u128 {
+        self.clsid.to_u128()
+    }
     pub(super) fn verb(&self) -> Option<String> {
         self.route.last()
             .and_then(|step| step.canonical)
@@ -549,6 +604,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_idle_sta_can_finish_the_queue_while_an_earlier_provider_is_still_busy() {
+        let (tx, work) = work_queue();
+        let worker = work.clone();
+        let open = AtomicBool::new(false);
+        let until = Instant::now() + Duration::from_secs(5);
+        for id in 1..=9 {
+            tx.send(GUID::from_u128(id)).unwrap();
+        }
+        drop(tx);
+        // Keep the first worker occupied. Its items 5 and 9 must not be stranded.
+        let first = worker.next(until, &open).unwrap();
+        let rest: Vec<_> = std::iter::from_fn(|| work.next(until, &open))
+            .map(|id| id.to_u128())
+            .collect();
+        assert_eq!(first.to_u128(), 1);
+        assert_eq!(rest, (2..=9).collect::<Vec<_>>());
+        assert!(worker.next(until, &open).is_none());
+    }
+
+    #[test]
+    fn abandoned_or_expired_requests_do_not_begin_another_provider() {
+        let (tx, work) = work_queue();
+        tx.send(GUID::from_u128(10)).unwrap();
+        drop(tx);
+        assert!(work.next(Instant::now(), &AtomicBool::new(false)).is_none());
+        let until = Instant::now() + Duration::from_secs(5);
+        assert!(work.next(until, &AtomicBool::new(true)).is_none());
+    }
+
+    #[test]
     fn package_verb_requires_every_selected_item_to_match() {
         let manifest = r#"<Package xmlns:d="urn:desktop"><d:Extension Category="windows.fileExplorerContextMenus">
             <d:FileExplorerContextMenus>
@@ -564,5 +649,69 @@ mod tests {
         assert_eq!(matches(&files("png", "zip")), 0);
         assert_eq!(matches(&[SelectionKind::Directory]), 0);
         assert_eq!(matches(&[SelectionKind::Background]), 1);
+    }
+}
+impl Entry {
+    fn header(&self, clsid: GUID) -> super::early::Header {
+        super::early::Header {
+            class: clsid.to_u128(),
+            children: self
+                .children
+                .iter()
+                .map(|row| row.display_item(None))
+                .collect(),
+            row: self.display_item(Some(clsid)),
+        }
+    }
+
+    fn display_item(&self, class: Option<GUID>) -> super::Item {
+        super::Item {
+            id: 0,
+            label: self.signature.title.clone(),
+            enabled: self.state & ECS_DISABLED.0 as u32 == 0,
+            checked: self.state & ECS_CHECKED.0 as u32 != 0,
+            submenu: !self.children.is_empty(),
+            canonical_verb: class.map(|id| canonical_verb(self.signature.canonical.unwrap_or(id))),
+            package_class: class.map(|id| id.to_u128().to_be_bytes()),
+            separator: false,
+            owner_drawn: false,
+            owner_drawn_text: false,
+            icon: None,
+        }
+    }
+}
+fn publish_batch(
+    first: super::early::PreviewSender,
+    token: u64,
+    rows: mpsc::Receiver<super::early::Header>,
+    closed: &AtomicBool,
+    deadline: Instant,
+) {
+    let Ok(header) = rows.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+        return;
+    };
+    // A single fast provider should not wait for the slowest registration.
+    // Allow the other warm providers a short interval to join it, then
+    // consolidate a cold start into at most two more strictly additive frames.
+    let mut batch = vec![header];
+    let until = (Instant::now() + Duration::from_millis(14)).min(deadline);
+    while let Ok(row) = rows.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        batch.push(row);
+    }
+    first.publish(token, batch, closed);
+    let until = (Instant::now() + Duration::from_millis(230)).min(deadline);
+    for coalesce in [Duration::from_millis(28), Duration::from_millis(230)] {
+        if closed.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(row) = rows.recv_timeout(until.saturating_duration_since(Instant::now())) else {
+            return;
+        };
+        let mut rest = vec![row];
+        let flush = (Instant::now() + coalesce).min(until);
+        while let Ok(row) = rows.recv_timeout(flush.saturating_duration_since(Instant::now())) {
+            rest.push(row);
+        }
+        first.publish(token, rest, closed);
     }
 }

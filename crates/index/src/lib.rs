@@ -566,6 +566,11 @@ impl Store {
             },
         };
         let mut builder = ViewMemoryBuilder::new(memory)?;
+        let oversized: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM selected WHERE session=? LIMIT 1 OFFSET ?)",
+            params![p.ticket.session as i64, fm_contracts::VIEW_MEMORY_ITEMS], |row| row.get(0),
+        ).map_err(error)?;
+        if oversized { return Err(fm_contracts::VIEW_MEMORY_CAPACITY.into()); }
         let mut q = self.db.prepare("SELECT e.json,e.refresh FROM selected s JOIN search_entry e ON e.id=s.id WHERE s.session=? ORDER BY e.id").map_err(error)?;
         let rows = q
             .query_map([p.ticket.session as i64], |r| {

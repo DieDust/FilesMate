@@ -33,10 +33,10 @@ fn decode(value: &str) -> Option<MenuIcon> {
     Some(MenuIcon {width, height, bgra})
 }
 
-pub(crate) fn observed(snapshot: &Snapshot, prefs: &Preferences) -> BTreeMap<String, String> {
+pub(crate) fn observed(snapshot: &Snapshot, prefs: &Preferences, candidates: &[&fm_platform_windows::shell_menu::Item]) -> BTreeMap<String, String> {
     let known = prefs.extensions.get(KEY).and_then(serde_json::Value::as_object);
     let mut found = BTreeMap::new();
-    for item in &snapshot.items {
+    for item in candidates {
         let Some(icon) = item.icon.as_ref().filter(|icon| icon.valid() && icon.width <= 24 && icon.height <= 24) else { continue; };
         let label = caption(&item.label);
         if label.is_empty() || label.len() > 256 { continue; }
@@ -78,13 +78,174 @@ pub(crate) fn has_space(prefs: &Preferences) -> bool {
     saved.len() < 128 && saved.values().filter_map(|v| v.as_str()).map(str::len).sum::<usize>() + 24 * 24 * 8 < LIMIT
 }
 
-pub(crate) fn image(prefs: &Preferences, key: &str) -> Option<std::sync::Arc<gpui::RenderImage>> {
-    let label = caption(key.strip_prefix("shell:")?);
-    let icon = decode(prefs.extensions.get(KEY)?.get(label)?.as_str()?)?;
-    let pixels = fm_application::PreviewPixels { width: icon.width, height: icon.height, bgra: icon.bgra };
-    Some(crate::preview_window::render_image(pixels))
+use gpui::{App, RenderImage, Window};
+use std::{cell::RefCell, collections::VecDeque, sync::Arc};
+
+const MAX_IMAGES: usize = 192;
+const MAX_PIXELS_BYTES: usize = 256 * 1024;
+
+struct Artwork {
+    width: u32,
+    height: u32,
+    image: Arc<RenderImage>,
 }
 
-pub(super) fn render(prefs: &Preferences, key: &str, side: f32) -> Option<AnyElement> {
-    Some(img(image(prefs, key)?).size(px(side)).object_fit(ObjectFit::Contain).into_any_element())
+/// Content identity only. The cache must never supply a verb, command ID,
+/// filename, enabled state or diagnostic from a previous selection.
+#[derive(Default)]
+pub(crate) struct ArtworkCache {
+    icons: RefCell<ArtworkList>,
+}
+
+#[derive(Default)]
+struct ArtworkList {
+    entries: VecDeque<Artwork>,
+    bytes: usize,
+}
+
+impl ArtworkList {
+    fn get(&mut self, icon: &MenuIcon) -> Option<Arc<RenderImage>> {
+        if !icon.valid() {
+            return None;
+        }
+        let entry = if let Some(index) = self.entries.iter().position(|item| {
+            item.width == icon.width
+                && item.height == icon.height
+                && item.image.as_bytes(0) == Some(icon.bgra.as_slice())
+        }) {
+            self.entries.remove(index)?
+        } else {
+            let image = crate::preview_window::render_image(fm_application::PreviewPixels {
+                width: icon.width,
+                height: icon.height,
+                bgra: icon.bgra.clone(),
+            });
+            self.bytes += icon.bgra.len();
+            Artwork {
+                width: icon.width,
+                height: icon.height,
+                image,
+            }
+        };
+        let result = entry.image.clone();
+        self.entries.push_front(entry);
+        Some(result)
+    }
+
+    fn trim(&mut self, mut retire: impl FnMut(Arc<RenderImage>)) {
+        while self.entries.len() > MAX_IMAGES || self.bytes > MAX_PIXELS_BYTES {
+            // Never remove a tile in use by a visible row. A live inventory
+            // has its own protocol limits. Retry on the next browser frame.
+            let Some(index) = self
+                .entries
+                .iter()
+                .rposition(|e| Arc::strong_count(&e.image) == 1)
+            else {
+                break;
+            };
+            let Some(e) = self.entries.remove(index) else {
+                break;
+            };
+            self.bytes -= (e.width * e.height * 4) as usize;
+            retire(e.image);
+        }
+    }
+}
+impl ArtworkCache {
+    pub(crate) fn image(&self, icon: &MenuIcon) -> Option<Arc<RenderImage>> {
+        self.icons.borrow_mut().get(icon)
+    }
+
+    pub(crate) fn saved(&self, prefs: &Preferences, key: &str) -> Option<Arc<RenderImage>> {
+        let label = caption(key.strip_prefix("shell:")?);
+        let icon = decode(prefs.extensions.get(KEY)?.get(label)?.as_str()?)?;
+        self.image(&icon)
+    }
+
+    pub(crate) fn trim(&mut self, window: &mut Window) {
+        self.icons.get_mut().trim(|image| {
+            let _ = window.drop_image(image);
+        });
+    }
+
+    pub(crate) fn clear(&mut self, cx: &mut App) {
+        let list = std::mem::take(self.icons.get_mut());
+        if !list.entries.is_empty() {
+            cx.defer(move |cx| {
+                for e in list.entries {
+                    cx.drop_image(e.image, None);
+                }
+            });
+        }
+    }
+
+    pub(super) fn render(&self, prefs: &Preferences, key: &str, side: f32) -> Option<AnyElement> {
+        Some(
+            img(self.saved(prefs, key)?)
+                .size(px(side))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod artwork_tests {
+    use super::*;
+    fn tile(i: u32, n: u32) -> MenuIcon {
+        let mut bgra = vec![255; (n * n * 4) as usize];
+        bgra[..4].copy_from_slice(&i.to_le_bytes());
+        MenuIcon {
+            width: n,
+            height: n,
+            bgra,
+        }
+    }
+    #[test]
+    fn identical_pixels_share_a_texture_until_the_bytes_or_shape_change() {
+        let c = ArtworkCache::default();
+        let x = tile(1, 2);
+        let y = c.image(&x).unwrap();
+        assert!(Arc::ptr_eq(
+            &y,
+            &c.image(&decode(&encode(&x)).unwrap()).unwrap()
+        ));
+        assert!(!Arc::ptr_eq(&y, &c.image(&tile(2, 2)).unwrap()));
+        assert!(!Arc::ptr_eq(
+            &y,
+            &c.image(&MenuIcon {
+                width: 1,
+                height: 4,
+                bgra: x.bgra.clone()
+            })
+            .unwrap()
+        ));
+        assert!(
+            c.image(&MenuIcon {
+                width: 0,
+                height: 4,
+                bgra: x.bgra
+            })
+            .is_none()
+        );
+    }
+    #[test]
+    fn bounded_content_cache_releases_only_unreferenced_tiles() {
+        for n in [1, 48] {
+            let mut list = ArtworkList::default();
+            let held = list.get(&tile(0, n)).unwrap();
+            for i in 1..=240 {
+                list.get(&tile(i, n)).unwrap();
+            }
+            let mut retired = 0;
+            list.trim(|image| {
+                assert!(!Arc::ptr_eq(&image, &held));
+                retired += 1;
+            });
+            assert!(list.entries.len() <= MAX_IMAGES && list.bytes <= MAX_PIXELS_BYTES);
+            assert_eq!(list.entries.len() + retired, 241);
+            assert_eq!(list.entries.len() * (n * n * 4) as usize, list.bytes);
+            assert!(Arc::ptr_eq(&held, &list.get(&tile(0, n)).unwrap()));
+        }
+    }
 }

@@ -33,6 +33,31 @@ impl RetireJob {
    if parent!=f.parent{return Err("retirement ancestry changed".into());}
   }
   let mut next=self.frames.clone();let mut used=0;let mut deleted=0;
+  // A flat directory needs no descent or per-file cursor. Keep the same
+  // transaction, step limit and leaf guards as the depth-first path below.
+  if next.len() == 1 && !tx.query_row(
+      "SELECT EXISTS(SELECT 1 FROM node WHERE parent=? AND dir=1)", [self.root],
+      |row| row.get::<_, bool>(0),
+  ).map_err(err)? {
+      let (count, last) = tx.query_row(
+          "SELECT count(*),max(id) FROM
+             (SELECT id FROM node WHERE parent=? AND id>? ORDER BY id LIMIT ?)",
+          params![self.root, next[0].after, steps],
+          |row| Ok((row.get::<_, usize>(0)?, row.get::<_, Option<i64>>(1)?)),
+      ).map_err(err)?;
+      if let Some(last) = last {
+          let n = tx.execute(
+              "DELETE FROM node WHERE parent=? AND id>? AND id<=? AND dir=0
+                 AND NOT EXISTS(SELECT 1 FROM node child WHERE child.parent=node.id)
+                 AND NOT EXISTS(SELECT 1 FROM panel WHERE root=node.id)",
+              params![self.root, next[0].after, last],
+          ).map_err(err)?;
+          if n != count { return Err("retirement range contains a non-leaf or live node".into()); }
+          next[0].after = last;
+          used = n;
+          deleted = n;
+      }
+  }
   while used<steps && !next.is_empty(){
    used+=1;let f=next.last().unwrap().clone();
    let child=child_stmt.query_row(params![f.id,f.after],|r|r.get::<_,i64>(0)).optional().map_err(err)?;
@@ -74,6 +99,22 @@ impl Default for State {
     }
 }
 impl Catalog {
+    /// A same-session replacement can arrive after close but before the first
+    /// retirement slice. Never recover a different root or a partially walked tree.
+    pub(super) fn untouched(&self, root: RowId, file: &LocatedFile) -> bool {
+        let state = self.foreground_retirement.borrow();
+        state.enabled && !state.halted && state.jobs.iter().any(|job| {
+            job.root == root.0 && !job.complete
+                && job.frames.as_slice() == [Frame { id: root.0, parent: None, after: 0 }]
+                && job.identity == (raw(&file.path), file.id.volume as i64, file.id.object as i64)
+        })
+    }
+
+    // Only call following a committed removal of the corresponding quarantine marker.
+    pub(super) fn finish_handoff(&self, root: RowId) {
+        self.foreground_retirement.borrow_mut().jobs.retain(|job| job.root != root.0);
+    }
+
  pub(crate) fn enable_browse_retirement(&mut self) {
   self.foreground_retirement.get_mut().enabled =
       configured_enabled(std::env::var_os("FM_EXPERIMENT_FOREGROUND_RETIRE").as_deref(), true);

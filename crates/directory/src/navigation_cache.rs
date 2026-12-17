@@ -14,9 +14,9 @@ coalesce((SELECT sum(?3+length(path)+2*length(base)+length(CAST(name AS BLOB))+l
 // node_directory_parent index, then walk their immediate children when a
 // statement also touches files. Flat directories avoid recursive file work.
 pub(super) const MARK_FIELDS:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1)
-INSERT OR IGNORE INTO navigation_cached_fields SELECT id FROM node WHERE parent IN(SELECT id FROM scope) AND coalesce(json_extract(details,'$.verification'),'HandleVerified')='HandleVerified'";
+INSERT OR REPLACE INTO navigation_cached_fields SELECT id FROM node WHERE parent IN(SELECT id FROM scope) AND coalesce(json_extract(details,'$.verification'),'HandleVerified')='HandleVerified' AND json_type(details)='object'";
 pub(super) const DEMOTE:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1)
-UPDATE node SET details=json_set(details,'$.verification','DirectorySnapshot') WHERE parent IN(SELECT id FROM scope) AND coalesce(json_extract(details,'$.verification'),'HandleVerified')='HandleVerified'";
+UPDATE node SET details=json_set(details,'$.verification','DirectorySnapshot') WHERE parent IN(SELECT id FROM scope) AND coalesce(json_extract(details,'$.verification'),'HandleVerified')='HandleVerified' AND json_type(details)='object'";
 pub(super) const MARK_DIRECTORIES:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1)
 INSERT OR IGNORE INTO navigation_refresh SELECT id FROM node WHERE dir=1 AND id IN(SELECT id FROM scope)";
 pub(super) const INVALIDATE_DIRECTORY_STATE:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1)
@@ -92,13 +92,20 @@ impl Catalog {
     pub(super) fn revive_navigation_root(&self,root:RowId)->Result<bool> {
         let mut next=self.navigation_roots.borrow().clone();if !next.activate(root.0){return Ok(false);}
         let tx=self.db.unchecked_transaction().map_err(err)?;
+        Self::prepare_navigation_refresh(&tx, root)?;
+        tx.commit().map_err(err)?;*self.navigation_roots.borrow_mut()=next;Ok(true)
+    }
+    pub(super) fn prepare_navigation_refresh(tx:&rusqlite::Transaction<'_>, root:RowId)->Result<()> {
         // Fresh native root identity/path validation occurs before install_panel.
         // Children from the unwatched interval are display data, never proof.
-        tx.execute(MARK_FIELDS,[root.0]).map_err(err)?;
-        tx.execute(DEMOTE,[root.0]).map_err(err)?;
+        // REPLACE counts an existing marker too. No matched handle proof
+        // means there is nothing to demote and no second metadata walk.
+        if tx.execute(MARK_FIELDS,[root.0]).map_err(err)? != 0 {
+            tx.execute(DEMOTE,[root.0]).map_err(err)?;
+        }
         tx.execute(MARK_DIRECTORIES,[root.0]).map_err(err)?;
         tx.execute(INVALIDATE_DIRECTORY_STATE,params![root.0,state_text(&LoadState::Unknown)]).map_err(err)?;
-        tx.commit().map_err(err)?;*self.navigation_roots.borrow_mut()=next;Ok(true)
+        Ok(())
     }
     pub(crate) fn navigation_refresh_pending(&self,node:RowId)->Result<bool> {
         self.db.query_row("SELECT EXISTS(SELECT 1 FROM navigation_refresh WHERE node=?)",[node.0],|r|r.get(0)).map_err(err)

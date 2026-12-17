@@ -151,3 +151,53 @@ mod tests {
         assert!(text.contains("18446744073709551616 B"));
     }
 }
+
+/// An old measurement must not masquerade as feedback from another folder,
+/// a replaced request in the same tab, or a newly completed file operation.
+pub(super) struct NoticeOwner {
+    session: u64,
+    ticket: Option<fm_contracts::Ticket>,
+    path: std::path::PathBuf,
+    operation: Option<u64>,
+    language: fm_settings::localization::Language,
+}
+impl NoticeOwner {
+    fn operation(hub: &crate::OperationHub) -> Option<u64> {
+        hub.history.as_ref()?.recent.last().map(|item| item.report.operation)
+    }
+    pub(super) fn new(tab: &crate::Tab, hub: &crate::OperationHub) -> Self {
+        Self {
+            session: tab.session.id,
+            ticket: tab.directory_ticket,
+            path: tab.session.directory.clone(),
+            operation: Self::operation(hub),
+            language: fm_settings::localization::current(),
+        }
+    }
+    pub(super) fn matches(&self, tab: &crate::Tab, hub: &crate::OperationHub) -> bool {
+        self.accepts(tab.session.id, tab.directory_ticket, &tab.session.directory,
+            Self::operation(hub), fm_settings::localization::current())
+    }
+    fn accepts(&self, session: u64, ticket: Option<fm_contracts::Ticket>, path: &std::path::Path,
+               operation: Option<u64>, language: fm_settings::localization::Language) -> bool {
+        self.session == session && self.ticket == ticket && self.path == path
+            && self.operation == operation && self.language == language
+    }
+}
+
+#[test]
+fn folder_notice_tracks_the_original_tab_query_and_last_operation() {
+    use fm_contracts::{Lane, Ticket};
+    let ticket = Ticket { session: 1, lane: Lane::Directory, generation: 5 };
+    let lang = fm_settings::localization::current();
+    let owner = NoticeOwner {
+        session: 1, ticket: Some(ticket), path: "folder".into(), operation: Some(13), language: lang,
+    };
+    let same = |session, token, name: &str, op| owner.accepts(session, token, name.as_ref(), Some(op), lang);
+    assert!(same(1, Some(ticket), "folder", 13));
+    assert!(!same(2, Some(ticket), "folder", 13));
+    assert!(!same(1, Some(ticket), "empty", 13));
+    assert!(!same(1, Some(Ticket { generation: 6, ..ticket }), "folder", 13));
+    assert!(!same(1, None, "folder", 13));
+    assert!(!same(1, Some(ticket), "folder", 14));
+}

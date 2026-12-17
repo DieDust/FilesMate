@@ -7,6 +7,7 @@ mod compact;
 mod customization;
 mod pinned;
 mod warm;
+mod transfer;
 pub(crate) use customization::LayoutCache;
 pub(crate) use warm::WarmMenu;
 pub use hub::Hub;
@@ -40,6 +41,7 @@ const SEND_SFTP_BASE_ID: u64 = 56980; // 56980..57044
 const SEND_SFTP_SUB_BASE_ID: u64 = 57044; // 57044..57060
 const SEND_MENU_ID_END: u64 = 57060;
 const WINDOWS_EXTENSIONS_ID: u64 = 73203;
+const RETRY_EXTENSIONS_ID: u64 = 73204;
 const CATALOG_ROW_UNAVAILABLE:&str="selected entry unavailable; refresh required";
 const EXTENSION_WAIT: Duration = Duration::from_secs(6);
 const FULL_MENU_WAIT: Duration = Duration::from_secs(10);
@@ -176,6 +178,7 @@ struct PresentationStamp {
     properties: Option<Result<(), String>>,
     compression: Option<(bool, bool)>,
     native: Option<(u64, usize, usize, bool)>,
+    package_preview: bool,
     native_error: Option<String>,
     full_menu_failed: bool,
 }
@@ -220,11 +223,33 @@ pub struct State {
     pending_target:Option<PendingTarget>,
     pending_compression:Option<Binding>,
     presentation_stamp: Option<PresentationStamp>,
+    transfer_menu: Option<transfer::TransferMenu>,
     anchor:Point<Pixels>,
     screen:Option<(i32,i32)>,
     focus_pending:bool,
     recursive_folder:Option<(RowId,FileId)>,
 }
+impl State {
+    fn begin_extension_retry(&mut self, generation: u64) {
+        if let Some(cancel) = self.roots_cancel.take() {
+            cancel.cancel();
+        }
+        self.roots = None;
+        self.generation = generation;
+        if let Some(binding) = self.binding.as_mut() {
+            binding.menu_generation = generation;
+        }
+        self.native_error = None;
+        self.native_probe_started = false;
+        self.extension_deadline = None;
+        self.extension_timed_out = false;
+        self.pinned.settled = false;
+        self.pinned.routes.clear();
+        self.presentation_stamp = None;
+        self.command_nodes = Default::default();
+    }
+}
+
 pub fn helper_path()->Result<PathBuf,String> {
     let exe=std::env::current_exe().map_err(|e|e.to_string())?;
     Ok(exe.parent().ok_or("Executable directory missing")?.join("fm-shell-menu-host.exe"))
@@ -304,6 +329,8 @@ impl Browser {
             view.selected > 1 && row.selected && self.directory_selection_is_fresh(index)
         };
         let count = if already_selected { view.selected } else { 1 };
+        record(serde_json::json!({"event":"file_context_requested","count":count,
+            "selected":already_selected,"folder":row.entry.is_dir}));
         let screen = physical_point(self.native_handle, anchor, window.scale_factor());
         let native = self.preferences.read(cx).prefs.context_menu.windows_native_menu
             && row.available && screen.is_some() && count <= NATIVE_ITEM_LIMIT;
@@ -421,8 +448,10 @@ impl Browser {
         });
         if !self.file_context.compression_supported && !possible.is_empty() {
             let (tx, rx) = mpsc::sync_channel(1);
+            let wake = self.directories.wake_handle();
             if std::thread::Builder::new().name("fm-menu-file-types".into()).spawn(move || {
-                let _ = tx.send(possible.iter().any(|path| std::fs::metadata(path).is_ok_and(|info| info.is_file())));
+                let result = possible.iter().any(|path| std::fs::metadata(path).is_ok_and(|info| info.is_file()));
+                if tx.send(result).is_ok() { wake.notify(); }
             }).is_ok() {
                 self.file_context.compression_probe = Some(rx);
                 self.file_context.compression_slot = true;
@@ -432,6 +461,11 @@ impl Browser {
         // The saved layout supplies placement. Windows determines applicability.
         self.file_context.pinned.requested = !self.file_context.files.is_empty()
             && self.file_context_layout.get(&self.preferences.read(cx).prefs.context_menu).shows_shell_items;
+        // The helper rejects oversized selections before reading a single row.
+        // Keep all local commands and explain the native limit immediately.
+        if self.file_context.pinned.requested && self.file_context.files.len() > NATIVE_ITEM_LIMIT {
+            self.file_context.native_error = Some(fm_settings::localization::tr("原生菜单支持 1–64 个所选项目").into());
+        }
         // The actor's selection reply can arrive between UI ticks. Use roots that
         // are already verified before transferring this request to the live menu.
         self.poll_file_context_warmth(cx);
@@ -465,10 +499,11 @@ impl Browser {
         let scope = hub.runtime.system_scope(hub.roots.clone());
         let files = self.file_context.files.clone();
         let (tx, rx) = mpsc::sync_channel(1);
+        let wake = self.directories.wake_handle();
         match std::thread::Builder::new().name("fm-menu-properties".into()).spawn(move || {
             let result = fm_platform_windows::shell_commands::properties_available_scoped(
                 &files, &scope, &Cancel::default());
-            let _ = tx.send(result);
+            if tx.send(result).is_ok() { wake.notify(); }
         }) {
             Ok(_) => self.file_context.properties_pending = Some(rx),
             Err(error) => self.file_context.properties = Some(Err(error.to_string())),
@@ -979,6 +1014,70 @@ impl Browser {
         self.invoke_file_context(id, cx);
     }
 
+    // A retry only re-reads the current, verified selection. Never replay a
+    // click, show a native popup, or interrupt an authorized Shell operation.
+    fn retry_file_context_extensions(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.file_context(cx) else {
+            return;
+        };
+        let state = &self.file_context;
+        if !state.pinned.requested
+            || !state.pinned.settled
+            || state.full_menu.is_some()
+            || state.full_menu_failed
+            || state.native_popup_visible
+            || state
+                .presentation_stamp
+                .as_ref()
+                .is_none_or(|p| p.native_error.is_none())
+            || state.authorization_capture.is_some()
+            || state.authorization_verified.is_some()
+            || state.pending_command.is_some()
+            || state.pending_target.is_some()
+            || state.pending_compression.is_some()
+            || state.menu.as_ref().is_none_or(|m| !m.read(cx).open)
+        {
+            return;
+        }
+        if current.selection_pending
+            || current.selected_unavailable
+            || current.selected != state.files.len()
+            || state.files.is_empty()
+            || state.files.len() > NATIVE_ITEM_LIMIT
+            || self.selection_intent_pending()
+            || !self.file_context_selection_matches(cx)
+        {
+            self.close_file_context(cx);
+            return;
+        }
+        let hub = self.operations.read(cx);
+        let bound = hub.shell.controller.binding() == state.binding;
+        if hub.shell.reservation.is_some()
+            || (bound
+                && (hub.shell.controller.effects().files_may_have_changed
+                    || matches!(
+                        hub.shell.controller.phase(),
+                        Phase::Showing
+                            | Phase::Invoking
+                            | Phase::AwaitingAuthorization
+                            | Phase::Submitted
+                    )))
+        {
+            return;
+        }
+        if bound {
+            self.operations.update(cx, |hub, cx| {
+                hub.close_shell_owner(current.binding.owner, cx)
+            });
+        }
+        let generation = next();
+        self.file_context.begin_extension_retry(generation);
+        self.accessibility_epoch = self.accessibility_epoch.wrapping_add(1);
+        record(serde_json::json!({"event":"file_context_extension_retry",
+            "menu_generation":generation, "previous":current.binding.menu_generation}));
+        self.poll_file_context(cx);
+        cx.notify();
+    }
     fn can_request_full_menu(&self, current: MenuContext, cx: &Context<Self>) -> bool {
         !current.selection_pending && !current.selected_unavailable
             && current.selected > 0 && current.selected == self.file_context.files.len()
@@ -1419,12 +1518,36 @@ impl Browser {
             recursive,
             properties: self.file_context.properties.clone(),
             compression,
-            // The final inventory appends to the same helper's classic items.
+            // Verified roots can gain icons and native command IDs even
+            // when the number of rows has not changed.
+            package_preview: snapshot.is_some() && controller.package_preview(),
             native: snapshot.map(|value| (value.token, value.items.len(), controller.branches().len(), extensions_pending)),
             native_error: shell_failure.clone(),
             full_menu_failed: self.file_context.full_menu_failed,
         };
         if self.file_context.presentation_stamp.as_ref() == Some(&stamp) { return; }
+        // Wake the existing, coalesced content paint on a new popup or a
+        // changed inventory only. The normal frame pump can be sleeping
+        // while Windows is idle. Never present from an input callback.
+        #[cfg(windows)]
+        let paint_content = self.file_context.presentation_stamp.as_ref().is_none_or(|old| {
+            old.native != stamp.native || old.package_preview != stamp.package_preview
+                || old.native_error != stamp.native_error
+        });
+        let build_started = record_enabled().then(std::time::Instant::now);
+        let package_preview = stamp.package_preview;
+        let native_inventory = stamp.native;
+        if record_enabled() && !current.selection_pending && !current.selected_unavailable {
+            let previous = self.file_context.presentation_stamp.as_ref();
+            if previous.is_none_or(|s| s.context.selection_pending || s.context.selected_unavailable) {
+                record(serde_json::json!({"event":"file_context_selection_confirmed",
+                    "menu_generation":self.file_context.generation,"count":current.selected}));
+            }
+            if let Some(result) = &stamp.properties && previous.is_none_or(|s| s.properties.is_none()) {
+                record(serde_json::json!({"event":"file_context_properties_ready",
+                    "menu_generation":self.file_context.generation,"available":result.is_ok()}));
+            }
+        }
         if stamp.native.is_some()
             && self.file_context.presentation_stamp.as_ref().is_none_or(|previous| previous.native.is_none())
         {
@@ -1438,25 +1561,33 @@ impl Browser {
             record(serde_json::json!({"event":"file_context_inventory_settled",
                 "menu_generation":self.file_context.generation,"count":current.selected}));
         }
+        let had_inventory = native_matches && controller.snapshot().is_some() && !controller.inventory_pending();
         let shell_snapshot = snapshot.cloned();
         let shell_branches = if shell_snapshot.is_some() { controller.branches().clone() } else { Default::default() };
         let model=MenuModel::new(current,self.preferences.read(cx).prefs.context_menu.third_party,bridge,ShellShape::NeedsNative).with_tag_editor().with_organization(matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search)).with_lock_owners();
-        if let Some(snapshot)=&shell_snapshot {
+        // Only verified native entries may update saved extension settings.
+        if !package_preview && let Some(snapshot)=&shell_snapshot {
             use crate::shell_ui::context_menu::editor::{library_sources, library_icons};
-            let labels=snapshot.items.iter().filter(|i|!i.separator&&!i.label.trim().is_empty()).map(|i|i.label.clone()).collect::<Vec<_>>();
+            let candidates: Vec<_> = snapshot.items.iter()
+                .filter(|item| !item.separator && !item.label.trim().is_empty() && item.label.len() <= 8192)
+                .filter(|item| !library_sources::transient_caption(
+                    &item.label,
+                    self.file_context.files.iter().map(|file| file.path.as_path()),
+                ))
+                .collect();
             let preferences = &self.preferences.read(cx).prefs;
             let known = &preferences.context_menu.known_entries;
-            let new_labels = known.len() < 128 && labels.iter().any(|label| label.len() <= 8192 && !known.contains(label));
+            let new_labels = known.len() < 128 && candidates.iter().any(|item| !known.contains(&item.label));
             let new_sources = snapshot.application_names.iter().any(|(label, name)|
                 known.contains(label) && library_sources::recorded(preferences, label) != Some(name.as_str()));
             let artwork = if library_icons::has_space(preferences) {
-                library_icons::observed(snapshot, preferences)
+                library_icons::observed(snapshot, preferences, &candidates)
             } else {
                 std::collections::BTreeMap::new()
             };
             if new_labels || new_sources || !artwork.is_empty() {
                 self.preferences.update(cx, |s, cx| s.change(|p| {
-                    p.context_menu.remember(labels);
+                    p.context_menu.remember(candidates.iter().map(|item| item.label.clone()).collect());
                     library_icons::remember(p, artwork);
                     if !snapshot.application_names.is_empty() {
                         library_sources::remember(p, &snapshot.application_names);
@@ -1541,15 +1672,15 @@ impl Browser {
             .map(|(index, entry)| (7_970_000 + index as u64, format!("shell:{}", entry.label))).collect())
             .unwrap_or_default();
         let registered_verbs = shell_snapshot.as_ref().map(|snapshot| &snapshot.registered_verbs);
-        let failure = shell_failure.as_ref().map(|_| fm_settings::localization::tr(if self.file_context.extension_timed_out {
-            "context.compact.extensions_timeout"
-        } else {
-            "context.compact.extension_failed"
-        }));
+        let failure = shell_failure.as_ref().map(|_| fm_settings::localization::tr(
+            extension_policy::failure_label(&self.file_context.files,
+                self.file_context.extension_timed_out,
+                had_inventory)
+        ));
         self.file_context.pinned.settled = !extensions_pending;
         self.file_context.pinned.project(&mut shell_rows, &mut native_keys, registered_verbs);
         let raster_icons = extension_policy::shell_row_icons(shell_snapshot.as_ref(), &shell_branches, &shell_rows,
-            &self.file_context.pinned, &native_keys, &prefs.prefs);
+            &self.file_context.pinned, &native_keys, &prefs.prefs, &self.file_context_icons);
         let recursive=recursive.map(|(_,expanded)|chrome_ui::model::RecursiveFolder {
             expanded,depth:chrome_ui::model::Depth::Levels(self.tabs[self.active].depth.min(255) as u8),
             expand_id:56700,collapse_id:56701,depth_menu_id:56702,depth_ids:[56710,56711,56712,56713,56714,56715],
@@ -1564,8 +1695,15 @@ impl Browser {
                 failure.unwrap_or_else(|| fm_settings::localization::tr("context.compact.extensions_empty"))
             })
         };
+        let mut extension_items = vec![status.clone()];
+        if failure.is_some() && !selection_failed && !self.file_context.full_menu_failed
+            && self.file_context.pinned.requested
+            && extension_policy::can_retry(&self.file_context.files) {
+            shell_lazy.insert(RETRY_EXTENSIONS_ID);
+            extension_items.push(Item::command(RETRY_EXTENSIONS_ID, fm_settings::localization::tr("重试")));
+        }
         captured_model.items.push(Item::submenu(WINDOWS_EXTENSIONS_ID,
-            fm_settings::localization::tr("context.compact.windows_extensions"), vec![status.clone()]));
+            fm_settings::localization::tr("context.compact.windows_extensions"), extension_items));
         let target_ready=self.context_single_target(cx).is_some();
         for (id,label) in [(REVEAL_ID,"在文件夹中定位"),(PREVIEW_ID,"预览")] {
             captured_model.items.push(Item::command(id,label).enabled(target_ready)
@@ -1583,187 +1721,43 @@ impl Browser {
             captured_model.items.push(Item::command(COMPRESS_ID, label)
                 .enabled(enabled).disabled_reason((!enabled).then(|| fm_settings::localization::tr(reason).into())));
         }
-        if target_ready && current.selected_directories == 1 && self.is_primary && !self.is_picker() {
-            captured_model.items.push(Item::command(SPACE_MAP_ID, fm_settings::localization::tr("磁盘空间分析")));
-        }
-        if current.selected == 1 && !current.selection_pending && !current.selected_unavailable && current.selected_directories == 0 {
-            let single_path = self.file_context.files.first().map(|f| &f.path)
-                .or_else(|| self.tabs[self.active].primary.as_ref().map(|(_, f)| &f.path));
-            if let Some(path) = single_path {
-                if crate::archive_extract::is_zip(path) {
-                    captured_model.items.push(Item::command(
-                        EXTRACT_SUBFOLDER_ID,
-                        crate::transfer_ui::l10n("解压到同名文件夹", "解壓到同名資料夾", "Extract to Subfolder", "同名フォルダーへ展開"),
-                    ));
-                    captured_model.items.push(Item::command(
-                        EXTRACT_CURRENT_ID,
-                        crate::transfer_ui::l10n("解压到当前文件夹", "解壓到目前資料夾", "Extract Here", "ここに展開"),
-                    ));
+        // Reserve the same visible rows while the actor confirms the click.
+        // The painted row only determines layout. Invocation needs the capture.
+        let confirming = current.selection_pending && !selection_failed;
+        let target_command = |id, label: &'static str| Item::command(id, label)
+            .enabled(target_ready)
+            .disabled_reason((!target_ready).then(|| fm_settings::localization::tr("context.reason.pending").into()));
+        if (target_ready || confirming) && current.selected == 1 {
+            if current.selected_directories == 1 {
+                if self.is_primary && !self.is_picker() {
+                    captured_model.items.push(target_command(SPACE_MAP_ID, fm_settings::localization::tr("磁盘空间分析")));
                 }
-                captured_model.items.push(Item::command(
-                    FILE_HASH_ID,
-                    crate::transfer_ui::l10n("计算校验值 (MD5 / SHA)…", "計算校驗值 (MD5 / SHA)…", "Verify Checksum (MD5 / SHA)…", "チェックサムを計算 (MD5 / SHA)…"),
-                ));
-            }
-        }
-        let mut send_extra_icons: Vec<(u64, chrome_ui::Icon)> = Vec::new();
-        if current.selected > 0
-            && !self.is_picker()
-            && prefs.prefs.transfer.enabled
-        {
-            let tp = &prefs.prefs.transfer;
-            let mut send_children = Vec::new();
-            let shared_peers = if self.transfer_ui.service.is_some() {
-                self.transfer_ui.snapshot.peers.clone()
             } else {
-                crate::transfer_ui::shared_transfer_handle()
-                    .map(|h| h.snapshot().peers)
-                    .unwrap_or_default()
-            };
-
-            // 1. Online / trusted LAN peers (FilesMate peers get nested folder destinations!)
-            for (idx, peer) in shared_peers
-                .iter()
-                .take(SEND_TARGET_MAX as usize)
-                .enumerate()
-            {
-                if !peer.online && !peer.trusted {
-                    continue;
+                let path = self.file_context.files.first().map(|f| &f.path)
+                    .or_else(|| self.file_context.displayed_target.as_ref().map(|target| &target.path));
+                if path.is_some_and(|p| crate::archive_extract::is_zip(p)) {
+                    captured_model.items.push(target_command(EXTRACT_SUBFOLDER_ID,
+                        crate::transfer_ui::l10n("解压到同名文件夹", "解壓到同名資料夾", "Extract to Subfolder", "同名フォルダーへ展開")));
+                    captured_model.items.push(target_command(EXTRACT_CURRENT_ID,
+                        crate::transfer_ui::l10n("解压到当前文件夹", "解壓到目前資料夾", "Extract Here", "ここに展開")));
                 }
-                let base = SEND_PEER_BASE_ID + (idx as u64) * SEND_TARGET_SLOTS;
-                let sub_id = SEND_PEER_SUB_BASE_ID + idx as u64;
-                let dev_icon: chrome_ui::Icon =
-                    crate::transfer_ui::device_glyph(peer.device_kind, peer.protocol).into();
-                let is_def = tp.default_target_peer_id.as_deref() == Some(peer.id.as_str());
-                let title = if is_def {
-                    fm_settings::localization::format("{}（默认）", &[("0", (peer.alias).to_string())])
+                captured_model.items.push(target_command(FILE_HASH_ID,
+                    crate::transfer_ui::l10n("计算校验值 (MD5 / SHA)…", "計算校驗值 (MD5 / SHA)…", "Verify Checksum (MD5 / SHA)…", "チェックサムを計算 (MD5 / SHA)…")));
+            }
+        }
+        let mut send_extra_icons = Vec::new();
+        if current.selected > 0 && !self.is_picker() && prefs.prefs.transfer.enabled {
+            let ready = self.file_transfer_ready(current, cx);
+            let targets = self.file_context.transfer_menu.get_or_insert_with(|| {
+                if self.transfer_ui.service.is_some() {
+                    transfer::TransferMenu::new(&prefs.prefs.transfer, &self.transfer_ui.snapshot.peers)
                 } else {
-                    peer.alias.clone()
-                };
-
-                if peer.supports_fmlink() {
-                    let mut sub_items = Vec::new();
-                    sub_items.push(Item::command(
-                        base,
-                        crate::transfer_ui::l10n("默认接收目录", "預設接收資料夾", "Default Receive Folder", "既定の受信フォルダー"),
-                    ));
-                    send_extra_icons.push((base, Glyph::Download.into()));
-
-                    for (r_idx, recent) in tp
-                        .recent_custom_targets
-                        .iter()
-                        .filter(|r| r.peer_id == peer.id)
-                        .take(2)
-                        .enumerate()
-                    {
-                        let cid = base + 1 + r_idx as u64;
-                        sub_items.push(Item::command(cid, recent.label.clone()));
-                        send_extra_icons.push((cid, Glyph::Folder.into()));
-                    }
-                    sub_items.push(Item::separator());
-                    sub_items.push(Item::command(
-                        base + 3,
-                        crate::transfer_ui::l10n("选择其他目录…", "選擇其他目錄…", "Choose Another Folder…", "別のフォルダーを選択…"),
-                    ));
-                    send_extra_icons.push((base + 3, Glyph::Open.into()));
-                    send_children.push(Item::submenu(sub_id, title, sub_items));
-                    send_extra_icons.push((sub_id, dev_icon));
-                } else {
-                    send_children.push(Item::command(base, format!("{title} (LocalSend)")));
-                    send_extra_icons.push((base, dev_icon));
+                    let peers = crate::transfer_ui::shared_transfer_handle().map(|h| h.snapshot().peers).unwrap_or_default();
+                    transfer::TransferMenu::new(&prefs.prefs.transfer, &peers)
                 }
-            }
-
-            // 2. Saved WebDAV servers (direct upload or nested recent folders!)
-            for (idx, srv) in tp
-                .webdav_servers
-                .iter()
-                .take(SEND_TARGET_MAX as usize)
-                .enumerate()
-            {
-                let base = SEND_WEBDAV_BASE_ID + (idx as u64) * SEND_TARGET_SLOTS;
-                let sub_id = SEND_WEBDAV_SUB_BASE_ID + idx as u64;
-                let key = format!("webdav:{}", srv.id);
-                let recents: Vec<_> = tp
-                    .recent_custom_targets
-                    .iter()
-                    .filter(|r| r.peer_id == key)
-                    .take(2)
-                    .collect();
-                let title = format!("{} (WebDAV)", srv.label);
-                if recents.is_empty() {
-                    send_children.push(Item::command(base, title));
-                    send_extra_icons.push((base, Glyph::Files.into()));
-                } else {
-                    let mut sub_items = Vec::new();
-                    sub_items.push(Item::command(base, crate::transfer_ui::l10n("默认目录", "預設目錄", "Default Folder", "既定フォルダー")));
-                    send_extra_icons.push((base, Glyph::Download.into()));
-                    for (r_idx, recent) in recents.iter().enumerate() {
-                        let cid = base + 1 + r_idx as u64;
-                        sub_items.push(Item::command(cid, recent.label.clone()));
-                        send_extra_icons.push((cid, Glyph::Folder.into()));
-                    }
-                    sub_items.push(Item::separator());
-                    sub_items.push(Item::command(base + 3, crate::transfer_ui::l10n("选择其他目录…", "選擇其他目錄…", "Choose Another Folder…", "別のフォルダーを選択…")));
-                    send_extra_icons.push((base + 3, Glyph::Open.into()));
-                    send_children.push(Item::submenu(sub_id, title, sub_items));
-                    send_extra_icons.push((sub_id, Glyph::Files.into()));
-                }
-            }
-
-            // 3. Saved SFTP servers
-            for (idx, srv) in tp
-                .sftp_servers
-                .iter()
-                .take(SEND_TARGET_MAX as usize)
-                .enumerate()
-            {
-                let base = SEND_SFTP_BASE_ID + (idx as u64) * SEND_TARGET_SLOTS;
-                let sub_id = SEND_SFTP_SUB_BASE_ID + idx as u64;
-                let key = format!("sftp:{}", srv.id);
-                let recents: Vec<_> = tp
-                    .recent_custom_targets
-                    .iter()
-                    .filter(|r| r.peer_id == key)
-                    .take(2)
-                    .collect();
-                let title = format!("{} (SFTP)", srv.label);
-                if recents.is_empty() {
-                    send_children.push(Item::command(base, title));
-                    send_extra_icons.push((base, Glyph::Files.into()));
-                } else {
-                    let mut sub_items = Vec::new();
-                    sub_items.push(Item::command(base, crate::transfer_ui::l10n("默认目录", "預設目錄", "Default Folder", "既定フォルダー")));
-                    send_extra_icons.push((base, Glyph::Download.into()));
-                    for (r_idx, recent) in recents.iter().enumerate() {
-                        let cid = base + 1 + r_idx as u64;
-                        sub_items.push(Item::command(cid, recent.label.clone()));
-                        send_extra_icons.push((cid, Glyph::Folder.into()));
-                    }
-                    sub_items.push(Item::separator());
-                    sub_items.push(Item::command(base + 3, crate::transfer_ui::l10n("选择其他目录…", "選擇其他目錄…", "Choose Another Folder…", "別のフォルダーを選択…")));
-                    send_extra_icons.push((base + 3, Glyph::Open.into()));
-                    send_children.push(Item::submenu(sub_id, title, sub_items));
-                    send_extra_icons.push((sub_id, Glyph::Files.into()));
-                }
-            }
-
-            if !send_children.is_empty() {
-                send_children.push(Item::separator());
-            }
-            send_children.push(Item::command(
-                SEND_QR_WEB_ID,
-                crate::transfer_ui::l10n("手机扫码收发…", "手機掃碼收發…", "QR Phone Drop…", "スマホ QR 送受信…"),
-            ));
-            send_children.push(Item::command(
-                SEND_QUICK_PANEL_ID,
-                crate::transfer_ui::l10n("打开快传窗口…", "開啟快傳視窗…", "Open Transfer Hub…", "転送ウィンドウを開く…"),
-            ));
-            captured_model.items.push(Item::submenu(
-                SEND_TO_DEVICE_MENU_ID,
-                crate::transfer_ui::l10n("快速传送", "快速傳送", "Quick Transfer", "クイック転送"),
-                send_children,
-            ));
+            });
+            send_extra_icons.clone_from(&targets.icons);
+            captured_model.items.push(targets.item(ready, current.selection_pending));
         }
         let layout = self.file_context_layout.get(presentation);
         let mut view_model = customization::apply_layout(captured_model, layout, current.selected > 1,
@@ -1804,6 +1798,7 @@ impl Browser {
             icons.insert(cmd_id, icon);
         }
         icons.insert(WINDOWS_EXTENSIONS_ID, Glyph::Folder.into());
+        icons.insert(RETRY_EXTENSIONS_ID, Glyph::Refresh.into());
         for (command,icon) in [
             (MenuCommand::Cut,chrome_ui::Icon::Shared(Glyph::Cut)),
             (MenuCommand::Copy,chrome_ui::Icon::Shared(Glyph::Copy)),
@@ -1836,7 +1831,7 @@ impl Browser {
             menu.update(cx,|m,cx|{m.replace_context_commands(view_model,icons,cx);m.lazy_commands=shell_lazy;m.row_icon=raster_icons;});
         } else {
             let theme=self.theme.read(cx).clone();let anchor=self.file_context.anchor;
-            let menu=cx.new(|cx|{let mut menu=MenuView::new(theme,view_model,anchor,cx);menu.stable_root_position=true;menu.animate_entry=false;menu.icons=icons;menu.lazy_commands=shell_lazy;menu.row_icon=raster_icons;menu});
+            let menu=cx.new(|cx|{let mut menu=MenuView::new(theme,view_model,anchor,cx);menu.stable_root_position=true;menu.animate_entry=false;menu.icons=icons;menu.progressive_owner=extensions_pending.then_some(WINDOWS_EXTENSIONS_ID);menu.lazy_commands=shell_lazy;menu.row_icon=raster_icons;menu});
             cx.subscribe(&menu,|s,source,event:&MenuEvent,cx|{
                 if !s.file_context.menu.as_ref().is_some_and(|current| current.entity_id() == source.entity_id()) {
                     return;
@@ -1852,9 +1847,26 @@ impl Browser {
             }).detach();
             self.file_context.menu=Some(menu);
         }
+        #[cfg(windows)]
+        if paint_content && let Some(handle) = self.session_window {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.request_paint());
+            });
+        }
+        if let Some(started) = build_started {
+            record(serde_json::json!({"event":"file_context_model_updated",
+                "menu_generation":self.file_context.generation,
+                "preview":package_preview,"waiting":extensions_pending,
+                "roots":native_inventory.map(|v| v.1),"branches":native_inventory.map(|v| v.2),
+                "build_us":started.elapsed().as_micros().min(u64::MAX as u128) as u64}));
+        }
         cx.notify();
     }
     fn invoke_file_context(&mut self,id:u64,cx:&mut Context<Self>) {
+        if id == RETRY_EXTENSIONS_ID {
+            self.retry_file_context_extensions(cx);
+            return;
+        }
         if id == SEARCH_MENU_ID {
             if let Some(menu) = self.file_context.menu.clone() {
                 let theme = self.theme.clone();
@@ -1878,19 +1890,6 @@ impl Browser {
             Some(pinned::Route::Expand(_)) => return,
             None => id,
         };
-        let context_paths = || -> Vec<PathBuf> {
-            let captured: Vec<PathBuf> = self
-                .file_context
-                .files
-                .iter()
-                .map(|f| f.path.clone())
-                .collect();
-            if !captured.is_empty() {
-                captured
-            } else {
-                self.selected_local_paths_for_transfer()
-            }
-        };
         if id == SPACE_MAP_ID {
             let target = self.context_single_target(cx);
             self.close_file_context(cx);
@@ -1898,9 +1897,10 @@ impl Browser {
             return;
         }
         if matches!(id, EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID) {
-            let paths = context_paths();
+            let target = self.context_single_target(cx);
             self.close_file_context(cx);
-            if let Some(path) = paths.into_iter().next() {
+            if let Some((_, file)) = target {
+                let path = file.path;
                 if !self.is_primary {
                     self.quick_dismiss(false, cx);
                 }
@@ -1916,135 +1916,10 @@ impl Browser {
             }
             return;
         }
-        if id == SEND_QUICK_PANEL_ID {
-            let paths = context_paths();
-            self.close_file_context(cx);
-            if !self.is_primary {
-                self.quick_dismiss(false, cx);
-            }
-            self.open_quick_send(paths, cx);
-            return;
-        }
-        if id == SEND_QR_WEB_ID {
-            let paths = context_paths();
-            self.close_file_context(cx);
-            if !self.is_primary {
-                self.quick_dismiss(false, cx);
-            }
-            self.start_web_drop_with_paths(paths, cx);
-            return;
-        }
-        if (SEND_PEER_BASE_ID..SEND_PEER_SUB_BASE_ID).contains(&id) {
-            let offset = id - SEND_PEER_BASE_ID;
-            let idx = (offset / SEND_TARGET_SLOTS) as usize;
-            let slot = offset % SEND_TARGET_SLOTS;
-            let peer_id = self.transfer_ui.snapshot.peers.get(idx).map(|p| p.id.clone()).or_else(|| {
-                crate::transfer_ui::shared_transfer_handle()
-                    .and_then(|h| h.snapshot().peers.get(idx).map(|p| p.id.clone()))
-            });
-            let paths = context_paths();
-            self.close_file_context(cx);
-            if !self.is_primary {
-                self.quick_dismiss(false, cx);
-            }
-            if let Some(pid) = peer_id {
-                match slot {
-                    0 => self.send_paths_to_peer(pid, paths, None, cx),
-                    1 | 2 => {
-                        let recent = self
-                            .preferences
-                            .read(cx)
-                            .prefs
-                            .transfer
-                            .recent_custom_targets
-                            .iter()
-                            .filter(|r| r.peer_id == pid)
-                            .nth((slot - 1) as usize)
-                            .cloned();
-                        let target = recent.map(|r| (r.root_id, r.rel_path, r.label));
-                        self.send_paths_to_peer(pid, paths, target, cx);
-                    }
-                    _ => self.open_quick_send_for_target(paths, pid, true, cx),
-                }
-            }
-            return;
-        }
-        if (SEND_WEBDAV_BASE_ID..SEND_WEBDAV_SUB_BASE_ID).contains(&id) {
-            let offset = id - SEND_WEBDAV_BASE_ID;
-            let idx = (offset / SEND_TARGET_SLOTS) as usize;
-            let slot = offset % SEND_TARGET_SLOTS;
-            let sid = self
-                .preferences
-                .read(cx)
-                .prefs
-                .transfer
-                .webdav_servers
-                .get(idx)
-                .map(|s| s.id.clone());
-            let paths = context_paths();
-            self.close_file_context(cx);
-            if !self.is_primary {
-                self.quick_dismiss(false, cx);
-            }
-            if let Some(sid) = sid {
-                let key = format!("webdav:{sid}");
-                match slot {
-                    0 => self.upload_paths_to_webdav(sid, paths, None, cx),
-                    1 | 2 => {
-                        let rel = self
-                            .preferences
-                            .read(cx)
-                            .prefs
-                            .transfer
-                            .recent_custom_targets
-                            .iter()
-                            .filter(|r| r.peer_id == key)
-                            .nth((slot - 1) as usize)
-                            .map(|r| r.rel_path.clone());
-                        self.upload_paths_to_webdav(sid, paths, rel, cx);
-                    }
-                    _ => self.open_quick_send_for_target(paths, key, true, cx),
-                }
-            }
-            return;
-        }
-        if (SEND_SFTP_BASE_ID..SEND_SFTP_SUB_BASE_ID).contains(&id) {
-            let offset = id - SEND_SFTP_BASE_ID;
-            let idx = (offset / SEND_TARGET_SLOTS) as usize;
-            let slot = offset % SEND_TARGET_SLOTS;
-            let sid = self
-                .preferences
-                .read(cx)
-                .prefs
-                .transfer
-                .sftp_servers
-                .get(idx)
-                .map(|s| s.id.clone());
-            let paths = context_paths();
-            self.close_file_context(cx);
-            if !self.is_primary {
-                self.quick_dismiss(false, cx);
-            }
-            if let Some(sid) = sid {
-                let key = format!("sftp:{sid}");
-                match slot {
-                    0 => self.upload_paths_to_sftp(sid, paths, None, cx),
-                    1 | 2 => {
-                        let rel = self
-                            .preferences
-                            .read(cx)
-                            .prefs
-                            .transfer
-                            .recent_custom_targets
-                            .iter()
-                            .filter(|r| r.peer_id == key)
-                            .nth((slot - 1) as usize)
-                            .map(|r| r.rel_path.clone());
-                        self.upload_paths_to_sftp(sid, paths, rel, cx);
-                    }
-                    _ => self.open_quick_send_for_target(paths, key, true, cx),
-                }
-            }
+        if matches!(id, SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
+            || (SEND_PEER_BASE_ID..SEND_MENU_ID_END).contains(&id)
+        {
+            self.invoke_transfer_command(id, cx);
             return;
         }
         if id == COMPRESS_ID {
@@ -2195,7 +2070,7 @@ impl Browser {
             m.decorator=Some(Rc::new(move |row,a|{
                 let command = a.id;
                 let built_in = (ID_BASE..ID_BASE + MENU_COMMANDS.len() as u64).contains(&command)
-                    || matches!(command, REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID | SPACE_MAP_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
+                    || matches!(command, RETRY_EXTENSIONS_ID | REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID | SPACE_MAP_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
                     || (SEND_PEER_BASE_ID..SEND_MENU_ID_END).contains(&command);
                 let (node, route) = if built_in {
                     // Directory publications can advance the accessibility epoch while the popup
@@ -2205,12 +2080,17 @@ impl Browser {
                     (node, semantic::Route::FileContextCommand { generation, command })
                 } else {
                     let target = weak.clone();
-                    let run = Rc::new(move |_: &mut Browser, cx: &mut Context<Browser>| {
+                    let run = Rc::new(move |browser: &mut Browser, cx: &mut Context<Browser>| {
+                        if !browser.file_menu_accessibility_current(generation) { return; }
                         if let Some(menu) = target.upgrade() {
                             menu.update(cx, |m, cx| m.activate_id(command, cx));
                         }
                     });
-                    (command, semantic::Route::Button { key: "file-context-command", run })
+                    // Projections reuse small numeric IDs across helpers. Never
+                    // rebind an old accessibility handle to a new selection.
+                    let node = *command_nodes.borrow_mut().entry(command)
+                        .or_insert_with(|| semantic::FILE_MENU_NODE_BASE | next());
+                    (node, semantic::Route::Button { key: "file-context-command", run })
                 };
                 semantic::element(row,node,1,fm_platform_windows::accessibility::Role::MenuItem,a.label,Some(route),Some(a.focus),&frame)
                     .disabled(!a.enabled).description(a.description).into_any_element()
@@ -2252,6 +2132,100 @@ mod context_selection_tests {
             name: "sample.txt".to_owned(), is_dir: false, is_link: false, size: 0, modified_ms: 1,
             details: Default::default(),
         }));
+    }
+
+    #[test]
+    fn expired_inventory_retry_drops_old_commands_without_replacing_the_target() {
+        let (_, target, view) = pending_and_view(RowId(2));
+        let binding = Binding {
+            owner: 8,
+            ticket: view.ticket,
+            revision: view.revision,
+            query_generation: view.query_generation,
+            selection_epoch: view.selection_revision,
+            menu_generation: 77,
+        };
+        let files = vec![LocatedFile {
+            id: target.key.file,
+            path: target.path,
+        }];
+        let cancel = Cancel::default();
+        let mut state = State {
+            generation: 77,
+            binding: Some(binding),
+            files: files.clone(),
+            roots_cancel: Some(cancel.clone()),
+            native_probe_started: true,
+            extension_deadline: Some(Instant::now()),
+            extension_timed_out: true,
+            native_error: Some("old".into()),
+            ..Default::default()
+        };
+        state.pinned.requested = true;
+        state.pinned.settled = true;
+        state.pinned.routes.insert(42, pinned::Route::Command(7));
+        state.command_nodes.borrow_mut().insert(42, 6);
+        let old = state.command_nodes.clone();
+        state.begin_extension_retry(78);
+        assert!(cancel.is_cancelled());
+        assert_eq!(
+            state.binding,
+            Some(Binding {
+                menu_generation: 78,
+                ..binding
+            })
+        );
+        assert_eq!(state.files, files);
+        assert_eq!(state.generation, 78);
+        assert!(!state.extension_timed_out && state.extension_deadline.is_none());
+        assert!(!state.native_probe_started && state.native_error.is_none());
+        assert!(state.pinned.requested && !state.pinned.settled && state.pinned.routes.is_empty());
+        assert!(state.command_nodes.borrow().is_empty());
+        assert_eq!(old.borrow().len(), 1);
+    }
+
+    #[test]
+    fn unsupported_selection_is_not_offered_an_infinite_retry() {
+        use extension_policy::{can_retry, failure_label};
+        let (_, target, _) = pending_and_view(RowId(2));
+        let file = LocatedFile {
+            id: target.key.file,
+            path: target.path,
+        };
+        let one = std::slice::from_ref(&file);
+        assert!(!can_retry(&[]));
+        assert!(can_retry(one));
+        assert_eq!(
+            failure_label(one, false, true),
+            "context.compact.extensions_expired"
+        );
+        assert_eq!(
+            failure_label(one, false, false),
+            "context.compact.extension_failed"
+        );
+        assert_eq!(
+            failure_label(one, true, true),
+            "context.compact.extensions_timeout"
+        );
+        let many = vec![file.clone(); NATIVE_ITEM_LIMIT + 1];
+        assert!(can_retry(&many[..NATIVE_ITEM_LIMIT]));
+        assert!(!can_retry(&many));
+        assert_eq!(
+            failure_label(&many, false, false),
+            "原生菜单支持 1–64 个所选项目"
+        );
+        let pair = [
+            file.clone(),
+            LocatedFile {
+                path: "C:/other/second.txt".into(),
+                ..file
+            },
+        ];
+        assert!(!can_retry(&pair));
+        assert_eq!(
+            failure_label(&pair, false, false),
+            "无法打开 Windows 完整菜单（跨目录多选不支持）"
+        );
     }
 
     #[test]

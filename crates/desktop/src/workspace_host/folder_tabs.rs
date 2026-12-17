@@ -1093,14 +1093,7 @@ fn row_tab(
     let theme = browser.theme.read(cx).clone();
     let id = tab.id;
     let node = row_node(target.slot, id);
-    let path = &tab.point.directory.path;
     let TabTitle { caption, display, width } = title;
-    let hint = if tab.custom_title.is_some() {
-        format!("{}\n{}", caption, path.display())
-    } else {
-        path.to_string_lossy().into_owned()
-    };
-    let hint_theme = theme.clone();
     let focus = browser.semantic_focus(node, cx);
     let row_focus = focus.clone();
     let pointer_focus = strip_focus.clone();
@@ -1128,13 +1121,18 @@ fn row_tab(
         .when(draggable, |face| {
             drag::source(face, outer_owner, group, cx.entity_id(), target, id, tab.pinned, preview)
         })
-        .tooltip(move |_, cx| {
-            cx.new(|_| ui_style::Hint {
-                text: hint.clone(),
-                theme: hint_theme.clone(),
+        .tooltip(crate::tab_hint::live(cx.weak_entity(), move |browser, cx| {
+            let (active, shared) = capture(browser, cx)?;
+            if active != target { return None; }
+            let tabs = shared.try_borrow().ok()?;
+            let tab = tabs.slots.get(target.slot)?.tabs.iter().find(|tab| tab.id == id)?;
+            let path = &tab.point.directory.path;
+            Some(if let Some(title) = &tab.custom_title {
+                format!("{title}\n{}", path.display())
+            } else {
+                path.to_string_lossy().into_owned()
             })
-            .into()
-        })
+        }))
         .on_scroll_wheel(move |event, w, cx| scroll_folder_tabs(&scroll, event, w, cx))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_mouse_down(

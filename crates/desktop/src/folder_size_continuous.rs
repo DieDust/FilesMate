@@ -838,7 +838,7 @@ impl Browser {
                     match s.functionality.sizes.poll(binding){
                         Ok(false)=>true,
                         result=>{s.functionality.size_auto_revision_waits.remove(&session);
-                            if let Err(error)=result{s.folder_size_failure(error,cx);}else{s.publish_folder_size_result(binding,cx);}
+                            if let Err(error)=result{s.folder_size_job_failure(binding.ticket.session, error,cx);}else{s.publish_folder_size_result(binding,cx);}
                             s.schedule_folder_size_expiry(binding,cx);cx.notify();false}
                     }
                 }).unwrap_or(false);
@@ -869,7 +869,7 @@ impl Browser {
                         Ok(false)=>{cx.notify();true}
                         result=>{
                             s.functionality.size_cancel_waits.remove(&session);
-                            if let Err(error)=result {s.folder_size_failure(error,cx);}
+                            if let Err(error)=result {s.folder_size_job_failure(binding.ticket.session, error,cx);}
                             else {s.publish_folder_size_result(binding,cx);}
                             if s.functionality.auto_sizes {
                                 s.functionality.sizes.retry_cancelled(session);

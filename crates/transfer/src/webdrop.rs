@@ -39,8 +39,9 @@ use uuid::Uuid;
 mod endpoint;
 pub(crate) use endpoint::WebDropEndpoint;
 
-const MAX_SHARED_FILES: usize = 2000;
-const MAX_WALK_DEPTH: usize = 12;
+mod archive;
+mod catalog;
+use catalog::{Catalog, collect_shared_items, Prepared};
 const MAX_TEXT_ITEMS: usize = 30;
 const MAX_RECENT_UPLOADS: usize = 40;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -113,7 +114,7 @@ pub struct ActiveWebDrop {
     pub url: String,
     pub token: String,
     pub upload_target_dir: PathBuf,
-    shared: Arc<RwLock<Vec<SharedFileItem>>>,
+    shared: Arc<RwLock<Arc<Catalog>>>,
     texts: Arc<RwLock<Vec<WebDropTextItem>>>,
     recent_uploads: Arc<RwLock<Vec<WebDropUploadedItem>>>,
     uploaded: Arc<AtomicUsize>,
@@ -126,11 +127,7 @@ pub struct ActiveWebDrop {
 
 impl ActiveWebDrop {
     pub fn snapshot(&self) -> WebDropSessionSnapshot {
-        let shared = self
-            .shared
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let shared = self.shared.read().unwrap_or_else(|e| e.into_inner()).clone();
         let texts = self
             .texts
             .read()
@@ -145,15 +142,9 @@ impl ActiveWebDrop {
             active: true,
             url: self.url.clone(),
             token: self.token.clone(),
-            shared_files: shared
-                .iter()
-                .map(|f| IncomingFilePreview {
-                    id: f.id.clone(),
-                    name: f.name.clone(),
-                    size: f.size,
-                    mime: f.mime.clone(),
-                })
-                .collect(),
+            shared_files: shared.previews.clone(),
+            shared_sources: shared.sources.clone(),
+            shared_bytes: shared.bytes,
             shared_texts: texts,
             recent_uploads,
             upload_target_dir: self.upload_target_dir.clone(),
@@ -168,18 +159,10 @@ impl ActiveWebDrop {
         Ok(self.replace_prepared_files(collect_shared_items(&files)?))
     }
 
-    pub(crate) fn replace_prepared_files(&self, mut next: Vec<SharedFileItem>) -> WebDropSessionSnapshot {
-        if let Ok(mut guard) = self.shared.write() {
-            let previous: HashMap<_, _> = guard.iter().map(|file| (&file.path, file)).collect();
-            for item in &mut next {
-                if let Some(old) = previous.get(&item.path)
-                    && old.size == item.size && old.modified == item.modified
-                {
-                    item.id.clone_from(&old.id);
-                }
-            }
-            *guard = next;
-        }
+    pub(crate) fn replace_prepared_files(&self, next: Prepared) -> WebDropSessionSnapshot {
+        let previous = self.shared.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let replacement = Arc::new(Catalog::new(next, Some(&previous)));
+        *self.shared.write().unwrap_or_else(|e| e.into_inner()) = replacement;
         self.snapshot()
     }
 
@@ -229,7 +212,7 @@ impl ActiveWebDrop {
     pub fn shared_paths(&self) -> Vec<PathBuf> {
         self.shared
             .read()
-            .map(|g| g.iter().map(|f| f.path.clone()).collect())
+            .map(|g| g.files.iter().map(|f| f.path.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -284,146 +267,6 @@ fn push_text_into(
     Ok(item)
 }
 
-fn collect_shared_items(inputs: &[PathBuf]) -> Result<Vec<SharedFileItem>, String> {
-    let mut out = Vec::new();
-    let mut seen_paths = HashSet::new();
-    let mut seen_names = HashSet::new();
-    for p in inputs {
-        if out.len() >= MAX_SHARED_FILES {
-            break;
-        }
-        if p.is_file() {
-            let leaf = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file")
-                .to_owned();
-            push_single_shared_file(p, &leaf, &leaf, &mut out, &mut seen_paths, &mut seen_names)?;
-        } else if p.is_dir() {
-            let root_name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Folder")
-                .to_owned();
-            walk_dir_shared(
-                p,
-                &root_name,
-                0,
-                &mut out,
-                &mut seen_paths,
-                &mut seen_names,
-            )?;
-        }
-    }
-    Ok(out)
-}
-
-fn walk_dir_shared(
-    dir: &Path,
-    prefix: &str,
-    depth: usize,
-    out: &mut Vec<SharedFileItem>,
-    seen_paths: &mut HashSet<PathBuf>,
-    seen_names: &mut HashSet<String>,
-) -> Result<(), String> {
-    if depth > MAX_WALK_DEPTH || out.len() >= MAX_SHARED_FILES {
-        return Ok(());
-    }
-    let rd = match std::fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(_) => return Ok(()),
-    };
-    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-    entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
-    for entry in entries {
-        if out.len() >= MAX_SHARED_FILES {
-            break;
-        }
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        let lower = fname.to_ascii_lowercase();
-        if lower == "desktop.ini" || lower == "thumbs.db" || lower == ".ds_store" {
-            continue;
-        }
-        let rel = if prefix.is_empty() {
-            fname.clone()
-        } else {
-            format!("{prefix}/{fname}")
-        };
-        if ft.is_dir() {
-            walk_dir_shared(&path, &rel, depth + 1, out, seen_paths, seen_names)?;
-        } else if ft.is_file() {
-            push_single_shared_file(&path, &rel, &fname, out, seen_paths, seen_names)?;
-        }
-    }
-    Ok(())
-}
-
-fn push_single_shared_file(
-    path: &Path,
-    display_rel: &str,
-    leaf_name: &str,
-    out: &mut Vec<SharedFileItem>,
-    seen_paths: &mut HashSet<PathBuf>,
-    seen_names: &mut HashSet<String>,
-) -> Result<(), String> {
-    let key_path = path.to_path_buf();
-    if !seen_paths.insert(key_path.clone()) {
-        return Ok(());
-    }
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => return Ok(()),
-    };
-    let unique_name = deduplicate_display_name(display_rel, seen_names);
-    let id = Uuid::new_v4().simple().to_string();
-    out.push(SharedFileItem {
-        id,
-        mime: crate::localsend::guess_mime(leaf_name),
-        name: unique_name,
-        download_name: leaf_name.to_owned(),
-        path: key_path,
-        size: meta.len(),
-        modified: meta.modified().ok(),
-    });
-    Ok(())
-}
-
-fn deduplicate_display_name(candidate: &str, seen: &mut HashSet<String>) -> String {
-    let lower = candidate.to_ascii_lowercase();
-    if seen.insert(lower) {
-        return candidate.to_owned();
-    }
-    let (dir, leaf) = match candidate.rsplit_once('/') {
-        Some((d, f)) => (Some(d), f),
-        None => (None, candidate),
-    };
-    let (stem, ext) = match leaf.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, Some(e)),
-        _ => (leaf, None),
-    };
-    for n in 2..=9999 {
-        let next_leaf = match ext {
-            Some(e) => format!("{stem} ({n}).{e}"),
-            None => format!("{stem} ({n})"),
-        };
-        let next = match dir {
-            Some(d) => format!("{d}/{next_leaf}"),
-            None => next_leaf,
-        };
-        if seen.insert(next.to_ascii_lowercase()) {
-            return next;
-        }
-    }
-    candidate.to_owned()
-}
-
 pub async fn start_web_drop(
     bind_ip: Option<IpAddr>,
     host_alias: String,
@@ -440,7 +283,7 @@ pub(crate) async fn prepare_receive_directory(path: &Path) -> Result<(), String>
     tokio::fs::create_dir_all(path).await.map_err(|error| format!("无法准备上传接收目录：{error}"))
 }
 
-pub(crate) async fn prepare_shared_files(files: Vec<PathBuf>) -> Result<Vec<SharedFileItem>, String> {
+pub(crate) async fn prepare_shared_files(files: Vec<PathBuf>) -> Result<Prepared, String> {
     tokio::task::spawn_blocking(move || collect_shared_items(&files)).await.map_err(|error| error.to_string())?
 }
 
@@ -451,7 +294,7 @@ fn share_url(address: SocketAddr, token: &str) -> String {
 pub(crate) async fn start_prepared_web_drop(
     bind_ip: Option<IpAddr>,
     host_alias: String,
-    shared_vec: Vec<SharedFileItem>,
+    shared_vec: Prepared,
     upload_target_dir: PathBuf,
     callbacks: Arc<dyn WebDropCallbacks>,
     theme: Arc<RwLock<String>>,
@@ -475,7 +318,7 @@ pub(crate) async fn start_prepared_web_drop(
         token: token.clone(), destination: upload_target_dir.clone(), enabled: true,
     }));
 
-    let shared = Arc::new(RwLock::new(shared_vec));
+    let shared = Arc::new(RwLock::new(Arc::new(Catalog::new(shared_vec, None))));
     let texts = Arc::new(RwLock::new(Vec::new()));
     let recent_uploads = Arc::new(RwLock::new(Vec::new()));
     let uploaded = Arc::new(AtomicUsize::new(0));
@@ -544,7 +387,7 @@ struct WebDropState {
     host_alias: String,
     theme: Arc<RwLock<String>>,
     binding: Arc<RwLock<ShareBinding>>,
-    shared: Arc<RwLock<Vec<SharedFileItem>>>,
+    shared: Arc<RwLock<Arc<Catalog>>>,
     texts: Arc<RwLock<Vec<WebDropTextItem>>>,
     recent_uploads: Arc<RwLock<Vec<WebDropUploadedItem>>>,
     uploaded: Arc<AtomicUsize>,
@@ -674,26 +517,9 @@ async fn handle_api_state<S: AsyncWrite + Unpin>(
     let client = query_param(&head.query, "client").filter(|value| browser_id(value));
     let is_my_request = |request: &str| request.split_once('.')
         .is_some_and(|(owner, _)| client.as_deref() == Some(owner));
-    let mut total_bytes: u64 = 0;
-    let items: Vec<serde_json::Value> = state
-        .shared
-        .read()
-        .map(|g| {
-            g.iter()
-                .map(|f| {
-                    total_bytes = total_bytes.saturating_add(f.size);
-                    serde_json::json!({
-                        "id": f.id,
-                        "name": f.name,
-                        "downloadName": f.download_name,
-                        "size": f.size,
-                        "sizeLabel": format_bytes(f.size),
-                        "mime": f.mime,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let catalog = state.shared.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let total_bytes = catalog.bytes;
+    let (page, pages, unchanged, items) = catalog.page(&head.query);
     let texts: Vec<serde_json::Value> = state
         .texts
         .read()
@@ -744,6 +570,11 @@ async fn handle_api_state<S: AsyncWrite + Unpin>(
         "activeUploads": active_uploads,
         "themeCss": state.theme.read().map(|theme| theme.clone()).unwrap_or_default(),
         "files": items,
+        "page": page,
+        "pages": pages,
+        "fileCount": catalog.files.len(),
+        "revision": catalog.revision,
+        "unchanged": unchanged,
         "texts": texts,
         "recentUploads": recent_uploads,
         "totalBytes": total_bytes,
@@ -832,17 +663,17 @@ async fn serve_shared_file<S: AsyncWrite + Unpin>(
         .shared
         .read()
         .ok()
-        .and_then(|g| g.iter().find(|f| f.id == id).cloned());
+        .and_then(|g| g.by_id.get(id).map(|&index| g.files[index].clone()));
     let Some(item) = found else {
         return write_text(stream, StatusCode::NOT_FOUND, "File not found").await;
     };
-    let mut file = match File::open(&item.path).await {
+    let mut file = match item.open_verified().await {
         Ok(f) => f,
         Err(e) => {
             return write_text(
                 stream,
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("Read failed: {e}"),
+                &e,
             )
             .await;
         }
@@ -919,27 +750,17 @@ async fn serve_download_all_zip<S: AsyncWrite + Unpin>(
     head: &ParsedRequestHead,
     state: &WebDropState,
 ) -> Result<(), String> {
-    let items: Vec<SharedFileItem> = state
-        .shared
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let catalog = state.shared.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if query_param(&head.query, "revision").is_some_and(|r| r != catalog.revision) {
+        return write_text(stream, StatusCode::CONFLICT, fm_settings::localization::tr("分享清单已更新，请刷新后重试")).await;
+    }
+    let items = &catalog.files;
     if items.is_empty() {
         return write_text(stream, StatusCode::NOT_FOUND, "No shared files").await;
     }
-
-    let total_est: u64 = items.iter().map(|i| i.size).sum();
-    if total_est >= 3_800_000_000 {
-        return write_text(
-            stream,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "共享总大小超过 3.8 GB，请逐个下载文件",
-        )
-        .await;
-    }
-
+    let total_est = catalog.bytes;
     let progress = DownloadProgress::start(state, "FilesMate-Share.zip", total_est, items.len());
-    let result = stream_download_zip(stream, &items, &progress).await;
+    let result = archive::stream_download_zip(stream, items, &progress).await;
     if let Ok((size, files)) = result
         && state.finish_download(browser_request(&head.query, "download").as_deref(), "zip", 0, size, size)
     {
@@ -947,136 +768,6 @@ async fn serve_download_all_zip<S: AsyncWrite + Unpin>(
     }
     progress.finish(result.as_ref().copied().map_err(String::as_str));
     result.map(|_| ())
-}
-
-async fn stream_download_zip<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    items: &[SharedFileItem],
-    progress: &DownloadProgress<'_>,
-) -> Result<(u64, usize), String> {
-    http_srv::write_chunked_head(
-        stream,
-        StatusCode::OK,
-        "application/zip",
-        &[
-            (
-                "Content-Disposition",
-                "attachment; filename=\"FilesMate-Share.zip\"",
-            ),
-            ("Cache-Control", "no-store"),
-        ],
-    )
-    .await?;
-
-    struct CdEntry {
-        name_bytes: Vec<u8>,
-        crc32: u32,
-        size: u32,
-        local_offset: u32,
-    }
-
-    let mut offset: u64 = 0;
-    let mut cd_entries: Vec<CdEntry> = Vec::with_capacity(items.len());
-    let mut buf = vec![0u8; 256 * 1024];
-
-    for item in items {
-        let Ok(mut file) = File::open(&item.path).await else {
-            continue;
-        };
-        let entry_name = item.name.trim_start_matches('/').replace('\\', "/");
-        let name_bytes = entry_name.into_bytes();
-        let local_offset = offset as u32;
-
-        // Local file header (30 bytes + name)
-        // Flags: 0x0808 = bit 3 (data descriptor follows) | bit 11 (UTF-8 filename)
-        let mut lfh = Vec::with_capacity(30 + name_bytes.len());
-        lfh.extend_from_slice(&0x0403_4b50u32.to_le_bytes()); // signature
-        lfh.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
-        lfh.extend_from_slice(&0x0808u16.to_le_bytes()); // flags
-        lfh.extend_from_slice(&0u16.to_le_bytes()); // method: Stored (0)
-        lfh.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        lfh.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date (2024-01-01)
-        lfh.extend_from_slice(&0u32.to_le_bytes()); // crc32 in descriptor
-        lfh.extend_from_slice(&0u32.to_le_bytes()); // comp size in descriptor
-        lfh.extend_from_slice(&0u32.to_le_bytes()); // uncomp size in descriptor
-        lfh.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        lfh.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        lfh.extend_from_slice(&name_bytes);
-
-        http_srv::write_chunk(stream, &lfh).await?;
-        offset += lfh.len() as u64;
-
-        let mut crc = 0xFFFF_FFFFu32;
-        let mut written: u64 = 0;
-        loop {
-            let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            crc = crc32_update(crc, &buf[..n]);
-            http_srv::write_chunk(stream, &buf[..n]).await?;
-            written += n as u64;
-            progress.advance(n as u64, cd_entries.len());
-        }
-        let final_crc = !crc;
-        let size_u32 = written as u32;
-        offset += written;
-
-        // Data Descriptor (16 bytes with standard PKZIP signature 0x08074b50)
-        let mut dd = Vec::with_capacity(16);
-        dd.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
-        dd.extend_from_slice(&final_crc.to_le_bytes());
-        dd.extend_from_slice(&size_u32.to_le_bytes());
-        dd.extend_from_slice(&size_u32.to_le_bytes());
-        http_srv::write_chunk(stream, &dd).await?;
-        offset += dd.len() as u64;
-
-        cd_entries.push(CdEntry {
-            name_bytes,
-            crc32: final_crc,
-            size: size_u32,
-            local_offset,
-        });
-    }
-
-    let cd_offset = offset as u32;
-    let mut cd_buf = Vec::new();
-    for entry in &cd_entries {
-        cd_buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes()); // central header sig
-        cd_buf.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        cd_buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        cd_buf.extend_from_slice(&0x0808u16.to_le_bytes()); // flags
-        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // method: Stored
-        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        cd_buf.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date
-        cd_buf.extend_from_slice(&entry.crc32.to_le_bytes());
-        cd_buf.extend_from_slice(&entry.size.to_le_bytes());
-        cd_buf.extend_from_slice(&entry.size.to_le_bytes());
-        cd_buf.extend_from_slice(&(entry.name_bytes.len() as u16).to_le_bytes());
-        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
-        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        cd_buf.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        cd_buf.extend_from_slice(&entry.local_offset.to_le_bytes());
-        cd_buf.extend_from_slice(&entry.name_bytes);
-    }
-    let cd_size = cd_buf.len() as u32;
-    let count = cd_entries.len() as u16;
-    // End of Central Directory (22 bytes)
-    cd_buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    cd_buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
-    cd_buf.extend_from_slice(&0u16.to_le_bytes()); // start disk
-    cd_buf.extend_from_slice(&count.to_le_bytes());
-    cd_buf.extend_from_slice(&count.to_le_bytes());
-    cd_buf.extend_from_slice(&cd_size.to_le_bytes());
-    cd_buf.extend_from_slice(&cd_offset.to_le_bytes());
-    cd_buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
-
-    http_srv::write_chunk(stream, &cd_buf).await?;
-    http_srv::finish_chunked(stream).await?;
-
-    Ok((offset + u64::from(cd_size), cd_entries.len()))
 }
 
 fn crc32_table() -> &'static [u32; 256] {
@@ -1320,21 +1011,43 @@ pub(crate) fn theme_css(theme: &ThemeSnapshot) -> String {
     css
 }
 
+#[test]
+fn mobile_share_labels_cover_all_locales() {
+    use fm_settings::localization::{Language,lookup};
+    for token in WEBDROP_HTML_TEMPLATE.split("[[tr:").skip(1) {
+        let (key,_) = token.split_once("]]").unwrap();
+        for lang in Language::ALL {
+            let text = lookup(lang,key).unwrap_or_else(||panic!("{} {key}",lang.tag()));
+            assert!(!text.is_empty() && !text.contains(['\'','"','<','>','\x60','\\','\r','\n']),"{key}");
+        }
+    }
+}
+
 fn render_webdrop_html(state: &WebDropState, token: &str) -> String {
     let theme = state.theme.read().map(|theme| theme.clone()).unwrap_or_default();
-    WEBDROP_HTML_TEMPLATE
+    let language = fm_settings::localization::current();
+    let mut page = String::with_capacity(WEBDROP_HTML_TEMPLATE.len());
+    let mut rest = WEBDROP_HTML_TEMPLATE;
+    while let Some((prefix, token)) = rest.split_once("[[tr:") {
+        let (key, tail) = token.split_once("]]").expect("static Web Drop label");
+        page.push_str(prefix);
+        page.push_str(fm_settings::localization::lookup(language, key).unwrap_or(key));
+        rest = tail;
+    }
+    page.push_str(rest);
+    page.replace("__LANG__", language.tag())
         .replace("__HOST_THEME__", &theme)
         .replace("__TOKEN__", token)
         .replace("__HOST_ALIAS__", &escape_html(&state.host_alias))
 }
 
 const WEBDROP_HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="__LANG__">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"/>
 <meta name="color-scheme" content="light dark"/>
-<title>FilesMate 快传 · __HOST_ALIAS__</title>
+<title>[[tr:FilesMate 快传]] · __HOST_ALIAS__</title>
 <style>
 :root{
   --bg:#f1f5f9;
@@ -1719,6 +1432,13 @@ body{
   .pick-grid{grid-template-columns:1fr;}
   .lan-chip{display:none;}
 }
+#share-pages{gap:12px;align-items:center;justify-content:center;margin:4px 0 12px;color:var(--muted);font-variant-numeric:tabular-nums}
+#share-pages button{width:36px;height:34px;padding:0}
+#share-pages button:disabled{opacity:.38;cursor:default}
+#share-page{appearance:textfield;font:inherit;width:4.5em;height:34px;text-align:center;color:var(--text);background:var(--surface-soft);border:1px solid var(--border);border-radius:8px;padding:4px}
+#share-page::-webkit-inner-spin-button{appearance:none}
+#conn-text{white-space:normal;overflow-wrap:anywhere}
+@media(max-width:460px){.lan-chip:not(.offline){display:none}.brand-title{font-size:15px}}
 </style>
 <style id="host-theme">__HOST_THEME__</style>
 </head>
@@ -1730,13 +1450,13 @@ body{
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 8 5-5 5 5"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
       </div>
       <div class="brand-info">
-        <div class="brand-title">FilesMate 快传</div>
-        <div class="brand-sub"><span id="conn-dot" class="pulse"></span><span id="conn-text">已连至 <b>__HOST_ALIAS__</b></span></div>
+        <div class="brand-title">[[tr:FilesMate 快传]]</div>
+        <div class="brand-sub"><span id="conn-dot" class="pulse"></span><span id="conn-text">[[tr:已连至]] <b>__HOST_ALIAS__</b></span></div>
       </div>
     </div>
     <div class="hero-actions">
-      <span id="lan-chip" class="lan-chip">局域网直连</span>
-      <button type="button" id="btn-theme" class="icon-btn" title="外观：跟随电脑" aria-label="外观：跟随电脑">
+      <span id="lan-chip" class="lan-chip">[[tr:局域网直连]]</span>
+      <button type="button" id="btn-theme" class="icon-btn" title="[[tr:外观：跟随电脑]]" aria-label="[[tr:外观：跟随电脑]]">
         <svg id="theme-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
       </button>
     </div>
@@ -1744,13 +1464,13 @@ body{
 
   <nav class="seg" role="tablist">
     <button type="button" class="seg-btn active" data-tab="recv" role="tab">
-      <span>接收文件</span><span id="badge-recv" class="badge">0</span>
+      <span>[[tr:接收文件]]</span><span id="badge-recv" class="badge">0</span>
     </button>
     <button type="button" class="seg-btn" data-tab="send" role="tab">
-      <span>发给电脑</span><span id="badge-send" class="badge">0</span>
+      <span>[[tr:发给电脑]]</span><span id="badge-send" class="badge">0</span>
     </button>
     <button type="button" class="seg-btn" data-tab="text" role="tab">
-      <span>传文字</span><span id="badge-text" class="badge">0</span>
+      <span>[[tr:传文字]]</span><span id="badge-text" class="badge">0</span>
     </button>
   </nav>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -1760,19 +1480,27 @@ body{
     <div class="card">
       <div class="card-head">
         <div>
-          <div class="card-title">电脑分享的文件</div>
-          <div id="recv-summary" class="card-meta">正在同步电脑分享列表…</div>
+          <div class="card-title">[[tr:电脑分享的文件]]</div>
+          <div id="recv-summary" class="card-meta">[[tr:正在同步电脑分享列表…]]</div>
         </div>
         <div class="head-actions">
           <a id="btn-zip" class="btn btn-primary btn-sm" style="display:none" href="/s/__TOKEN__/download-all.zip">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            打包下载
+            [[tr:打包下载]]
           </a>
-          <button type="button" id="btn-refresh" class="icon-btn" title="刷新列表" aria-label="刷新列表">
+          <button type="button" id="btn-refresh" class="icon-btn" title="[[tr:刷新列表]]" aria-label="[[tr:刷新列表]]">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
           </button>
         </div>
       </div>
+      <nav id="share-pages" aria-label="[[tr:分享列表页码]]" style="display:none">
+        <button type="button" id="share-prev" class="btn btn-soft btn-sm" aria-label="[[tr:上一页]]" title="[[tr:上一页]]"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
+        <form id="share-jump" style="display:flex;align-items:center;gap:6px">
+          <input type="number" inputmode="numeric" id="share-page" min="1" value="1" aria-label="[[tr:分享列表页码]]">
+          <span id="share-last"></span>
+        </form>
+        <button type="button" id="share-next" class="btn btn-soft btn-sm" aria-label="[[tr:下一页]]" title="[[tr:下一页]]"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><polyline points="9 6 15 12 9 18"/></svg></button>
+      </nav>
       <div id="shared-list" class="list"></div>
     </div>
   </section>
@@ -1867,13 +1595,13 @@ body{
 <div id="lightbox" class="lightbox" role="dialog" aria-modal="true">
   <div class="lb-head">
     <div id="lb-name" class="lb-name"></div>
-    <button type="button" id="lb-close" class="icon-btn" style="background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.16);color:#fff" aria-label="关闭预览">
+    <button type="button" id="lb-close" class="icon-btn" style="background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.16);color:#fff" aria-label="[[tr:关闭预览]]">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
     </button>
   </div>
   <div id="lb-stage" class="lb-stage"></div>
   <div class="lb-foot">
-    <a id="lb-dl" class="btn btn-primary" download>下载原文件</a>
+    <a id="lb-dl" class="btn btn-primary" download>[[tr:下载原文件]]</a>
   </div>
 </div>
 
@@ -1921,10 +1649,26 @@ const els = {
 let activeTab = 'recv';
 let userPickedTab = false;
 let initialized = false;
-let lastFilesSig = '';
+
 let lastTextsSig = '';
 let lastUploadsSig = '';
-let knownFileIds = new Set();
+let requestedPage = 1, displayedPage = 0, pageCount = 1, revision = '';
+const pageInput = document.getElementById('share-page');
+const prev = document.getElementById('share-prev');
+const next = document.getElementById('share-next');
+async function changePage(number) {
+  requestedPage = Math.max(1, Math.min(pageCount, Math.trunc(number) || 1));
+  pageInput.value = requestedPage;
+  if (stateInFlight) await stateInFlight;
+  if (displayedPage !== requestedPage) await refreshState();
+}
+prev.onclick = () => changePage(requestedPage - 1);
+next.onclick = () => changePage(requestedPage + 1);
+document.getElementById('share-jump').onsubmit = ev => {
+  ev.preventDefault();
+  changePage(Number(pageInput.value));
+  pageInput.blur();
+};
 let knownTextIds = new Set();
 let toastTimer = null;
 let uploadTasks = [];
@@ -1951,14 +1695,14 @@ function updateDownloadButtons() {
   document.querySelectorAll('[data-download-key]').forEach(button => {
     const state = downloadStates.get(button.dataset.downloadKey);
     const pending = state && Date.now() - state.started < 90000;
-    const label = state?.done ? '✓ 已下载'
-      : pending ? '下载中…' : state ? '查看下载 / 重试' : button.dataset.defaultLabel;
+    const label = state?.done ? '✓ [[tr:已下载]]'
+      : pending ? '[[tr:下载中…]]' : state ? '[[tr:查看下载 / 重试]]' : button.dataset.defaultLabel;
     const status = state?.done ? 'done' : pending ? 'pending' : '';
     if (button.textContent !== label) button.textContent = label;
     button.dataset.state = status;
-    button.title = state?.done ? '已传输到浏览器，点击可重新下载'
-      : status === 'pending' ? '正在传输到浏览器'
-      : state ? '可在浏览器下载列表查看，点击可重新下载' : label;
+    button.title = state?.done ? '[[tr:已传输到浏览器，点击可重新下载]]'
+      : status === 'pending' ? '[[tr:正在传输到浏览器]]'
+      : state ? '[[tr:可在浏览器下载列表查看，点击可重新下载]]' : label;
   });
 }
 
@@ -1975,14 +1719,14 @@ function setDownloadLink(button, key, href, label) {
     downloadStates.delete(key);
     downloadStates.set(key, { request, started: Date.now(), done: false });
     if (downloadStates.size > 128) downloadStates.delete(downloadStates.keys().next().value);
-    button.href = href + '?download=' + encodeURIComponent(request);
+    button.href = href + (href.includes('?') ? '&' : '?') + 'download=' + encodeURIComponent(request);
     saveDownloadStates();
     updateDownloadButtons();
     setTimeout(refreshState, 350);
   };
 }
 
-setDownloadLink(els.btnZip, 'zip', API_BASE + '/download-all.zip', '打包下载');
+
 updateDownloadButtons();
 
 const hostTheme = document.getElementById('host-theme');
@@ -1994,8 +1738,8 @@ els.btnTheme.addEventListener('click', () => {
   } else {
     root.setAttribute('data-theme', current === 'light' ? 'dark' : 'light');
   }
-  const label = root.getAttribute('data-theme') === 'light' ? '外观：浅色'
-    : root.getAttribute('data-theme') === 'dark' ? '外观：深色' : '外观：跟随电脑';
+  const label = root.getAttribute('data-theme') === 'light' ? '[[tr:外观：浅色]]'
+    : root.getAttribute('data-theme') === 'dark' ? '[[tr:外观：深色]]' : '[[tr:外观：跟随电脑]]';
   els.btnTheme.title = label;
   els.btnTheme.setAttribute('aria-label', label);
 });
@@ -2090,7 +1834,7 @@ function openLightbox(file) {
   const previewUrl = `${API_BASE}/preview/${encodeURIComponent(file.id)}`;
   const dlUrl = `${API_BASE}/file/${encodeURIComponent(file.id)}`;
   els.lbName.textContent = file.downloadName || file.name;
-  setDownloadLink(els.lbDl, file.id, dlUrl, '下载原文件');
+  setDownloadLink(els.lbDl, file.id, dlUrl, '[[tr:下载原文件]]');
   els.lbDl.download = file.downloadName || file.name;
   updateDownloadButtons();
   if (isImage(file.mime, file.name)) {
@@ -2110,13 +1854,20 @@ els.lbClose.addEventListener('click', closeLightbox);
 els.lightbox.addEventListener('click', e => { if (e.target === els.lightbox) closeLightbox(); });
 
 // Render Shared Files (PC -> Phone)
-function renderSharedFiles(files, totalSizeLabel) {
-  els.badgeRecv.textContent = files.length;
-  els.badgeRecv.classList.toggle('show', files.length > 0);
-  els.btnZip.style.display = files.length > 1 ? 'inline-flex' : 'none';
-  els.recvSummary.textContent = files.length
-    ? `共 ${files.length} 个文件 · 总计 ${totalSizeLabel}`
-    : '等待电脑添加分享文件';
+function renderSharedFiles(files, totalSizeLabel, total) {
+  document.getElementById('share-pages').style.display = pageCount > 1 ? 'flex' : 'none';
+  pageInput.max = pageCount;
+  pageInput.value = displayedPage;
+  document.getElementById('share-last').textContent = '/ ' + pageCount;
+  prev.disabled = displayedPage <= 1;
+  next.disabled = displayedPage >= pageCount;
+  els.badgeRecv.textContent = total;
+  els.badgeRecv.classList.toggle('show', total > 0);
+  els.btnZip.style.display = total > 1 ? 'inline-flex' : 'none';
+  setDownloadLink(els.btnZip, 'zip:' + revision, API_BASE + '/download-all.zip?revision=' + encodeURIComponent(revision), '[[tr:打包下载]]');
+  els.recvSummary.textContent = total
+    ? '[[tr:共 {count} 个文件 · 总计 {size}]]'.replace('{count}', total).replace('{size}', totalSizeLabel)
+    : '[[tr:等待电脑添加分享文件]]';
 
   if (!files.length) {
     els.sharedList.innerHTML = `
@@ -2124,9 +1875,9 @@ function renderSharedFiles(files, totalSizeLabel) {
         <div class="empty-ico">
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
         </div>
-        <div class="empty-title">电脑暂未添加文件</div>
-        <div class="empty-sub">在电脑「扫码」页添加或拖入文件后，这里会自动出现，无需重新扫码。</div>
-        <button type="button" class="btn btn-soft btn-sm" id="btn-go-send">先从手机发文件给电脑 →</button>
+        <div class="empty-title">[[tr:电脑暂未添加文件]]</div>
+        <div class="empty-sub">[[tr:在电脑「扫码」页添加或拖入文件后，这里会自动出现，无需重新扫码。]]</div>
+        <button type="button" class="btn btn-soft btn-sm" id="btn-go-send">[[tr:先从手机发文件给电脑]] →</button>
       </div>`;
     const goBtn = document.getElementById('btn-go-send');
     if (goBtn) goBtn.addEventListener('click', () => switchTab('send', true));
@@ -2162,8 +1913,8 @@ function renderSharedFiles(files, totalSizeLabel) {
         </div>
       </div>
       <div class="row-actions">
-        ${media ? `<button type="button" class="btn btn-soft btn-sm" data-preview="${idx}">预览</button>` : ''}
-        <a class="btn btn-primary btn-sm" data-dl="${idx}" href="${dlUrl}" download="${esc(leaf)}">下载</a>
+        ${media ? `<button type="button" class="btn btn-soft btn-sm" data-preview="${idx}">[[tr:预览]]</button>` : ''}
+        <a class="btn btn-primary btn-sm" data-dl="${idx}" href="${dlUrl}" download="${esc(leaf)}">[[tr:webdrop.download]]</a>
       </div>
     </div>`;
   }).join('');
@@ -2176,7 +1927,7 @@ function renderSharedFiles(files, totalSizeLabel) {
   });
   els.sharedList.querySelectorAll('[data-dl]').forEach(button => {
     const file = files[Number(button.dataset.dl)];
-    setDownloadLink(button, file.id, button.getAttribute('href'), '下载');
+    setDownloadLink(button, file.id, button.getAttribute('href'), '[[tr:webdrop.download]]');
   });
   updateDownloadButtons();
 }
@@ -2554,13 +2305,16 @@ async function loadState() {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 4500);
   try {
-    const res = await fetch(API_BASE + '/api/state?client=' + encodeURIComponent(browserClient),
+    const page = requestedPage;
+    const params = new URLSearchParams({client: browserClient, limit: 100, page, knownPage: displayedPage});
+    if (revision) params.set('revision', revision);
+    const res = await fetch(API_BASE + '/api/state?' + params,
       { cache: 'no-store', signal: controller.signal });
     if (res.status === 404) {
       els.connDot.classList.add('offline');
       els.lanChip.classList.add('offline');
-      els.lanChip.textContent = '扫码链接已失效';
-      els.connText.textContent = '请扫电脑上的最新二维码';
+      els.lanChip.textContent = '[[tr:扫码链接已失效]]';
+      els.connText.textContent = '[[tr:请扫电脑上的最新二维码]]';
       return null;
     }
     if (!res.ok) throw new Error('status ' + res.status);
@@ -2570,7 +2324,7 @@ async function loadState() {
     if (hostTheme.textContent !== themeCss) hostTheme.textContent = themeCss;
     els.connDot.classList.remove('offline');
     els.lanChip.classList.remove('offline');
-    els.lanChip.textContent = '局域网直连';
+    els.lanChip.textContent = '[[tr:局域网直连]]';
     const completed = new Set(data.completedDownloads || []);
     let changed = false;
     for (const state of downloadStates.values()) {
@@ -2587,29 +2341,27 @@ async function loadState() {
 
     if (!initialized) {
       initialized = true;
-      files.forEach(f => knownFileIds.add(f.id + ':' + f.name));
+
       texts.forEach(t => knownTextIds.add(t.id));
-      if (!userPickedTab && files.length === 0) {
+      if (!userPickedTab && data.fileCount === 0) {
         switchTab('send', false);
       }
     } else {
-      const newFiles = files.filter(f => !knownFileIds.has(f.id + ':' + f.name));
-      if (newFiles.length > 0 && activeTab !== 'recv') {
-        showToast(`电脑新分享了 ${newFiles.length} 个文件`);
+      if (revision && revision !== data.revision && activeTab !== 'recv') {
+        showToast('[[tr:电脑分享清单已更新]]');
       }
-      knownFileIds = new Set(files.map(f => f.id + ':' + f.name));
-
       const newPcTexts = texts.filter(t => !t.fromPhone && !knownTextIds.has(t.id));
       if (newPcTexts.length > 0 && activeTab !== 'text') {
-        showToast('收到电脑发来的新文字');
+        showToast('[[tr:收到电脑发来的新文字]]');
       }
       knownTextIds = new Set(texts.map(t => t.id));
     }
 
-    const fSig = JSON.stringify(files.map(f => [f.id, f.name, f.size]));
-    if (fSig !== lastFilesSig) {
-      lastFilesSig = fSig;
-      renderSharedFiles(files, data.totalSizeLabel || '0 B');
+    if (!data.unchanged && page === requestedPage) {
+      revision = data.revision;
+      pageCount = data.pages;
+      displayedPage = requestedPage = data.page;
+      renderSharedFiles(files, data.totalSizeLabel || '0 B', data.fileCount);
     }
     const tSig = JSON.stringify(texts.map(t => [t.id, t.text]));
     if (tSig !== lastTextsSig) {
@@ -2627,7 +2379,7 @@ async function loadState() {
     if (++consecutiveFailures >= 2) {
       els.connDot.classList.add('offline');
       els.lanChip.classList.add('offline');
-      els.lanChip.textContent = '正在重连…';
+      els.lanChip.textContent = '[[tr:正在重连…]]';
     }
     return null;
   } finally {
@@ -2637,7 +2389,7 @@ async function loadState() {
 
 els.btnRefresh.addEventListener('click', async () => {
   const data = await refreshState();
-  if (data) showToast('已刷新');
+  if (data) showToast('[[tr:已刷新]]');
 });
 
 refreshState();

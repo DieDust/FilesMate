@@ -81,15 +81,7 @@ fn unquoted_caption(label: &str) -> String {
             if character == end { closing = None; }
             continue;
         }
-        closing = match character {
-            '"' => Some('"'),
-            '“' => Some('”'),
-            '‘' => Some('’'),
-            '「' => Some('」'),
-            '『' => Some('』'),
-            '«' => Some('»'),
-            _ => None,
-        };
+        closing = end_quote(character);
         // Windows may insert the current filename in a quoted command title.
         caption.push(if closing.is_some() { ' ' } else { character });
     }
@@ -140,4 +132,137 @@ mod tests {
         assert!(matches("7-zip 压缩", "压缩", "压缩", "shell:压缩", "7-Zip"));
         assert!(!matches("filesmate 删除", "我的操作", "复制路径", "system-copy-path", "FilesMate"));
     }
+}
+
+/// Some archive and transfer handlers embed this selection's name in
+/// their captions. Keep these commands in the live menu only. Remembering
+/// them as persistent actions consumes catalog slots and stores filenames.
+pub(crate) fn transient_caption<'a>(
+    label: &str,
+    mut files: impl Iterator<Item = &'a std::path::Path>,
+) -> bool {
+    if !label.contains(['"', '“', '‘', '「', '『', '«']) {
+        return false;
+    }
+    let Some(first) = files.next() else {
+        return false;
+    };
+    if selection_caption(label, first) {
+        return true;
+    }
+    // Archive providers also generate an output name from the common
+    // directory when multiple siblings are selected.
+    let parent = first.parent();
+    let mut siblings = false;
+    let mut common = true;
+    for path in files {
+        if selection_caption(label, path) {
+            return true;
+        }
+        common &= path.parent() == parent;
+        siblings = true;
+    }
+    siblings && common && parent.is_some_and(|path| selection_caption(label, path))
+}
+
+fn selection_caption(label: &str, selected: &std::path::Path) -> bool {
+    let Some(name) = selected.file_name().and_then(|v| v.to_str()) else {
+        return false;
+    };
+    let stem = selected
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .unwrap_or(name);
+    let name = name.replace('&', "");
+    let stem = stem.replace('&', "");
+    let label = label.replace('&', "");
+    if name.is_empty() || stem.is_empty() {
+        return false;
+    }
+    let mut start = None;
+    for (i, ch) in label.char_indices() {
+        if let Some((from, close)) = start {
+            if ch == close {
+                let quoted = &label[from..i];
+                let literal = |base: &str| {
+                    quoted.eq_ignore_ascii_case(base)
+                        || quoted
+                            .get(..base.len())
+                            .is_some_and(|v| v.eq_ignore_ascii_case(base))
+                            && quoted[base.len()..].starts_with(['.', '\\', '/'])
+                };
+                if literal(&name) || literal(&stem) {
+                    return true;
+                }
+                start = None;
+            }
+        } else if let Some(close) = end_quote(ch) {
+            start = Some((i + ch.len_utf8(), close));
+        }
+    }
+    false
+}
+
+fn end_quote(character: char) -> Option<char> {
+    match character {
+        '"' => Some('"'),
+        '“' => Some('”'),
+        '‘' => Some('’'),
+        '「' => Some('」'),
+        '『' => Some('』'),
+        '«' => Some('»'),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_complete_quoted_selection_names_are_transient() {
+    let path = std::path::Path::new("苏一 01.md");
+    for title in [
+        "压缩为“苏一 01.&zip”",
+        "Add to \"苏一 01.7z\"",
+        "將「苏一 01.MD」傳送到裝置",
+        "『苏一 01.zip』に圧縮",
+    ] {
+        assert!(selection_caption(title, path), "{title}");
+    }
+    for title in [
+        "Bandizip (&B)",
+        "移动至“Downloads”",
+        "使用「编辑器」打开",
+        "压缩为“苏一 010.zip”",
+        "Edit \"苏一 01",
+    ] {
+        assert!(!selection_caption(title, path), "{title}");
+    }
+    assert!(selection_caption(
+        "Archive «A&&B.tar.gz»",
+        std::path::Path::new("A&B.txt")
+    ));
+    assert!(!selection_caption(
+        "Use “文書”",
+        std::path::Path::new("a.md")
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn multi_selection_archive_name_is_not_a_reusable_action() {
+    use std::path::Path;
+    let a = Path::new("03 Documents 测试/苏一 01.md");
+    let b = Path::new("03 Documents 测试/其他文件.txt");
+    let c = Path::new("elsewhere/其他文件.txt");
+    let archive = "压缩为“03 Documents 测试.&zip”";
+    assert!(transient_caption(archive, [a, b].into_iter()));
+    assert!(transient_caption(
+        "壓縮為「其他文件.7z」",
+        [a, b].into_iter()
+    ));
+    assert!(!transient_caption(archive, [a, c].into_iter()));
+    assert!(!transient_caption(
+        "Open in “Documents”",
+        [a, b].into_iter()
+    ));
+    assert!(!transient_caption("压缩到文件", std::iter::empty()));
 }

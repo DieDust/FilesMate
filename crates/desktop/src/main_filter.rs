@@ -436,9 +436,15 @@ impl Browser {
             if Some(ticket)!=tab.directory_ticket {self.approved_chrome.filter.instant=None;return;}
             state.phase=InstantPhase::Idle;
         }
+        // A filter always projects a flat query and drops expanded branches.
+        // Capturing then restoring an empty, top-aligned selection would ask the
+        // actor to enumerate the root a second time just after the first scan.
+        let flat = tab.options.query.is_some() || state.latest.pending().is_some_and(|saved|
+            saved.query.has_conditions() || saved.category_id != "All" || !saved.query.text.trim().is_empty());
         let capture=state.memory.is_none() && tab.view.as_ref().is_some_and(|v|
             Some(v.ticket)==tab.directory_ticket && v.query_generation==tab.query_generation
-            && needs_capture(tab.options.query.is_some(),v.selected,tab.top,tab.memory_selection_queued.is_some()));
+            && needs_capture(flat, v.selected, tab.top, tab.fractional_offset,
+                tab.memory_selection_queued.is_some()));
         if capture {self.capture_instant_main_filter(cx);}
         else {self.submit_instant_main_filter(cx);}
     }
@@ -637,20 +643,19 @@ impl Browser {
     }
 }
 
-// A flat search at the first row has neither expanded branches nor a position
-// to restore. Never wait for the old actor just to capture an empty selection.
-fn needs_capture(search:bool, selected:usize, top:usize, queued:bool)->bool {
-    !search || selected!=0 || top!=0 || queued
+fn needs_capture(flat:bool, selected:usize, top:usize, fractional_offset:f32, queued:bool)->bool {
+    !flat || selected != 0 || top != 0 || fractional_offset != 0. || queued
 }
 
 #[cfg(test)]
 mod instant_tests {
     #[test]
     fn no_selection_at_search_start_can_submit_even_after_cancellation() {
-        assert!(!super::needs_capture(true,0,0,false));
-        assert!(super::needs_capture(true,1,0,false));
-        assert!(super::needs_capture(true,0,7,false));
-        assert!(super::needs_capture(true,0,0,true));
-        assert!(super::needs_capture(false,0,0,false));
+        assert!(!super::needs_capture(true,0,0,0.,false));
+        assert!(super::needs_capture(true,1,0,0.,false));
+        assert!(super::needs_capture(true,0,7,0.,false));
+        assert!(super::needs_capture(true,0,0,1.5,false));
+        assert!(super::needs_capture(true,0,0,0.,true));
+        assert!(super::needs_capture(false,0,0,0.,false));
     }
 }

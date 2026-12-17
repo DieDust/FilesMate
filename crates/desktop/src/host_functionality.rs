@@ -51,6 +51,7 @@ pub(crate) struct State {
     pub modified_depth_input: RefCell<Option<Entity<input::Input>>>,
     pub modified_depth_seen: std::cell::Cell<Option<u16>>,
     pub size_intents: std::collections::BTreeMap<u64, u64>,
+    size_notice: Option<(folder_size_status::NoticeOwner, String)>,
     pub pin_picker: bool,
     pub bookmark_save_revision: Option<u64>,
     pub bookmark_context: Option<u64>,
@@ -109,21 +110,30 @@ impl Browser {
         let tab=&self.tabs[self.active];let Some(view)=tab.view.as_ref().filter(|view|Some(view.ticket)==tab.directory_ticket) else{return String::new();};
         if view.selected==0 {return String::new();}
         let s=&view.selection_size;
-        let observed=selection_status::cached_totals(view.selected,tab.cache.iter().map(|(index,row)|selection_status::Observation{
-            selected:row.selected,fresh:tab.selection_fresh.contains(index),folder:row.entry.is_dir,
-            known_bytes:(!row.entry.is_dir && row.available && crate::directory_read_status::usable_metadata_fields(&row.entry.details.verification,row.entry.details.attributes)).then_some(row.entry.size),
-        }));
+        let observed = if view.selected > tab.cache.len() {
+            None
+        } else {
+            selection_status::cached_totals(view.selected, tab.cache.iter().map(|(index,row)| selection_status::Observation {
+                selected: row.selected,
+                fresh: row.selected && tab.selection_fresh.contains(index),
+                folder: row.entry.is_dir,
+                known_bytes: (!row.entry.is_dir && fm_contracts::SelectionSize::has_display_size(
+                    &row.entry.details, row.available, row.entry.is_link)).then_some(row.entry.size),
+            }))
+        };
         let observed_complete=observed.is_some();
         let mut total=observed.unwrap_or(selection_status::Totals {bytes:s.bytes,known:s.files,unknown_files:s.unknown_files,
             unknown_folders:s.folders,pending:0,overflow:s.overflow});
         if !observed_complete && s.files+s.unknown_files+s.folders!=view.selected {total.unknown_files+=view.selected.saturating_sub(s.files+s.unknown_files+s.folders);}
-        if let Some(binding)=self.size_binding(tab.session.id) {
-            let measurements=self.functionality.sizes.measurements(binding);
+        if !s.folder_ids.is_empty() && let Some(binding) = self.size_binding(tab.session.id) {
+            let measurements = self.functionality.sizes.measurements(binding);
+            let snapshot = self.functionality.sizes.snapshot(binding);
             for id in &s.folder_ids {
-                if let Some(m)=measurements.iter().find(|m|m.directory.id==*id) {
-                    if let Some(bytes)=m.known_bytes() {total.add(bytes);total.known+=1;if m.status==Status::Complete{total.unknown_folders=total.unknown_folders.saturating_sub(1);}}
-                }
-                if matches!(self.functionality.sizes.snapshot(binding),Some(Snapshot::Measuring{directories,..}) if directories.iter().any(|d|d.id==*id)) {total.pending+=1;}
+                let measuring = matches!(snapshot, Some(Snapshot::Measuring { directories, .. })
+                    if directories.iter().any(|d| d.id == *id));
+                let measured = measurements.iter().find(|m| m.directory.id == *id)
+                    .and_then(|m| m.known_bytes().map(|bytes| (bytes, m.status == Status::Complete)));
+                total.folder(measuring, measured);
             }
         }
         format!(" · {}",total.label(columns::format_size))
@@ -1018,49 +1028,69 @@ impl Browser {
         if self.functionality.auto_sizes {self.toggle_folder_sizes(cx);}
         else {let session=self.tabs[self.active].session.id;self.functionality.size_intents.insert(session,next());self.functionality.sizes.cancel(session);self.await_folder_size_cancel(session,cx);cx.notify();}
     }
-    fn folder_size_notice(&self, message: String, cx: &mut Context<Self>) {
-        self.operations.update(cx, |hub, cx| {
-            // Explicit size reads may run alongside file operations; keep their
-            // existing progress/confirmation intact while they own the center.
-            if !hub.busy && hub.system_pending == 0 && hub.conflict.is_none()
-                && hub.operation_policy.pending_delete().is_none() && hub.history_pending.is_none()
-                && !hub.history.as_ref().is_some_and(|history| history.outcome_unknown) {
-                hub.message = fm_settings::localization::format("文件夹大小 · {message}", &[("message", message.to_string())]);
-                hub.terminal_message = None;
-                cx.notify();
-            }
-        });
+    fn folder_size_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        let hub = self.operations.read(cx);
+        if hub.busy || hub.system_pending != 0 || hub.conflict.is_some()
+            || hub.operation_policy.pending_delete().is_some() || hub.history_pending.is_some()
+            || hub.history.as_ref().is_some_and(|history| history.outcome_unknown) {
+            return;
+        }
+        // A calculation belongs to one directory view. Never overwrite the
+        // operation center shared by unrelated panes, tabs or windows.
+        let Some(tab) = self.tabs.get(self.active).filter(|t| t.kind == TabKind::Directory) else { return; };
+        let owner = folder_size_status::NoticeOwner::new(tab, hub);
+        let text = fm_settings::localization::format("文件夹大小 · {message}", &[("message", message)]);
+        self.functionality.size_notice = Some((owner, text));
+        cx.notify();
     }
-    fn folder_size_failure(&self, error: SizeFailure, cx: &mut Context<Self>) {
-        record(serde_json::json!({"event":"folder_size_request_failed",
-            "kind":format!("{:?}",error.kind),"stage":format!("{:?}",error.stage),
-            "path":error.path.as_ref().map(|path|path.to_string_lossy()),
-            "os_code":error.os_code,"message":error.message}));
-        self.folder_size_notice(error.to_string(), cx);
+    pub(crate) fn current_folder_size_notice(&self, hub: &OperationHub) -> Option<&str> {
+        let (owner, text) = self.functionality.size_notice.as_ref()?;
+        let tab = self.tabs.get(self.active)?;
+        (tab.kind == TabKind::Directory && !tab.unavailable && !tab.sleeping && !tab.relocating
+            && owner.matches(tab, hub)).then_some(text.as_str())
     }
-    fn publish_folder_size_result(&self, binding: SizeBinding, cx: &mut Context<Self>) {
+    fn folder_size_failure(&mut self, error: SizeFailure, cx: &mut Context<Self>) {
+        self.folder_size_job_failure(self.tabs[self.active].session.id, error, cx);
+    }
+    fn folder_size_job_failure(&mut self, session: u64, error: SizeFailure, cx: &mut Context<Self>) {
+        if crate::record_enabled() {
+            record(serde_json::json!({"event":"folder_size_request_failed",
+                "kind":format!("{:?}",error.kind),"stage":format!("{:?}",error.stage),
+                "path":error.path.as_ref().map(|path|path.to_string_lossy()),
+                "os_code":error.os_code,"message":error.message}));
+        }
+        if self.tabs.get(self.active).is_some_and(|t| t.session.id == session) {
+            self.folder_size_notice(error.to_string(), cx);
+        }
+    }
+    fn publish_folder_size_result(&mut self, binding: SizeBinding, cx: &mut Context<Self>) {
         let Some(snapshot) = self.functionality.sizes.snapshot(binding) else { return; };
+        let visible = self.tabs.get(self.active).is_some_and(|t|
+            t.session.id == binding.ticket.session && t.directory_ticket == Some(binding.ticket));
+        if !visible && !crate::record_enabled() { return; }
         let message = match snapshot {
             Snapshot::Ready { measurements, .. } => {
-                record(serde_json::json!({"event":"folder_size_terminal","ticket":binding.ticket,
-                    "revision":binding.revision,"measurements":measurements.iter().map(|value| {
-                        let problems = match &value.status {
-                            Status::Failed(error) => vec![error], _ => value.problems.iter().collect(),
-                        };
-                        serde_json::json!({"path":value.directory.path.to_string_lossy(),
-                            "status":match value.status { Status::Complete=>"complete",Status::Partial=>"partial",Status::Cancelled=>"cancelled",Status::Failed(_)=>"failed" },
-                            "known_bytes":value.known_bytes(),"files":value.files,"skipped_links":value.skipped_links,
-                            "problems":problems.iter().map(|error|serde_json::json!({
-                                "kind":format!("{:?}",error.kind),"stage":format!("{:?}",error.stage),
-                                "path":error.path.as_ref().map(|path|path.to_string_lossy()),
-                                "os_code":error.os_code,"message":error.message})).collect::<Vec<_>>()})
-                    }).collect::<Vec<_>>()}));
+                if crate::record_enabled() {
+                    record(serde_json::json!({"event":"folder_size_terminal","ticket":binding.ticket,
+                        "revision":binding.revision,"measurements":measurements.iter().map(|value| {
+                            let problems = match &value.status {
+                                Status::Failed(error) => vec![error], _ => value.problems.iter().collect(),
+                            };
+                            serde_json::json!({"path":value.directory.path.to_string_lossy(),
+                                "status":match value.status { Status::Complete=>"complete",Status::Partial=>"partial",Status::Cancelled=>"cancelled",Status::Failed(_)=>"failed" },
+                                "known_bytes":value.known_bytes(),"files":value.files,"skipped_links":value.skipped_links,
+                                "problems":problems.iter().map(|error|serde_json::json!({
+                                    "kind":format!("{:?}",error.kind),"stage":format!("{:?}",error.stage),
+                                    "path":error.path.as_ref().map(|path|path.to_string_lossy()),
+                                    "os_code":error.os_code,"message":error.message})).collect::<Vec<_>>()})
+                        }).collect::<Vec<_>>()}));
+                }
                 folder_size_status::summary(measurements, columns::format_size)
             }
-            Snapshot::Failed(error) => { self.folder_size_failure(error.clone(), cx); return; }
+            Snapshot::Failed(error) if visible => { self.folder_size_failure(error.clone(), cx); return; }
             _ => return,
         };
-        if self.tabs[self.active].session.id == binding.ticket.session {
+        if visible {
             self.folder_size_notice(message, cx);
         }
     }
@@ -1141,12 +1171,12 @@ impl Browser {
                                     if current.is_none() {
                                         let since=awaiting_view_since.get_or_insert_with(Instant::now);
                                         if since.elapsed()<Duration::from_secs(5) {return true;}
-                                        s.folder_size_failure(SizeFailure::product(SizeStage::Session,None,
+                                        s.folder_size_job_failure(binding.ticket.session, SizeFailure::product(SizeStage::Session,None,
                                             fm_settings::localization::tr("目录视图尚未就绪，请稍后重试统计")),cx);return false;
                                     }
                                     awaiting_view_since=None;
                                     if !presentation_only && (restarts>=2 || Instant::now()>=recovery_deadline) {
-                                        s.folder_size_failure(SizeFailure::product(SizeStage::Session,None,
+                                        s.folder_size_job_failure(binding.ticket.session, SizeFailure::product(SizeStage::Session,None,
                                             fm_settings::localization::tr("目录内容持续变化，统计未完成；请在目录稳定后重试")),cx);
                                         
                                         return false;
@@ -1166,7 +1196,7 @@ impl Browser {
                                             if !presentation_only {restarts+=1;}
                                             cx.notify();return true;
                                         }
-                                        Err(error)=>{s.folder_size_failure(error,cx);return false;}
+                                        Err(error)=>{s.folder_size_job_failure(binding.ticket.session, error,cx);return false;}
                                     }
                                 }
                                 if !matches!(s.functionality.sizes.snapshot(binding),Some(Snapshot::Measuring{id:current,..}) if *current==id) {return false;}
@@ -1178,7 +1208,7 @@ impl Browser {
                                         cx.notify();
                                     }
                                     Err(error) => {
-                                        s.folder_size_failure(error, cx);
+                                        s.folder_size_job_failure(binding.ticket.session, error, cx);
                                         return false;
                                     }
                                     _ => {}

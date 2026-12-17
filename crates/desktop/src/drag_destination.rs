@@ -188,21 +188,6 @@ fn set_offer(hint: &Hint, window: &Window, position: Point<Pixels>, target: Targ
 }
 
 impl Browser {
-    pub(crate) fn drag_source_paths(&self, drag: &FileDrag) -> Vec<PathBuf> {
-        let captured: Vec<PathBuf> = drag
-            .destination
-            .0
-            .borrow()
-            .sources
-            .iter()
-            .map(|f| f.path.clone())
-            .collect();
-        if !captured.is_empty() {
-            return captured;
-        }
-        self.selected_local_paths_for_transfer()
-    }
-
     pub(crate) fn capture_drag_hint(&self, drag: &FileDrag, one: Option<RowId>) {
         let sources = self.tabs[self.active]
             .cache

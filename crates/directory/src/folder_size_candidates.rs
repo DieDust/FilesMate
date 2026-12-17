@@ -9,7 +9,19 @@ BEGIN INSERT OR REPLACE INTO folder_size_policy_change VALUES(new.id); DELETE FR
 CREATE TEMP TABLE folder_size_epoch(root INTEGER PRIMARY KEY,value INTEGER NOT NULL);
 CREATE TEMP TABLE folder_size_retired(root INTEGER PRIMARY KEY);
 CREATE TEMP TRIGGER size_delete AFTER DELETE ON main.node BEGIN
- UPDATE folder_size_epoch SET value=min(value+1,9223372036854775807) WHERE root IN(WITH RECURSIVE lineage(id) AS(VALUES(old.parent) UNION SELECT n.parent FROM node n JOIN lineage l ON n.id=l.id WHERE n.parent IS NOT NULL) SELECT id FROM node WHERE parent IS NULL AND id IN(SELECT id FROM lineage));
+ -- Mirror size_insert for the common flat-directory case. Walking ancestors
+ -- separately for every direct child magnifies the cost of closing a large tab.
+ UPDATE folder_size_epoch SET value=min(value+1,9223372036854775807)
+ WHERE root=CASE
+  WHEN old.parent IS NULL THEN NULL
+  WHEN (SELECT parent IS NULL FROM node WHERE id=old.parent) THEN old.parent
+  ELSE (
+   WITH RECURSIVE lineage(id) AS(
+    VALUES(old.parent) UNION SELECT n.parent FROM node n JOIN lineage l ON n.id=l.id WHERE n.parent IS NOT NULL
+   )
+   SELECT id FROM node WHERE parent IS NULL AND id IN(SELECT id FROM lineage)
+  )
+ END;
  DELETE FROM folder_size_epoch WHERE root=old.id;
  INSERT OR REPLACE INTO folder_size_retired SELECT old.id WHERE old.parent IS NULL;
  DELETE FROM folder_size_retired WHERE root=old.id;

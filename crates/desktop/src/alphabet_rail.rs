@@ -300,13 +300,19 @@ impl Browser {
         }
     }
 
+    // The toolbar anchors open menus. Replacing a query temporarily drops its rows,
+    // but must not move the controls (or the menus) away from the pointer.
+    pub(crate) fn alphabet_toolbar_visible(&self, cx: &App) -> bool {
+        self.preferences.read(cx).prefs.view.alphabet_allowed(workspace_host::panel_mode(self))
+            && self.tabs.get(self.active).is_some_and(|tab| matches!(tab.kind, TabKind::Directory | TabKind::Search))
+            && !self.inline_create_visible() && self.body_results(cx).is_none()
+            && !matches!(self.tags.mode, host_tags::Mode::Results(_) | host_tags::Mode::Manage)
+    }
+
     pub(crate) fn alphabet_eligible(&self, cx: &App) -> bool {
         let Some(tab) = self.tabs.get(self.active) else { return false; };
-        let available = self.preferences.read(cx).prefs.view.alphabet_allowed(workspace_host::panel_mode(self))
-            && matches!(tab.kind, TabKind::Directory | TabKind::Search)
-            && tab.view.as_ref().is_some_and(|view| view.rows > 0)
-            && !self.inline_create_visible() && self.body_results(cx).is_none()
-            && !matches!(self.tags.mode, host_tags::Mode::Results(_) | host_tags::Mode::Manage);
+        let available = self.alphabet_toolbar_visible(cx)
+            && tab.directory_projection_current() && tab.view.as_ref().is_some_and(|view| view.rows > 0);
         if !available {
             tab.alphabet.close();
             tab.alphabet.projection.set(None);
@@ -520,15 +526,24 @@ impl Browser {
         let t = self.theme.read(cx).clone();
         let active = rail.grid_open.get();
         let node = button_ids::node(TOOLBAR_KEY);
+        let item = self.effective_toolbar_item(TOOLBAR_KEY, cx);
+        let label = item.accessible_text(fm_settings::localization::tr("字母定位")).to_owned();
+        if !self.alphabet_eligible(cx) {
+            let button = toolbar_face(&item, &t, false, false);
+            return match &self.accessibility_frame {
+                Some(frame) => semantic::element(button, node, 1,
+                    fm_platform_windows::accessibility::Role::Button, label, None, None, frame)
+                    .disabled(true).into_any_element(),
+                None => button.into_any_element(),
+            };
+        }
         let focus = self.semantic_focus(node, cx).tab_stop(true);
         let key_focus = focus.clone();
         let measure = rail.clone();
         let keyboard = rail.clone();
         let hint = t.clone();
-        let item = self.effective_toolbar_item(TOOLBAR_KEY, cx);
-        let label = item.accessible_text(fm_settings::localization::tr("字母定位")).to_owned();
         let hint_label = label.clone();
-        let button = toolbar_face(&item, &t, active).relative().track_focus(&focus)
+        let button = toolbar_face(&item, &t, active, true).relative().track_focus(&focus)
             .child(canvas(move |bounds, _, _| measure.toolbar_bounds.set(Some(bounds)), |_, _, _, _| {})
                 .absolute().inset_0().size_full())
             .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint_label.clone(), theme: hint.clone()}).into())
@@ -1084,16 +1099,17 @@ impl Browser {
 }
 
 pub(crate) fn toolbar_face(item: &fm_settings::toolbar_layout::Item, theme: &ThemeSnapshot,
-    selected: bool) -> Stateful<Div> {
+    selected: bool, enabled: bool) -> Stateful<Div> {
     use ui_style::color_math::ink_endpoint;
     let caption = item.text_visible().then(|| item.display_text(fm_settings::localization::tr("字母定位")).to_owned());
     let hover_ink = ui_style::ink(theme, ui_style::SurfaceRole::ControlHover);
     div().id(TOOLBAR_KEY).min_w(px(TOOLBAR_WIDTH)).h(px(chrome_ui::metrics(theme).control_height))
         .px(px(6.)).gap(px(5.)).flex_none().flex().justify_center().items_center()
         .rounded(px(ui_style::CornerRadii::new(theme).control))
-        .text_size(px(11.)).font_weight(FontWeight::BOLD).cursor_pointer()
-        .text_color(rgb(ink_endpoint(theme.panel)))
-        .when(!selected, |d| d.hover(|d| d.bg(ui_style::surface(theme, hover_ink))
+        .text_size(px(11.)).font_weight(FontWeight::BOLD)
+        .text_color(rgb(if enabled { ink_endpoint(theme.panel) } else { theme.muted }))
+        .when(enabled, |d| d.cursor_pointer())
+        .when(enabled && !selected, |d| d.hover(|d| d.bg(ui_style::surface(theme, hover_ink))
             .text_color(rgb(ink_endpoint(hover_ink)))))
         .when(selected, |d| d.bg(rgb(theme.selected)).text_color(rgb(ink_endpoint(theme.selected))))
         .when(item.icon_visible(), |d| d.child("A–Z"))

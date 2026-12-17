@@ -86,23 +86,58 @@ pub fn admit_owner_drawn_text<'a>(
         }
     }
 }
+/// An announced batch is appended in the real HMENU after the Shell-owned
+/// roots, but appears at the front of the compact menu. Preserve the physical
+/// position for every re-read, init message, artwork lookup and native choice.
+#[derive(Clone, Copy, Default)]
+pub(super) struct RootOrder {
+    classic: u32,
+    leading: u32,
+}
+
+impl RootOrder {
+    pub(super) fn prioritize(classic: u32, leading: u32) -> Result<Self, String> {
+        classic
+            .checked_add(leading)
+            .ok_or("Invalid root menu count")?;
+        Ok(Self { classic, leading })
+    }
+    pub(super) fn position(self, row: u32) -> u32 {
+        if row < self.leading {
+            self.classic + row
+        } else if row < self.classic + self.leading {
+            row - self.leading
+        } else {
+            row
+        }
+    }
+}
+
 impl Projection{
+ #[cfg(test)]
  pub fn new(root:usize,items:&[Item],d:&impl Driver)->Result<Self,String>{
+  Self::ordered(root,items,d,RootOrder::default())
+ }
+ pub(super) fn ordered(root:usize,items:&[Item],d:&impl Driver,order:RootOrder)->Result<Self,String>{
   let mut s=Self{root,nodes:BTreeMap::new(),branches:BTreeMap::new(),initialized:Vec::new(),next:MAX_ROWS as u32,closed:false};
-  s.append_root_items(items,d)?;
+  s.append_ordered(items,d,order)?;
   Ok(s)
  }
  pub fn append_root_items(&mut self, items: &[Item], driver: &impl Driver) -> Result<(), String> {
+  self.append_ordered(items,driver,RootOrder::default())
+ }
+ fn append_ordered(&mut self, items: &[Item], driver: &impl Driver,order:RootOrder) -> Result<(), String> {
   let start = self.nodes.range(..MAX_ROWS as u32).count();
   if self.closed || start + items.len() > MAX_ROWS || self.nodes.len() + items.len() > MAX_NODES {
    return Err("Root row budget exceeded or projection closed".into());
   }
   let mut additions = Vec::with_capacity(items.len());
-  for (position, expected) in (start as u32..).zip(items) {
+  for (row, expected) in (start as u32..).zip(items) {
+   let position = order.position(row);
    let (mut item, child) = driver.read(self.root, position)?;
    if !same(expected, &item) { return Err("Root changed during capture".into()); }
    item.owner_drawn_text = expected.owner_drawn_text;
-   additions.push((position, Node {parent: None, menu: self.root, position, child, item, depth: 1}));
+   additions.push((row, Node {parent: None, menu: self.root, position, child, item, depth: 1}));
   }
   self.nodes.extend(additions);
   Ok(())
@@ -174,4 +209,97 @@ impl Projection{
     Ok(())
  }
  pub fn close(&mut self,d:&impl Driver){if self.closed{return;}self.closed=true;for h in self.initialized.drain(..).rev(){d.uninit(h);}self.nodes.clear();self.branches.clear();}
+}
+
+#[cfg(test)]
+mod ordered_tests {
+    use super::*;
+
+    fn item(id: u32) -> Item {
+        Item {
+            id,
+            label: format!("row {id}"),
+            enabled: true,
+            checked: false,
+            separator: false,
+            owner_drawn: false,
+            owner_drawn_text: false,
+            canonical_verb: None,
+            package_class: None,
+            icon: None,
+            submenu: false,
+        }
+    }
+
+    struct Menu {
+        rows: Vec<(Item, usize)>,
+        initialized_at: std::cell::Cell<Option<u32>>,
+    }
+    impl Driver for Menu {
+        fn read(&self, menu: usize, position: u32) -> Result<(Item, usize), String> {
+            if menu == 2 && position == 0 {
+                return Ok((item(5), 0));
+            }
+            assert_eq!(menu, 1);
+            self.rows
+                .get(position as usize)
+                .cloned()
+                .ok_or("missing".into())
+        }
+        fn count(&self, menu: usize) -> Result<usize, String> {
+            Ok(if menu == 1 { self.rows.len() } else { 1 })
+        }
+        fn init(&self, menu: usize, position: u32, _: Range<u32>) -> Result<(), String> {
+            assert_eq!(menu, 2);
+            self.initialized_at.set(Some(position));
+            Ok(())
+        }
+        fn uninit(&self, menu: usize) {
+            assert_eq!(menu, 2);
+            self.initialized_at.set(None);
+        }
+    }
+    #[test]
+    fn visual_prefix_never_renumbers_native_commands_or_popup_positions() {
+        let mut sub = item(0);
+        sub.submenu = true;
+        let mut driver = Menu {
+            rows: vec![(item(1), 0), (item(2), 0), (sub.clone(), 2), (item(3), 0)],
+            initialized_at: Default::default(),
+        };
+        let order = RootOrder::prioritize(2, 2).unwrap();
+        let mut p =
+            Projection::ordered(1, &[sub, item(3), item(1), item(2)], &driver, order).unwrap();
+        let group = p.expand(0, 1, 5, &driver).unwrap();
+        assert_eq!(driver.initialized_at.get(), Some(2));
+        assert_eq!(group.items[0].0, 128);
+        assert_eq!(p.select(128, 5, 1, &driver).unwrap().offset, 4);
+        assert_eq!(p.select(1, 5, 1, &driver).unwrap().offset, 2);
+        assert_eq!(p.select(2, 5, 1, &driver).unwrap().offset, 0);
+        driver.rows.push((item(4), 0));
+        p.append_root_items(&[item(4)], &driver).unwrap();
+        assert_eq!(p.select(4, 5, 1, &driver).unwrap().offset, 3);
+        driver.rows.swap(0, 2);
+        assert!(p.select(128, 5, 1, &driver).is_err());
+        assert!(p.select(2, 5, 1, &driver).is_err());
+        p.close(&driver);
+        assert_eq!(driver.initialized_at.get(), None);
+    }
+    #[test]
+    fn truncated_compact_view_does_not_lose_announced_packages() {
+        let order = RootOrder::prioritize(191, 5).unwrap();
+        assert_eq!(order.position(0), 191);
+        assert_eq!(order.position(4), 195);
+        assert_eq!(order.position(5), 0);
+        assert_eq!(order.position(127), 122);
+        assert_eq!(order.position(196), 196);
+        assert_eq!(
+            (0..196)
+                .map(|i| order.position(i))
+                .collect::<BTreeSet<_>>()
+                .len(),
+            196
+        );
+        assert!(RootOrder::prioritize(u32::MAX, 1).is_err());
+    }
 }

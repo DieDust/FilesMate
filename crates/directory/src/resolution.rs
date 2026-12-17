@@ -69,6 +69,9 @@ struct Task {
     cancel: Cancel,
     entries: Vec<(RowId, Entry)>,
     purpose: Purpose,
+    // Capture replies bypass the viewport queue. Wake its current owner
+    // only after the direct reply has reached the bounded channel.
+    capture_wake: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 impl Task {
     fn new(p: &Panel, entries: Vec<(RowId, Entry)>, purpose: Purpose) -> Self {
@@ -78,6 +81,9 @@ impl Task {
             root: p.path.clone(),
             cancel: p.cancel.child(),
             entries,
+            capture_wake: p.browse_ready.as_ref()
+                .filter(|ready| ready.ongoing && matches!(purpose, Purpose::Capture { .. }))
+                .map(|ready| ready.notify.clone()),
             purpose,
         }
     }
@@ -97,14 +103,18 @@ impl Task {
             _ => true,
         }
     }
-    fn fail_capture(&self, message: &str) {
+    fn finish_capture(&self, result: Result<Vec<LocatedFile>, String>) {
         if let Purpose::Capture { request, reply } = &self.purpose {
-            let _ = reply.send(DirectoryUpdate::Captured {
-                ticket: self.binding.ticket,
-                request: *request,
-                result: Err(message.into()),
-            });
+            let ticket = self.binding.ticket;
+            if reply.send(DirectoryUpdate::Captured { ticket, request: *request, result }).is_ok()
+                && let Some(wake) = &self.capture_wake
+            {
+                wake(ticket.session);
+            }
         }
+    }
+    fn fail_capture(&self, message: &str) {
+        self.finish_capture(Err(message.into()));
     }
     fn trace(&self, phase: &str) {
         if fm_contracts::directory_timing::enabled() {
@@ -417,13 +427,7 @@ pub(super) fn pump(c: &mut Catalog, panels: &mut HashMap<u64, Panel>, reads: &mu
                 }
             }
         }
-        if let Purpose::Capture { request, reply } = task.purpose {
-            let _ = reply.send(DirectoryUpdate::Captured {
-                ticket: task.binding.ticket,
-                request,
-                result: captured,
-            });
-        }
+        task.finish_capture(captured);
     }
     // Large operation captures also publish bounded pages; the actor never overwrites
     // its backpressure slot or emits a multi-megabyte row patch.

@@ -198,10 +198,10 @@ impl Browser {
             let drag_plan = s.collection_drag_plan();
             let state=&s.collection;let revision=state.controller.persisted().revision;let epoch=state.epoch;
             let rows=range.filter_map(|index|state.controller.persisted().items.get(index)
-                .map(|item|(item.clone(),state.controller.selection().selected.contains(&item.id),
+                .map(|item|(index,item.clone(),state.controller.selection().selected.contains(&item.id),
                     state.visual.get(&item.id).filter(|v|v.file==item.file).map(|v|(v.directory,v.size))))).collect::<Vec<_>>();
             let t=s.theme.read(cx).clone();
-            rows.into_iter().map(|(item,selected,visual)|{
+            rows.into_iter().map(|(index,item,selected,visual)|{
                 let id=item.id;
                 let name=item.name();
                 let label=if item.unavailable.is_some(){loc::format("{name}（失效）", &[("name",name.clone())])}else{name.clone()};
@@ -270,11 +270,11 @@ impl Browser {
                     fm_platform_windows::accessibility::Role::ListBoxOption,
                     format!("{label} - {} · {size}",item.file.path.display()),
                     Some(semantic::Route::CollectionRow{epoch,revision,id}),None,&list_frame)
-                    .selected(selected).into_any_element()
+                    .list_item(index).selected(selected).into_any_element()
             }).collect::<Vec<AnyElement>>()
         })).track_scroll(self.collection.scroll.clone()).size_full();
         let list=semantic::element(list,57001,1,fm_platform_windows::accessibility::Role::ListBox,
-            loc::tr("收纳列表"),Some(semantic::Route::CollectionList{epoch,revision}),Some(focus.clone()),frame);
+            loc::tr("收纳列表"),Some(semantic::Route::CollectionList{epoch,revision}),Some(focus.clone()),frame).list_size(count);
         let weak=cx.entity().downgrade();
         let list=div().id("collection-viewport").relative().w_full().flex_none().h(px(geometry.list_height)).px(px(12.*scale))
             // Match the header inset and keep the blank edge for marquee.

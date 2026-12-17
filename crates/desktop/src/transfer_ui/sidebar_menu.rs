@@ -243,8 +243,8 @@ impl Browser {
                 },
             );
         }
-        let selected = self.selected_local_paths_for_transfer();
-        let send_key = key.clone();
+        let selected = self.transfer_source(cx);
+        let endpoint = self.endpoint_for(&source, cx);
         menu.add(
             62832,
             l10n(
@@ -256,15 +256,14 @@ impl Browser {
             Glyph::Share.into(),
             true,
             move |host, cx| {
-                hub_window::open_or_focus_hub_targeted(
-                    cx.weak_entity(),
-                    host.preferences.clone(),
-                    host.theme.clone(),
-                    selected.clone(),
-                    send_key.clone(),
-                    false,
-                    cx,
-                );
+                let endpoint = endpoint.clone();
+                host.prepare_transfer(selected.clone(), cx, move |host, paths, cx| {
+                    let Some(target) = endpoint.filter(|target| host.endpoint_current(target, cx)) else {
+                        host.transfer_destination_changed(cx);
+                        return;
+                    };
+                    host.open_quick_send_for_target(paths, target, false, cx);
+                });
             },
         );
         if self

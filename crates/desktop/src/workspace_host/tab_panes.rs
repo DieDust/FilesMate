@@ -1469,7 +1469,6 @@ fn measured_single_content(s: &Browser, content: AnyElement, w: &Window, cx: &mu
         let local_active = !s.transfer_ui.remote_drawer.active;
         let label = pane_caption(s);
         let tab = &s.tabs[s.active];
-        let hint = tab.session.directory.to_string_lossy().into_owned();
         let icon = match tab.kind {
             TabKind::Recycle => chrome_ui::Icon::RecycleBin,
             TabKind::Space => ui_catalog::Glyph::View.into(),
@@ -1486,7 +1485,6 @@ fn measured_single_content(s: &Browser, content: AnyElement, w: &Window, cx: &mu
         } else {
             rgba((t.border << 8) | 0x40)
         };
-        let hint_theme = t.clone();
         let header_face = div()
             .id("local-dual-pane-header")
             .h(px(m.control_height))
@@ -1504,13 +1502,7 @@ fn measured_single_content(s: &Browser, content: AnyElement, w: &Window, cx: &mu
             .text_size(px(t.font_size))
             .font_weight(if local_active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
             .text_color(rgb(if local_active { t.text } else { t.muted }))
-            .tooltip(move |_, cx| {
-                cx.new(|_| ui_style::Hint {
-                    text: hint.clone(),
-                    theme: hint_theme.clone(),
-                })
-                .into()
-            })
+            .tooltip(tab_hint::live(cx.weak_entity(), pane_hint))
             .on_click(cx.listener(|s, _, w, cx| {
                 s.set_remote_drawer_active(false, cx);
                 w.focus(&s.focus);
@@ -1760,6 +1752,17 @@ fn pane_close_button(s: &Browser, cx: &mut Context<Browser>) -> AnyElement {
         visual.into_any_element()
     }
 }
+fn pane_hint(s: &Browser, cx: &App) -> Option<String> {
+    let tab = s.tabs.get(s.active)?;
+    Some(if s.tag_result_scope().is_some() {
+        pane_caption(s)
+    } else if tab.kind == TabKind::Directory {
+        tab.session.directory.to_string_lossy().into_owned()
+    } else {
+        tab.page_label(cx)
+    })
+}
+
 fn pane_caption(s: &Browser) -> String {
     let tab = &s.tabs[s.active];
     if let Some(title) = &tab.custom_title {
@@ -1815,7 +1818,6 @@ fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>
         && embedded(s).map_or(tab.panes.model.active_index() == 0, |binding| binding.is_active.get());
     let tag_view = s.tag_result_scope().is_some();
     let label = pane_caption(s);
-    let hint = if tag_view { label.clone() } else { tab.session.directory.to_string_lossy().into_owned() };
     let icon = if tag_view { chrome_ui::Icon::Tag }
         else { match tab.kind {
             TabKind::Recycle => chrome_ui::Icon::RecycleBin,
@@ -1825,7 +1827,6 @@ fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>
         }};
     let advanced = folder_tabs::controls(s, &label, w, cx);
     let has_advanced = advanced.is_some();
-    let hint_theme = t.clone();
     let title_body = div().id("pane-title-handle").h_full().flex_1().min_w_0()
         .flex().items_center().gap(px(t.gap * 0.75))
         .child(div().flex_shrink_0().opacity(if active { 1. } else { 0.68 })
@@ -1857,13 +1858,7 @@ fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>
                 .children(advanced)
                 .children(super::comparison::control(s, cx))
                 .when(layout(s, cx) != Layout::Single, |d| d.child(pane_close_button(s, cx)))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| ui_style::Hint {
-                        text: hint.clone(),
-                        theme: hint_theme.clone(),
-                    })
-                    .into()
-                }),
+                .tooltip(tab_hint::live(cx.weak_entity(), pane_hint)),
         )
         .child(
             div()

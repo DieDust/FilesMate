@@ -15,6 +15,11 @@ use std::{
 };
 
 const INSPECTION_BATCH: usize = 128;
+// Full local queries verify every entry even with a warm filename index.
+// Amortize scoped thread creation, keeping the same global lane cap, live
+// handle checks and per-candidate cancellation. Long paths flush earlier.
+const FULL_INSPECTION_BATCH: usize = 1024;
+const INSPECTION_PATH_BYTES: usize = 512 * 1024;
 const EARLY_INSPECTIONS: usize = 8;
 const INSPECTION_LANE_MIN: usize = 32;
 const EXTRA_INSPECTION_LANES: usize = 3;
@@ -276,7 +281,13 @@ impl Source {
         let hidden: HashSet<_> = search.hidden.iter().copied().collect();
         let deadline = budget.map(|budget| Instant::now() + budget);
         let scope = query.directory.as_ref().map(|scope| &scope.directory.path);
+        let batch_limit = if budget.is_none() && !self.network {
+            FULL_INSPECTION_BATCH
+        } else {
+            INSPECTION_BATCH
+        };
         let mut candidates = Vec::with_capacity(INSPECTION_BATCH);
+        let mut path_bytes = 0;
         let mut inline_remaining = EARLY_INSPECTIONS;
         let cancelled = || source_read.as_ref().is_some_and(|r| r.cancel.is_cancelled())
             || storage_read.cancel.is_cancelled() || lease.is_cancelled() || cancel.is_cancelled();
@@ -419,10 +430,12 @@ impl Source {
                     }
                     return true;
                 }
+                path_bytes += pending.candidate.path.as_os_str().len() + pending.candidate.name.len();
                 candidates.push(pending);
-                if candidates.len() == INSPECTION_BATCH {
+                if candidates.len() == batch_limit || path_bytes >= INSPECTION_PATH_BYTES {
                     inspected_all = inspect_batch(&candidates, &within_budget, &inspect, &mut offer);
                     candidates.clear();
+                    path_bytes = 0;
                 }
                 inspected_all
             },
@@ -493,6 +506,23 @@ fn readable_parent(parent: &Path, root: &Path) -> bool {
 struct PendingCandidate {
     candidate: Match,
     needs_metadata: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn full_verification_batch_preserves_order_and_stops_before_next_inspection() {
+    let candidates: Vec<_> = (0..FULL_INSPECTION_BATCH).map(|i| {
+        let name = format!("项目-{i:05}.MD");
+        PendingCandidate { candidate: Match {
+            path: PathBuf::from(&name), name: name.into(), is_dir: false, attributes: 0, identity: None,
+        }, needs_metadata: false }
+    }).collect();
+    let mut names = Vec::new();
+    let inspect = |p: &PendingCandidate| Some(cached_network_entry(&p.candidate, 5));
+    assert!(inspect_batch(&candidates, &|| true, &inspect, |e| names.push(e.name)));
+    assert!(names.iter().zip(&candidates).all(|(name, p)| *name == p.candidate.name.to_string_lossy()));
+    assert_eq!(names.len(), candidates.len());
+    assert!(!inspect_batch(&candidates, &|| false, &|_| panic!("already cancelled"), |_| panic!("late offer")));
 }
 
 struct InspectionLanes(usize);

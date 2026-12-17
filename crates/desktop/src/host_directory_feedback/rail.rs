@@ -30,5 +30,5 @@ pub(super) fn render(host:&Browser,request:u64,frame:&semantic::Frame,t:&ThemeSn
         .on_key_down(move|e:&KeyDownEvent,w,cx|{
             if !key_focus.is_focused(w){return;}let old=-f32::from(key_handle.offset().y);let max=f32::from(key_handle.max_offset().height);let value=match e.keystroke.key.as_str(){"up"=>old-32.,"down"=>old+32.,"home"=>0.,"end"=>max,_=>return};let _=key_owner.update(cx,|host,cx|host.set_diagnostic_scroll(request,value as f64,cx));cx.stop_propagation();
         });
-    semantic::element(rail,69620,69611,fm_platform_windows::accessibility::Role::Slider,"读取详情垂直滚动条",Some(semantic::Route::DiagnosticScroll{request,owner:route_owner}),Some(focus),frame).numeric(value as f64,0.,maximum as f64).into_any_element()
+    semantic::element(rail,69620,69611,fm_platform_windows::accessibility::Role::Slider,fm_settings::localization::tr("读取详情垂直滚动条"),Some(semantic::Route::DiagnosticScroll{request,owner:route_owner}),Some(focus),frame).numeric(value as f64,0.,maximum as f64).into_any_element()
 }

@@ -2,7 +2,7 @@ use fm_contracts::LocatedFile;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{Read, Write};
 // v4 frames allow sequential menus in the same isolated process.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const REQUEST_LIMIT: usize = 32 * 1024;
 pub const RESPONSE_LIMIT: usize = 512 * 1024;
 pub const ID_FIRST: u32 = 1;
@@ -114,6 +114,12 @@ pub struct Item {
     /// Presentation-only canonical verb. Never grants invocation authority.
     #[serde(default)]
     pub canonical_verb: Option<String>,
+    /// Some classic commands report the package's registered class while
+    /// IExplorerCommand reports its own canonical name. For display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // A JSON value tree cannot represent every 128-bit integer. Keep the
+    // registration GUID lossless in both framed IPC and diagnostic tooling.
+    pub package_class: Option<[u8; 16]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<MenuIcon>,
     pub submenu: bool,
@@ -193,8 +199,16 @@ pub struct Snapshot {
     /// Always true in this release. Raw COM menu behavior is preserved natively.
     pub native_required: bool,
 }
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PackageBranch {
+    pub root: u32,
+    pub items: Vec<(u32, Item)>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Event {
+    /// Display-only first package rows. They cannot authorize invocation.
+    PackagedReady(Snapshot, Vec<PackageBranch>),
     ClassicReady(Snapshot),
     Ready(Snapshot),
     Expanded { token:u64, node:u32, items:Vec<(u32,Item)>, truncated:bool },
@@ -223,7 +237,7 @@ pub enum Event {
 impl Event {
     pub fn token(&self) -> u64 {
         match self {
-            Self::ClassicReady(snapshot) | Self::Ready(snapshot) => snapshot.token,
+            Self::PackagedReady(snapshot, _) | Self::ClassicReady(snapshot) | Self::Ready(snapshot) => snapshot.token,
             Self::Expanded {token,..} | Self::ExpansionFailed {token,..} | Self::Selected { token, .. }
             | Self::InvokeStarted { token }
             | Self::Submitted { token }
@@ -236,7 +250,8 @@ impl Event {
             return Err("Stale or mismatched Shell menu response".into());
         }
         match self {
-            Self::ClassicReady(s) | Self::Ready(s)
+            Self::PackagedReady(s, branches) if !s.package_preview() || !valid_package_branches(s, branches) => Err("Invalid extension preview".into()),
+            Self::PackagedReady(s, _) | Self::ClassicReady(s) | Self::Ready(s)
                 if s.items.len() > 128
                     || s.items.iter().any(|i| i.label.len() > 8192 || i.canonical_verb.as_ref().is_some_and(|v| v.len() > 1024))
                     || !icon_bytes(s.items.iter().map(icon_size))
@@ -288,3 +303,95 @@ pub(crate) fn read_frame<T: DeserializeOwned>(
 #[cfg(test)]
 #[path="version_tests.rs"]
 mod version_tests;
+
+impl Snapshot {
+    fn package_preview(&self) -> bool {
+        self.allocated_commands == 0
+            && self.total_top_level == self.items.len()
+            && (1..=64).contains(&self.items.len())
+            && !self.truncated
+            && self.application_names.is_empty()
+            && self.registered_verbs.is_empty()
+            && !self.context_menu2
+            && !self.context_menu3
+            && self.items.iter().all(|item| {
+                item.package_label()
+                    && item
+                        .canonical_verb
+                        .as_deref()
+                        .and_then(|v| v.strip_prefix("packaged:"))
+                        .is_some_and(|id| {
+                            id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
+                        })
+            })
+    }
+
+    /// The real menu may now supply native IDs and artwork, never different
+    /// text, state, ordering or identity for an already presented root.
+    pub fn binds_package_preview(&self, first: &Self) -> bool {
+        self.token == first.token
+            && first.package_preview()
+            && self.items.len() >= first.items.len()
+            && first
+                .items
+                .iter()
+                .zip(&self.items)
+                .all(|(a, b)| b.matches_package_header(a))
+    }
+}
+impl Item {
+    fn package_label(&self) -> bool {
+        self.id == 0
+            && self.icon.is_none()
+            && !self.owner_drawn
+            && !self.owner_drawn_text
+            && !self.separator
+            && !self.label.trim().is_empty()
+            && self.label.len() <= 512
+            && !self.label.chars().any(char::is_control)
+    }
+
+    pub(crate) fn matches_package_header(&self, header: &Self) -> bool {
+        self.canonical_verb == header.canonical_verb
+            && self.package_class == header.package_class
+            && self.label == header.label
+            && self.enabled == header.enabled
+            && self.checked == header.checked
+            && self.submenu == header.submenu
+            && !self.separator
+            && !self.owner_drawn
+            && !self.owner_drawn_text
+    }
+}
+
+// Projected child keys start after the reserved root range. No Shell command
+// IDs may arrive in this frame. A branch is all-or-nothing and unique per root.
+pub(super) const PREVIEW_CHILD_LIMIT: usize = 128;
+
+fn valid_package_branches(snapshot: &Snapshot, branches: &[PackageBranch]) -> bool {
+    let mut next = super::projection::MAX_ROWS as u32;
+    let mut last = None;
+    for branch in branches {
+        if last.is_some_and(|root| root >= branch.root)
+            || !(1..=24).contains(&branch.items.len())
+            || !snapshot
+                .items
+                .get(branch.root as usize)
+                .is_some_and(|r| r.enabled && r.submenu)
+        {
+            return false;
+        }
+        last = Some(branch.root);
+        for (node, item) in &branch.items {
+            if *node != next
+                || !item.package_label()
+                || item.canonical_verb.is_some()
+                || item.package_class.is_some()
+            {
+                return false;
+            }
+            next += 1;
+        }
+    }
+    next as usize <= super::projection::MAX_ROWS + PREVIEW_CHILD_LIMIT
+}

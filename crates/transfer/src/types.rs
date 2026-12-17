@@ -408,7 +408,11 @@ pub struct WebDropSessionSnapshot {
     pub active: bool,
     pub url: String,
     pub token: String,
-    pub shared_files: Vec<IncomingFilePreview>,
+    pub shared_files: std::sync::Arc<[IncomingFilePreview]>,
+    #[serde(default)]
+    pub shared_bytes: u64,
+    #[serde(skip)]
+    pub shared_sources: std::sync::Arc<[PathBuf]>,
     #[serde(default)]
     pub shared_texts: Vec<WebDropTextItem>,
     #[serde(default)]

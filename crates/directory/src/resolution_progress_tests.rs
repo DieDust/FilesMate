@@ -354,7 +354,7 @@ fn read159_complete_listing_record_does_not_bypass_explicit_capture() {
 #[test]
 fn read159_complete_listing_record_is_not_an_outstanding_background_read() {
     let s=Sample::new();let(c,_,_,row,_)=fixture(&s);
-    let db=rusqlite::Connection::open(s.base.join("catalog.sqlite")).unwrap();
+    let db=catalog_writer(&s);
     db.execute("UPDATE node SET details=json_set(details,'$.verification','DirectorySnapshot','$.attributes',32) WHERE id=?",[row.0]).unwrap();
     assert_eq!(c.metadata_status(1).unwrap().pending,0,"snapshot provenance alone is not a pending read job");
     db.execute("UPDATE node SET details=json_remove(details,'$.attributes')WHERE id=?",[row.0]).unwrap();
@@ -366,7 +366,7 @@ fn read159_complete_listing_record_is_not_an_outstanding_background_read() {
 fn read163_capture_accepts_proof_only_transition_without_losing_version_guard() {
  let s=Sample::new();let(mut c,mut panels,mut reads,row,mut expected)=fixture(&s);
  expected.details.verification=EntryVerification::DirectorySnapshot;
- let db=rusqlite::Connection::open(s.base.join("catalog.sqlite")).unwrap();
+ let db=catalog_writer(&s);
  db.execute("UPDATE node SET details=? WHERE id=?",rusqlite::params![serde_json::to_string(&expected.details).unwrap(),row.0]).unwrap();drop(db);
  let(reply,rx)=mpsc::sync_channel(1);let task=Task::new(&panels[&1],vec![(row,expected.clone())],Purpose::Capture{request:163,reply});
  // Deterministic completed Primary before the Capture result is applied.
@@ -398,4 +398,52 @@ fn read163_capture_rejects_changed_cached_version_and_real_native_failure() {
   reads.resolution.complete.push_back(Completion{task,outcome:Outcome::Resolved(Ok(vec![result]))});pump(&mut c,&mut panels,&mut reads);
   assert!(matches!(rx.try_recv().unwrap(),DirectoryUpdate::Captured{result:Err(_),..}));
  }
+}
+
+// The actor still owns a handle to the PERSIST journal on Windows.
+fn catalog_writer(s: &Sample) -> rusqlite::Connection {
+    let db = crate::sqlite_paths::open(&s.base.join("catalog.sqlite"), rusqlite::OpenFlags::default()).unwrap();
+    db.pragma_update(None, "journal_mode", "PERSIST").unwrap();
+    db
+}
+
+#[test]
+fn capture_wakes_interactive_owner_after_delivery_even_on_failure() {
+    let sample = Sample::new();
+    let (_catalog, mut panels, _reads, row, entry) = fixture(&sample);
+    let panel = panels.get_mut(&1).unwrap();
+    for (ongoing, succeeds, connected) in [(true,true,true), (true,false,true),
+        (false,true,true), (true,true,false)] {
+        let (reply, received) = mpsc::sync_channel(1);
+        let (wake, observed) = mpsc::channel();
+        let inbox = Arc::new(std::sync::Mutex::new(received));
+        let on_wake = inbox.clone();
+        panel.browse_ready = Some(BrowseReady {
+            notify: Arc::new(move |session| {
+                let value = on_wake.lock().unwrap().try_recv().unwrap();
+                wake.send((session, value)).unwrap();
+            }),
+            ongoing,
+            notify_all: false,
+        });
+        let (output, disconnected) = mpsc::sync_channel(1);
+        drop(disconnected);
+        let task = Task::new(panel, vec![(row, entry.clone())], Purpose::Capture {
+            request: 42, reply: if connected { reply } else { output },
+        });
+        if succeeds {
+            task.finish_capture(Ok(vec![entry.file.clone()]));
+        } else {
+            task.fail_capture("changed");
+        }
+        if ongoing && connected {
+            let (session, update) = observed.try_recv().unwrap();
+            assert_eq!(session, panel.ticket.session);
+            assert!(matches!(update, DirectoryUpdate::Captured { request: 42, result, .. }
+                if result.is_ok() == succeeds));
+        } else if connected {
+            assert!(inbox.lock().unwrap().try_recv().is_ok());
+        }
+        assert!(observed.try_recv().is_err());
+    }
 }

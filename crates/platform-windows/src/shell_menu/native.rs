@@ -328,7 +328,11 @@ impl Drop for NativeMenu {
     }
 }
 impl NativeMenu {
+    #[cfg(test)]
     pub(super) fn build_classic(request: Request, closed: Arc<AtomicBool>) -> Result<(Self, Option<packaged::Probe>), String> {
+        Self::build_with_progress(request,closed,None)
+    }
+    pub(super) fn build_with_progress(request: Request, closed: Arc<AtomicBool>, progress:Option<(u64,super::early::PreviewSender)>) -> Result<(Self, Option<packaged::Probe>), String> {
         use fm_contracts::directory_timing::Span;
         let trace_path = request.files.first().ok_or("Empty Shell selection")?.path.clone();
         let lease_span = Span::new("shell_menu_verify_selection", &trace_path);
@@ -339,7 +343,7 @@ impl NativeMenu {
         });
         let window = owner_window(&request)?;
         let packaged = (request.mode != Mode::Audit)
-            .then(|| packaged::Probe::start(&prepared, request.target, closed.clone())).flatten();
+            .then(|| packaged::Probe::start(&prepared, request.target, closed.clone(),progress)).flatten();
         drop(lease_span);
         let bind_span = Span::new("shell_menu_bind", &trace_path);
         let pidls = prepared.paths.iter().map(|path| Pidl::parse(path)).collect::<Result<Vec<_>, _>>()?;
@@ -413,8 +417,24 @@ impl NativeMenu {
         }
         Ok((native, packaged))
     }
+    pub(super) fn promote(
+        &mut self,
+        probe:&mut packaged::Probe,
+        rows:&[super::early::Header],
+    ) -> Result<super::projection::RootOrder,String> {
+        let count = || u32::try_from(unsafe { GetMenuItemCount(Some(self.menu.0)) })
+            .map_err(|_| "Cannot read native menu size");
+        let start = count()?;
+        probe.promote(rows,self.menu.0,&mut self.allocated,&mut self.packaged)?;
+        if count()? != start + rows.len() as u32 {return Err("Incomplete native package list".into());}
+        self.register_static_submenus();
+        super::projection::RootOrder::prioritize(start,rows.len() as u32)
+    }
     pub(super) fn populate_packaged(&mut self, probe: packaged::Probe) {
-        self.packaged = probe.populate(self.menu.0, &mut self.allocated);
+        probe.populate(self.menu.0, &mut self.allocated, &mut self.packaged);
+        self.register_static_submenus();
+    }
+    fn register_static_submenus(&self) {
         FORWARD.with(|slot| {
             if let Some(state) = &*slot.borrow() {
                 *state.static_submenus.borrow_mut() = self.packaged.submenus.keys().copied().collect();
@@ -442,8 +462,8 @@ impl NativeMenu {
         }
         Ok(())
     }
-    pub fn begin_projection(&self, snapshot:&Snapshot)->Result<(),String>{
-        let p=super::projection::Projection::new(self.menu.0.0 as usize,&snapshot.items,&ProjectionDriver{window:self.window.0,closed:&self.closed})?;
+    pub fn begin_projection(&self, snapshot:&Snapshot,order:super::projection::RootOrder)->Result<(),String>{
+        let p=super::projection::Projection::ordered(self.menu.0.0 as usize,&snapshot.items,&ProjectionDriver{window:self.window.0,closed:&self.closed},order)?;
         *self.projection.borrow_mut()=Some(p);Ok(())
     }
     fn close_projection(&self){
@@ -495,12 +515,9 @@ impl NativeMenu {
             native_required: true,
         }
     }
-    pub fn snapshot(&self) -> Result<Snapshot, String> {
-        self.snapshot_from(0, MENU_ICON_BYTES)
-    }
     pub(super) fn append_packaged_snapshot(&self, snapshot: &mut Snapshot) -> Result<(), String> {
         let icon_bytes = snapshot.items.iter().filter_map(|item| item.icon.as_ref()).map(|icon| icon.bgra.len()).sum();
-        let addition = self.snapshot_from(snapshot.items.len(), MENU_ICON_BYTES.saturating_sub(icon_bytes))?;
+        let addition = self.snapshot_from(snapshot.items.len(), MENU_ICON_BYTES.saturating_sub(icon_bytes),Default::default())?;
         let mut projection = self.projection.borrow_mut().take().ok_or("Projection unavailable")?;
         let driver = ProjectionDriver { window: self.window.0, closed: &self.closed };
         let result = projection.append_root_items(&addition.items, &driver);
@@ -514,7 +531,7 @@ impl NativeMenu {
         snapshot.truncated = addition.truncated;
         Ok(())
     }
-    fn snapshot_from(&self, start: usize, mut bytes_left: usize) -> Result<Snapshot, String> {
+    pub(super) fn snapshot_from(&self, start: usize, mut bytes_left: usize,order:super::projection::RootOrder) -> Result<Snapshot, String> {
         use fm_contracts::directory_timing::Span;
         let trace_path = self.request.files.first().map(|file| file.path.as_path()).unwrap_or(std::path::Path::new(""));
         let item_span = Span::new("shell_menu_read_items", trace_path);
@@ -524,15 +541,17 @@ impl NativeMenu {
         }
         let mut items = Vec::new();
         for index in start as u32..(count as u32).min(128) {
-            let (mut item, submenu) = menu_item(self.menu.0, index)?;
-            if item.submenu {
-                item.canonical_verb = self.packaged.submenu_verb(submenu);
+            let (mut item, submenu) = menu_item(self.menu.0, order.position(index))?;
+            if item.submenu && let Some((class, verb)) = self.packaged.submenu_identity(submenu) {
+                item.canonical_verb = Some(verb);
+                item.package_class = Some(class.to_be_bytes());
             }
             // Skip submenu handles and other IDs outside the Shell command allocation.
             if item.canonical_verb.is_none() && !item.separator && item.id >= ID_FIRST
                 && item.id - ID_FIRST < self.allocated {
                 if let Some(command) = self.packaged.get(item.id) {
                     item.canonical_verb = command.verb();
+                    item.package_class = Some(command.class().to_be_bytes());
                 } else {
                     let mut verb = [0u16; 256];
                     if unsafe { self.context.GetCommandString((item.id - ID_FIRST) as usize,
@@ -568,7 +587,7 @@ impl NativeMenu {
         let mut registry_icons = std::collections::BTreeMap::new();
         for (position, item) in items.iter_mut().enumerate().filter(|(_, item)| !item.separator) {
             if bytes_left < 256 { break; }
-            let icon = super::menu_icon::bitmap(self.window.0, self.menu.0, (start + position) as u32)
+            let icon = super::menu_icon::bitmap(self.window.0, self.menu.0, order.position((start + position) as u32))
                 .or_else(|| {
                     let location = sources.get(&item.label)?.icon.as_ref()?;
                     registry_icons.entry(location).or_insert_with(|| {
@@ -1106,6 +1125,7 @@ fn menu_item(menu: HMENU, index: u32) -> Result<(Item, HMENU), String> {
         owner_drawn: info.fType.contains(MFT_OWNERDRAW),
         owner_drawn_text: false,
         canonical_verb: None,
+        package_class: None,
         icon: None,
         submenu: !info.hSubMenu.0.is_null(),
     };
@@ -1325,6 +1345,14 @@ impl super::projection::Driver for ProjectionDriver<'_>{
  }
  fn count(&self,menu:usize)->Result<usize,String>{let n=unsafe{GetMenuItemCount(Some(HMENU(menu as *mut _)))};if n<0{Err("Submenu enumeration failed".into())}else{Ok(n as usize)}}
     fn init(&self, menu: usize, position: u32, command_ids: Range<u32>) -> Result<(), String> {
+        // These submenus were built from the package response. They cannot
+        // receive WM_INITMENUPOPUP from classic handlers, and disabled children
+        // are final. Do not pump a speculative 80 ms update for each branch.
+        if FORWARD.with(|slot| slot.borrow().as_ref()
+            .is_some_and(|state| state.static_submenus.borrow().contains(&menu)))
+        {
+            return Ok(());
+        }
         let position = u16::try_from(position)
             .map_err(|_| "Submenu position exceeds native message range")?;
         unsafe {

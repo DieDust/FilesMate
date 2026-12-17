@@ -19,6 +19,8 @@ use fm_contracts::{Cancel, LocatedFile, ThemeSnapshot};
 
 #[path = "remote_download.rs"]
 mod remote_download;
+#[path = "remote_upload.rs"]
+mod remote_upload;
 use std::{
     collections::{BTreeMap, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -718,6 +720,25 @@ impl TransferHandle {
         pin: Option<String>,
     ) -> Result<String, String> {
         self.enqueue_send(peer_id, sources, target_root, pin).map(|(id, _)| id)
+    }
+
+    /// The hub waits for the receiver's acknowledgement, including LocalSend.
+    pub fn send_with_receipt(
+        &self, peer_id: String, sources: Vec<PathBuf>,
+        target: Option<(String,String,String)>, pin: Option<String>,
+    ) -> oneshot::Receiver<Result<(),String>> {
+        let (tx,rx) = oneshot::channel();
+        let handle = self.clone();
+        self.inner.runtime_handle.spawn(async move {
+            let task = tokio::task::spawn_blocking(move || handle.enqueue_send(peer_id, sources, target, pin)).await;
+            let result = match task {
+                Ok(Ok((_,done))) => done.await.unwrap_or_else(|_| Err(fm_settings::localization::tr("远端传输结果未收到").into())),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(fm_settings::localization::tr("准备上传文件失败").into()),
+            };
+            let _ = tx.send(result);
+        });
+        rx
     }
 
     fn enqueue_send(
@@ -1810,196 +1831,14 @@ impl TransferHandle {
         let (tx, rx) = oneshot::channel();
         match source {
             RemoteSource::FmLink { peer_id } => {
-                let service = self.clone();
+                let label = if dest_rel_path.is_empty() { root_id.clone() } else { dest_rel_path.clone() };
+                return self.send_with_receipt(peer_id,local_paths,Some((root_id,dest_rel_path,label)),None);
+            }
+            source @ (RemoteSource::WebDav { .. } | RemoteSource::Sftp { .. }) => {
+                let inner = self.inner.clone();
                 self.inner.runtime_handle.spawn(async move {
-                    let send = tokio::task::spawn_blocking(move || {
-                        let label = if dest_rel_path.is_empty() { root_id.clone() } else { dest_rel_path.clone() };
-                        service.enqueue_send(peer_id, local_paths, Some((root_id, dest_rel_path, label)), None)
-                    }).await;
-                    let result = match send {
-                        Ok(Ok((_, finished))) => finished.await.unwrap_or_else(|_| Err("远端传输结果未收到".into())),
-                        Ok(Err(error)) => Err(error),
-                        Err(_) => Err("准备上传文件失败".into()),
-                    };
+                    let result = remote_upload::run(inner, source, dest_rel_path, local_paths).await;
                     let _ = tx.send(result);
-                });
-            }
-            RemoteSource::WebDav { server_id } => {
-                let inner = self.inner.clone();
-                self.inner.runtime_handle.spawn(async move {
-                    let ep = inner
-                        .config
-                        .read()
-                        .await
-                        .webdav_servers
-                        .iter()
-                        .find(|s| s.id == server_id)
-                        .cloned();
-                    let Some(ep) = ep else {
-                        let _ = tx.send(Err("未找到 WebDAV 服务器".into()));
-                        return;
-                    };
-                    let task_id = format!("ul-{}", &Uuid::new_v4().simple().to_string()[..8]);
-                    let items = match collect_outbound_files(&local_paths) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                            return;
-                        }
-                    };
-                    let total_bytes: u64 = items.iter().map(|i| i.size).sum();
-                    if let Ok(mut g) = inner.state.write() {
-                        g.snapshot.tasks.insert(
-                            0,
-                            TransferTaskSnapshot {
-                                id: task_id.clone(),
-                                direction: TransferDirection::Send,
-                                protocol: ProtocolKind::WebDav,
-                                peer_alias: ep.label.clone(),
-                                target_label: dest_rel_path.clone(),
-                                destination_dir: None,
-                                total_files: items.len(),
-                                completed_files: 0,
-                                current_file: items[0].rel_name.clone(),
-                                total_bytes,
-                                transferred_bytes: 0,
-                                speed_bps: 0,
-                                status: TransferStatus::Running,
-                                error: None,
-                                started_ms: now_ms(),
-                                finished_ms: None,
-                                can_cancel: false,
-                                can_pause: false,
-                                can_retry: false,
-                            },
-                        );
-                    }
-                    let _ = inner.events_tx.try_send(TransferEvent::SnapshotChanged);
-                    let mut err = None;
-                    for (idx, item) in items.iter().enumerate() {
-                        let st = inner.state.clone();
-                        let ev = inner.events_tx.clone();
-                        let tid = task_id.clone();
-                        let name = item.rel_name.clone();
-                        if let Err(e) = webdav::upload_file(
-                            &ep,
-                            &dest_rel_path,
-                            &item.local_path,
-                            &inner.identity,
-                            move |delta| {
-                                update_task_progress(&st, &ev, &tid, &name, delta, idx + 1);
-                            },
-                        )
-                        .await
-                        {
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                    match err {
-                        None => {
-                            finish_task(&inner.state, &inner.events_tx, &task_id, true, None);
-                            let _ = tx.send(Ok(()));
-                        }
-                        Some(e) => {
-                            finish_task(
-                                &inner.state,
-                                &inner.events_tx,
-                                &task_id,
-                                false,
-                                Some(e.clone()),
-                            );
-                            let _ = tx.send(Err(e));
-                        }
-                    }
-                });
-            }
-            RemoteSource::Sftp { server_id } => {
-                let inner = self.inner.clone();
-                self.inner.runtime_handle.spawn(async move {
-                    let ep = inner
-                        .config
-                        .read()
-                        .await
-                        .sftp_servers
-                        .iter()
-                        .find(|s| s.id == server_id)
-                        .cloned();
-                    let Some(ep) = ep else {
-                        let _ = tx.send(Err("未找到 SFTP 服务器".into()));
-                        return;
-                    };
-                    let items = match collect_outbound_files(&local_paths) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                            return;
-                        }
-                    };
-                    let task_id = format!("ul-{}", &Uuid::new_v4().simple().to_string()[..8]);
-                    let total_bytes: u64 = items.iter().map(|i| i.size).sum();
-                    if let Ok(mut g) = inner.state.write() {
-                        g.snapshot.tasks.insert(
-                            0,
-                            TransferTaskSnapshot {
-                                id: task_id.clone(),
-                                direction: TransferDirection::Send,
-                                protocol: ProtocolKind::Sftp,
-                                peer_alias: ep.label.clone(),
-                                target_label: if dest_rel_path.is_empty() {
-                                    ep.default_remote_dir.clone()
-                                } else {
-                                    dest_rel_path.clone()
-                                },
-                                destination_dir: None,
-                                total_files: items.len(),
-                                completed_files: 0,
-                                current_file: items[0].rel_name.clone(),
-                                total_bytes,
-                                transferred_bytes: 0,
-                                speed_bps: 0,
-                                status: TransferStatus::Running,
-                                error: None,
-                                started_ms: now_ms(),
-                                finished_ms: None,
-                                can_cancel: false,
-                                can_pause: false,
-                                can_retry: false,
-                            },
-                        );
-                    }
-                    let _ = inner.events_tx.try_send(TransferEvent::SnapshotChanged);
-                    let mut err = None;
-                    for (idx, item) in items.iter().enumerate() {
-                        if let Err(e) = sftp::upload_file(&ep, &dest_rel_path, &item.local_path).await {
-                            err = Some(e);
-                            break;
-                        }
-                        update_task_progress(
-                            &inner.state,
-                            &inner.events_tx,
-                            &task_id,
-                            &item.rel_name,
-                            item.size,
-                            idx + 1,
-                        );
-                    }
-                    match err {
-                        None => {
-                            finish_task(&inner.state, &inner.events_tx, &task_id, true, None);
-                            let _ = tx.send(Ok(()));
-                        }
-                        Some(e) => {
-                            finish_task(
-                                &inner.state,
-                                &inner.events_tx,
-                                &task_id,
-                                false,
-                                Some(e.clone()),
-                            );
-                            let _ = tx.send(Err(e));
-                        }
-                    }
                 });
             }
         }

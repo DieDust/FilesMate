@@ -16,6 +16,12 @@ impl Browser {
             .unwrap_or_else(||fm_settings::localization::tr("最近操作").into());
         let mut feedback=operation_feedback_model::feedback(&hub.message,hub.terminal_message.as_deref(),hub.busy,
             self.preferences.read(cx).prefs.operations.show_progress,&recent);
+        if matches!(feedback.kind, operation_feedback_model::Kind::Idle | operation_feedback_model::Kind::Completion)
+            && let Some(text) = self.tabs.get(self.active).and_then(|tab| tab.session_limit_notice())
+                .or_else(|| self.current_folder_size_notice(hub))
+        {
+            feedback = operation_feedback_model::feedback(text, None, false, false, &recent);
+        }
         if hub.busy && hub.delete_feedback.running_id().is_some()
             && self.preferences.read(cx).prefs.operations.show_progress {
             feedback.label.clear();

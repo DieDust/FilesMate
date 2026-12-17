@@ -160,15 +160,17 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
                 }
             }
         }
-        // Foreground opens already own a bounded stage loan and a verified
-        // native root. Stream larger snapshots without building a second B-tree.
-        if prefetched_inline && buffered.len() != 0 && !matches!(&progress, Progress::None)
+        // Both foreground pages and background refreshes own a bounded stage
+        // loan and a verified native root. Reuse the sequential carrier even
+        // when no first-page observer is attached (filter, re-sort, back).
+        if prefetched_inline && buffered.len() != 0
             && let Ok(file) = loan.as_ref().unwrap().open_native_stream()
         {
             let pack_started = diagnostic.then(Instant::now);
             let mut writer = super::packed_native_scan::Writer::new(file);
-            let first_page_ready = matches!(&progress, Progress::Names(_))
-                && buffered.len() >= crate::date_first_page::ROWS;
+            let first_page_ready = matches!(&progress, Progress::None)
+                || (matches!(&progress, Progress::Names(_))
+                    && buffered.len() >= crate::date_first_page::ROWS);
             for row in buffered {
                 writer.push(&row)?;
             }

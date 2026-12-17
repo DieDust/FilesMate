@@ -3,6 +3,29 @@ use fm_application::{context_menu::Binding,native_shell_menu::{Controller,Phase}
 use fm_platform_windows::shell_menu::Event as ShellEvent;
 #[path="request_feedback.rs"] mod request_feedback;
 
+// Avoid copying icons, paths and every provider caption into JSON on the
+// GUI thread. Preserve the stage, identity, counts, truncation and failures.
+fn shell_trace_message(event: &ShellEvent) -> serde_json::Value {
+    use serde_json::json;
+    match event {
+        ShellEvent::PackagedReady(snapshot, groups) => json!({"PackagedReady":{
+            "token":snapshot.token,"roots":snapshot.items.len(),"branches":groups.len(),
+            "children":groups.iter().map(|g|g.items.len()).sum::<usize>()
+        }}),
+        ShellEvent::Ready(snapshot) | ShellEvent::ClassicReady(snapshot) => {
+            let stage = if matches!(event, ShellEvent::Ready(_)) { "Ready" } else { "ClassicReady" };
+            json!({(stage):{
+                "token":snapshot.token,"roots":snapshot.items.len(),"total_top_level":snapshot.total_top_level,
+                "allocated_commands":snapshot.allocated_commands,"truncated":snapshot.truncated
+            }})
+        }
+        ShellEvent::Expanded {token,node,items,truncated} => json!({"Expanded":{
+            "token":token,"node":node,"rows":items.len(),"truncated":truncated
+        }}),
+        _ => serde_json::to_value(event).unwrap_or_else(|_| json!({"token":event.token()})),
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Reservation { Preparing(u64), Ready(u64), Invoking(u64), Finishing(u64) }
 #[derive(Default)]
@@ -142,7 +165,10 @@ impl OperationHub {
         }
         for event in events {
             if matches!(&event,ShellEvent::Expanded{..}|ShellEvent::ExpansionFailed{..}){cx.notify();}
-            record(serde_json::json!({"event":"native_shell_event","owner":binding.owner,"message":event}));
+            if record_enabled() {
+                record(serde_json::json!({"event":"native_shell_event","owner":binding.owner,
+                    "menu_generation":binding.menu_generation,"message":shell_trace_message(&event)}));
+            }
             if let ShellEvent::Failed{token,message,..}=event {
                 let effects=self.shell.controller.effects();
                 // A background capability probe belongs to its disabled menu

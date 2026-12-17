@@ -47,7 +47,9 @@ impl State {
                 self.prefs = snapshot.preferences;
                 self.revision = snapshot.revision;
                 self.notice = fm_settings::localization::tr("正在保存主题策略").into();
-                crate::record(serde_json::json!({"event":"settings_changed","revision":self.revision,"preferences":self.prefs}));
+                if crate::record_enabled() {
+                    crate::record(super::super::settings_event(self.revision, &self.prefs));
+                }
                 self.publish_theme(cx);
             }
             Err(error) => self.notice = error,

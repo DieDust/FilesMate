@@ -170,16 +170,18 @@ impl SearchPanel {
         }
         body
     }
-    pub(super) fn quick_filter_summary(&mut self, m: Metrics, w: &mut Window, cx: &mut Context<Self>) -> Div {
-        let saved = self.snapshot(cx);
+    /// Use the same category names, custom suffixes and date presets on every result surface.
+    pub(super) fn active_filter_parts(&self, saved: &SavedSearch) -> Vec<(String, String, Change)> {
         let c = &saved.query.conditions;
         let mut parts: Vec<(String, String, Change)> = Vec::new();
         if saved.category_id != "All" || !c.extensions.is_empty() {
             let category = self.categories.iter().find(|v| v.id == saved.category_id)
                 .map(fm_settings::localization::category_name).unwrap_or(&saved.category_id);
-            let value = if c.extensions.is_empty() { category.to_owned() }
-                else if saved.category_id == "All" { c.extensions.clone() } else { format!("{category} · {}",c.extensions) };
-            parts.push(("type".into(),format!("{}: {value}",fm_settings::localization::tr("文件类型")),Change::Clear(Flyout::Type)));
+            let suffixes = c.extensions.split(';').map(|ext| ext.trim().to_uppercase()).collect::<Vec<_>>().join(" / ");
+            let (key, value) = if c.extensions.is_empty() { ("文件类型", category.to_owned()) }
+                else if saved.category_id == "All" { ("扩展名", suffixes) }
+                else { ("文件类型", format!("{category} · {suffixes}")) };
+            parts.push(("type".into(),format!("{}  {value}",fm_settings::localization::tr(key)),Change::Clear(Flyout::Type)));
         }
         for (id, label, value, group) in [("date","修改日期",&c.modified,Flyout::Date),("size","大小",&c.size,Flyout::Size),
             ("folder","附加目录条件",&c.folder,Flyout::Scope)] {
@@ -193,6 +195,12 @@ impl SearchPanel {
             ("regex","正则表达式",saved.query.flags.regex),("extended","增强语法",saved.query.flags.extended)] {
             if enabled { parts.push((id.into(),fm_settings::localization::tr(label).into(),Change::Flag(id))); }
         }
+        parts
+    }
+
+    pub(super) fn quick_filter_summary(&mut self, m: Metrics, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let saved = self.snapshot(cx);
+        let parts = self.active_filter_parts(&saved);
         let mut chips = div().id("quick-filter-active-strip").flex_1().min_w_0().flex().items_center()
             .gap(px(m.gap / 2.)).overflow_x_scroll().track_scroll(&self.quick_filter_scroll);
         for (id,label,change) in parts {

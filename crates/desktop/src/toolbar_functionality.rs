@@ -229,7 +229,7 @@ impl Browser {
         }
         let recycle = self.tabs[self.active].kind == TabKind::Recycle;
         let (keys, plan, more_visible, toolbar) = crate::chrome_ui::toolbar_plan::measured_plan(
-            toolbar, width, &t, window, self.is_primary, self.alphabet_eligible(cx),
+            toolbar, width, &t, window, self.is_primary, self.alphabet_toolbar_visible(cx),
             recycle);
         *self.functionality.toolbar.borrow_mut() = plan.clone();
         let mut left = Vec::new();

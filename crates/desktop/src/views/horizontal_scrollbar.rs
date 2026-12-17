@@ -110,7 +110,7 @@ impl Browser {
                 cx.notify(); cx.stop_propagation();
             }));
         semantic::element(rail, 36, 1, fm_platform_windows::accessibility::Role::Slider,
-            "Horizontal scrollbar", Some(semantic::Route::Scroll { session, handle }),
+            fm_settings::localization::tr("文件列表水平滚动条"), Some(semantic::Route::Scroll { session, handle }),
             Some(focus), frame).numeric(value as f64, 0., maximum as f64).into_any_element()
     }
 }

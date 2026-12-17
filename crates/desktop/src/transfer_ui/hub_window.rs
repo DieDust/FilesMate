@@ -5,7 +5,9 @@
 //!    and drag-and-drop instant copy sending.
 //! 2. Compact "扫码" tab: Mobile browser QR Web Drop with live in-place file updates (URL/QR never changes when adding files).
 
-use super::{device_glyph, l10n, shared_transfer_handle};
+mod staging;
+use super::{device_glyph, endpoint::Endpoint, l10n, shared_transfer_handle};
+use staging::append_unique;
 use crate::{Browser, FileDrag, input, preview_window::common_header, ui_catalog::Glyph, ui_style};
 use fm_contracts::ThemeSnapshot;
 use fm_settings::transfer::{CustomTargetSetting, SftpServerSetting, WebDavServerSetting};
@@ -137,7 +139,7 @@ pub(crate) fn open_or_focus_hub_targeted(
     preferences: Entity<crate::settings::State>,
     theme: Entity<ThemeSnapshot>,
     initial_paths: Vec<PathBuf>,
-    target_key: String,
+    destination: Endpoint,
     open_picker: bool,
     cx: &mut App,
 ) {
@@ -148,18 +150,12 @@ pub(crate) fn open_or_focus_hub_targeted(
     {
         let _ = handle.update(cx, |view, window, cx| {
             view.tab = HubTab::Send;
-            view.selected_target_ids = vec![target_key.clone()];
-            view.chosen_target = None;
-            for p in initial_paths {
-                if !view.staged_paths.contains(&p) {
-                    view.staged_paths.push(p);
-                }
-            }
-            if open_picker
-                && let Some(tgt) = view
-                    .all_available_targets(cx)
-                    .into_iter()
-                    .find(|t| t.key() == target_key)
+                view.selected_targets = vec![destination];
+                view.chosen_target = None;
+                view.folder_picker = None;
+                append_unique(&mut view.staged_paths, initial_paths);
+                if open_picker
+                    && let Some(tgt) = view.effective_targets(cx).into_iter().next()
             {
                 view.folder_picker = None;
                 view.open_folder_picker(&tgt, cx);
@@ -205,9 +201,14 @@ pub(crate) fn open_or_focus_hub(
         && let Some(existing) = *guard
     {
         let updated = existing.update(cx, |view, window, cx| {
+            // Apply QR edits before opening the tab to avoid starting an empty
+            // session immediately followed by a second start with the files.
+            if initial_tab == HubTab::QrDrop && !initial_paths.is_empty() {
+                view.add_qr_share_files(initial_paths.clone(), cx);
+            }
             view.apply_open_intent(initial_tab, Some(window), cx);
-            if !initial_paths.is_empty() {
-                view.stage_paths_for_send(initial_paths.clone(), cx);
+            if initial_tab == HubTab::Send && !initial_paths.is_empty() {
+                view.stage_for_review(initial_paths.clone(), cx);
             }
             window.activate_window();
             cx.notify();
@@ -276,8 +277,9 @@ pub(crate) struct TransferHubView {
     pinned: bool,
     snapshot: TransferSnapshot,
     service: Option<TransferHandle>,
-    /// Multi-selected target keys (`peer.id`, `webdav:{id}`, `sftp:{id}`). Empty = default target.
-    selected_target_ids: Vec<String>,
+    /// Bind explicit choices to the device/server selected by the user.
+    selected_targets: Vec<Endpoint>,
+    preparing_selection: bool,
     /// Active custom destination override for single target: (target_key, root_id, rel_path, label).
     chosen_target: Option<(String, String, String, String)>,
     /// Inline remote folder browser for the "自定义…" destination slot.
@@ -311,6 +313,7 @@ pub(crate) struct TransferHubView {
     /// QR Web Drop state (independently editable file list + bidirectional text box)
     qr_copied: bool,
     qr_starting: bool,
+    qr_resync: bool,
     qr_rotating: bool,
     qr_shared_paths: Vec<PathBuf>,
     qr_text_input: Entity<input::Input>,
@@ -381,11 +384,13 @@ impl TransferHubView {
             HubTab::Servers => (HubTab::Send, true, AddDeviceKind::WebDav),
             HubTab::Send => (HubTab::Send, false, AddDeviceKind::FixedIp),
         };
-        let (staged_paths, qr_shared_paths) = if initial_tab == HubTab::QrDrop {
-            (Vec::new(), initial_paths)
+        let mut staged_paths = Vec::new();
+        let mut qr_shared_paths = Vec::new();
+        if initial_tab == HubTab::QrDrop {
+            append_unique(&mut qr_shared_paths, initial_paths);
         } else {
-            (initial_paths, Vec::new())
-        };
+            append_unique(&mut staged_paths, initial_paths);
+        }
 
         let mut view = Self {
             owner,
@@ -396,7 +401,8 @@ impl TransferHubView {
             pinned: false,
             snapshot: TransferSnapshot::default(),
             service: None,
-            selected_target_ids: Vec::new(),
+            selected_targets: Vec::new(),
+            preparing_selection: false,
             chosen_target: None,
             folder_picker: None,
             staged_paths,
@@ -423,6 +429,7 @@ impl TransferHubView {
             notice: None,
             qr_copied: false,
             qr_starting: false,
+            qr_resync: false,
             qr_rotating: false,
             qr_shared_paths,
             qr_text_input,
@@ -431,8 +438,17 @@ impl TransferHubView {
         };
         view.refresh_service_handle(cx);
         view.trigger_scan_with_anim(cx);
-        if visual_tab == HubTab::QrDrop {
-            view.ensure_qr_started(cx);
+        if let Some(session) = &view.snapshot.web_drop {
+            let incoming = std::mem::replace(&mut view.qr_shared_paths, session.shared_sources.to_vec());
+            if !incoming.is_empty() {
+                view.add_qr_share_files(incoming, cx);
+            }
+        } else if visual_tab == HubTab::QrDrop {
+            if view.qr_shared_paths.is_empty() {
+                view.ensure_qr_started(cx);
+            } else {
+                view.sync_qr_shared_files(None, cx);
+            }
         }
         view
     }
@@ -591,32 +607,6 @@ impl TransferHubView {
             out.push(UnifiedTarget::Sftp(s.clone()));
         }
         out
-    }
-
-    fn effective_targets(&self, cx: &App) -> Vec<UnifiedTarget> {
-        let all = self.all_available_targets(cx);
-        if !self.selected_target_ids.is_empty() {
-            let picked: Vec<UnifiedTarget> = all
-                .iter()
-                .filter(|t| self.selected_target_ids.contains(&t.key()))
-                .cloned()
-                .collect();
-            if !picked.is_empty() {
-                return picked;
-            }
-        }
-        if let Some(def_id) = &self.preferences.read(cx).prefs.transfer.default_target_peer_id
-            && let Some(t) = all.iter().find(|item| match item {
-                UnifiedTarget::Lan(p) => {
-                    &p.id == def_id || p.fingerprint.eq_ignore_ascii_case(def_id)
-                }
-                UnifiedTarget::WebDav(s) => format!("webdav:{}", s.id) == *def_id,
-                UnifiedTarget::Sftp(s) => format!("sftp:{}", s.id) == *def_id,
-            })
-        {
-            return vec![t.clone()];
-        }
-        all.first().cloned().into_iter().collect()
     }
 
     fn active_chosen_for(&self, target_key: &str) -> Option<(String, String, String)> {
@@ -895,31 +885,17 @@ impl TransferHubView {
 
     fn ensure_qr_started(&mut self, cx: &mut Context<Self>) {
         self.refresh_service_handle(cx);
-        let Some(svc) = self.service.clone() else {
-            return;
-        };
-        if self.snapshot.web_drop.is_some() || self.qr_starting {
+        if self.service.is_none() {return;}
+        if let Some(session) = &self.snapshot.web_drop {
+            if !self.qr_starting {
+                self.qr_shared_paths = session.shared_sources.to_vec();
+            }
             return;
         }
-        svc.set_web_drop_theme(self.theme.read(cx));
-        let files = self.qr_shared_paths.clone();
-        self.qr_starting = true;
-        self.qr_copied = false;
-        cx.notify();
-        let rx = svc.start_web_drop(files, None);
-        cx.spawn(async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update(cx, |v, cx| {
-                v.qr_starting = false;
-                match res {
-                    Ok(Ok(_)) => v.snapshot = svc.snapshot(),
-                    Ok(Err(e)) => v.set_notice(fm_settings::localization::format("启动扫码服务失败：{e}", &[("e", e.to_string())]), true, cx),
-                    Err(_) => v.set_notice(fm_settings::localization::tr("扫码网页服务启动中断").into(), true, cx),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        if !self.qr_starting {
+            self.qr_copied = false;
+            self.sync_qr_shared_files(None, cx);
+        }
     }
 
     fn sync_qr_shared_files(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
@@ -928,6 +904,12 @@ impl TransferHubView {
             self.set_notice(fm_settings::localization::tr("请先启用跨设备传输服务").into(), true, cx);
             return;
         };
+        if self.qr_starting || self.qr_rotating {
+            // Coalesce rapid drops and removals. Only the newest list is submitted next.
+            self.qr_resync = true;
+            cx.notify();
+            return;
+        }
         svc.set_web_drop_theme(self.theme.read(cx));
         let all_files = self.qr_shared_paths.clone();
         self.qr_starting = true;
@@ -938,15 +920,21 @@ impl TransferHubView {
             let res = rx.await;
             let _ = this.update(cx, |v, cx| {
                 v.qr_starting = false;
+                v.snapshot = svc.snapshot();
+                if std::mem::take(&mut v.qr_resync) {
+                    v.sync_qr_shared_files(None, cx);
+                    return;
+                }
+                v.qr_shared_paths = v.snapshot.web_drop.as_ref()
+                    .map(|s| s.shared_sources.to_vec()).unwrap_or_default();
                 match res {
                     Ok(Ok(_)) => {
-                        v.snapshot = svc.snapshot();
                         if let Some(msg) = notice {
                             v.set_notice(msg, false, cx);
                         }
                     }
                     Ok(Err(e)) => v.set_notice(fm_settings::localization::format("同步扫码清单失败：{e}", &[("e", e.to_string())]), true, cx),
-                    Err(_) => {}
+                    Err(_) => v.set_notice(fm_settings::localization::tr("扫码网页服务启动中断").into(), true, cx),
                 }
                 cx.notify();
             });
@@ -955,13 +943,7 @@ impl TransferHubView {
     }
 
     fn add_qr_share_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let mut added = 0usize;
-        for p in paths {
-            if (p.is_file() || p.is_dir()) && !self.qr_shared_paths.contains(&p) {
-                self.qr_shared_paths.push(p);
-                added += 1;
-            }
-        }
+        let added = append_unique(&mut self.qr_shared_paths, paths);
         if added == 0 {
             self.set_notice(fm_settings::localization::tr("这些项目已在扫码分享清单中").into(), false, cx);
             return;
@@ -988,16 +970,7 @@ impl TransferHubView {
     }
 
     fn import_staged_into_qr(&mut self, cx: &mut Context<Self>) {
-        let to_add: Vec<PathBuf> = self
-            .staged_paths
-            .iter()
-            .filter(|p| (p.is_file() || p.is_dir()) && !self.qr_shared_paths.contains(*p))
-            .cloned()
-            .collect();
-        if to_add.is_empty() {
-            return;
-        }
-        self.add_qr_share_files(to_add, cx);
+        self.add_qr_share_files(self.staged_paths.clone(), cx);
     }
 
     fn rotate_qr_token(&mut self, cx: &mut Context<Self>) {
@@ -1005,7 +978,7 @@ impl TransferHubView {
         let Some(svc) = self.service.clone() else {
             return;
         };
-        if self.qr_rotating {
+        if self.qr_rotating || self.qr_starting {
             return;
         }
         self.qr_rotating = true;
@@ -1016,6 +989,9 @@ impl TransferHubView {
             let res = rx.await;
             let _ = this.update(cx, |v, cx| {
                 v.qr_rotating = false;
+                if std::mem::take(&mut v.qr_resync) {
+                    v.sync_qr_shared_files(None, cx);
+                }
                 match res {
                     Ok(Ok(_)) => {
                         v.snapshot = svc.snapshot();
@@ -1098,33 +1074,6 @@ impl TransferHubView {
 
     // ── Sending (Unified LAN + WebDAV + SFTP) ────────────────────────────────
 
-    fn stage_paths_for_send(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if paths.is_empty() {
-            return;
-        }
-        if self.tab == HubTab::QrDrop {
-            self.add_qr_share_files(paths, cx);
-            return;
-        }
-        let ask = self.preferences.read(cx).prefs.transfer.ask_target_on_send;
-        let targets = self.effective_targets(cx);
-        if !ask && !targets.is_empty() {
-            self.dispatch_send(paths, targets, cx);
-        } else {
-            for p in paths {
-                if !self.staged_paths.contains(&p) {
-                    self.staged_paths.push(p);
-                }
-            }
-            if targets.is_empty() {
-                self.set_notice(fm_settings::localization::tr("已暂存；添加设备或切换「扫码」即可发送").into(), false, cx);
-            } else {
-                self.set_notice(fm_settings::localization::tr("请确认目标目录后点击「立即发送」").into(), false, cx);
-            }
-            cx.notify();
-        }
-    }
-
     fn dispatch_send(
         &mut self,
         paths: Vec<PathBuf>,
@@ -1153,61 +1102,58 @@ impl TransferHubView {
             }
         };
         let single_key = (targets.len() == 1).then(|| targets[0].key());
-        let mut ok_names = Vec::new();
-        let mut last_err = None;
+        let mut pending = Vec::new();
         for target in targets {
-            let chosen = single_key
-                .as_deref()
-                .and_then(|k| self.active_chosen_for(k));
-            match target {
-                UnifiedTarget::Lan(peer) => {
-                    match svc.send_files(peer.id.clone(), paths.clone(), chosen, pin.clone()) {
-                        Ok(_) => ok_names.push(peer.alias),
-                        Err(e) => last_err = Some(e),
+            let chosen = single_key.as_deref().and_then(|k| self.active_chosen_for(k));
+            let (label, receipt) = match target {
+                UnifiedTarget::Lan(peer) => (peer.alias, svc.send_with_receipt(
+                    peer.id, paths.clone(), chosen, pin.clone(),
+                )),
+                UnifiedTarget::WebDav(srv) => (srv.label, svc.remote_upload_files(
+                    RemoteSource::WebDav { server_id: srv.id }, "root".into(),
+                    chosen.map(|(_, rel, _)| rel).unwrap_or_default(), paths.clone(),
+                )),
+                UnifiedTarget::Sftp(srv) => (srv.label, svc.remote_upload_files(
+                    RemoteSource::Sftp { server_id: srv.id }, "root".into(),
+                    chosen.map(|(_, rel, _)| rel).unwrap_or_default(), paths.clone(),
+                )),
+            };
+            pending.push((label, receipt));
+        }
+        // Don't clear a new selection if this upload completes after the user edited the queue.
+        let from_queue = self.staged_paths == paths;
+        self.set_notice(fm_settings::localization::tr("正在准备传输…").into(), false, cx);
+        cx.spawn(async move |this, cx| {
+            let mut done = Vec::new();
+            let mut failed = Vec::new();
+            for (label, receipt) in pending {
+                match receipt.await {
+                    Ok(Ok(())) => done.push(label),
+                    result => {
+                        let error = result.ok().and_then(Result::err)
+                            .unwrap_or_else(|| fm_settings::localization::tr("远端传输结果未收到").into());
+                        failed.push(format!("{label} · {error}"));
                     }
                 }
-                UnifiedTarget::WebDav(srv) => {
-                    let dest_rel = chosen.map(|(_, rel, _)| rel).unwrap_or_default();
-                    let _ = svc.remote_upload_files(
-                        RemoteSource::WebDav {
-                            server_id: srv.id.clone(),
-                        },
-                        "root".into(),
-                        dest_rel,
-                        paths.clone(),
-                    );
-                    ok_names.push(srv.label);
-                }
-                UnifiedTarget::Sftp(srv) => {
-                    let dest_rel = chosen
-                        .map(|(_, rel, _)| rel)
-                        .unwrap_or_else(|| srv.default_remote_dir.clone());
-                    let _ = svc.remote_upload_files(
-                        RemoteSource::Sftp {
-                            server_id: srv.id.clone(),
-                        },
-                        "root".into(),
-                        dest_rel,
-                        paths.clone(),
-                    );
-                    ok_names.push(srv.label);
-                }
             }
-        }
-        self.snapshot = svc.snapshot();
-        if !ok_names.is_empty() {
-            self.staged_paths.clear();
-            self.set_notice(
-                fm_settings::localization::format("已向 {} 发送 {} 项", &[("0", (ok_names.join("、")).to_string()), ("1", (paths.len()).to_string())]),
-                false,
-                cx,
-            );
-        } else if let Some(err) = last_err {
-            self.set_notice(fm_settings::localization::format("发送失败：{err}", &[("err", err.to_string())]), true, cx);
-        }
+            let _ = this.update(cx, |v, cx| {
+                v.snapshot = svc.snapshot();
+                if failed.is_empty() {
+                    if from_queue && v.staged_paths == paths {
+                        v.staged_paths.clear();
+                    }
+                    v.set_notice(fm_settings::localization::format("已向 {} 发送 {} 项", &[
+                        ("0", done.join("、")), ("1",paths.len().to_string())]), false, cx);
+                } else {
+                    v.set_notice(fm_settings::localization::format("发送失败：{err}",
+                        &[("err", failed.join(" / "))]), true, cx);
+                }
+            });
+        }).detach();
     }
 
     fn pick_files_to_send(&mut self, directories: bool, cx: &mut Context<Self>) {
+        let intent = self.send_intent(cx);
         let response = crate::file_dialog::prompt_for_paths(
             PathPromptOptions {
                 files: !directories,
@@ -1231,7 +1177,7 @@ impl TransferHubView {
             };
             if !picked.is_empty() {
                 let _ = this.update(cx, |v, cx| {
-                    v.stage_paths_for_send(picked, cx);
+                    v.accept_paths(picked, intent, cx);
                 });
             }
         })
@@ -2149,7 +2095,14 @@ impl TransferHubView {
         let staged_count = self.staged_paths.len();
 
         let target_summary = if effective_targets.is_empty() {
-            fm_settings::localization::tr("暂无在线设备（可先拖入暂存或点右上角 + 添加）").to_owned()
+            let key = if !self.selected_targets.is_empty() {
+                "transfer.target.changed"
+            } else if self.all_available_targets(cx).is_empty() {
+                "暂无在线设备（可先拖入暂存或点右上角 + 添加）"
+            } else {
+                "transfer.target.choose"
+            };
+            fm_settings::localization::tr(key).to_owned()
         } else if let Some(target) = &single_target {
             let folder = self
                 .active_chosen_for(&target.key())
@@ -2642,11 +2595,7 @@ impl TransferHubView {
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|v, drag: &FileDrag, _, cx| {
-                let paths = v
-                    .owner
-                    .update(cx, |b, _| b.drag_source_paths(drag))
-                    .unwrap_or_default();
-                v.stage_paths_for_send(paths, cx);
+                v.receive_drag(drag, cx);
                 cx.stop_propagation();
             }))
             .flex()
@@ -2872,7 +2821,6 @@ impl TransferHubView {
                                     .child(fm_settings::localization::tr("选择文件夹")),
                             )
                             .when(staged_count > 0, |d| {
-                                let staged_send = self.staged_paths.clone();
                                 d.child(
                                     div()
                                         .id("hub-send-staged-now")
@@ -2888,7 +2836,7 @@ impl TransferHubView {
                                         .text_color(rgb(t.on_accent))
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             v.dispatch_send(
-                                                staged_send.clone(),
+                                            v.staged_paths.clone(),
                                                 targets_send.clone(),
                                                 cx,
                                             );
@@ -2920,25 +2868,21 @@ impl TransferHubView {
             );
 
         // ── Unified Device & Server List (LAN + WebDAV + SFTP + Offline Saved IPs) ──
-        let default_key = tp.default_target_peer_id.clone();
-        let fallback_default_key = effective_targets.first().map(|x| x.key());
+        let default_key = Endpoint::default_target(tp, &self.snapshot.peers).map(|t| t.key());
         let mut device_rows: Vec<AnyElement> = Vec::new();
 
         // 1. Discovered LAN peers
         for (idx, peer) in self.snapshot.nearby_peers().enumerate() {
             let key = peer.id.clone();
-            let is_checked = self.selected_target_ids.contains(&key);
-            let is_default = default_key.as_deref() == Some(key.as_str())
-                || (default_key.is_none()
-                    && self.selected_target_ids.is_empty()
-                    && fallback_default_key.as_deref() == Some(key.as_str()));
+            let is_checked = self.selected_targets.iter().any(|t| t.key() == key);
+            let is_default = default_key.as_deref() == Some(key.as_str());
             let is_fm = peer.protocol == ProtocolKind::FilesMateLan;
             let tint = if is_fm {
                 0x10b981
             } else {
                 0xf59e0b
             };
-            let key_toggle = key.clone();
+            let key_toggle = Endpoint::device(peer);
             let key_def = key.clone();
             let pid_browse = peer.id.clone();
             let t_tip = t.clone();
@@ -2958,7 +2902,7 @@ impl TransferHubView {
                     radii,
                     divider_rgba,
                     cx.listener(move |v, _, _, cx| {
-                        v.toggle_select_target(&key_toggle, cx);
+                        v.toggle_select_target(key_toggle.clone(), cx);
                         cx.stop_propagation();
                     }),
                     (!is_default && peer.online).then(|| {
@@ -3010,12 +2954,9 @@ impl TransferHubView {
         // 2. Unified WebDAV servers (treated seamlessly as devices!)
         for (idx, srv) in tp.webdav_servers.iter().enumerate() {
             let key = format!("webdav:{}", srv.id);
-            let is_checked = self.selected_target_ids.contains(&key);
-            let is_default = default_key.as_deref() == Some(key.as_str())
-                || (default_key.is_none()
-                    && self.selected_target_ids.is_empty()
-                    && fallback_default_key.as_deref() == Some(key.as_str()));
-            let key_toggle = key.clone();
+            let is_checked = self.selected_targets.iter().any(|t| t.key() == key);
+            let is_default = default_key.as_deref() == Some(key.as_str());
+            let key_toggle = Endpoint::dav(srv);
             let key_def = key.clone();
             let sid_browse = srv.id.clone();
             let sid_del = srv.id.clone();
@@ -3038,7 +2979,7 @@ impl TransferHubView {
                     radii,
                     divider_rgba,
                     cx.listener(move |v, _, _, cx| {
-                        v.toggle_select_target(&key_toggle, cx);
+                        v.toggle_select_target(key_toggle.clone(), cx);
                         cx.stop_propagation();
                     }),
                     (!is_default).then(|| {
@@ -3143,12 +3084,9 @@ impl TransferHubView {
         // 3. Unified SFTP servers
         for (idx, srv) in tp.sftp_servers.iter().enumerate() {
             let key = format!("sftp:{}", srv.id);
-            let is_checked = self.selected_target_ids.contains(&key);
-            let is_default = default_key.as_deref() == Some(key.as_str())
-                || (default_key.is_none()
-                    && self.selected_target_ids.is_empty()
-                    && fallback_default_key.as_deref() == Some(key.as_str()));
-            let key_toggle = key.clone();
+            let is_checked = self.selected_targets.iter().any(|t| t.key() == key);
+            let is_default = default_key.as_deref() == Some(key.as_str());
+            let key_toggle = Endpoint::Sftp(srv.clone());
             let key_def = key.clone();
             let sid_browse = srv.id.clone();
             let sid_del = srv.id.clone();
@@ -3171,7 +3109,7 @@ impl TransferHubView {
                     radii,
                     divider_rgba,
                     cx.listener(move |v, _, _, cx| {
-                        v.toggle_select_target(&key_toggle, cx);
+                        v.toggle_select_target(key_toggle.clone(), cx);
                         cx.stop_propagation();
                     }),
                     (!is_default).then(|| {
@@ -3428,16 +3366,6 @@ impl TransferHubView {
                         .child(fm_settings::localization::tr("操作记录"))))
                 .children(task_cards))
             .into_any_element()
-    }
-
-    fn toggle_select_target(&mut self, key: &str, cx: &mut Context<Self>) {
-        if let Some(pos) = self.selected_target_ids.iter().position(|x| x == key) {
-            self.selected_target_ids.remove(pos);
-        } else {
-            self.selected_target_ids.push(key.to_owned());
-        }
-        self.folder_picker = None;
-        cx.notify();
     }
 
     fn set_default_target(&mut self, key: String, cx: &mut Context<Self>) {
@@ -4508,9 +4436,7 @@ impl TransferHubView {
         let rotating = self.qr_rotating;
         let recv_dir = wd.as_ref().map(|s| s.upload_target_dir.clone());
         let expanded_count = wd.as_ref().map_or(0, |s| s.shared_files.len());
-        let expanded_bytes: u64 = wd
-            .as_ref()
-            .map_or(0, |s| s.shared_files.iter().map(|f| f.size).sum());
+        let expanded_bytes = wd.as_ref().map_or(0, |s| s.shared_bytes);
         let dl_count = wd.as_ref().map_or(0, |s| s.downloaded_count);
         let ul_count = wd.as_ref().map_or(0, |s| s.uploaded_count);
         let receiving = self.snapshot.tasks.iter().find(|task| task.protocol == ProtocolKind::WebDrop
@@ -4521,11 +4447,8 @@ impl TransferHubView {
             .unwrap_or_default();
 
         // Count staged items from "快传" tab that aren't in QR share yet (explicit optional import!)
-        let importable_count = self
-            .staged_paths
-            .iter()
-            .filter(|p| (p.is_file() || p.is_dir()) && !self.qr_shared_paths.contains(*p))
-            .count();
+        let shared: std::collections::HashSet<_> = self.qr_shared_paths.iter().collect();
+        let importable_count = self.staged_paths.iter().filter(|p| !shared.contains(*p)).count();
 
         let accent = t.accent;
         let t_url_tip = t.clone();
@@ -4585,11 +4508,7 @@ impl TransferHubView {
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|v, drag: &FileDrag, _, cx| {
-                let paths = v
-                    .owner
-                    .update(cx, |b, _| b.drag_source_paths(drag))
-                    .unwrap_or_default();
-                v.add_qr_share_files(paths, cx);
+                v.receive_drag(drag, cx);
                 cx.stop_propagation();
             }))
             .flex()
@@ -4657,6 +4576,7 @@ impl TransferHubView {
                                                     svc.stop_web_drop();
                                                     v.snapshot = svc.snapshot();
                                                 }
+                                                v.qr_resync = false;
                                                 v.qr_shared_paths.clear();
                                                 cx.notify();
                                                 cx.stop_propagation();

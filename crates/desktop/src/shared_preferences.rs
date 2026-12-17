@@ -258,7 +258,7 @@ impl State {
         };
         if fm_contracts::directory_timing::enabled() {fm_contracts::directory_timing::emit("ui_preferences_queued",std::path::Path::new(""),serde_json::json!({"revision":self.revision}));}
         if crate::record_enabled() {
-            crate::record(serde_json::json!({"event":"settings_changed","revision":self.revision,"preferences":self.prefs}));
+            crate::record(settings_event(self.revision, &self.prefs));
         }
         cx.notify();
     }
@@ -543,4 +543,44 @@ impl State {
 }
 pub fn entity(cx: &App) -> Entity<State> {
     cx.global::<Shared>().0.clone()
+}
+
+/// Settings may include search history, folder names, saved extension
+/// artwork and device metadata. A trace needs only the rendering inputs.
+fn settings_event(revision: u64, prefs: &Preferences) -> serde_json::Value {
+    serde_json::json!({
+      "event":"settings_changed","revision":revision,"preferences":{
+        "language":prefs.language,"ui_scale_percent":prefs.ui_scale_percent,
+        "name_size":prefs.name_size,"details_size":prefs.details_size,
+        "reduce_motion":prefs.reduce_motion,"use_system_file_icons":prefs.use_system_file_icons,
+        "sort":prefs.sort,"descending":prefs.descending,"search_scope":prefs.search_scope,
+        "recursive_depth":prefs.recursive_depth,
+        "context_menu":{
+            "third_party":prefs.context_menu.third_party,
+            "windows_native_menu":prefs.context_menu.windows_native_menu,
+            "known_count":prefs.context_menu.known_entries.len(),
+            "hidden_count":prefs.context_menu.hidden_entries.len()
+        }
+      }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn settings_trace_is_bounded_and_never_contains_paths_or_artwork() {
+    let mut prefs = Preferences::default();
+    prefs
+        .context_menu
+        .known_entries
+        .push("Private file label".into());
+    prefs.extensions.insert(
+        "my-test".into(),
+        serde_json::json!("Private file path".repeat(10000)),
+    );
+    let event = settings_event(27, &prefs);
+    assert_eq!(event["revision"], 27);
+    assert_eq!(event["preferences"]["context_menu"]["known_count"], 1);
+    let text = event.to_string();
+    assert!(!text.contains("Private"));
+    assert!(text.len() < 1024);
 }

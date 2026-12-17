@@ -5,6 +5,7 @@ pub mod cred;
 pub mod fmlink;
 pub mod http_srv;
 pub mod localsend;
+mod outbound;
 pub mod qr;
 pub mod sanitize;
 pub mod service;
@@ -22,6 +23,9 @@ pub use sanitize::{
 };
 pub use service::{RemoteSource, TransferHandle};
 pub use types::*;
+
+#[cfg(test)]
+mod upload_tests;
 
 #[cfg(test)]
 mod integration_tests {

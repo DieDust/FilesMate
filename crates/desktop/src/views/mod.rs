@@ -289,11 +289,18 @@ impl Browser {
             let minimum = (leading + geometry::tree_indent(depth) + t.font_size * 8.)
                 .clamp(96., 1200.);
             layout.fit_name_minimum(minimum, viewport, &view, t.gap);
-            if !tab_search && self.uses_main_details(cx)
-                && crate::workspace_host::pane_layout(self,cx)!=crate::workspace_host::pane_geometry::Layout::Single
-                && !self.recursive_view() && self.tabs[self.active].options.query.is_none() {
-                layout.fit_default_pane(&p.columns,&view,self.tabs[self.active].geometry.item_width,
-                    minimum,t.details_font_size);
+            if tab_search {
+                layout.fit_search_defaults(&p.columns, &view, viewport, minimum, t.details_font_size);
+            }
+            if !tab_search && self.uses_main_details(cx) && !self.recursive_view() {
+                if crate::workspace_host::pane_layout(self,cx) == crate::workspace_host::pane_geometry::Layout::Single {
+                    let badge = presentation::table_parts::folder_badge_width(
+                        fm_settings::localization::tr("文件夹"), &details);
+                    layout.fit_directory_text(&p.columns, &view, viewport, minimum, t.details_font_size,
+                        badge + 2. * details.cell_padding + 1.);
+                } else if self.tabs[self.active].options.query.is_none() {
+                    layout.fit_default_pane(&p.columns, &view, geometry.item_width, minimum, t.details_font_size);
+                }
             }
         }
         layout
@@ -1165,6 +1172,7 @@ impl Browser {
             Some(focus),
             frame,
         )
+        .list_item(index)
         .selected(display_selected)
         .disabled(expected.is_none())
         .description(compare_label.map(str::to_owned))
@@ -1410,8 +1418,11 @@ impl Browser {
             t.view.as_ref().and_then(|view| t.hidden_visibility.deadline(view.ticket, view.query_generation))
         } else { None };
         let current = t.navigation_frame.is_none();
-        let no_matches = current && count == 0 && t.kind == crate::TabKind::Directory
-            && t.options.query.is_some() && crate::host_search_page::status(t).no_matches(t.session.id);
+        // Keep the empty state on the marquee surface so paste, context menu and drop
+        // still work anywhere in an empty folder. Wait for the accepted generation.
+        let settled_empty = current && count == 0 && t.kind == crate::TabKind::Directory
+            && !self.inline_create_visible() && crate::host_search_page::status(t).no_matches(t.session.id);
+        let no_matches = settled_empty && (t.options.query.is_some() || !t.options.filter.is_empty());
         let progress_marker=self.directory_progress_paint.clone();
         let interaction=if current&&crate::interaction_timing::enabled(){t.view.as_ref().map(|v|(v.ticket,v.revision,t.cache.contains_key(&t.top),t.cache.get(&t.top).is_some_and(|r|r.available&&r.entry.details.verification.verified())))}else{None};
         let projection=if current && fm_contracts::directory_timing::enabled(){t.view.as_ref().map(|v|(v.ticket,v.revision,t.total,t.session.directory.clone(),matches!(t.session.state,LoadState::Complete|LoadState::Empty),t.cache.contains_key(&t.top),t.cache.get(&t.top).is_some_and(|r|r.available&&r.entry.details.verification.verified()),t.session.state.clone(),std::time::Instant::now()))}else{None};
@@ -1450,11 +1461,16 @@ impl Browser {
                 });
             }).absolute().size_full())
             .child(list)
+            .when(settled_empty && !no_matches, |surface| {
+                let theme = self.view_presentation_theme(cx);
+                let empty = t.view.as_ref().is_some_and(|v| matches!(v.state, fm_contracts::LoadState::Empty));
+                let hidden = !t.options.show_hidden && t.options.allowed_file_patterns.is_empty();
+                surface.child(crate::search_ui::empty_folder_message(&theme, empty, hidden, frame)
+                    .absolute().size_full())
+            })
             .when(no_matches, |surface| {
                 let theme = self.view_presentation_theme(cx);
-                let caption = crate::host_search_page::status(t).caption(t.session.id);
-                surface.child(crate::search_ui::empty_search_message(&theme,
-                    fm_settings::localization::tr("没有匹配项"), caption, false, frame, true)
+                surface.child(crate::search_ui::no_matches_message(&theme, frame, true, self.empty_filter_recovery(cx))
                     .absolute().size_full())
             })
             .child(canvas({let owner=cx.weak_entity();move|bounds,window,cx|{
@@ -1504,6 +1520,7 @@ impl Browser {
             frame,
         )
         .list()
+        .list_size(count)
         .disabled(!current)
         .into_any_element()
     }

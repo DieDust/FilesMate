@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 // A Search with no query text still has a query scope; encode it as an empty query.
 // Do not mutate panel options or reinterpret this as ordinary directory memory.
 fn search_memory_options(options:&ViewOptions)->ViewOptions{let mut saved=options.clone();if saved.query.is_none(){saved.query=Some(String::new());}saved}
-const MAX_SELECTED:usize=4096;
+const MAX_SELECTED:usize=fm_contracts::VIEW_MEMORY_ITEMS;
 const MEMBER_BYTES:usize=MAX_FRAME_BYTES-4096;
 #[derive(Default)]
 pub(super) struct SelectionState{
@@ -183,7 +183,7 @@ impl Actor{
   if serde_json::to_vec(&files).map_err(error)?.len()+1024>MAX_FRAME_BYTES{return Err("Capture exceeds 1 MiB; no partial operation".into())}Ok(files)
  }
  fn capture_memory_state(&mut self,p:&SearchPanel,fractional_ratio:f32,suspended:bool)->Result<ViewMemory,String>{
-  if p.selection.count>MAX_SELECTED{return Err("Memory exceeds 4096 selected items; no partial snapshot".into())}
+  if p.selection.count>MAX_SELECTED{return Err(fm_contracts::VIEW_MEMORY_CAPACITY.into())}
   let members=if suspended{
    if p.selection.members.len()!=p.selection.count{return Err("Complete inert selection memory unavailable after release".into())}p.selection.members.values().cloned().collect::<Vec<_>>()
   }else{

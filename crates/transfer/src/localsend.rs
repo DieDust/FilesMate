@@ -798,64 +798,20 @@ pub struct OutboundFileItem {
 /// Flatten files and folders into LocalSend v2.1 relative slash paths.
 pub fn collect_outbound_files(sources: &[PathBuf]) -> Result<Vec<OutboundFileItem>, String> {
     let mut out = Vec::new();
-    let mut counter = 1u64;
-    for src in sources {
-        if src.is_file() {
-            let meta = std::fs::metadata(src).map_err(|e| format!("Stat {}: {e}", src.display()))?;
-            let name = src
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| "Invalid filename".to_owned())?
-                .to_owned();
-            out.push(OutboundFileItem {
-                id: format!("f{counter}"),
-                local_path: src.clone(),
-                rel_name: name.clone(),
-                size: meta.len(),
-                mime: guess_mime(&name),
-            });
-            counter += 1;
-        } else if src.is_dir() {
-            let root_name = src
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Folder")
-                .to_owned();
-            walk_dir_recursive(src, &root_name, &mut out, &mut counter)?;
-        }
-    }
+    crate::outbound::walk(sources, false, |local_path, rel_name, meta| {
+        out.push(OutboundFileItem {
+            id: format!("f{}", out.len() + 1),
+            mime: guess_mime(&rel_name),
+            local_path,
+            rel_name,
+            size: meta.len(),
+        });
+        Ok(())
+    })?;
     if out.is_empty() {
-        return Err("No readable files selected for transfer".into());
+        return Err(fm_settings::localization::tr("所选位置没有可发送的文件").into());
     }
     Ok(out)
-}
-
-fn walk_dir_recursive(
-    dir: &Path,
-    prefix: &str,
-    out: &mut Vec<OutboundFileItem>,
-    counter: &mut u64,
-) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("Read dir {}: {e}", dir.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let rel = format!("{prefix}/{name}");
-        if path.is_dir() {
-            walk_dir_recursive(&path, &rel, out, counter)?;
-        } else if path.is_file() {
-            let size = entry.metadata().map_or(0, |m| m.len());
-            out.push(OutboundFileItem {
-                id: format!("f{}", *counter),
-                local_path: path,
-                rel_name: rel.clone(),
-                size,
-                mime: guess_mime(&name),
-            });
-            *counter += 1;
-        }
-    }
-    Ok(())
 }
 
 /// Send files to a LocalSend v2.1 (or FilesMate) peer with live progress & cancel support.

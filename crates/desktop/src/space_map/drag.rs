@@ -11,6 +11,10 @@ pub(crate) struct Source {
     cancel: Cancel,
 }
 impl Source {
+    pub(crate) fn current(&self) -> bool {
+        !self.cancel.is_cancelled() && self.tree.upgrade().is_some()
+    }
+
     /// Called by the common drop preflight worker. Never perform I/O on paint.
     pub(crate) fn capture(&self) -> Result<Vec<LocatedFile>, String> {
         let stale = || tr("文件已更改或不可用，请重新扫描").to_owned();

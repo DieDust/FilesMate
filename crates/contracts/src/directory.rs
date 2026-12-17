@@ -250,6 +250,13 @@ pub struct SelectionSize {
     pub overflow: bool,
 }
 impl SelectionSize {
+    /// The footer may use the same ordinary-file length shown by the list.
+    /// This does not give a snapshot identity, permission to measure folders,
+    /// or authority for a file operation.
+    pub fn has_display_size(details: &EntryDetails, available: bool, is_link: bool) -> bool {
+        available && !is_link && (details.verification.verified()
+            || (details.verification.pending() && details.attributes.is_some_and(|a| a & 0x410 == 0)))
+    }
     pub fn unknown(count: usize) -> Self { Self { unknown_files: count, ..Self::default() } }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

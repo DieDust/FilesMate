@@ -158,6 +158,11 @@ pub struct Layout {
     pub left: f32,
     pub right: f32,
 }
+fn details_text_scale(font: f32) -> f32 {
+    // The default metrics already fit up to 12.5 DIP including cell insets.
+    (1. + (font - 12.5) / 11.).clamp(1., 2.)
+}
+
 impl Layout {
     pub fn column_end(&self) -> f32 {
         self.content_width - self.right
@@ -229,6 +234,71 @@ impl Layout {
         }
         self.content_width = self.cells.iter().map(|(_, w)| w).sum::<f32>() + self.left + self.right;
     }
+    /// At larger text sizes, let the badge and the two timestamps grow together.
+    /// Take the extra width from the automatic name/tag budget, never a saved column.
+    pub fn fit_directory_text(
+        &mut self, configured: &[Column], view: &fm_settings::view_preferences::ViewPreferences,
+        viewport: f32, minimum: f32, font: f32, type_min: f32,
+    ) {
+        use fm_settings::view_preferences::{ViewMode, column_defaults};
+        if configured != column_defaults::LEGACY || view.mode != ViewMode::Details
+            || !view.auto_name_width || view.column_order_customized || !view.column_widths.is_empty()
+            || ![viewport, minimum, font, type_min].iter().all(|x| x.is_finite())
+            || !self.cells.iter().map(|cell| cell.0).eq(column_defaults::DIRECTORY.iter().copied())
+            || (font <= 12.5 && type_min <= self.cells[1].1)
+        {
+            return;
+        }
+        let scale = details_text_scale(font);
+        let available = viewport - self.left - self.right;
+        let type_width = (78. * scale).max(type_min);
+        let size = 76. * scale;
+        let date = 148. * scale;
+        let flexible = available - type_width - size - 2. * date;
+        let name = minimum.clamp(96., 1200.);
+        let tags = (flexible - name).clamp(64. * scale, 136. * scale);
+        let widths = [(flexible - tags).clamp(name, 1200.), type_width, size, date, date, tags];
+        for ((_, width), next) in self.cells.iter_mut().zip(widths) {
+            *width = next;
+        }
+        self.content_width = widths.iter().sum::<f32>() + self.left + self.right;
+    }
+
+    /// Give a search hit enough room for its icon and basename. Location still
+    /// identifies duplicate names, unlike a plain directory's shared path.
+    /// Keep both time columns and allow horizontal scrolling below the minimum.
+    pub fn fit_search_defaults(
+        &mut self, configured: &[Column], view: &fm_settings::view_preferences::ViewPreferences,
+        viewport: f32, minimum: f32, font: f32,
+    ) {
+        use fm_settings::view_preferences::{ViewMode, column_defaults};
+        use Column::*;
+        if configured != column_defaults::LEGACY || view.mode != ViewMode::Details
+            || !view.auto_name_width || view.column_order_customized || !view.column_widths.is_empty()
+            || !viewport.is_finite() || !font.is_finite() || !minimum.is_finite()
+            || !self.cells.iter().map(|cell| cell.0).eq([Name, Location, Type, Size, Modified, Created, Tags])
+        {
+            return;
+        }
+
+        let scale = details_text_scale(font);
+        let name = (minimum + font * 4.).clamp(176., 1200.);
+        let mut widths = [name, 144. * scale, 78. * scale, 76. * scale,
+            148. * scale, 148. * scale, 64. * scale];
+        let available = viewport - self.left - self.right;
+        let extra = (available - widths.iter().sum::<f32>()).max(0.);
+        // Restore the lesser-used columns gradually. Resizing must never take
+        // space back from a name the user could already read.
+        for (index, share, limit) in [(1, 0.30, 260.), (2, 0.05, 100.), (3, 0.04, 88.), (6, 0.20, 176.)] {
+            widths[index] += (extra * share).min((limit * scale - widths[index]).max(0.));
+        }
+        widths[0] = (available - widths[1..].iter().sum::<f32>()).clamp(name, 1200.);
+        for ((_, width), value) in self.cells.iter_mut().zip(widths) {
+            *width = value;
+        }
+        self.content_width = self.left + self.right + widths.iter().sum::<f32>();
+    }
+
     /// The result table is the directory table plus its containing-folder column.
     /// No persistence or extra per-row allocation: preserve unrelated column choices.
     pub fn for_search(directory:&[Column],view:&fm_settings::view_preferences::ViewPreferences,viewport:f32,gap:f32)->Self {
@@ -543,6 +613,75 @@ mod snapshot_display_tests {
         let occupied = s.cells.iter().map(|cell| cell.1).sum::<f32>() + s.left + s.right;
         assert_eq!(s.content_width, occupied);
         assert!(occupied >= 820.);
+    }
+    #[test]
+    fn search_widths_leave_room_for_names_without_cropping_dates_or_losing_columns() {
+        let view = ViewPreferences::default();
+        let mut previous: f32 = 0.;
+        for width in [400., 820., 876., 920., 1120., 1440., 1920.] {
+            let mut layout = Layout::for_search(column_defaults::DIRECTORY, &view, width, 8.);
+            layout.fit_name_minimum(133., width, &view, 8.);
+            layout.fit_search_defaults(column_defaults::LEGACY, &view, width, 133., 12.);
+            assert_eq!(layout.cells.len(), 7);
+            assert!(layout.cells[0].1 >= previous.max(181.));
+            assert!(layout.cells[1].1 >= 144.);
+            assert!(layout.cells[4].1 >= 148. && layout.cells[5].1 >= 148.);
+            if width >= 876. { assert_eq!(layout.content_width, width); }
+            previous = layout.cells[0].1;
+        }
+    }
+    #[test]
+    fn default_window_fits_search_metadata_with_fractional_text_metrics() {
+        let view = ViewPreferences::default();
+        let width = 876.;
+        let mut layout = Layout::for_search(column_defaults::DIRECTORY, &view, width, 8.);
+        layout.fit_search_defaults(column_defaults::LEGACY, &view, width, 133., 12.5);
+        assert!((layout.content_width - width).abs() < 0.01);
+        assert!(layout.cells[0].1 >= 183. && layout.cells[1].1 >= 144.);
+        assert!(layout.cells[4].1 >= 148. && layout.cells[5].1 >= 148.);
+    }
+
+    #[test]
+    fn large_directory_text_balances_dates_badge_and_tags_without_changing_user_widths() {
+        let mut view = ViewPreferences::default();
+        let mut layout = Layout::new(column_defaults::DIRECTORY, &view, 876., 8.);
+        layout.compact_directory_location(&view, 876.);
+        let old = layout.cells.clone();
+        layout.fit_directory_text(column_defaults::LEGACY, &view, 876., 133., 12.5, 76.);
+        assert_eq!(layout.cells, old);
+        for width in [600., 876., 1014., 1440.] {
+            layout.fit_directory_text(column_defaults::LEGACY, &view, width, 178., 17.5, 118.);
+            assert!(layout.cells[0].1 >= 178. && layout.cells[1].1 >= 118.);
+            assert!(layout.cells[3].1 >= 211. && layout.cells[3].1 == layout.cells[4].1);
+            assert!(layout.cells[5].1 >= 90.);
+            assert!(width < 1014. || (layout.content_width - width).abs() < 0.01);
+        }
+        view.set_width(Column::Type, 102.);
+        let mut custom = Layout::new(column_defaults::DIRECTORY, &view, 876., 8.);
+        let old = custom.cells.clone();
+        custom.fit_directory_text(column_defaults::LEGACY, &view, 876., 178., 17.5, 118.);
+        assert_eq!(custom.cells, old);
+    }
+
+    #[test]
+    fn saved_column_choices_and_large_text_are_respected() {
+        let mut view = ViewPreferences::default();
+        let mut layout = Layout::for_search(column_defaults::DIRECTORY, &view, 700., 8.);
+        layout.fit_search_defaults(column_defaults::LEGACY, &view, 700., 155., 18.);
+        assert!(layout.cells[0].1 >= 227. && layout.cells[4].1 >= 222.);
+        assert!(layout.content_width > 700.);
+        for choice in 0..3 {
+            view = ViewPreferences::default();
+            match choice {
+                0 => view.column_order_customized = true,
+                1 => { view.set_width(Column::Size, 133.); }
+                _ => view.auto_name_width = false,
+            }
+            let mut layout = Layout::for_search(column_defaults::DIRECTORY, &view, 860., 8.);
+            let cells = layout.cells.clone();
+            layout.fit_search_defaults(column_defaults::LEGACY, &view, 860., 133., 12.);
+            assert_eq!(layout.cells, cells);
+        }
     }
     #[test] fn local_column_choices_survive_search_without_mutation() {
         let mut p=ViewPreferences::default();p.set_width(Column::Location,233.);

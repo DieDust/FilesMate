@@ -1712,6 +1712,7 @@ dependencies = [
  "bytes",
  "fm-contracts",
  "fm-platform-windows",
+ "fm-settings",
  "futures-util",
  "http",
  "http-body",

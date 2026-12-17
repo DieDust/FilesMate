@@ -218,7 +218,7 @@ mod sorting {
     use fm_contracts::Cancel;
     use fm_index::NativeEntryOrder;
     use sha2::{Digest, Sha256};
-    use std::{cmp::Ordering, collections::BinaryHeap, io::{BufWriter, Write}};
+    use std::{cmp::Ordering, collections::{BinaryHeap, VecDeque}, io::{BufWriter, Write}};
     use tempfile::TempPath;
 
     fn sort_run() -> io::Result<tempfile::NamedTempFile> {
@@ -238,7 +238,23 @@ mod sorting {
     }
 
     const RUN_ENTRIES: usize = 4096;
-    const MERGE_FAN_IN: usize = 32;
+    const MERGE_FAN_IN: usize = 64;
+    const WRITE_BUFFER: usize = 64 * 1024;
+
+    // Each intermediate merge of n runs saves n - 1 readers. Start with
+    // the short tail so a single overflow run doesn't rewrite every row.
+    // The remaining passes are full and older runs are consumed first.
+    fn merge_width(count: usize) -> usize {
+        debug_assert!(count > MERGE_FAN_IN);
+        2 + (count - 2) % (MERGE_FAN_IN - 1)
+    }
+
+    fn check_active(cancel: &Cancel) -> io::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Search cancelled"));
+        }
+        Ok(())
+    }
     pub(in super::super) struct Sorter<'a> {
         order: &'a NativeEntryOrder,
         entries: Vec<Entry>,
@@ -262,7 +278,7 @@ mod sorting {
             self.order.sort_for_storage(&mut self.entries);
             let mut file = sort_run()?;
             {
-                let mut writer = BufWriter::new(file.as_file_mut());
+                let mut writer = BufWriter::with_capacity(WRITE_BUFFER, file.as_file_mut());
                 for entry in self.entries.drain(..) {
                     serde_json::to_writer(&mut writer, &entry)?;
                     writer.write_all(b"\n")?;
@@ -274,6 +290,7 @@ mod sorting {
         }
 
         pub fn finish(mut self, cancel: &Cancel) -> io::Result<Rows> {
+            check_active(cancel)?;
             let descending = self.order.name_direction();
             if self.runs.is_empty() {
                 self.order.sort_for_storage(&mut self.entries);
@@ -290,22 +307,81 @@ mod sorting {
                 return Ok(Rows { inline, names, descending: descending.unwrap_or(false), ..Rows::default() });
             }
             self.flush()?;
-            while self.runs.len() > MERGE_FAN_IN {
-                let mut merged = Vec::new();
-                while !self.runs.is_empty() {
-                    let group = self.runs.drain(..self.runs.len().min(MERGE_FAN_IN)).collect::<Vec<_>>();
-                    let mut file = sort_run()?;
-                    merge(&group, file.as_file_mut(), self.order, cancel, false)?;
-                    merged.push(file.into_temp_path());
-                }
-                self.runs = merged;
+            let mut runs = VecDeque::from(self.runs);
+            while runs.len() > MERGE_FAN_IN {
+                check_active(cancel)?;
+                let width = merge_width(runs.len());
+                let mut group = runs.split_off(runs.len() - width);
+                let mut file = sort_run()?;
+                merge(group.make_contiguous(), file.as_file_mut(), self.order, cancel, false)?;
+                runs.push_front(file.into_temp_path());
             }
+            check_active(cancel)?;
             let mut file = result_file()?;
-            let merged = merge(&self.runs, &mut file, self.order, cancel, true)?;
+            let merged = merge(runs.make_contiguous(), &mut file, self.order, cancel, true)?;
             Ok(Rows { inline: Vec::new(), spill: Some(Arc::new(Spill {
                 reader: Mutex::new(BufReader::new(file)), offsets: merged.offsets,
                 len: merged.len, digest: merged.digest,
             })), names: merged.names.map(Arc::new), descending: descending.unwrap_or(false) })
+        }
+    }
+
+    #[cfg(test)]
+    mod merge_tests {
+        use super::*;
+        use fm_contracts::{FileId, SearchSnapshot, ViewOptions};
+        use fm_query::conditions::SearchQuery;
+
+        #[test]
+        fn short_tail_joins_only_enough_runs_to_fit_the_last_pass() {
+            assert_eq!(merge_width(MERGE_FAN_IN + 1), 2);
+            assert_eq!(merge_width(MERGE_FAN_IN * 2 - 1), MERGE_FAN_IN);
+            for n in MERGE_FAN_IN + 1..=MERGE_FAN_IN * 5 {
+                let first = merge_width(n);
+                assert!((2..=MERGE_FAN_IN).contains(&first));
+                let mut pending = n - first + 1;
+                while pending > MERGE_FAN_IN {
+                    assert_eq!(merge_width(pending), MERGE_FAN_IN);
+                    pending -= MERGE_FAN_IN - 1;
+                }
+                assert_eq!(pending, MERGE_FAN_IN);
+            }
+        }
+
+        #[test]
+        fn overflow_keeps_exact_order_pages_and_ties_and_drops_cancelled_runs() {
+            let options = ViewOptions { search: Some(SearchSnapshot::default()), ..Default::default() };
+            let query = SearchQuery { text: "report".into(), ..Default::default() };
+            let order = fm_index::native_entry_order(&options, &query).unwrap();
+            let mut expected = Vec::new();
+            let mut sorter = Sorter::new(&order);
+            for i in (0..MERGE_FAN_IN * 2 + 3).rev() {
+                let name = format!("测試-report-{}.md", i % 29);
+                let entry = Entry {
+                    file: LocatedFile { id: FileId { volume: 7, object: i as u64 },
+                        path: format!(r"C:\report\{i}\{name}").into() },
+                    name, is_dir: false, is_link: false, size: i as u64, modified_ms: 0,
+                    details: Default::default(),
+                };
+                sorter.push(entry.clone()).unwrap();
+                if i > 0 { sorter.flush().unwrap(); }
+                expected.push(entry);
+            }
+            expected.sort_by(|a, b| order.compare(a, b));
+            let rows = sorter.finish(&Cancel::default()).unwrap();
+            assert_eq!(rows.len(), expected.len());
+            for (i, chunk) in expected.chunks(17).enumerate() {
+                let page = rows.page(i * 17, chunk.len()).unwrap();
+                assert!(page.iter().map(|row| &row.entry).eq(chunk));
+            }
+            let mut cancelled = Sorter::new(&order);
+            cancelled.push(expected[0].clone()).unwrap();
+            cancelled.flush().unwrap();
+            let temp = cancelled.runs[0].to_path_buf();
+            let stop = Cancel::default();
+            stop.cancel();
+            assert!(matches!(cancelled.finish(&stop), Err(e) if e.kind() == io::ErrorKind::Interrupted));
+            assert!(!temp.exists());
         }
     }
 
@@ -354,13 +430,14 @@ mod sorting {
         let mut cursors = Vec::with_capacity(runs.len());
         let mut heads = BinaryHeap::with_capacity(runs.len());
         for (cursor, path) in runs.iter().enumerate() {
+            check_active(cancel)?;
             let mut source = Cursor { reader: BufReader::new(std::fs::File::open(path)?), line: String::new() };
             if let Some(entry) = source.next()? {
                 heads.push(Head { cursor, order, entry });
             }
             cursors.push(source);
         }
-        let mut writer = BufWriter::new(output);
+        let mut writer = BufWriter::with_capacity(WRITE_BUFFER, output);
         let mut offsets = Vec::new();
         let mut len = 0;
         let mut position = 0;
@@ -369,9 +446,7 @@ mod sorting {
         let mut names = (checkpoints && order.name_direction().is_some()).then(name_order::Builder::default);
         let mut previous = None;
         while let Some(head) = heads.pop() {
-            if cancel.is_cancelled() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "Search cancelled"));
-            }
+            check_active(cancel)?;
             if checkpoints && len % CHECKPOINT == 0 { offsets.push(position); }
             buffer.clear();
             serde_json::to_writer(&mut buffer, &head.entry)?;

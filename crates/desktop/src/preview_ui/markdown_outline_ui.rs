@@ -266,7 +266,7 @@ fn rail(controller: &Controller, scroll: &ReadingScroll, theme: &ThemeSnapshot, 
     let run = controller.action(a11y::Kind::Scrollbar, scroll, focus.clone(), None); let press_run = run.clone(); let key_run = run.clone();
     let mouse_focus = focus.clone(); let key_focus = focus.clone();
     let maximum = f32::from(scroll.max_offset().height).max(0.); let value = (-f32::from(scroll.offset().y)).clamp(0., maximum);
-    let mut control = controller.control(a11y::Kind::Scrollbar, "Markdown vertical scrollbar".into(), None);
+    let mut control = controller.control(a11y::Kind::Scrollbar, fm_settings::localization::tr("Markdown 垂直滚动条").into(), None);
     control.range = Some((value as f64, 0., maximum as f64)); control.page = f32::from(scroll.bounds().size.height) as f64;
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default())); let measured = bounds.clone(); let press_bounds = bounds.clone();
     let grab = controller.rail_grab.clone(); let paint_grab = grab.clone(); let press_grab = grab.clone();

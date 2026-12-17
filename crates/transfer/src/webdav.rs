@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::TcpStream,
 };
 use tokio_rustls::TlsConnector;
@@ -57,6 +57,7 @@ fn endpoint_url(endpoint: &WebDavEndpoint, rel_path: &str) -> Result<Url, String
             base_path.push('/');
             base_path.push_str(&utf8_percent_encode(seg, PATH_ENCODE_SET).to_string());
         }
+        if rel_path.ends_with('/') { base_path.push('/'); }
         base.set_path(&base_path);
     }
     Ok(base)
@@ -82,6 +83,16 @@ async fn webdav_request(
     body: Bytes,
     identity: &DeviceIdentity,
 ) -> Result<(StatusCode, Bytes), String> {
+    send_request(endpoint,method,url,extra_headers,Full::new(body),identity).await
+}
+
+async fn send_request<B>(
+    endpoint:&WebDavEndpoint, method:Method,url:&Url, extra_headers:&[(&str,&str)],body:B,
+    identity:&DeviceIdentity,
+)->Result<(StatusCode,Bytes),String>
+where B:http_body::Body<Data=Bytes>+Send+Unpin+'static, B::Error:Into<Box<dyn std::error::Error+Send+Sync>> {
+    let length = body.size_hint().exact().ok_or_else(||"Content-Length".to_string())?;
+    let timeout = if method==Method::PUT {60+length/65536}else{20};
     let host = url
         .host_str()
         .ok_or_else(|| "WebDAV URL 缺少主机名".to_owned())?
@@ -103,16 +114,16 @@ async fn webdav_request(
         .uri(&path_and_query)
         .header(header::HOST, &host_header)
         .header(header::USER_AGENT, "FilesMate-WebDAV/1.0")
-        .header(header::CONTENT_LENGTH, body.len());
+        .header(header::CONTENT_LENGTH, length);
     if let Some(auth) = auth_header(endpoint)? {
         req_b = req_b.header(header::AUTHORIZATION, auth);
     }
     for (k, v) in extra_headers {
         req_b = req_b.header(*k, *v);
     }
-    let req = req_b.body(Full::new(body)).map_err(|e| e.to_string())?;
+    let req = req_b.body(body).map_err(|e| e.to_string())?;
 
-    tokio::time::timeout(Duration::from_secs(20), async move {
+    tokio::time::timeout(Duration::from_secs(timeout), async move {
         let tcp = TcpStream::connect((host.as_str(), port))
             .await
             .map_err(|e| format!("连接 WebDAV {host}:{port} 失败: {e}"))?;
@@ -367,47 +378,9 @@ pub async fn read_preview_bytes(
     Ok(bytes[..bytes.len().min(max_bytes)].to_vec())
 }
 
-pub async fn upload_file<F>(
-    endpoint: &WebDavEndpoint,
-    dest_rel_dir: &str,
-    local_path: &Path,
-    identity: &DeviceIdentity,
-    mut on_progress: F,
-) -> Result<(), String>
-where
-    F: FnMut(u64),
-{
-    let name = local_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| "无效的本地文件名".to_owned())?;
-    let clean = validate_single_name(name)?;
-    let target_rel = if dest_rel_dir.trim().is_empty() {
-        clean
-    } else {
-        format!("{}/{clean}", dest_rel_dir.trim().trim_matches('/'))
-    };
-    let url = endpoint_url(endpoint, &target_rel)?;
-    let mut f = File::open(local_path).await.map_err(|e| e.to_string())?;
-    let mut data = Vec::new();
-    f.read_to_end(&mut data).await.map_err(|e| e.to_string())?;
-    let len = data.len() as u64;
-    let (status, _) = webdav_request(
-        endpoint,
-        Method::PUT,
-        &url,
-        &[("Content-Type", "application/octet-stream")],
-        Bytes::from(data),
-        identity,
-    )
-    .await?;
-    if status.is_success() {
-        on_progress(len);
-        Ok(())
-    } else {
-        Err(format!("WebDAV 上传失败 (HTTP {status})"))
-    }
-}
+#[path = "webdav_upload.rs"]
+mod upload;
+pub(crate) use upload::{ensure_upload_dir, upload_file};
 
 /// Lightweight namespace-agnostic DAV XML PROPFIND parser (`<D:response>`, `<d:response>`, `<response>`).
 pub fn parse_propfind_xml(xml: &str, base_root_path: &str, current_norm: &str) -> Vec<RemoteEntry> {

@@ -3,6 +3,15 @@ use crate::*;
 
 pub const VIEW_MEMORY_SCHEMA: u16 = 1;
 pub const VIEW_MEMORY_ITEMS: usize = 4096;
+/// Only these exact capacity errors allow the workspace autosaver to write a
+/// separate layout-only snapshot. Operations and live captures still fail.
+pub const VIEW_MEMORY_CAPACITY: &str = "会话状态超过4096项/1MiB预算，未截断保存";
+const VIEW_MEMORY_IDENTITIES: &str = "会话状态超过4096身份条目预算，未截断保存";
+const VIEW_MEMORY_ENCODED: &str = "会话编码超过1MiB预算，未截断保存";
+pub fn view_memory_over_capacity(error: &str) -> bool {
+    matches!(error, VIEW_MEMORY_CAPACITY | VIEW_MEMORY_IDENTITIES | VIEW_MEMORY_ENCODED
+        | "Memory exceeds 4096 selected items; no partial snapshot")
+}
 pub const VIEW_MEMORY_BYTES: usize = MAX_FRAME_BYTES - 4096;
 
 /// Legacy LocatedFile JSON remains compatible; unknown roots have an explicit null identity.
@@ -70,7 +79,7 @@ impl ViewMemory {
             return Err(format!("不支持会话快照版本 {}", self.schema));
         }
         if self.selected.len() + self.expanded.len() + self.parents.len() > VIEW_MEMORY_ITEMS {
-            return Err("会话状态超过4096身份条目预算，未截断保存".into());
+            return Err(VIEW_MEMORY_IDENTITIES.into());
         }
         if self.query_scope.is_some_and(|x| x > 2)
             || self.query_scope.is_some() != self.options.query.is_some()
@@ -85,7 +94,7 @@ impl ViewMemory {
         // Reject excessive encoded state before duplicate keys or a full JSON buffer allocate.
         let mut count = EncodedBudget(0);
         serde_json::to_writer(&mut count, self)
-            .map_err(|_| "会话编码超过1MiB预算，未截断保存".to_string())?;
+            .map_err(|_| VIEW_MEMORY_ENCODED.to_string())?;
         for file in std::iter::once(&self.root)
             .chain(self.selected.iter())
             .chain(self.expanded.iter())
@@ -138,7 +147,7 @@ impl ViewMemoryBuilder {
     pub fn push(&mut self, kind: MemoryItems, file: LocatedFile) -> Result<(), String> {
         let size = serde_json::to_vec(&file).map_err(|e| e.to_string())?.len() + 1;
         if self.count >= VIEW_MEMORY_ITEMS || self.bytes + size > VIEW_MEMORY_BYTES {
-            return Err("会话状态超过4096项/1MiB预算，未截断保存".into());
+            return Err(VIEW_MEMORY_CAPACITY.into());
         }
         self.count += 1;
         self.bytes += size;
@@ -191,4 +200,13 @@ impl std::io::Write for EncodedBudget {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn session_limits_never_match_actor_or_operation_errors() {
+    assert!(view_memory_over_capacity(VIEW_MEMORY_CAPACITY));
+    assert!(view_memory_over_capacity(VIEW_MEMORY_ENCODED));
+    assert!(!view_memory_over_capacity("Capture exceeds 1 MiB; no partial operation"));
+    assert!(!view_memory_over_capacity("会话捕获代次/修订已过期或恢复中，未保存旧状态"));
+    assert!(!view_memory_over_capacity(&format!("{VIEW_MEMORY_CAPACITY}: disk error")));
 }

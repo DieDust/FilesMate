@@ -74,14 +74,14 @@ fn quote_sftp(path: &str) -> String {
     format!("\"{}\"", path.replace('"', "\\\""))
 }
 
-fn join_sftp_path(endpoint: &SftpEndpoint, rel_path: &str) -> String {
-    let base = endpoint.default_remote_dir.trim().trim_end_matches('/');
+pub(crate) fn join_sftp_path(endpoint: &SftpEndpoint, rel_path: &str) -> String {
+    let base = endpoint.default_remote_dir.trim();
     let rel = rel_path.trim().trim_matches('/');
     match (base.is_empty(), rel.is_empty()) {
         (true, true) => ".".to_owned(),
         (true, false) => rel.to_owned(),
         (false, true) => base.to_owned(),
-        (false, false) => format!("{base}/{rel}"),
+        (false, false) => format!("{}/{rel}",base.trim_end_matches('/')),
     }
 }
 
@@ -185,29 +185,6 @@ pub async fn download_file(
     Ok(dest)
 }
 
-pub async fn upload_file(
-    endpoint: &SftpEndpoint,
-    dest_rel_dir: &str,
-    local_path: &Path,
-) -> Result<(), String> {
-    let name = local_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| "无效文件名".to_owned())?;
-    let clean = validate_single_name(name)?;
-    let dst = format!(
-        "{}/{}",
-        join_sftp_path(endpoint, dest_rel_dir).trim_end_matches('/'),
-        clean
-    );
-    run_sftp_batch(
-        endpoint,
-        &format!(
-            "put {} {}\n",
-            quote_sftp(&local_path.to_string_lossy()),
-            quote_sftp(&dst)
-        ),
-    )
-    .await?;
-    Ok(())
-}
+#[path = "sftp_upload.rs"]
+mod upload;
+pub(crate) use upload::UploadSession;

@@ -36,7 +36,7 @@ pub fn metadata_cell(cell: Div, column: Column, value: String, theme: &ThemeSnap
     }
     let elide = match column {
         Column::Location | Column::FullPath => Elide::Middle,
-        Column::Modified => Elide::Timestamp,
+        Column::Modified | Column::Created => Elide::Timestamp,
         _ => Elide::Tail,
     };
     cell.child(label(value, theme.details_font_size, elide))

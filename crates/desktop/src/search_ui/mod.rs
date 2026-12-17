@@ -1,5 +1,6 @@
 //! Legacy local filters and quick-search presentation. The host owns results, commands and requests.
 mod filters;
+mod empty_recovery;
 mod instant_ui;
 use crate::instant_filter::{SizeEditor, SizeUnit, DateEditor, DateMode};
 mod command_popups;
@@ -50,7 +51,7 @@ use ::core::prelude::v1::test;
 pub use layout::{Flyout, Surface};
 pub(crate) const QUICK_FILE_LIMIT: usize = 50;
 use layout::{Metrics, QueryGate, format_selected};
-pub(crate) use page::empty_search_message;
+pub(crate) use page::{empty_folder_message, no_matches_message};
 pub use page::{SearchPage, SearchPageAction, SearchPageEvent};
 pub use page_state::{
     PageOpenPlan, PageOpenRequest, PageStatus, ResultIdentity, plan_page_open,
@@ -2067,6 +2068,12 @@ impl SearchPanel {
         self.close_popup(false,cx);
         if return_focus {self.pending_focus=target;}
     }
+    fn reset_filters(&mut self, cx: &mut Context<Self>) {
+        let mut saved = self.snapshot(cx);
+        filters::clear_all(&mut saved);
+        self.restore_draft(saved, false, cx);
+        self.stage_or_submit(cx);
+    }
     fn stage_or_submit(&mut self, cx: &mut Context<Self>) {
         self.debounce=None;
         self.reset_edit_gate(cx);
@@ -2197,12 +2204,7 @@ impl SearchPanel {
             }
             Action::Submit => self.apply(cx),
             Action::Cancel => self.cancel_query(cx),
-            Action::Reset => {
-                let mut saved = self.snapshot(cx);
-                filters::clear_all(&mut saved);
-                self.restore_draft(saved, false, cx);
-                self.stage_or_submit(cx);
-            }
+            Action::Reset => self.reset_filters(cx),
             Action::ClearCurrent(popup) => {
                 self.clear_editor_group(popup,cx);
                 self.stage_or_submit(cx);
@@ -4499,7 +4501,7 @@ impl QuickFeedback {
             Feedback::Limited => (Glyph::Info, "搜索范围暂不完整", None),
             Feedback::Empty => (Glyph::Search,
                 if has_apps { "未找到匹配的文件" } else { "未找到匹配项" },
-                Some(fm_settings::localization::tr("未找到结果，试试其他关键词或减少筛选条件").into())),
+                Some(fm_settings::localization::tr("试试其他关键词或减少筛选条件").into())),
         };
         Self { hint, ..Self::new(glyph, title) }
     }

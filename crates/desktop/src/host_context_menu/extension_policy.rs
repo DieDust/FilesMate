@@ -1,5 +1,36 @@
 //! Filters only the optional FilesMate extension projection, never the native menu.
 use std::collections::BTreeSet;
+fn mixed_parents(files: &[fm_contracts::LocatedFile]) -> bool {
+    files.first().is_some_and(|first| {
+        files
+            .iter()
+            .skip(1)
+            .any(|f| f.path.parent() != first.path.parent())
+    })
+}
+
+pub(super) fn can_retry(files: &[fm_contracts::LocatedFile]) -> bool {
+    !files.is_empty() && files.len() <= super::NATIVE_ITEM_LIMIT && !mixed_parents(files)
+}
+
+pub(super) fn failure_label(
+    files: &[fm_contracts::LocatedFile],
+    timed_out: bool,
+    had_inventory: bool,
+) -> &'static str {
+    if files.len() > super::NATIVE_ITEM_LIMIT {
+        "原生菜单支持 1–64 个所选项目"
+    } else if mixed_parents(files) {
+        "无法打开 Windows 完整菜单（跨目录多选不支持）"
+    } else if timed_out {
+        "context.compact.extensions_timeout"
+    } else if had_inventory {
+        "context.compact.extensions_expired"
+    } else {
+        "context.compact.extension_failed"
+    }
+}
+
 pub fn include(id:u32,submenu:bool,verb:Option<&str>,seen:&mut BTreeSet<u32>)->bool {
     // Submenus have no command identity and often share sentinel IDs.
     if submenu {return true;}
@@ -54,7 +85,7 @@ pub(super) fn snapshot_row(index:usize,entry:&fm_platform_windows::shell_menu::I
 #[cfg(test)]mod checked_projection_tests{
  use super::*;
  #[test]fn native_checked_state_preserves_captured_command_index_and_disabled_state(){
-  let mut e=fm_platform_windows::shell_menu::Item{id:27,label:"Native toggle".into(),enabled:true,checked:true,separator:false,owner_drawn:false,owner_drawn_text:false,canonical_verb:None,icon:None,submenu:false};
+  let mut e=fm_platform_windows::shell_menu::Item{id:27,label:"Native toggle".into(),enabled:true,checked:true,separator:false,owner_drawn:false,owner_drawn_text:false,package_class:None,canonical_verb:None,icon:None,submenu:false};
   let row=snapshot_row(6,&e,true);assert_eq!(row.id,73006);assert!(row.selected&&row.choice&&row.enabled);
   assert!(!snapshot_row(6,&e,false).enabled);e.enabled=false;assert!(!snapshot_row(6,&e,true).enabled);
   e.checked=false;let row=snapshot_row(6,&e,true);assert!(!row.selected&&!row.choice);assert_eq!(row.id,73006);
@@ -107,7 +138,15 @@ impl<'a> CanonicalCommands<'a> {
         let caption = entry.label.replace('&', "").split_whitespace().collect::<Vec<_>>().join(" ");
         let verb = entry.canonical_verb.as_deref().map(str::trim).filter(|verb| !verb.is_empty());
         if let Some(command) = verb.and_then(canonical_guid) {
-            return self.guids.insert((command, entry.submenu, entry.checked, caption));
+            // The same provider can expose its CLSID to IContextMenu and a
+            // different GetCanonicalName to IExplorerCommand. Keep the first
+            // position only when the display state and a real ID agree.
+            let key = |guid| (guid, entry.submenu, entry.checked, caption.clone());
+            let keep = self.guids.insert(key(command));
+            if let Some(class) = entry.package_class.map(u128::from_be_bytes).filter(|c| *c != 0 && *c != command) {
+                return self.guids.insert(key(class)) && keep;
+            }
+            return keep;
         }
         // Classic registrations sometimes omit a verb or give each alias a
         // fresh command ID. Match the complete visible leaf and any disclosed
@@ -160,14 +199,19 @@ pub(super) fn projected_rows<'a>(
     let mut rows = Vec::new();
     let mut needs_native_menu = false;
     let mut commands = CanonicalCommands::default();
+    let mut app_commands = Vec::new();
     for (id, entry) in entries {
         needs_native_menu |= entry.owner_drawn_needs_native_menu();
         if entry.separator {
             rows.push(Item::separator());
         } else if entry.enabled && !entry.label.replace('&', "").trim().is_empty() && commands.include(entry) {
+            if parent.is_none() && !entry.submenu && entry.package_class.is_some() {
+                app_commands.push(rows.len());
+            }
             rows.push(projected_row(id, entry, available, branches, full_menu_actions));
         }
     }
+    distinguish_classic(&mut rows, &app_commands);
     if needs_native_menu && let Some(parent) = parent {
         let id = NATIVE_FALLBACK_FIRST + u64::from(parent);
         full_menu_actions.insert(id);
@@ -179,6 +223,33 @@ pub(super) fn projected_rows<'a>(
     rows
 }
 
+// Titles alone never establish command identity. When both registration
+// paths produce an indistinguishable action, retain both IDs and annotate
+// only the classic row in the existing secondary-text column.
+fn distinguish_classic(rows: &mut [crate::chrome_ui::model::Item], app_commands: &[usize]) {
+    use crate::chrome_ui::model::Kind;
+    if app_commands.is_empty() {
+        return;
+    }
+    let collisions: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(index, row)| {
+            row.kind == Kind::Command
+                && row.shortcut.is_none()
+                && app_commands.binary_search(index).is_err()
+                && app_commands.iter().any(|&app| {
+                    rows[app].label.trim() == row.label.trim() && rows[app].selected == row.selected
+                })
+        })
+        .map(|(i, _)| i)
+        .collect();
+    for index in collisions {
+        rows[index].shortcut =
+            Some(fm_settings::localization::tr("context.compact.classic_extension").into());
+    }
+}
+
 #[cfg(test)]
 mod canonical_command_tests {
     use super::*;
@@ -188,7 +259,7 @@ mod canonical_command_tests {
         Item {
             id, label: "Open with vendor".into(), enabled: true, checked: false,
             separator: false, owner_drawn: false, owner_drawn_text: false,
-            canonical_verb: verb.map(str::to_owned), icon: None, submenu: false,
+            package_class: None, canonical_verb: verb.map(str::to_owned), icon: None, submenu: false,
         }
     }
 
@@ -199,6 +270,22 @@ mod canonical_command_tests {
         let packaged = command(8, Some("packaged:1fa0e654c9f24a1f9800b9a75d744b01"));
         assert!(seen.include(&classic));
         assert!(!seen.include(&packaged));
+    }
+
+    #[test]
+    fn a_package_can_report_both_its_class_and_a_different_command_guid() {
+        let mut packaged = command(0, Some("packaged:aabbccdd0033445566778899aabbccdd"));
+        packaged.package_class = Some(0x12345678_1111_4444_8888_000000000011u128.to_be_bytes());
+        let classic = command(6, Some("{12345678-1111-4444-8888-000000000011}"));
+        let mut seen = CanonicalCommands::default();
+        assert!(seen.include(&packaged));
+        assert!(!seen.include(&classic));
+        let mut different = classic.clone();
+        different.label.push('2');
+        assert!(seen.include(&different));
+        let mut reverse = CanonicalCommands::default();
+        assert!(reverse.include(&classic));
+        assert!(!reverse.include(&packaged));
     }
 
     #[test]
@@ -216,6 +303,43 @@ mod canonical_command_tests {
             assert!(seen.include(item));
         }
         assert_eq!(canonical_guid("packaged:{aabbccdd--0033-4455-6677-8899aabbccdd}"), None);
+    }
+
+    #[test]
+    fn a_same_title_classic_extension_stays_addressable_and_distinguishable() {
+        let legacy = command(22, None);
+        let mut packaged = command(21, Some("packaged:00000000000000000000000000000001"));
+        packaged.package_class = Some(1u128.to_be_bytes());
+        let render = |p: &Item, c: &Item| {
+            projected_rows(
+                [(0, p), (1, c)].into_iter(),
+                None,
+                true,
+                &Default::default(),
+                &mut BTreeSet::new(),
+            )
+        };
+        for (rows, index) in [
+            (render(&packaged, &legacy), 1),
+            (render(&legacy, &packaged), 0),
+        ] {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].label, rows[1].label);
+            assert_ne!(rows[0].id, rows[1].id);
+            assert!(
+                rows[index]
+                    .shortcut
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert!(rows[1 - index].shortcut.is_none());
+        }
+        packaged.label.push('!');
+        assert!(
+            render(&packaged, &legacy)
+                .iter()
+                .all(|row| row.shortcut.is_none())
+        );
     }
 
     #[test]
@@ -274,6 +398,7 @@ pub(super) fn shell_row_icons(
     pinned: &super::pinned::Pinned,
     native_keys: &std::collections::BTreeMap<u64, String>,
     preferences: &fm_settings::Preferences,
+    cache: &crate::shell_ui::context_menu::editor::library_icons::ArtworkCache,
 ) -> Option<crate::chrome_ui::menu::RowIcon> {
     use crate::chrome_ui::model::Kind;
     use gpui::{ObjectFit, img, prelude::*};
@@ -283,11 +408,9 @@ pub(super) fn shell_row_icons(
     let descendants = branches.values().flat_map(|branch| branch.items.iter().map(|(node, entry)| (*node, entry)));
     let mut images = BTreeMap::new();
     for (node, item) in roots.chain(descendants) {
-        let Some(icon) = item.icon.as_ref().filter(|icon| icon.valid()) else { continue; };
-        let pixels = fm_application::PreviewPixels {
-            width: icon.width, height: icon.height, bgra: icon.bgra.clone(),
-        };
-        images.insert(7_970_000 + u64::from(node), crate::preview_window::render_image(pixels));
+        if let Some(image) = item.icon.as_ref().and_then(|icon| cache.image(icon)) {
+            images.insert(PROJECTED_FIRST + u64::from(node), image);
+        }
     }
     for row in rows {
         let source = match pinned.routes.get(&row.id) {
@@ -300,7 +423,7 @@ pub(super) fn shell_row_icons(
         };
         let image = source.and_then(|id| images.get(&id)).cloned().or_else(|| {
             let key = native_keys.get(&row.id)?;
-            crate::shell_ui::context_menu::editor::library_icons::image(preferences, key)
+            cache.saved(preferences, key)
         });
         if let Some(image) = image {
             images.insert(row.id, image);

@@ -5,9 +5,9 @@
 <p align="center">用 Rust 编写的 Windows 11 x64 开源文件管理器</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Rust-Polish408-Upgrade-x64.exe">安装版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Polish408-Portable-x64.zip">便携版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261216.polish408.md#简体中文">更新日志</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Rust-Polish410-Upgrade-x64.exe">安装版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Polish410-Portable-x64.zip">便携版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261217.polish410.md#简体中文">更新日志</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a> ·
   <a href="#下载与构建">构建指南</a>
 </p>
@@ -149,7 +149,7 @@
 </tr>
 </table>
 
-电脑上追加文件后，手机网页会自动更新，无需重新扫码。传输卡片显示进度，完成后可在 **操作记录** 中查看结果。
+电脑上追加文件后，手机网页会自动更新，无需重新扫码。传输卡片显示进度，完成后可在 **操作记录** 中查看结果。文件多时，可以在手机上翻页、跳到指定页，或一次下载全部文件的 ZIP 压缩包。
 
 ## 内置皮肤
 
@@ -259,7 +259,7 @@
 </table>
 
 - **拖放落点**　拖到高亮的文件夹时存进该文件夹，拖到列表留白处则存入当前目录。
-- **连接设备与服务器**　在快传窗口点 **＋** 添加固定 IP、WebDAV 或 SFTP 服务器。连接后可在远端分栏中浏览和传输文件。
+- **连接设备与服务器**　在快传窗口点 **＋** 添加固定 IP、WebDAV 或 SFTP 服务器。连接后可在远端分栏中浏览和传输文件。上传文件夹时会保留子目录。目标位置已有同名文件时，新文件会自动加上序号，例如 `报告 (2).pdf`，原文件保留。
 - **远程路径**　右键点击远程地址栏可复制、编辑路径，或选择「粘贴并转向」。长路径在窄栏中省略中间部分，复制时仍得到完整路径。
 
 ## 菜单、书签与标签
@@ -391,7 +391,7 @@ FilesMate 不内置 AI，也不会自动为客户端添加配置。需要时，�
 
 FilesMate 使用 Rust 开发，通过 GPUI 提供 GPU 加速界面。
 
-[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261216.polish408.md#简体中文)
+[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261217.polish410.md#简体中文)
 
 ## 致谢
 

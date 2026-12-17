@@ -275,16 +275,16 @@ pub(crate) fn segment_handle(tab: &Tab, position: usize, label: String, segment:
     let kind = page.kind;
     let target = TabNameTarget { group, pane: Some(pane) };
     // Click selects the pane on release. Activating it on press would rebuild the drag handle.
-    let hint = label.clone();
-    let hint_theme = theme.clone();
+    let segment_label = move |browser: &Browser, cx: &App| {
+        let tab = browser.tabs.iter().find(|tab| tab.session.id == group)?;
+        group_labels(tab, cx).into_iter().nth(position).map(|(name, _)| name)
+    };
     let base = segment
         .on_mouse_down(MouseButton::Right, cx.listener(move |browser, event: &MouseDownEvent, w, cx| {
             browser.tab_context_for_target(Some(target), event.position, w, cx);
             cx.stop_propagation();
         }))
-        .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
-            text: hint.clone(), theme: hint_theme.clone(),
-        }).into())
+        .tooltip(crate::tab_hint::live(cx.weak_entity(), segment_label))
         .on_click(cx.listener(move |browser, event: &ClickEvent, _, cx| {
             if event.standard_click() && browser.activate_page_host(group, cx) {
                 if let Some((_, slot)) = self::slot(browser, group, pane, cx) {
@@ -303,15 +303,16 @@ pub(crate) fn segment_handle(tab: &Tab, position: usize, label: String, segment:
     let tooltip = fm_settings::localization::format("关闭分栏 {name}", &[("name", label.clone())]);
     let close_action: semantic::Command = Rc::new(move |s, cx| close_segment(s, group, pane, cx));
     let click = close_action.clone();
-    let hover_theme = theme.clone();
-    let hover_title = tooltip.clone();
     let close = semantic::element(
         div().id(("close-pane-segment", pane.session)).size(px(16.)).flex_none()
             .flex().items_center().justify_center().rounded_sm().cursor_pointer().opacity(0.)
             .group_hover("pane-segment", |d| d.opacity(1.))
             .hover(|d| d.bg(ui_style::command_hover_surface(&theme, false)))
             .child(ui_style::glyph(crate::ui_catalog::Glyph::Close, 9., theme.muted))
-            .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hover_title.clone(), theme: hover_theme.clone() }).into())
+            .tooltip(crate::tab_hint::live(cx.weak_entity(), move |browser, cx| {
+                let name = segment_label(browser, cx)?;
+                Some(fm_settings::localization::format("关闭分栏 {name}", &[("name", name)]))
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
                 if event.standard_click() { click(s, cx); }

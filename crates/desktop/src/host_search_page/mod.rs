@@ -644,7 +644,8 @@ impl Browser {
             presentation.query_generation = view.query_generation;
             presentation.state = &view.state;
         }
-        SearchPage::render_in_frame(&binding.editor, frame, body, empty_header, presentation, window, cx)
+        let recovery = self.empty_filter_recovery(cx);
+        SearchPage::render_in_frame(&binding.editor, frame, body, empty_header, presentation, recovery, window, cx)
             .into_any_element()
     }
     /// Apply only ordering to the live actor options. The shared query Input is also the

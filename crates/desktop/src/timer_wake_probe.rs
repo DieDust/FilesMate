@@ -3,6 +3,12 @@ use std::{future::{Future, poll_fn}, pin::pin,
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}},
     task::{Context, Wake, Waker}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
+/// Keep the same 25 ms overrun allowance for both the interactive
+/// and idle timer. The scheduled idle interval is itself not a delay.
+pub(crate) fn late_drain(requested: Duration, elapsed: Duration) -> bool {
+    elapsed.saturating_sub(requested) >= Duration::from_millis(25)
+}
+
 const LIMIT: u64 = 8192;
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -117,6 +123,19 @@ pub(crate) fn flush() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn late_drain_tracks_the_scheduled_interval() {
+        let ms = std::time::Duration::from_millis;
+        for requested in [25, 250, 500] {
+            for tolerance in [0, 14, 24] {
+                assert!(!super::late_drain(ms(requested), ms(requested + tolerance)));
+            }
+            assert!(super::late_drain(ms(requested), ms(requested + 25)));
+            assert!(super::late_drain(ms(requested), ms(requested + 1000)));
+            assert!(!super::late_drain(ms(requested), ms(1)));
+        }
+    }
+
     use super::*;
     use std::{future::{pending, ready}, sync::atomic::AtomicUsize, task::Poll};
     #[derive(Default)] struct Count(AtomicUsize);

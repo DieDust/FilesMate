@@ -3,6 +3,20 @@
 pub struct Totals {pub bytes:u64,pub known:usize,pub unknown_files:usize,pub unknown_folders:usize,pub pending:usize,pub overflow:bool}
 impl Totals {
     pub fn add(&mut self,bytes:u64){if let Some(total)=self.bytes.checked_add(bytes){self.bytes=total;}else{self.overflow=true;}}
+    /// Pending and unknown folders are disjoint. A previous measurement
+    /// must not be shown as the new value during a fresh measurement.
+    pub fn folder(&mut self, measuring: bool, measured: Option<(u64, bool)>) {
+        if measuring {
+            self.pending += 1;
+            self.unknown_folders = self.unknown_folders.saturating_sub(1);
+        } else if let Some((bytes, complete)) = measured {
+            self.add(bytes);
+            self.known += 1;
+            if complete {
+                self.unknown_folders = self.unknown_folders.saturating_sub(1);
+            }
+        }
+    }
     pub fn label(&self,format:impl Fn(u64)->String)->String {
         let incomplete=self.unknown_files+self.unknown_folders+self.pending>0;
         let mut parts=Vec::new();
@@ -19,6 +33,16 @@ impl Totals {
  #[test] fn selected_empty_file_is_real_zero(){assert_eq!(Totals{known:1,..Default::default()}.label(bytes),"选中大小 0 B");}
  #[test] fn unmeasured_folder_never_claims_zero(){let text=Totals{unknown_folders:1,..Default::default()}.label(bytes);assert!(!text.contains("0 B"));assert!(text.contains("未完整统计"));}
  #[test] fn mixed_and_pending_totals_are_explicit(){let text=Totals{bytes:37,known:1,unknown_files:2,unknown_folders:1,pending:1,..Default::default()}.label(bytes);assert!(text.starts_with("已知大小 37 B"));assert!(text.contains("2 项大小待核实"));assert!(text.contains("统计中"));}
+ #[test] fn pending_folder_is_not_also_reported_as_unknown_or_as_an_old_total() {
+    let mut t = Totals { unknown_folders: 3, ..Default::default() };
+    t.folder(true, Some((777, true)));
+    t.folder(false, Some((3, true)));
+    t.folder(false, Some((5, false)));
+    assert_eq!((t.unknown_folders, t.pending, t.known, t.bytes), (1, 1, 2, 8));
+    let mut t = Totals { unknown_folders: 1, ..Default::default() };
+    t.folder(true, None);
+    assert_eq!(t.label(bytes), "1 个文件夹统计中…");
+ }
  #[test] fn overflow_cannot_wrap(){let mut total=Totals{bytes:u64::MAX,known:2,..Default::default()};total.add(1);assert!(total.overflow);assert_eq!(total.label(bytes),"选中大小超出显示范围");}
 }
 

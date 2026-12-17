@@ -27,6 +27,12 @@ pub struct ExternalEffects {
 }
 #[derive(Clone,Debug,Default)]
 pub struct ProjectedBranch {pub items:Vec<(u32,shell_menu::Item)>,pub truncated:bool,pub error:bool}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PartialInventory {
+    Packages,
+    Classic,
+}
+
 pub struct Controller {
     branches:std::collections::BTreeMap<u32,ProjectedBranch>,
     expanding:std::collections::BTreeSet<u32>,
@@ -36,7 +42,10 @@ pub struct Controller {
     token: u64,
     phase: Phase,
     snapshot: Option<Snapshot>,
-    classic_only: bool,
+    partial: Option<PartialInventory>,
+    // Static package branches came with the inventory. Only an explicit
+    // dynamic expansion has initialized third-party Shell state.
+    dynamic_expansion: bool,
     selected: Option<u32>,
     selected_new_folder: bool,
     effects: ExternalEffects,
@@ -51,7 +60,8 @@ impl Default for Controller {
             token: 0,
             phase: Phase::Closed,
             snapshot: None,
-            classic_only: false,
+            partial: None,
+            dynamic_expansion: false,
             selected: None,
             selected_new_folder: false,
             effects: ExternalEffects::default(),
@@ -66,7 +76,10 @@ impl Controller {
         self.snapshot.as_ref()
     }
     pub fn inventory_pending(&self) -> bool {
-        self.classic_only || self.phase == Phase::Constructing
+        self.partial.is_some() || self.phase == Phase::Constructing
+    }
+    pub fn package_preview(&self) -> bool {
+        self.partial == Some(PartialInventory::Packages)
     }
     pub fn branches(&self)->&std::collections::BTreeMap<u32,ProjectedBranch>{&self.branches}
     pub fn expansion_pending(&self) -> bool { !self.expanding.is_empty() }
@@ -80,7 +93,8 @@ impl Controller {
         if self.branches.contains_key(&node)||self.expanding.contains(&node){return Ok(());}
         let item=self.projected_item(node).ok_or("Unknown projected entry")?;
         if !item.enabled||!item.submenu{return Err("Unavailable submenu".into());}
-        self.session.as_ref().ok_or("Missing session")?.expand(node)?;self.expanding.insert(node);Ok(())
+        self.session.as_ref().ok_or("Missing session")?.expand(node)?;self.dynamic_expansion = true;
+        self.expanding.insert(node);Ok(())
     }
     pub fn choose_projected(&mut self,current:Binding,node:u32)->Result<(),String>{
         self.require_binding(current)?;
@@ -108,7 +122,7 @@ impl Controller {
     pub fn park_for_reopen(&mut self, binding: Binding) -> Option<Instant> {
         if self.binding != Some(binding) || binding.menu_generation == 0
             || !matches!(self.phase, Phase::Constructing | Phase::Ready)
-            || self.selected.is_some() || !self.branches.is_empty() || !self.expanding.is_empty()
+            || self.selected.is_some() || self.dynamic_expansion || !self.expanding.is_empty()
             || self.effects.files_may_have_changed
             || self.session.as_ref().is_none_or(|session| !session.is_interactive() || session.is_stopped())
         {
@@ -130,7 +144,7 @@ impl Controller {
             || !matches!(self.phase, Phase::Constructing | Phase::Ready)
             || prepared.owner != current.owner || prepared.ticket != current.ticket
             || prepared.query_generation != current.query_generation || prepared.revision > current.revision
-            || self.selected.is_some() || !self.branches.is_empty()
+            || self.selected.is_some() || self.dynamic_expansion
         {
             return false;
         }
@@ -182,7 +196,8 @@ impl Controller {
         self.phase = Phase::Constructing;
         self.branches.clear();self.expanding.clear();
         self.snapshot = None;
-        self.classic_only = false;
+        self.partial = None;
+        self.dynamic_expansion = false;
         self.selected = None;
         self.selected_new_folder = false;
         self.effects = ExternalEffects::default();
@@ -255,7 +270,8 @@ impl Controller {
         }
         self.branches.clear();self.expanding.clear();
         self.snapshot = None;
-        self.classic_only = false;
+        self.partial = None;
+        self.dynamic_expansion = false;
         self.selected = None;
         self.selected_new_folder = false;
         if !matches!(
@@ -299,25 +315,66 @@ impl Controller {
         }
         received
     }
+    fn reject_inventory(&mut self) {
+        self.close();
+        self.phase = Phase::Failed("Windows changed the menu during inventory".into());
+    }
     fn accept(&mut self, event: &Event) {
         if event.token() != self.token {
             return;
         }
         match event {
-            Event::ClassicReady(snapshot) | Event::Ready(snapshot) if self.phase == Phase::Constructing => {
-                self.classic_only = matches!(event, Event::ClassicReady(_));
-                self.snapshot = Some(snapshot.clone());
-                self.phase = Phase::Ready;
-            }
-            Event::Ready(snapshot) if self.classic_only && matches!(self.phase, Phase::Ready | Phase::Showing) => {
-                self.classic_only = false;
-                if self.snapshot.as_ref().is_some_and(|base| snapshot.items.starts_with(&base.items)
-                    && snapshot.allocated_commands >= base.allocated_commands)
+            Event::PackagedReady(snapshot, groups)
+                if self.phase == Phase::Constructing
+                    || self.package_preview() && matches!(self.phase, Phase::Ready | Phase::Showing) =>
+            {
+                // The client admitted an append-only preview. Preserve a
+                // pending choice and the keys of every already visible row.
+                if let Some(old) = &self.snapshot
+                    && (!snapshot.items.starts_with(&old.items)
+                        || snapshot.items.len() <= old.items.len()
+                        || self.branches.len() > groups.len()
+                        || !self.branches.iter().zip(groups).all(|((root, branch), group)| {
+                            *root == group.root && branch.items == group.items
+                        }))
                 {
-                    self.snapshot = Some(snapshot.clone());
-                } else {
-                    self.close();
-                    self.phase = Phase::Failed("Windows changed the menu during inventory".into());
+                    self.reject_inventory();
+                    return;
+                }
+                for branch in groups {
+                    self.branches.entry(branch.root).or_insert_with(|| ProjectedBranch {
+                        items: branch.items.clone(),
+                        ..Default::default()
+                    });
+                }
+                self.partial = Some(PartialInventory::Packages);
+                self.snapshot = Some(snapshot.clone());
+                if self.phase == Phase::Constructing {
+                    self.phase = Phase::Ready;
+                }
+            }
+            Event::ClassicReady(snapshot) | Event::Ready(snapshot)
+                if self.phase == Phase::Constructing
+                    || self.partial.is_some() && matches!(self.phase, Phase::Ready | Phase::Showing) =>
+            {
+                let valid = match self.partial {
+                    None => true,
+                    Some(PartialInventory::Packages) => self.snapshot.as_ref()
+                        .is_some_and(|base| snapshot.binds_package_preview(base)),
+                    Some(PartialInventory::Classic) => matches!(event, Event::Ready(_))
+                        && self.snapshot.as_ref().is_some_and(|base| {
+                            snapshot.items.starts_with(&base.items)
+                                && snapshot.allocated_commands >= base.allocated_commands
+                        }),
+                };
+                if !valid {
+                    self.reject_inventory();
+                    return;
+                }
+                self.partial = matches!(event, Event::ClassicReady(_)).then_some(PartialInventory::Classic);
+                self.snapshot = Some(snapshot.clone());
+                if self.phase == Phase::Constructing {
+                    self.phase = Phase::Ready;
                 }
             }
             Event::Expanded {node,items,truncated,..} if self.phase==Phase::Ready && items.iter().all(|(id,_)|self.projected_item(*id).is_none()) && self.expanding.remove(node) => {
@@ -330,7 +387,7 @@ impl Controller {
                 offset,
                 native_new_folder,
                 ..
-            } if self.phase == Phase::Showing => {
+            } if self.phase == Phase::Showing && !self.package_preview() => {
                 self.selected = Some(*offset);
                 self.selected_new_folder = *native_new_folder;
                 self.phase = Phase::AwaitingAuthorization;
@@ -397,12 +454,157 @@ mod tests {
             native_required: true,
         })
     }
+    fn package_frame() -> Event {
+        let Event::Ready(mut snapshot) = ready() else { unreachable!() };
+        snapshot.allocated_commands = 0;
+        snapshot.context_menu2 = false;
+        snapshot.context_menu3 = false;
+        let mut row = shell_menu::Item {
+            id: 0, label: "Extension".into(), enabled: true, checked: false, separator: false,
+            owner_drawn: false, owner_drawn_text: false, package_class: None, canonical_verb: Some(format!("packaged:{:032x}", 1)),
+            icon: None, submenu: true,
+        };
+        snapshot.items.push(row.clone());
+        snapshot.total_top_level = 1;
+        row.label = "Compress".into();
+        row.canonical_verb = None;
+        row.submenu = false;
+        Event::PackagedReady(snapshot, vec![shell_menu::PackageBranch { root: 0, items: vec![(128, row)] }])
+    }
+
+    #[test]
+    fn static_package_branches_are_ready_while_native_discovery_runs() {
+        let mut live = controller();
+        let preview = package_frame();
+        live.accept(&preview);
+        assert!(live.inventory_pending() && live.package_preview());
+        assert_eq!(live.phase(), &Phase::Ready);
+        assert_eq!(live.projected_item(128).unwrap().label, "Compress");
+        assert!(live.expand(binding(), 0).is_ok());
+        assert!(!live.dynamic_expansion);
+        let Event::PackagedReady(mut next, groups) = preview else { unreachable!() };
+        let mut second = next.items[0].clone();
+        second.canonical_verb = Some(format!("packaged:{:032x}", 2));
+        next.items.push(second);
+        next.total_top_level = 2;
+        live.phase = Phase::Showing;
+        live.accept(&Event::PackagedReady(next.clone(), groups));
+        live.accept(&Event::Selected { token: 11, offset: 7, native_new_folder: false });
+        assert_eq!(live.phase(), &Phase::Showing);
+        assert!(live.selected.is_none());
+        next.allocated_commands = 12;
+        next.items[0].id = 28;
+        live.accept(&Event::ClassicReady(next.clone()));
+        assert!(live.inventory_pending() && !live.package_preview());
+        live.accept(&Event::Ready(next));
+        assert!(!live.inventory_pending());
+        assert_eq!(live.phase(), &Phase::Showing);
+        assert_eq!(live.projected_item(128).unwrap().label, "Compress");
+        live.accept(&Event::Selected { token: 11, offset: 7, native_new_folder: false });
+        assert_eq!(live.phase(), &Phase::AwaitingAuthorization);
+        assert_eq!(live.selected, Some(7));
+        assert_eq!(live.effects(), ExternalEffects::default());
+    }
+
+    #[test]
+    fn later_batches_preserve_the_pending_choice_and_all_earlier_submenus() {
+        for tamper in [false, true] {
+            let Event::PackagedReady(mut snapshot, mut groups) = package_frame() else {
+                unreachable!()
+            };
+            let mut live = controller();
+            live.accept(&package_frame());
+            live.phase = Phase::Showing;
+            for i in 1..=2u32 {
+                let mut root = snapshot.items[0].clone();
+                root.label = format!("Extension {i}");
+                root.canonical_verb = Some(format!("packaged:{:032x}", 1 + i));
+                snapshot.items.push(root);
+                snapshot.total_top_level += 1;
+                let mut row = groups[0].items[0].1.clone();
+                row.label = format!("Compress {i}");
+                groups.push(shell_menu::PackageBranch {
+                    root: i,
+                    items: vec![(128 + i, row)],
+                });
+                if i == 2 && tamper {
+                    groups[1].items[0].1.enabled = false;
+                }
+                live.accept(&Event::PackagedReady(snapshot.clone(), groups.clone()));
+            }
+            if tamper {
+                assert!(matches!(live.phase(), Phase::Failed(_)));
+                assert!(live.branches().is_empty() && live.snapshot().is_none());
+            } else {
+                assert_eq!(live.phase(), &Phase::Showing);
+                assert!(live.package_preview() && live.inventory_pending());
+                snapshot.allocated_commands = 10;
+                live.accept(&Event::Ready(snapshot));
+                assert_eq!(live.phase(), &Phase::Showing);
+                assert!(!live.inventory_pending());
+                for (key, name) in [(128, "Compress"), (129, "Compress 1"), (130, "Compress 2")] {
+                    assert_eq!(live.projected_item(key).unwrap().label, name);
+                }
+                live.accept(&Event::Selected {
+                    token: 11,
+                    offset: 7,
+                    native_new_folder: false,
+                });
+                assert_eq!(live.phase(), &Phase::AwaitingAuthorization);
+                assert_eq!(live.selected, Some(7));
+            }
+            assert_eq!(live.effects(), ExternalEffects::default());
+        }
+    }
+
+    #[test]
+    fn early_package_cannot_be_replaced_or_rebound_on_completion() {
+        for what in 0..4 {
+            let mut live = controller();
+            live.accept(&package_frame());
+            let Event::PackagedReady(mut full, mut groups) = package_frame() else { unreachable!() };
+            if what == 3 {
+                let mut second = full.items[0].clone();
+                second.label.push('2');
+                full.items.push(second);
+                full.total_top_level += 1;
+                groups[0].items[0].0 = 129;
+                live.accept(&Event::PackagedReady(full, groups));
+            } else {
+                match what {
+                    0 => full.items[0].label.push('x'),
+                    1 => full.items[0].enabled = false,
+                    _ => full.items[0].canonical_verb = Some(format!("packaged:{:032x}", 2)),
+                }
+                live.accept(&Event::Ready(full));
+            }
+            assert!(matches!(live.phase(), Phase::Failed(_)));
+            assert!(live.snapshot().is_none());
+            assert!(live.branches().is_empty());
+            assert_eq!(live.effects(), ExternalEffects::default());
+        }
+    }
+
+    #[test]
+    fn only_pristine_inventories_can_be_adopted_for_the_verified_target() {
+        let mut live = controller();
+        live.accept(&package_frame());
+        live.binding = Some(Binding { menu_generation: 0, ..binding() });
+        live.dynamic_expansion = true;
+        assert!(!live.adopt_prepared(binding()));
+        live.dynamic_expansion = false;
+        assert!(live.adopt_prepared(binding()));
+        live.close();
+        assert!(!live.inventory_pending());
+        assert!(live.branches().is_empty());
+    }
+
     #[test]
     fn packaged_inventory_extends_the_live_classic_ids() {
         let Event::Ready(mut original) = ready() else { unreachable!() };
         let item = |id, label: &str| shell_menu::Item {
             id, label: label.into(), enabled: true, checked: false, separator: false,
-            owner_drawn: false, owner_drawn_text: false, canonical_verb: None,
+            owner_drawn: false, owner_drawn_text: false, package_class: None, canonical_verb: None,
             icon: None, submenu: false,
         };
         original.items.push(item(1, "Classic"));

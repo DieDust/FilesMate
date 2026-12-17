@@ -77,6 +77,8 @@ pub struct MenuView {
     pub stable_root_position:bool,
     stable_root:Option<(Point<Pixels>,(f32,f32),Rect)>,
     stable_children: Vec<(u64, Rect, bool)>,
+    pub(crate) progressive_owner: Option<u64>,
+    extension_anchor: Option<refresh::ExtensionAnchor>,
     navigation_active:bool,
     pointer_tracking:bool,
     pub heading:Option<(String,Option<String>)>,
@@ -201,6 +203,8 @@ impl MenuView {
             stable_root_position:false,
             stable_root:None,
             stable_children: Vec::new(),
+            progressive_owner: None,
+            extension_anchor: None,
             navigation_active:false,
             pointer_tracking:false,
             heading:None,
@@ -312,6 +316,7 @@ impl MenuView {
     }
     pub(crate) fn enable_context_filter(&mut self, theme: Entity<ThemeSnapshot>, cx: &mut Context<Self>) {
         if self.filter.is_none() {
+            self.restore_extension_order();
             self.context_filter = true;
             self.enable_named_filter(theme, "commands.search", "commands.empty", cx);
             self.navigation.reset(&self.model);
@@ -332,6 +337,9 @@ impl MenuView {
         self.root_layout = RootLayout::Commands;
         self.anchor = anchor;
         self.stable_root = None;
+        self.stable_children.clear();
+        self.progressive_owner = None;
+        self.extension_anchor = None;
         self.filter = None;
         self.source_model = None;
         self.filter_text.clear();
@@ -354,6 +362,9 @@ impl MenuView {
     pub fn replace_commands(&mut self, model: Model, icons: BTreeMap<u64, Icon>, cx: &mut Context<Self>) {
         self.model = model;
         self.icons = icons;
+        self.progressive_owner = None;
+        self.extension_anchor = None;
+        self.stable_children.clear();
         self.deferred_hover=None;self.aim.reset();
         self.pointer_tracking=false;
         self.navigation.reset(&self.model);
@@ -381,13 +392,21 @@ impl MenuView {
     /// Keep keyboard identity and scroll handles, but do not append late extensions
     /// after Properties or retain removed/filtered commands as grey duplicates.
     pub fn replace_context_commands(&mut self, model:Model, icons:BTreeMap<u64,Icon>, cx:&mut Context<Self>) {
-        let model = if self.context_filter {
+        let mut model = if self.context_filter {
             let filtered = filtered_context(&model, &self.filter_text);
             self.source_model = Some(model);
             filtered
         } else { model };
         if self.model.items != model.items || self.model.quick != model.quick {
-            self.navigation = refresh::retain_navigation(&self.model, &model, &self.navigation);
+            self.deferred_hover = None;
+            self.extension_anchor = self.anchor_extension_refresh(&mut model);
+            let navigation = refresh::retain_navigation(&self.model, &model, &self.navigation);
+            if self.stable_root_position && let Some(level) = refresh::first_collapsed_panel(
+                &self.model, &model, &self.navigation.branch, &navigation.branch,
+            ) {
+                self.stable_children.truncate(level);
+            }
+            self.navigation = navigation;
             self.model = model;
             self.rows.borrow_mut().clear();
         }
@@ -806,7 +825,7 @@ impl MenuView {
                     choice: item.choice,
                     submenu: matches!(item.kind, Kind::Submenu(_)),
                     heading: item.kind == Kind::Heading,
-                    description: item.disabled_reason.clone(),
+                    description: item.disabled_reason.clone().or_else(|| item.shortcut.clone()),
                     focus,
                 },
             ),
@@ -1244,6 +1263,12 @@ impl Render for MenuView {
             // Escape may arrive through the host action and remove a focused child.
             window.focus(&self.focus_handle(cx));
         }
+        if self.extension_anchor.as_ref().is_some_and(|anchor| {
+            self.navigation.branch.first().and_then(|i| self.model.items.get(*i))
+                .is_none_or(|item| item.id != anchor.owner)
+        }) {
+            self.restore_extension_order();
+        }
         self.sync_accessibility_focus(window);
         let hover_sample = self.hover_probe.take();
         let viewport = (
@@ -1313,8 +1338,21 @@ impl Render for MenuView {
                     + field_index as f32 * ((m.menu_height + m.gap * 2.).max(m.input_height) + m.gap * 0.5)
                     + self.scrolls.first().map_or(0., |scroll| f32::from(scroll.offset().y))
             } else {
-                parent.y + super::metrics(&self.theme).gap * 0.5
-                    + items.iter().take(index).map(|i| Self::item_height(i, &self.theme)).sum::<f32>()
+                let m = super::metrics(&self.theme);
+                // On the refresh frame row rectangles have been invalidated.
+                // Include the command strip, filter, and scroll offset, just
+                // as panel() does. Do not detach the replacement from its row.
+                let inset = if self.stable_root_position {
+                    let header = if path.is_empty() {
+                        let quick = if self.model.quick.is_some() { m.control_height + m.gap * 1.5 + 1. } else { 0. };
+                        let input = if self.filter.is_some() { m.input_height + m.gap } else { 0. };
+                        let title = if self.heading.is_some() { m.menu_height + m.gap } else { 0. };
+                        quick + input + title
+                    } else { 0. };
+                    1. + super::metrics::popup_padding(&self.theme) + header
+                        + self.scrolls.get(path.len()).map_or(0., |s| f32::from(s.offset().y))
+                } else { m.gap * 0.5 };
+                parent.y + inset + items.iter().take(index).map(|i| Self::item_height(i, &self.theme)).sum::<f32>()
             };
             path.push(index);
             if self.model.at(&path).is_empty() { break; }
@@ -1329,7 +1367,7 @@ impl Render for MenuView {
             let has_heading=at.and_then(|at|self.model.at(&parent_path).get(at)).is_some_and(|item|self.submenu_titles.contains_key(&item.id));
             let owner=at.and_then(|at|self.model.at(&parent_path).get(at)).map(|item|item.id);
             let managed=owner.and_then(|owner|self.secondary.get(&owner));
-            let desired=if let Some(state)=managed{let m=super::metrics(&self.theme);
+            let mut desired=if let Some(state)=managed{let m=super::metrics(&self.theme);
                 let items = self.model.at(&path);
                 let extent = |count, bounds| secondary_model::extent(count, m.menu_height,
                     m.input_height, m.gap, super::metrics::popup_padding(&self.theme),
@@ -1344,6 +1382,10 @@ impl Render for MenuView {
             }else{(width+delta,height+delta+if has_heading{super::metrics(&self.theme).menu_height+super::metrics(&self.theme).gap}else{0.})};
             let rect = if let (true, Some(owner)) = (self.stable_root_position, owner) {
                 let level = path.len() - 1;
+                if Some(owner) == self.progressive_owner {
+                    // Reserve space for classic rows so open submenus stay alongside.
+                    desired.0 = desired.0.max(parent.width.min(280.));
+                }
                 let (initial, opens_left) = match self.stable_children.get(level) {
                     Some(&(id, rect, left)) if id == owner => (rect, left),
                     _ => {
@@ -1354,6 +1396,17 @@ impl Render for MenuView {
                         self.stable_children.push((owner, rect, left));
                         (rect, left)
                     }
+                };
+                let (initial, opens_left) = if self.extension_anchor.as_ref().is_some_and(|a| a.owner == owner) {
+                    // Never move an active row to make the final fractional row fit.
+                    desired.1 = desired.1.min((viewport.1 - 8. - initial.y).max(1.));
+                    desired.0 = desired.0.max(initial.width);
+                    (initial, opens_left)
+                } else if level > 0 && self.extension_anchor.is_some() {
+                    let placed = place_submenu_inset(parent, initial.y, desired, viewport, 8.);
+                    (placed, placed.x < parent.x)
+                } else {
+                    (initial, opens_left)
                 };
                 super::layout::fit_open_submenu(initial, opens_left, desired, viewport, 8.)
             } else {

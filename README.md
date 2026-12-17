@@ -5,9 +5,9 @@
 <p align="center">An open-source file manager for Windows 11 x64, built with Rust.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Rust-Polish408-Upgrade-x64.exe">Installer</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261216.polish408/FilesMate-Polish408-Portable-x64.zip">Portable ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261216.polish408.md#english">What’s new</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Rust-Polish410-Upgrade-x64.exe">Installer</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Polish410-Portable-x64.zip">Portable ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261217.polish410.md#english">What’s new</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">Releases</a> ·
   <a href="#download-and-build">Build</a>
 </p>
@@ -149,7 +149,7 @@ Connect your phone to the same network and scan the QR code in your Transfer Hub
 </tr>
 </table>
 
-Add more files on your PC and the page on your phone updates without another scan. Transfer cards show progress. Check **Operation history** for the results.
+Add more files on your PC and the page on your phone updates without another scan. Transfer cards show progress. Check **Operation history** for the results. For large folders, browse by page, jump to a page number or download all shared files in one ZIP.
 
 ## Skins
 
@@ -259,7 +259,7 @@ Paste a remote file path into the remote address bar and press Enter to download
 </table>
 
 - **Drop targets.** Drop on a highlighted folder to put files inside it. Drop on empty space to use the current directory.
-- **Connect a device or server.** Click **+** in the Transfer Hub to add a fixed IP address, WebDAV server or SFTP server. Browse and transfer files in the remote pane.
+- **Connect a device or server.** Click **+** in the Transfer Hub to add a fixed IP address, WebDAV server or SFTP server. Browse and transfer files in the remote pane. Uploads keep the folder structure. If a file already exists, the new copy gets a number, such as `Report (2).pdf`, so you keep both.
 - **Remote paths.** Right-click the address bar to copy or edit a path, or choose **Paste and go**. Narrow panes shorten the middle of long paths on screen. Copy still gives you the full path.
 
 ## Menus, bookmarks, and tags
@@ -391,7 +391,7 @@ FilesMate runs on **Windows 11 x64**.
 
 FilesMate is written in Rust and uses GPUI for GPU-accelerated rendering.
 
-[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261216.polish408.md#english)
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261217.polish410.md#english)
 
 ## Credits
 

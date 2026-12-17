@@ -1,6 +1,8 @@
 //! Desktop integration for FilesMate Cross-Device LAN / LocalSend v2.1 / FM-Link QUIC / WebDAV / SFTP / Web Drop.
 
+pub(crate) mod endpoint;
 mod hub_window;
+mod selection;
 mod popovers;
 mod remote_drawer;
 mod sidebar_group;
@@ -11,6 +13,8 @@ pub(crate) use hub_window::HubTab;
 use crate::{Browser, FileDrag, FileDragSource, TabKind, input, ui_catalog::Glyph};
 use fm_contracts::{LocatedFile, ThemeSnapshot};
 use crate::views::body_selection::Selection;
+use endpoint::Endpoint;
+use selection::{Selection as TransferSelection, Source as TransferSource};
 use fm_settings::{
     localization::{Language, current},
     transfer::{
@@ -541,6 +545,7 @@ impl RemoteDrawerState {
 }
 
 pub(crate) struct State {
+    preparing_selection: bool,
     pub service: Option<TransferHandle>,
     pub init_attempted: bool,
     pub snapshot: TransferSnapshot,
@@ -567,6 +572,7 @@ impl State {
     pub(crate) fn new(theme: &Entity<ThemeSnapshot>, cx: &mut App) -> Self {
         Self {
             service: None,
+            preparing_selection: false,
             init_attempted: false,
             snapshot: TransferSnapshot::default(),
             quick_send_open: false,
@@ -906,28 +912,8 @@ impl Browser {
         }
     }
 
-    pub(crate) fn selected_local_paths_for_transfer(&self) -> Vec<PathBuf> {
-        let Some(tab) = self.tabs.get(self.active) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for row in tab.cache.values() {
-            if row.selected {
-                out.push(row.entry.file.path.clone());
-            }
-        }
-        if out.is_empty()
-            && let Some((_, file)) = &tab.primary
-        {
-            out.push(file.path.clone());
-        }
-        out
-    }
-
     pub(crate) fn open_quick_send_for_selection(&mut self, cx: &mut Context<Self>) {
-        self.init_transfer_runtime(cx);
-        let paths = self.selected_local_paths_for_transfer();
-        self.open_quick_send(paths, cx);
+        self.prepare_transfer(self.transfer_source(cx), cx, Self::open_quick_send);
     }
 
     pub(crate) fn open_quick_send(&mut self, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -937,7 +923,7 @@ impl Browser {
     pub(crate) fn open_quick_send_for_target(
         &mut self,
         sources: Vec<PathBuf>,
-        target_key: String,
+        destination: Endpoint,
         open_picker: bool,
         cx: &mut Context<Self>,
     ) {
@@ -954,7 +940,7 @@ impl Browser {
                 prefs,
                 theme,
                 sources,
-                target_key,
+                destination,
                 open_picker,
                 cx,
             );
@@ -992,7 +978,7 @@ impl Browser {
                     }
                 }
                 Ok(Err(error)) => s.record_transfer_notice(error, cx),
-                Err(_) => {}
+                Err(_) => s.record_transfer_notice(fm_settings::localization::tr("远端传输结果未收到").into(), cx),
             });
         })
         .detach();
@@ -1014,18 +1000,8 @@ impl Browser {
             self.record_transfer_notice(fm_settings::localization::tr("跨设备传输服务尚未就绪").into(), cx);
             return;
         };
-        let default_dir = self
-            .preferences
-            .read(cx)
-            .prefs
-            .transfer
-            .sftp_servers
-            .iter()
-            .find(|s| s.id == server_id)
-            .map(|s| s.default_remote_dir.clone())
-            .unwrap_or_else(|| "/".to_owned());
         let source = RemoteSource::Sftp { server_id };
-        let rel = dest_rel.unwrap_or(default_dir);
+        let rel = dest_rel.unwrap_or_default();
         let rx = svc.remote_upload_files(source.clone(), "root".into(), rel.clone(), sources);
         cx.spawn(async move |this, cx| {
             let result = rx.await;
@@ -1039,64 +1015,51 @@ impl Browser {
                     }
                 }
                 Ok(Err(error)) => s.record_transfer_notice(error, cx),
-                Err(_) => {}
+                Err(_) => s.record_transfer_notice(fm_settings::localization::tr("远端传输结果未收到").into(), cx),
             });
         })
         .detach();
     }
 
-    pub(crate) fn quick_drop_paths_to_default_or_hub(
-        &mut self,
-        sources: Vec<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
+    fn quick_drop_target(&self, cx: &App) -> Option<Endpoint> {
+        let tp = &self.preferences.read(cx).prefs.transfer;
+        if !tp.enabled || tp.ask_target_on_send {
+            return None;
+        }
+        Endpoint::default_target(tp, &self.transfer_ui.snapshot.peers)
+    }
+
+    fn quick_drop_selection(&mut self, drag: &FileDrag, cx: &mut Context<Self>) {
+        let target = self.quick_drop_target(cx);
+        self.prepare_transfer(Ok(Some(TransferSource::drag(drag))), cx, move |s, paths, cx| {
+            s.quick_drop(paths, target, cx);
+        });
+    }
+
+    fn quick_drop_paths_to_default_or_hub(&mut self, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.quick_drop(sources, self.quick_drop_target(cx), cx);
+    }
+
+    fn quick_drop(&mut self, sources: Vec<PathBuf>, target: Option<Endpoint>, cx: &mut Context<Self>) {
         if sources.is_empty() {
             return;
         }
-        self.init_transfer_runtime(cx);
-        let tp = self.preferences.read(cx).prefs.transfer.clone();
-        if !tp.ask_target_on_send {
-            // 1. Explicit default target (LAN peer, WebDAV, or SFTP)
-            if let Some(def) = tp.default_target_peer_id.as_deref() {
-                if let Some(sid) = def.strip_prefix("webdav:")
-                    && tp.webdav_servers.iter().any(|s| s.id == sid)
-                {
-                    self.upload_paths_to_webdav(sid.to_owned(), sources, None, cx);
-                    return;
-                }
-                if let Some(sid) = def.strip_prefix("sftp:")
-                    && tp.sftp_servers.iter().any(|s| s.id == sid)
-                {
-                    self.upload_paths_to_sftp(sid.to_owned(), sources, None, cx);
-                    return;
-                }
-                if let Some(peer) = self
-                    .transfer_ui
-                    .snapshot
-                    .peers
-                    .iter()
-                    .find(|p| p.online && (p.id == def || p.fingerprint.eq_ignore_ascii_case(def)))
-                {
-                    self.send_paths_to_peer(peer.id.clone(), sources, None, cx);
-                    return;
-                }
-            }
-            // 2. Otherwise first online LAN peer
-            if let Some(peer) = self.transfer_ui.snapshot.peers.iter().find(|p| p.online) {
-                self.send_paths_to_peer(peer.id.clone(), sources, None, cx);
-                return;
-            }
-            // 3. Otherwise first saved WebDAV / SFTP
-            if let Some(srv) = tp.webdav_servers.first() {
-                self.upload_paths_to_webdav(srv.id.clone(), sources, None, cx);
-                return;
-            }
-            if let Some(srv) = tp.sftp_servers.first() {
-                self.upload_paths_to_sftp(srv.id.clone(), sources, None, cx);
-                return;
-            }
+        // Auto-send is safe only to the explicit, unchanged default. Missing
+        // or offline destinations keep the files staged for a manual choice.
+        if let Some(target) = target
+            && self.quick_drop_target(cx).is_some_and(|now| now.key() == target.key())
+            && self.endpoint_current(&target, cx)
+        {
+            self.drop_to_endpoint(target, sources, cx);
+        } else {
+            self.open_quick_send(sources, cx);
         }
-        self.open_quick_send(sources, cx);
+    }
+
+    fn drop_files_to_endpoint(&mut self, drag: &FileDrag, target: Endpoint, cx: &mut Context<Self>) {
+        self.prepare_transfer(Ok(Some(TransferSource::drag(drag))), cx, move |s, paths, cx| {
+            s.drop_to_endpoint(target, paths, cx);
+        });
     }
 
     pub(crate) fn bind_transfer_inputs(&self, cx: &mut Context<Self>) {
@@ -1621,13 +1584,11 @@ impl Browser {
     }
 
     pub(crate) fn start_web_drop_with_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let files = paths.into_iter().filter(|p| p.is_file()).collect::<Vec<_>>();
-        self.open_transfer_hub_window(files, HubTab::QrDrop, cx);
+        self.open_transfer_hub_window(paths, HubTab::QrDrop, cx);
     }
 
     pub(crate) fn start_web_drop_for_selection(&mut self, cx: &mut Context<Self>) {
-        let paths = self.selected_local_paths_for_transfer();
-        self.start_web_drop_with_paths(paths, cx);
+        self.prepare_transfer(self.transfer_source(cx), cx, Self::start_web_drop_with_paths);
     }
 
     pub(crate) fn open_remote_peer(&mut self, peer_id: String, cx: &mut Context<Self>) {
@@ -2248,57 +2209,38 @@ impl Browser {
                 return;
             }
         };
-        let reference_files = match &drag.source {
-            FileDragSource::Collection(reference) if reference.current(cx) => Some(reference.files().to_vec()),
-            FileDragSource::Collection(_) => {
-                self.record_transfer_notice(fm_settings::localization::tr("拖入的文件来源已变化，请重新选择后发送").into(), cx);
+        let target = self.endpoint_for(&destination.source, cx);
+        self.remote_drawer_upload_source(
+            Ok(Some(TransferSource::drag(drag))), request, folder, destination, target, cx,
+        );
+    }
+
+    fn remote_drawer_upload_source(
+        &mut self,
+        source: TransferSelection,
+        request: u64,
+        folder: Option<String>,
+        destination: UploadDestination,
+        target: Option<Endpoint>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = target else {
+            self.transfer_destination_changed(cx);
+            return;
+        };
+        self.prepare_transfer(source, cx, move |host, paths, cx| {
+            let drawer = &host.transfer_ui.remote_drawer;
+            if drawer.browse_request != request
+                || drawer.upload_destination_for(folder.as_deref()).ok().as_ref() != Some(&destination)
+                || !host.endpoint_current(&target, cx)
+            {
+                host.transfer_destination_changed(cx);
                 return;
             }
-            _ => None,
-        };
-        if !drag.claim.take() {
-            return;
-        }
-        let count = drag.count;
-        let claim = drag.claim.clone();
-        let analysis=if let FileDragSource::Space(source)=&drag.source{Some(source.clone())}else{None};
-        let directory = match &drag.source {
-            FileDragSource::Directory { client, ticket, revision, selection_revision, one } => {
-                Some((client.clone(), *ticket, *revision, *selection_revision, *one))
+            if !paths.is_empty() {
+                host.upload_remote_paths(destination, paths, cx);
             }
-            FileDragSource::Collection(_) | FileDragSource::Space(_) => None,
-        };
-        let capture = cx.background_executor().spawn(async move {
-            let files = match directory {
-                Some((client, ticket, revision, selection, one)) => crate::host_collection::bridge::capture_directory(
-                    client, ticket, revision, selection, one, crate::next(),
-                )?,
-                None => match analysis{Some(source)=>source.capture()?,None=>reference_files.unwrap_or_default()},
-            };
-            if files.len() != count || files.is_empty() {
-                return Err(fm_settings::localization::tr("拖入的文件选择已变化，请重新选择后发送").into());
-            }
-            files.into_iter().map(|file| {
-                fm_platform_windows::verify(&file).map_err(|error| error.to_string())?;
-                Ok(file.path)
-            }).collect::<Result<Vec<_>, String>>()
         });
-        cx.spawn(async move |host, cx| {
-            let result = capture.await;
-            let _ = host.update(cx, |host, cx| {
-                let drawer = &host.transfer_ui.remote_drawer;
-                if !claim.valid() || drawer.browse_request != request
-                    || drawer.upload_destination_for(folder.as_deref()).ok().as_ref() != Some(&destination)
-                {
-                    host.record_transfer_notice(fm_settings::localization::tr("拖入的文件或目标目录已变化，请重新拖入").into(), cx);
-                    return;
-                }
-                match result {
-                    Ok(paths) => host.upload_remote_paths(destination, paths, cx),
-                    Err(error) => host.record_transfer_notice(fm_settings::localization::format("未能准备拖入的文件：{error}", &[("error", error.to_string())]), cx),
-                }
-            });
-        }).detach();
     }
 
     fn upload_remote_paths(&mut self, destination: UploadDestination, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
