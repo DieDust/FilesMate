@@ -5,9 +5,9 @@
 <p align="center">Rust で開発した Windows 11 x64 向けのオープンソースファイルマネージャー</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Rust-Polish410-Upgrade-x64.exe">インストーラー</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Polish410-Portable-x64.zip">ZIP 版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261217.polish410.md#日本語">更新履歴</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Rust-Polish415-Upgrade-x64.exe">インストーラー</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Polish415-Portable-x64.zip">ZIP 版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261220.polish415.md#日本語">更新履歴</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全リリース</a> ·
   <a href="#ダウンロードとビルド">ビルド手順</a>
 </p>
@@ -325,8 +325,9 @@ FilesMate に AI は内蔵されていません。必要な場合のみ、選択
 - **容量の分析**　一度のスキャンで整理候補も取得できます。検索結果と容量分析の保持時間はサイズに応じて 30、60、120 秒です。推定メモリ使用量と残り時間を確認でき、作業後は `release_snapshot` で解放できます。メモリ不足時には早めに解放されます。
 - **ウィンドウ連携**　連携を許可すると、開いているタブの確認、ファイルの場所の表示、プレビューができます。タグ、コレクション、ごみ箱も確認できます。
 - **タグ検索**　「復習タグの付いたファイルを探して」と頼んでみましょう。`tags_manage` はページ単位で結果を取得できます。ローカルのコピーや移動のプレビューでリモート端末にファイルを送ることはできません。
-- **クライアント別の権限**　新しい接続は安全操作が既定です。「設定 → MCP 連携」の「権限」で読み取り専用、安全操作、自動操作を選べます。自動操作は指定フォルダー内でのフォルダー作成と上書きなしのファイルコピーに限ります。既存の読み取り専用接続はそのままです。この権限は FilesMate のツールにのみ適用されます。
-- **ごみ箱への移動**　削除は既定でオフです。整理候補をプレビューし、必要に応じて対象クライアントの「ごみ箱への移動を許可」をオンにします。FilesMate でパスを確認し、残す項目のチェックを外します。自動操作でも毎回確認が必要です。結果と元に戻せる操作は操作履歴で確認できます。手動設定の `--read-only` では変更できません。`--allowed-root` で対象範囲を制限できます。
+- **クライアント別の権限**　「設定 → MCP 連携 → 権限」で「読み取り専用」または「読み書き」を選びます。フォルダーの作成、コピー、移動、名前の変更は個別に自動化できます。フォルダーを指定しない場合、クライアントがアクセスできるローカルドライブ全体が対象です。指定した場合は、操作元と操作先の両方がその範囲内にあるときだけ自動で実行されます。上書きと復元には毎回確認が必要です。
+- **リクエストの一括確認**　複数のリクエストを、サイズを変更できる一つのウィンドウにまとめて表示します。接続中は後からでも項目ごとに確認できます。進捗を調べるときは元のジョブ ID で結果を取得できるので、再送する必要はありません。
+- **ごみ箱への移動**　削除は既定でオフです。整理候補をプレビューし、必要に応じて対象クライアントの「ごみ箱への移動リクエストを許可」をオンにします。FilesMate でパスを確認し、残す項目のチェックを外します。自動操作を有効にしても毎回確認が必要です。結果と元に戻せる操作は操作履歴で確認できます。手動設定の `--read-only` では変更できません。`--allowed-root` で対象範囲を制限できます。
 
 **検出対象のクライアント**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
 
@@ -391,7 +392,7 @@ Git をインストールし、**設定 → 全般** で **Git 連携を有効�
 
 Rust で開発し、GPU アクセラレーション対応の GPUI で画面を描画します。
 
-[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261217.polish410.md#日本語)
+[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261220.polish415.md#日本語)
 
 ## 謝辞
 

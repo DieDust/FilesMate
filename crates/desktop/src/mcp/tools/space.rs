@@ -23,7 +23,7 @@ fn retention(bytes: usize) -> Duration {
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Session(Arc<Mutex<Cache>>);
 
 #[derive(Default)]
@@ -111,7 +111,7 @@ fn inactive() -> Value {
 }
 
 impl Session {
-    pub(super) fn invalidate(&self) {
+    pub(in crate::mcp) fn invalidate(&self) {
         self.0.lock().unwrap().clear();
     }
 

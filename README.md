@@ -5,9 +5,9 @@
 <p align="center">An open-source file manager for Windows 11 x64, built with Rust.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Rust-Polish410-Upgrade-x64.exe">Installer</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Polish410-Portable-x64.zip">Portable ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261217.polish410.md#english">What’s new</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Rust-Polish415-Upgrade-x64.exe">Installer</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Polish415-Portable-x64.zip">Portable ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261220.polish415.md#english">What’s new</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">Releases</a> ·
   <a href="#download-and-build">Build</a>
 </p>
@@ -325,8 +325,9 @@ Some clients start a background process (`filesmate-rust.exe --mcp`) when a sess
 - **Disk usage.** Get cleanup candidates with a single scan. Search and space snapshots last 30, 60 or 120 seconds by size. Check estimated memory and lifetime, then call `release_snapshot` when finished. Low memory can evict snapshots earlier.
 - **Use the desktop.** With window integration enabled, ask about open tabs, reveal a file or preview it. You can also look up tags, the Collection and the Recycle Bin.
 - **Search by tag.** Try “Find files tagged Revision.” `tags_manage` supports paginated results. Local copy and move previews cannot send files to remote devices.
-- **Client permissions**　New connections start in Safe mode. Under **Settings → MCP connections → Permissions**, choose read-only, Safe or Automatic for each client. Automatic mode only creates folders and copies files without overwriting within a folder you choose. Existing read-only links stay read-only. These settings govern FilesMate tools, not other access the client has on your computer.
-- **Recycle with confirmation**　Deletion starts off. Ask the client to preview a cleanup first. Enable **Allow moving to Recycle Bin** for that client to proceed. Check the paths in FilesMate and uncheck anything to keep. Each request needs your confirmation, even in Automatic mode. Check operation history for results and available undo actions. Manual `--read-only` connections cannot make changes. Use `--allowed-root` to limit the scope of file tools.
+- **Client permissions**　In **Settings → MCP connections → Permissions**, choose **Read-only** or **Read and write** for each client. You can allow folder creation, copying, moving and renaming separately. Without a folder limit, these rules apply across local drives the client can access. With a limit, both source and destination must be inside the selected folder for automatic operations. Overwriting and restoring always require confirmation.
+- **Review requests**　FilesMate groups pending requests in one resizable window. You can review individual items while the client stays connected. Ask for a status update with the original job ID to avoid submitting a task twice.
+- **Recycle with confirmation**　Deletion starts off. Ask the client to preview a cleanup first. Enable **Allow Recycle Bin requests** for that client to proceed. Check the paths in FilesMate and uncheck anything to keep. Each request needs your confirmation, even with automatic file operations enabled. Check operation history for results and available undo actions. Manual `--read-only` connections cannot make changes. Use `--allowed-root` to limit the scope of file tools.
 
 **Detected client types**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
 
@@ -391,7 +392,7 @@ FilesMate runs on **Windows 11 x64**.
 
 FilesMate is written in Rust and uses GPUI for GPU-accelerated rendering.
 
-[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261217.polish410.md#english)
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261220.polish415.md#english)
 
 ## Credits
 

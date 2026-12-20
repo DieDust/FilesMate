@@ -2,7 +2,7 @@
 pub(super) mod access;
 mod config;
 mod detect;
-mod storage;
+pub(super) mod storage;
 #[cfg(test)]
 mod tests;
 
@@ -145,8 +145,20 @@ fn legacy_language(old: &str) -> Option<Language> {
     if old.len()<=1024 {
         return Language::ALL.into_iter().find(|&lang| old==skill_397(lang));
     }
-    // Only the exact, managed pre-search Skill is replaceable. Preserve edits.
+    // Only exact, previously managed Skills are replaceable. Preserve edits.
     match format!("{:x}",Sha256::digest(old.as_bytes())).as_str(){
+        "000df5694a50f62f5fe53a80dbd2e2b8f2d7139491ea78935796e1ae6d3a9239" => Some(Language::ZhCn),
+        "96c4e774cbf0d2e7bf77970574944627b25ff49c401786332bf984546dbebc59" => Some(Language::ZhTw),
+        "1111801de72ac150d75544f166a00fd3f00c9474cd0573b842c3014efc8b430f" => Some(Language::En),
+        "15fd33494d52943aa47eba5bf21e9cebb9f0a6588f0669f32515895147fcf603" => Some(Language::Ja),
+        "3aa2c2f72967263570ba05c95515ea8ef6cc9824cef88cc8b3cb1b1b19c7ff78" => Some(Language::ZhCn),
+        "970b32be40d1c2086f362012ce71965c2fa8d64bc6277c410ad6937e3a024e9c" => Some(Language::ZhTw),
+        "fe7283bd00a137276a21ca963063cef7bc895418217718102550d789f1425400" => Some(Language::En),
+        "1829f2c4a3d1f7aabe241c58196cb3b4ce859e50b860727cdb51494fb2b2cff1" => Some(Language::Ja),
+        "b607ca3cd6446136bd4a5af1fd06872caef8345f3071847bdf5e69c26c587ba0" => Some(Language::ZhCn),
+        "7f6692236bf13810ac1dc8147299670feefbb7637845a46129e6a3815a8a07ae" => Some(Language::ZhTw),
+        "d597da0d095b83536e805015676ad3eb54429ec86ef73e580484758de6ba7abe" => Some(Language::En),
+        "f81fb9affce78998209390733091d807262b3efb9e5992758fcaa38d9b8806b1" => Some(Language::Ja),
         "0ddd2e1ba506694a322b85246c1444efcf9b2651276bbc79cb4cc9e61d47bec8" => Some(Language::ZhCn),
         "acd51079626a2f707afb328f80b5a6f440e47f3e9cf1b237d3c0f6465d4208fb" => Some(Language::En),
         "fd8c5152e9d1cbc5b87027d5ec38d0bf380c82eed7d9c236c8fa623760d7a651" => Some(Language::Ja),

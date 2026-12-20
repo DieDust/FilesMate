@@ -345,11 +345,11 @@ pub(crate) fn list_tools() -> Value {
         },
         {
             "name": "create_directory",
-            "description": "Create one or more directories cleanly.",
+            "description": "Create folders. Send all paths for one task in one call (up to 2048). Check workspace_status(view=permissions) for auto_approve. Otherwise one review covers the batch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 2048 },
                     "parents": { "type": "boolean", "default": true }
                 },
                 "required": ["paths"]
@@ -428,7 +428,7 @@ pub(crate) fn list_tools() -> Value {
         },
         {
             "name": "recycle_files",
-            "description": "Preview first. For execution check workspace_status(view=permissions). Relay recycle_hint once if disabled. Requires explicit dry_run=false and local approval each time. Never permanently deletes.",
+            "description": "Preview first. For execution check workspace_status(view=permissions). Relay recycle_hint once if disabled. Requires explicit dry_run=false and local approval each time. Track job_id with operation_status. Never permanently deletes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -609,7 +609,7 @@ pub(crate) fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
         "organize_folder" => (
             "Safe folder organization with dry-run preview",
             format!(
-                "Organize {target}:\n1. Call `directory_tree` (or `list_directory`) to understand the folder structure.\n2. Preview an automatic grouping plan with `batch_organize` (`by: 'category'`, `dry_run: true`) or custom moves with `batch_transfer` (`dry_run: true`).\n3. Present the categorized plan clearly to the user.\n4. After confirmation, execute with `dry_run: false` and open the organized folder with `ui_action` (`open_folder`)."
+                "Organize {target}:\n1. Call `directory_tree` (or `list_directory`) to understand the folder structure.\n2. Preview an automatic grouping plan with `batch_organize` (`by: 'category'`, `dry_run: true`) or custom moves with `batch_transfer` (`dry_run: true`).\n3. Present the categorized plan clearly to the user.\n4. After confirmation, submit once with `dry_run: false`. Check `operation_status` using `job_id` after local approval. Only open the folder with `ui_action` (`open_folder`) on success."
             ),
         ),
         "deduplicate_folder" => (
@@ -1278,6 +1278,9 @@ fn tool_find_duplicates(ctx: &ToolContext, args: &Value) -> Result<Value, String
 
 fn tool_create_directory(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
     let paths = args.get("paths").and_then(Value::as_array).ok_or("Missing 'paths'")?;
+    if paths.is_empty() || paths.len()>2048 {
+        return Err(format!("MCP_BATCH_LIMIT · {}",fm_settings::localization::text(policy::language(ctx),"mcp.review.limit")));
+    }
     let parents = args.get("parents").and_then(Value::as_bool).unwrap_or(true);
     let mut pending=Vec::new();
     for raw in paths {
@@ -1285,13 +1288,18 @@ fn tool_create_directory(ctx: &ToolContext, args: &Value) -> Result<Value, Strin
         if !path.try_exists().map_err(|e|e.to_string())?{pending.push(ReviewItem::destination(ctx,&path)?);}
     }
     policy::approve(ctx,Change::Mkdir,&pending)?;
+    let planned:std::collections::HashMap<_,_>=pending.iter().map(|item|(&item.path,item)).collect();
     let mut results = Vec::new();
     for v in paths {
         let s = v.as_str().ok_or("Path must be a string")?;
         let p = ctx.validate_path(s, true)?;
-        let existed = p.exists();
+        let existed = p.is_dir();
+        if p.exists() && !existed {
+            results.push(json!({"path":p,"ok":false,"error":fm_settings::localization::text(policy::language(ctx),"mcp.job.not_directory")}));
+            continue;
+        }
         if !existed{
-            let entry=pending.iter().find(|v|v.path==p).ok_or("Directory changed")?;
+            let entry=planned.get(&p).ok_or("Directory changed")?;
             policy::current(ctx,false)?;
             entry.verify(ctx)?;
         }

@@ -32,12 +32,12 @@ impl Browser {
         if !inherit_search_ranking(tab.kind == TabKind::Directory,
             tab.search_scope != SearchScope::Global, tab.options.search.is_some()) { return; }
         let query = query_from_options(&tab.options);
+        let by_column = page_column_order(tab, cx);
         if tab.options.query.is_some() && tab.options.search.is_none() && prefs.ranking != Default::default() {
             tab.options.search = Some(SearchSnapshot {sort: prefs.sort.clone(), descending: prefs.descending, ..Default::default()});
         }
         if let Some(snapshot) = tab.options.search.as_mut() {
-            snapshot.ranking = crate::host_search_page::result_ranking(prefs, tab.search_scope == SearchScope::Global, snapshot.category.id == "All");
-            snapshot.usage = prefs.usage_scores(&query);
+            project_ranking(snapshot, prefs, &query, tab.search_scope == SearchScope::Global, by_column);
         }
     }
     /// Re-project active sessions after ranking/usage changes; never reorder a visible page alone.
@@ -50,12 +50,14 @@ impl Browser {
         let external = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let query = query_from_options(&tab.options);
+            let by_column = page_column_order(tab, cx);
+            // Another page may just have written its last-used sort to preferences.
+            let primary_changed = primary_changed && !by_column;
             #[cfg(feature="experimental-compact-index")]
             if compact_owner::is_present(cx){
                 let mut desired=tab.options.clone();
                 let Some(snapshot)=desired.search.as_mut() else{continue};
-                snapshot.ranking = crate::host_search_page::result_ranking(prefs, tab.search_scope == SearchScope::Global, snapshot.category.id == "All");
-                snapshot.usage = prefs.usage_scores(&query);
+                project_ranking(snapshot, prefs, &query, tab.search_scope == SearchScope::Global, by_column);
                 if primary_changed{snapshot.sort=prefs.sort.clone();snapshot.descending=prefs.descending;}
                 let old_options=std::mem::replace(&mut tab.options,desired);
                 if let Err(error)=tab.submit_experimental_options(cx){tab.options=old_options;errors.push(error);}
@@ -63,8 +65,7 @@ impl Browser {
             }
             let Some(snapshot) = tab.options.search.as_mut() else { continue; };
             let previous = snapshot.clone();
-            snapshot.ranking = crate::host_search_page::result_ranking(prefs, tab.search_scope == SearchScope::Global, snapshot.category.id == "All");
-            snapshot.usage = prefs.usage_scores(&query);
+            project_ranking(snapshot, prefs, &query, tab.search_scope == SearchScope::Global, by_column);
             if primary_changed {
                 snapshot.sort = prefs.sort.clone();
                 snapshot.descending = prefs.descending;
@@ -91,6 +92,30 @@ impl Browser {
         if !errors.is_empty() { self.operation_error(errors.join("; "), cx); }
     }
 }
+fn page_column_order(tab: &Tab, cx: &App) -> bool {
+    tab.search_scope == SearchScope::Global && tab.search_page.as_ref().is_some_and(|binding| {
+        binding.editor.read(cx).panel().read(cx).page_order().is_some()
+    })
+}
+
+/// Apply to the actor's complete result set, including cached rows and later pages.
+/// A manual sort keeps the configured secondary key, but no relevance buckets.
+fn project_ranking(snapshot: &mut SearchSnapshot, prefs: &SearchPreferences, query: &SearchQuery,
+    global: bool, by_column: bool) {
+    if global && by_column {
+        snapshot.ranking = fm_contracts::SearchRanking {
+            secondary_sort: prefs.ranking.secondary_sort.clone(),
+            secondary_descending: prefs.ranking.secondary_descending,
+            smart_enabled: false,
+            ..Default::default()
+        };
+        snapshot.usage.clear();
+    } else {
+        snapshot.ranking = crate::host_search_page::result_ranking(prefs, global, snapshot.category.id == "All");
+        snapshot.usage = prefs.usage_scores(query);
+    }
+}
+
 fn query_from_options(options: &ViewOptions) -> SearchQuery {
     SearchQuery {text: options.query.clone().unwrap_or_default(),
         flags: fm_query::syntax::Flags {match_case: options.query_case, match_path: options.query_path,
@@ -143,7 +168,35 @@ fn inherit_search_ranking(directory: bool, local: bool, explicit_snapshot: bool)
     !(directory && local && !explicit_snapshot)
 }
 #[cfg(test)] mod local_ranking_boundary_tests {
+    use super::{SearchPreferences, SearchQuery, SearchSnapshot, project_ranking};
     use super::inherit_search_ranking as inherit;
+
+    #[test]
+    fn explicit_page_sort_orders_all_matches_without_changing_other_searches() {
+        let mut prefs = SearchPreferences::default();
+        prefs.ranking.type_priority.push(fm_contracts::SearchResultType::Document);
+        prefs.ranking.secondary_sort = Some("size".into());
+        prefs.ranking.secondary_descending = true;
+        let query = SearchQuery { text: "kivio".into(), ..Default::default() };
+        let mut snapshot = SearchSnapshot::default();
+        project_ranking(&mut snapshot, &prefs, &query, true, false);
+        let original = snapshot.clone();
+        assert!(original.ranking.smart_enabled && original.ranking.priority_count() > 0);
+        for id in ["name", "location", "type", "size", "modified", "created", "tags"] {
+            snapshot.sort = id.into();
+            project_ranking(&mut snapshot, &prefs, &query, true, true);
+            assert_eq!(snapshot.sort, id);
+            assert!(!snapshot.ranking.smart_enabled && snapshot.usage.is_empty());
+            assert_eq!(snapshot.ranking.priority_count(), 0);
+            assert_eq!(snapshot.ranking.secondary_sort.as_deref(), Some("size"));
+            assert!(snapshot.ranking.secondary_descending);
+        }
+        project_ranking(&mut snapshot, &prefs, &query, true, false);
+        assert_eq!(snapshot.ranking, original.ranking);
+        project_ranking(&mut snapshot, &prefs, &query, false, true);
+        assert!(snapshot.ranking.smart_enabled);
+        assert_eq!(snapshot.ranking.priority_count(), 0);
+    }
     #[test]
     fn recording_a_successful_open_does_not_reproject_visible_results() {
         let mut previous = super::SearchPreferences::default();

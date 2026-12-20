@@ -27,30 +27,122 @@ impl Mode {
     pub(crate) fn key(self) -> &'static str {
         match self {
             Self::ReadOnly => "mcp.access.read",
-            Self::Safe => "mcp.access.safe",
-            Self::Automatic => "mcp.access.auto",
+            Self::Safe | Self::Automatic => "mcp.access.write",
         }
     }
 }
 
-#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AutoApprove {
+    pub mkdir: bool,
+    pub copy: bool,
+    pub move_items: bool,
+    pub rename: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Grant {
     pub mode: Mode,
     pub recycle: bool,
-    // Only for additive operations. Does not expand CLI roots or delete permissions.
     pub folder: Option<LocatedFile>,
+    // A missing folder on a damaged legacy automatic grant is NOT an opt-in.
+    // Omit the new field for old-style grants so they still round-trip.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_local: bool,
+    // Absence means a pre-412 registration. Preserve the exact previous policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<AutoApprove>,
+}
+impl Default for Grant {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Safe,
+            recycle: false,
+            folder: None,
+            all_local: false,
+            auto: Some(AutoApprove {
+                mkdir: true,
+                ..Default::default()
+            }),
+        }
+    }
 }
 impl Grant {
     pub(crate) fn read_only() -> Self {
         Self {
             mode: Mode::ReadOnly,
-            ..Self::default()
+            recycle: false,
+            folder: None,
+            all_local: false,
+            auto: None,
         }
     }
-    fn check(&self) -> Result<()> {
-        if self.mode == Mode::ReadOnly && self.recycle
-            || (self.mode == Mode::Automatic) != self.folder.is_some()
+    pub(crate) fn approvals(&self) -> AutoApprove {
+        self.auto.unwrap_or_else(|| {
+            let legacy = self.mode == Mode::Automatic;
+            AutoApprove {
+                mkdir: legacy,
+                copy: legacy,
+                ..Default::default()
+            }
+        })
+    }
+    // Keep the original wire modes for existing clients, but expose one
+    // writable editor. Only an explicit edit can grant unscoped automation.
+    pub(crate) fn set_writable(&mut self, writable: bool, original: Option<&Grant>) {
+        if writable == (self.mode != Mode::ReadOnly) {
+            return;
+        }
+        *self = if !writable {
+            Self::read_only()
+        } else if let Some(g) = original.filter(|g| g.mode != Mode::ReadOnly) {
+            g.clone()
+        } else {
+            Self {
+                mode: Mode::Safe,
+                auto: Some(AutoApprove::default()),
+                ..Self::default()
+            }
+        };
+    }
+
+    pub(crate) fn set_actions(&mut self, actions: AutoApprove) {
+        if self.mode != Mode::ReadOnly {
+            self.auto = Some(actions);
+            self.sync_scope();
+        }
+    }
+
+    pub(crate) fn set_folder(&mut self, folder: Option<LocatedFile>) {
+        if self.mode != Mode::ReadOnly {
+            // A legacy Safe grant with no flags must not acquire the old
+            // Automatic defaults just because the user picked a folder.
+            if self.auto.is_none() && self.mode == Mode::Safe {
+                self.auto = Some(self.approvals());
+            }
+            self.folder = folder;
+            self.sync_scope();
+        }
+    }
+
+    fn sync_scope(&mut self) {
+        let a = self.approvals();
+        self.all_local = self.folder.is_none() && (a.copy || a.move_items || a.rename);
+        self.mode = if self.folder.is_some() || self.all_local {
+            Mode::Automatic
+        } else {
+            Mode::Safe
+        };
+    }
+
+    pub(in crate::mcp) fn check(&self) -> Result<()> {
+        let a = self.approvals();
+        if self.mode == Mode::ReadOnly && (self.recycle || a.mkdir)
+            || self.mode != Mode::Automatic && (a.copy || a.move_items || a.rename)
+            || (self.mode == Mode::Automatic) != (self.folder.is_some() || self.all_local)
+            || (self.folder.is_some() && self.all_local)
         {
             return Err(Problem::Invalid);
         }
@@ -65,7 +157,7 @@ impl Grant {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
     pub client: Client,
@@ -94,6 +186,11 @@ fn file(id: &str) -> Result<PathBuf> {
         .join("McpPermissions")
         .join(format!("{id}.json")))
 }
+// Jobs share the protected, per-user permission directory, outside backups.
+pub(in crate::mcp) fn jobs_dir() -> Result<PathBuf> {
+    Ok(file("00000000000000000000000000000000")?.with_file_name("jobs-v1"))
+}
+
 fn stored(id: &str) -> Result<(Binding, String)> {
     let text = storage::read(&file(id)?)?.ok_or(Problem::Changed)?;
     let b: Binding = serde_json::from_str(&text).map_err(|_| Problem::Invalid)?;

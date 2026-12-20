@@ -198,6 +198,8 @@ pub struct SearchPanel {
     app_privacy: (bool, Vec<fm_contracts::FileId>),
     app_order: Option<crate::search_order_bridge::Effective>,
     sort_preference: fm_query::ordering::SearchSort,
+    // A column chosen on this page takes precedence over smart search ranking.
+    explicit_page_order: bool,
     query: Entity<Input>,
     folder: Entity<Input>,
     extensions: Entity<Input>,
@@ -354,6 +356,7 @@ impl SearchPanel {
             app_privacy: Default::default(),
             app_order: None,
             sort_preference: Default::default(),
+            explicit_page_order: false,
             query,
             folder,
             extensions,
@@ -1652,7 +1655,9 @@ impl SearchPanel {
         let sort = prefs.sort_value()?;
         if self.sort_preference != sort {
             self.sort_preference = sort;
-            self.draft.sort = sort;
+            if !self.explicit_page_order {
+                self.draft.sort = sort;
+            }
         }
         self.categories = prefs.category_values()?;
         if !self.categories.iter().any(|category|category.id==self.draft.category_id) {
@@ -1730,6 +1735,7 @@ impl SearchPanel {
         self.close_popup(false, cx);
         self.busy=false;
         self.committed = None;
+        self.explicit_page_order = false;
         self.restore_draft(saved, true, cx);
     }
     /// Invalid edits remain in the live editor; persistence retains the last valid query.
@@ -1787,6 +1793,18 @@ impl SearchPanel {
     pub fn open(&mut self, cx: &mut Context<Self>) {
         self.open_popup(Flyout::Matching, cx);
     }
+    pub(crate) fn page_order(&self) -> Option<fm_query::ordering::SearchSort> {
+        self.explicit_page_order.then_some(self.draft.sort)
+    }
+    pub(crate) fn set_page_order(&mut self, order: fm_query::ordering::SearchSort) {
+        self.explicit_page_order = true;
+        self.draft.sort = order;
+    }
+    fn choose_order(&mut self, order: fm_query::ordering::SearchSort) {
+        if self.surface == Surface::Page && self.draft.scope_id == "global" {
+            self.set_page_order(order);
+        }
+    }
     /// Full-query header sorting; accepted state is acknowledged by the host.
     pub fn apply_sort(&mut self, column: SortColumn, cx: &mut Context<Self>) {
         let sort = self
@@ -1817,6 +1835,7 @@ impl SearchPanel {
             cx.notify();
             return;
         }
+        self.choose_order(saved.sort);
         // Pending debounce/IME/filter text remains a draft, never part of this request.
         self.debounce = None;
         self.reset_edit_gate(cx);
@@ -2241,11 +2260,13 @@ impl SearchPanel {
             Action::Sort(column) => {
                 if let Some(reason)=crate::directory_sort::unavailable(column.id()){self.notice=fm_settings::localization::tr(reason).into();cx.notify();return;}
                 self.draft.sort.column = column;
+                self.choose_order(self.draft.sort);
                 self.stage_or_submit(cx);
             }
             Action::Direction(descending) => {
                 if let Some(reason)=crate::directory_sort::unavailable(self.draft.sort.column.id()){self.notice=fm_settings::localization::tr(reason).into();cx.notify();return;}
                 self.draft.sort.descending = descending;
+                self.choose_order(self.draft.sort);
                 self.stage_or_submit(cx);
             }
             Action::Format(exts) => {

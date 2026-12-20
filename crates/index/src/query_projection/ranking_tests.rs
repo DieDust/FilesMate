@@ -21,14 +21,20 @@ fn frequency_cannot_cross_relevance_or_inject_nonmatching_files_and_disable_rest
 }
 
 #[test]
-fn type_priority_precedes_grouping_but_cannot_raise_a_weaker_name_match() {
+fn explicit_type_priority_precedes_grouping_and_smart_ranking_breaks_ties_within_type() {
     let db = db();
     for (id,name,dir) in [(1,"QQ.exe",false),(2,"QQ.lnk",false),(3,"QQ.txt",false),
         (4,"QQ",true),(5,"QQ helper.exe",false)] {add(&db,id,r"E:\samples",name,dir,1,Default::default());}
     let q = SearchQuery {text:"qq".into(), ..Default::default()};
     let mut f=SearchFeatures::default();
+    // No type or relevance buckets when the user selects the name column.
+    assert_eq!(project(&db,&q,Scope::Global,&all(),SearchSort::default(),&f),vec![4,5,1,2,3]);
+    f.ranking.smart_enabled=true;
+    assert_eq!(project(&db,&q,Scope::Global,&all(),SearchSort::default(),&f),vec![4,1,2,3,5]);
+    // Explicit types have the same precedence as the native index. Exact
+    // matches still outrank prefixes within the application group.
     f.ranking.type_priority=vec![Kind::Application,Kind::Shortcut,Kind::Document,Kind::Folder];
-    assert_eq!(project(&db,&q,Scope::Global,&all(),SearchSort::default(),&f),vec![1,2,3,4,5]);
+    assert_eq!(project(&db,&q,Scope::Global,&all(),SearchSort::default(),&f),vec![1,5,2,3,4]);
     f.ranking.type_priority=vec![Kind::Document,Kind::Shortcut];
     assert_eq!(project(&db,&q,Scope::Global,&all(),SearchSort::default(),&f),vec![3,2,4,1,5]);
 }

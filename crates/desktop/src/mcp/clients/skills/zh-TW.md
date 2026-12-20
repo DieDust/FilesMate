@@ -61,7 +61,14 @@ description: 透過 FilesMate MCP 在 Windows 依名稱、日期或標籤找檔�
 
 ## 何時可以執行
 
-- 執行前用 `workspace_status` 的 `view:"permissions"` 確認連線權限。唯讀時僅預覽。安全操作由 FilesMate 顯示確認視窗。自動操作僅限授權資料夾內的新增資料夾與不覆寫檔案的複製。
+- 執行前用 `workspace_status` 的 `view:"permissions"` 確認目前連線，唯讀時僅預覽。檢查 `auto_approve` 中各項開關和 `automatic_scope`。`all_local` 可跨本機資料夾，仍受用戶端路徑限制。`folder` 要求來源和目的地皆在 `automatic_folder` 內，超出範圍須確認。`none` 沒有自動權限。移動並重新命名需要兩個開關。覆寫、還原和移至資源回收筒一律須確認。
+- `create_directory` 的 `paths` 每次最多 2048 項。獨立要求可共用同一視窗，請分別保留 `job_id`，不要將單組確認視為全部授權。
 - 同一項工作若支援批次參數，請一次提交。使用者可以在確認視窗核對多個資料夾，自行勾選本次連線的授權範圍。請勿逐一彈窗或代替使用者勾選。
 - 尋找清理建議時只分析。使用者明確要求刪除時，先用 `recycle_files` 與 `dry_run:true` 列出確切路徑。若 `recycle_enabled:false`，只轉述一次 `recycle_hint` 的設定路徑，等候使用者自行開啟。不可變更權限、代按確認或改用其他工具。
 - 明確要求執行且已獲授權時，只對核對過的路徑使用 `dry_run:false`。每次回收都由使用者在 FilesMate 勾選並確認。分列已回收、保留、失敗及結果不明的項目。取消、逾時或結果不明時不可重試。絕不永久刪除或清空資源回收筒。
+
+## 確認與查詢結果
+
+- 每項操作只送出一次。可指定唯一的 `request_id`（1～128 個字元），重試同一要求時保持不變。保留回傳的 `job_id`。
+- `queued` 表示正在準備。`pending_approval` 時提醒使用者在 FilesMate 的獨立視窗核對，保持連線並等待使用者操作。`running` 表示執行中。這些狀態都不能回報為已完成。
+- 使用者確認後或再次詢問時，用 `operation_status` 和原 `job_id` 查結果。用戶端已連結但遺失編號時可省略編號查近期工作。用 `next_offset` 續取逐項結果，避免持續輪詢。遇到 `partial` 逐項說明，`cancelled` 停止，`unknown` 先核對操作記錄，切勿重送。

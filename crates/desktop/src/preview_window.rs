@@ -8,6 +8,7 @@ pub(crate) mod worksheet;
 mod zoom_wheel;
 #[path = "preview_ui/window_frame.rs"]
 mod window_frame;
+pub(crate) use window_frame::install_resize_edges;
 #[path="preview_ui/workbook_tabs68.rs"] mod workbook_tabs68;
 
 const OFFICE_VIEW: u64 = 176;

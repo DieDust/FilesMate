@@ -26,7 +26,7 @@ pub(crate) fn check(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn read(path: &Path) -> Result<Option<String>> {
+pub(in crate::mcp) fn read(path: &Path) -> Result<Option<String>> {
     check(path)?;
     let f = match fs::File::open(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -43,7 +43,7 @@ pub(super) fn read(path: &Path) -> Result<Option<String>> {
     Ok(Some(String::from_utf8(buf).map_err(|_| Problem::Invalid)?))
 }
 
-pub(super) fn swap(path: &Path, before: Option<&str>, after: Option<&str>) -> Result<()> {
+pub(in crate::mcp) fn swap(path: &Path, before: Option<&str>, after: Option<&str>) -> Result<()> {
     if before == after {
         return Ok(());
     }

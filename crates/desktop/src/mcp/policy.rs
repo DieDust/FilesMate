@@ -11,7 +11,7 @@ use fm_settings::localization::{self, Language};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
+    sync::{Arc, Mutex},
     fs,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -23,7 +23,8 @@ pub(super) struct Session {
     key: Option<String>,
     forced: bool,
     bound: Option<access::Binding>,
-    folders: RefCell<Vec<LocatedFile>>,
+    folders: Arc<Mutex<Vec<LocatedFile>>>,
+    pub(super) jobs: super::jobs::Connection,
     #[cfg(test)]
     pub(super) review_stub: bool,
 }
@@ -41,7 +42,7 @@ impl Session {
                 |_| "MCP_LINK_REVOKED · Reconnect this client in FilesMate.".to_string(),
             )?;
             if self.bound.as_ref() != Some(&b) {
-                self.folders.take();
+                self.folders = Default::default();
             }
             self.bound = Some(b);
         }
@@ -59,6 +60,20 @@ impl Session {
                 .as_ref()
                 .is_some_and(|b| b.grant.mode != Mode::ReadOnly && b.grant.recycle)
     }
+    pub(super) fn worker(&self, jobs: super::jobs::Connection) -> Self {
+        Self {
+            key: self.key.clone(),
+            forced: self.forced,
+            bound: self.bound.clone(),
+            folders: self.folders.clone(),
+            jobs,
+            #[cfg(test)]
+            review_stub: self.review_stub,
+        }
+    }
+    pub(super) fn registration(&self) -> Option<(&str, &str)> {
+        self.key.as_deref().zip(self.bound.as_ref().map(|b| b.revision.as_str()))
+    }
     fn client(&self) -> Option<&'static str> {
         self.bound.as_ref().map(|b| b.client.name())
     }
@@ -69,7 +84,7 @@ impl Session {
             .unwrap_or_default()
     }
 }
-fn language(ctx: &ToolContext) -> Language {
+pub(super) fn language(ctx: &ToolContext) -> Language {
     tools::read_settings_snapshot(ctx)
         .ok()
         .and_then(|p| p.language)
@@ -97,19 +112,29 @@ pub(super) fn status(ctx: &ToolContext) -> Value {
     let s = &ctx.auth;
     let g = s.grant();
     let enabled = s.recycling(ctx.read_only);
+    let linked = !ctx.read_only && s.bound.is_some();
+    let auto = if linked { g.approvals() } else { Default::default() };
+    let folders = s.folders.lock().unwrap();
     let mut v = json!({"client":s.client(),"managed":s.bound.is_some(),
         "mode":if ctx.read_only{Mode::ReadOnly}else{g.mode},"read_only":ctx.read_only,
+        "access":if ctx.read_only{"read_only"}else{"read_write"},
+        "automatic_scope":if !linked || !(auto.mkdir || auto.copy || auto.move_items || auto.rename) {
+            "none"
+        } else if g.folder.is_some() {"folder"} else {"all_local"},
+        "auto_approve":{"create_directory":auto.mkdir,"copy":auto.copy,"move":auto.move_items,"rename":auto.rename},
+        "copy_directories":auto.copy && g.auto.is_some(),
+        "review_window":"grouped","max_batch_items":2048,
         "recycle_enabled":enabled,"recycle_confirmation":"every_request","permanent_delete":false,
         "automatic_folder":g.folder.as_ref().filter(|_| !ctx.read_only).map(|f|&f.path),
-        "session_folder":s.folders.borrow().first().map(|f|&f.path),
-        "session_folders":s.folders.borrow().iter().map(|f|&f.path).collect::<Vec<_>>()});
+        "session_folder":folders.first().map(|f|&f.path),
+        "session_folders":folders.iter().map(|f|&f.path).collect::<Vec<_>>()});
     if !enabled {
         v["recycle_hint"] = json!(disabled(ctx));
     }
     v
 }
 pub(super) fn current(ctx: &ToolContext, verify: bool) -> Result<(), String> {
-    if ctx.cancel.is_cancelled() {
+    if ctx.cancel.is_cancelled() || ctx.auth.jobs.disconnected() {
         return Err(fail(ctx, "MCP_CANCELLED", "mcp.review.cancelled"));
     }
     if ctx.read_only
@@ -312,6 +337,38 @@ fn additive(kind: Kind, items: &[Item]) -> bool {
             .iter()
             .all(|i| i.target.is_none() && !i.source.as_ref().is_some_and(|s| s.dir))
 }
+// Apply one policy to the entire frozen batch. Mixed scopes and any existing
+// destination must stay on the interactive path, even in Automatic mode.
+fn automatic(grant:&Grant, kind:Kind, items:&[Item]) -> bool {
+    if items.is_empty() || grant.mode==Mode::ReadOnly || grant.check().is_err() ||
+        items.iter().any(|item| item.target.is_some() || item.parent.is_none()) { return false; }
+    let flags=grant.approvals();
+    // Creating a missing destination parent and renaming during a move
+    // both require their own opt-in, even inside an automatic folder.
+    if !flags.mkdir && items.iter().any(|i| i.to.as_ref().is_some_and(|dst|
+        dst.parent() != i.parent.as_ref().map(|p| p.path.as_path()))) {
+        return false;
+    }
+    let allowed=match kind {
+        Kind::Mkdir=>flags.mkdir && items.iter().all(|i|i.source.is_none() && i.to.is_none()),
+        Kind::Copy=>flags.copy && (grant.auto.is_some() || additive(kind,items)),
+        Kind::Move=>flags.move_items && items.iter().all(|i|
+            i.to.as_ref().is_some_and(|dst| flags.rename || i.path.file_name()==dst.file_name())),
+        Kind::Rename=>flags.rename,
+        _=>false,
+    };
+    if !allowed {return false}
+    match grant.mode {
+        Mode::Safe=>kind==Kind::Mkdir,
+        // local() and the request's allowed roots are enforced for both paths
+        // by Item::verify before this decision and again before the write.
+        Mode::Automatic=>match &grant.folder {
+            Some(folder) => within(folder,items),
+            None => grant.all_local,
+        },
+        Mode::ReadOnly=>false,
+    }
+}
 fn within(folder: &LocatedFile, items: &[Item]) -> bool {
     Grant::folder(&folder.path).ok().as_ref() == Some(folder)
         && items.iter().all(|i| {
@@ -402,6 +459,12 @@ fn start_review(ctx: &ToolContext, request: Review) -> Result<Value, String> {
     Err(unavailable())
 }
 
+// Waiting for a person has no deadline. Only bound how long we wait
+// for a receipt once the recycle operation has actually been submitted.
+fn execution_timed_out(submitted: Option<Instant>, now: Instant) -> bool {
+    submitted.is_some_and(|start| now.duration_since(start) >= Duration::from_secs(300))
+}
+
 // The desktop keeps the checked identities. A commit message carries only a
 // single-use ticket and cannot supply replacement paths or a different selection.
 pub(super) fn approve(
@@ -423,17 +486,26 @@ pub(super) fn approve(
         item.verify(ctx)?;
     }
     let mut session = Vec::new();
-    if additive(kind, items) && ctx.auth.bound.is_some() {
+    if ctx.auth.bound.is_some() {
         let g = ctx.auth.grant();
-        if g.folder.as_ref().is_some_and(|f| within(f, items))
-            || scoped(&ctx.auth.folders.borrow(), items)
+        let temporary = additive(kind,items);
+        if automatic(&g,kind,items)
+            || (temporary && scoped(&ctx.auth.folders.lock().unwrap(), items))
         {
+            ctx.auth.jobs.running(ctx)?;
+            // The grant can be revoked or its directory replaced while a different
+            // approved write finishes. Re-check identities after acquiring the turn.
+            if !automatic(&g,kind,items)
+                && !(temporary && scoped(&ctx.auth.folders.lock().unwrap(),items)) {
+                return Err(fail(ctx,"MCP_ITEM_CHANGED","mcp.review.item_changed"));
+            }
             return Ok(None);
         }
-        session = session_folders(ctx, items);
+        if temporary {session = session_folders(ctx, items);}
     }
     #[cfg(test)]
     if ctx.auth.review_stub && kind != Kind::Recycle {
+        ctx.auth.jobs.running(ctx)?;
         return Ok(None);
     }
     let id = access::nonce().map_err(|_| "MCP_REVIEW_ID")?;
@@ -446,21 +518,30 @@ pub(super) fn approve(
     };
     let offline = || fail(ctx, "MCP_APPROVAL_UNAVAILABLE", "mcp.review.offline");
     let unknown = || fail(ctx, "MCP_RESULT_UNKNOWN", "mcp.review.unknown");
-    let start = start_review(ctx, request)?;
+    // Two requests arriving before the desktop starts must share the same host.
+    let start = {
+        let _launch = ctx.auth.jobs.launch(ctx)?;
+        start_review(ctx, request)?
+    };
+    if start["state"] == "failed" { return Err(offline()); }
     if start["state"] != "waiting" {
         return Err(fail(ctx, "MCP_REVIEW_BUSY", "mcp.review.busy"));
     }
-    let started = Instant::now();
-    let mut sent = false;
+    if let Err(err) = ctx.auth.jobs.waiting(ctx, items.len()) {
+        let _ = ctx.bridge_call(&BridgeRequest::ReviewCheck { id, commit:false, abandon:true });
+        return Err(err);
+    }
+    let mut approved:Option<Vec<usize>> = None;
+    let mut submitted: Option<Instant> = None;
     let mut commit = false;
     loop {
         if !commit {
             std::thread::sleep(Duration::from_millis(320));
         }
-        if ctx.cancel.is_cancelled()
-            || started.elapsed() > Duration::from_secs(if sent { 300 } else { 92 })
+        if ctx.cancel.is_cancelled() || ctx.auth.jobs.disconnected()
+            || execution_timed_out(submitted, Instant::now())
         {
-            if sent {
+            if submitted.is_some() {
                 return Err(unknown());
             }
             let _ = ctx.bridge_call(&BridgeRequest::ReviewCheck {
@@ -472,7 +553,16 @@ pub(super) fn approve(
         }
         if commit {
             current(ctx, true)?;
-            sent = true;
+            ctx.auth.jobs.commit(ctx, || {
+                let response=ctx.bridge_call(&BridgeRequest::ReviewCheck {id:id.clone(),commit:false,abandon:false})
+                    .ok().flatten().ok_or_else(offline)?;
+                if response["state"]!="accepted" {return Err(fail(ctx,"MCP_CANCELLED","mcp.review.cancelled"))}
+                Ok(())
+            })?;
+            if let Some(indices)=approved.take() {
+                for i in indices { items[i].verify(ctx)?; }
+            }
+            submitted = Some(Instant::now());
         }
         let response = ctx
             .bridge_call(&BridgeRequest::ReviewCheck {
@@ -482,11 +572,11 @@ pub(super) fn approve(
             })
             .ok()
             .flatten()
-            .ok_or_else(|| if sent { unknown() } else { offline() })?;
+            .ok_or_else(|| if submitted.is_some() { unknown() } else { offline() })?;
         commit = false;
         match response["state"].as_str() {
             Some("waiting" | "running") => continue,
-            Some("accepted") if !sent => {
+            Some("accepted") if submitted.is_none() => {
                 current(ctx, true)?;
                 if kind == Kind::Recycle {
                     let selection = response["selected"].as_array().ok_or_else(offline)?;
@@ -499,13 +589,15 @@ pub(super) fn approve(
                             .ok_or_else(offline)?
                             .verify(ctx)?;
                     }
+                    approved=Some(selection.iter().map(|n|n.as_u64().unwrap() as usize).collect());
                     commit = true;
                 } else {
                     for item in items {
                         item.verify(ctx)?;
                     }
+                    ctx.auth.jobs.running(ctx)?;
                     if let Some(indices) = response["folders"].as_array() {
-                        let mut saved = ctx.auth.folders.borrow_mut();
+                        let mut saved = ctx.auth.folders.lock().unwrap();
                         for index in indices {
                             let Some(f) = index.as_u64().and_then(|i| session.get(i as usize))
                             else {
@@ -521,9 +613,9 @@ pub(super) fn approve(
                     return Ok(None);
                 }
             }
-            Some("done") if sent => return Ok(Some(response["result"].clone())),
+            Some("done") if submitted.is_some() => return Ok(Some(response["result"].clone())),
             Some("failed") => return Err(fail(ctx, "MCP_NOT_STARTED", "mcp.review.failed")),
-            _ if sent => return Err(unknown()),
+            _ if submitted.is_some() => return Err(unknown()),
             _ => return Err(fail(ctx, "MCP_CANCELLED", "mcp.review.cancelled")),
         }
     }
@@ -544,6 +636,147 @@ mod tests {
             auth: Session::default(),
         }
     }
+    #[test]
+    fn user_wait_does_not_spend_the_recycle_receipt_budget() {
+        let later = Instant::now() + Duration::from_secs(86_400);
+        assert!(!execution_timed_out(None, later));
+        assert!(!execution_timed_out(Some(later), later + Duration::from_secs(299)));
+        assert!(execution_timed_out(Some(later), later + Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn optional_automation_scope_roundtrips_without_enabling_other_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let src = left.join("doc.txt");
+        fs::write(&src, b"test").unwrap();
+        let pair = [Item::pair(&ctx, &src, Some(&right.join("doc.txt"))).unwrap()];
+        let renamed = [Item::pair(&ctx, &src, Some(&right.join("new.txt"))).unwrap()];
+        let mut grant = Grant::default();
+        grant.set_actions(access::AutoApprove { move_items: true, ..Default::default() });
+        let wire = serde_json::to_value(&grant).unwrap();
+        assert_eq!(wire["all_local"], true);
+        let original: Grant = serde_json::from_value(wire).unwrap();
+        assert!(automatic(&original, Kind::Move, &pair));
+        assert!(!automatic(&original, Kind::Move, &renamed));
+        for kind in [Kind::Copy, Kind::Rename, Kind::Recycle] {
+            assert!(!automatic(&original, kind, &pair));
+        }
+        grant.set_folder(Some(Grant::folder(&left).unwrap()));
+        assert!(!grant.all_local && grant.check().is_ok());
+        assert!(!automatic(&grant, Kind::Move, &pair));
+        grant.all_local = true;
+        assert!(grant.check().is_err());
+        grant.set_folder(None);
+        assert_eq!(grant, original);
+        grant.recycle = true;
+        assert!(!automatic(&grant, Kind::Recycle, &pair));
+        grant.set_writable(false, None);
+        assert_eq!(grant, Grant::read_only());
+        grant.set_writable(true, Some(&original));
+        assert_eq!(grant, original);
+        grant.all_local = false;
+        assert!(grant.check().is_err());
+        assert!(!automatic(&grant, Kind::Move, &pair));
+    }
+
+    #[test]
+    fn legacy_grants_never_expand_from_missing_scope_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken: Grant = serde_json::from_value(json!({
+            "mode":"automatic","folder":null,"recycle":false
+        })).unwrap();
+        assert!(broken.check().is_err());
+        let mut legacy: Grant = serde_json::from_value(json!({
+            "mode":"safe","folder":null,"recycle":true
+        })).unwrap();
+        legacy.set_folder(Some(Grant::folder(dir.path()).unwrap()));
+        assert_eq!(legacy.approvals(), access::AutoApprove::default());
+        legacy.set_folder(None);
+        assert_eq!(legacy.mode, Mode::Safe);
+        assert!(legacy.recycle && !legacy.all_local);
+    }
+
+    #[test]
+    fn new_connections_and_inherited_permissions_have_distinct_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let pending = [Item::destination(&ctx, &dir.path().join("new")).unwrap()];
+        let mut grant = Grant::default();
+        assert!(automatic(&grant, Kind::Mkdir, &pending));
+        assert!(!grant.recycle);
+        for kind in [Kind::Copy, Kind::Move, Kind::Rename, Kind::Recycle] {
+            assert!(!automatic(&grant, kind, &pending));
+        }
+        grant.set_writable(false, None);
+        assert!(!automatic(&grant, Kind::Mkdir, &pending));
+
+        let legacy: Grant = serde_json::from_value(json!({
+            "mode":"safe","folder":null,"recycle":false
+        })).unwrap();
+        assert!(!automatic(&legacy, Kind::Mkdir, &pending));
+        let legacy: Grant = serde_json::from_value(json!({
+            "mode":"automatic","folder":Grant::folder(dir.path()).unwrap(),"recycle":false
+        })).unwrap();
+        assert!(automatic(&legacy, Kind::Mkdir, &pending));
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let dst = dir.path().join("dst");
+        let pair = [Item::pair(&ctx, &src, Some(&dst)).unwrap()];
+        assert!(!automatic(&legacy, Kind::Copy, &pair));
+        fs::write(src.join("test"), b"data").unwrap();
+        let single = [Item::pair(&ctx, &src.join("test"), Some(&dst)).unwrap()];
+        assert!(automatic(&legacy, Kind::Copy, &single));
+        assert!(!automatic(&legacy, Kind::Move, &single));
+    }
+
+    #[test]
+    fn automatic_actions_require_all_flags_and_both_paths_inside_the_pinned_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let root = dir.path().join("approved");
+        let dest = root.join("destination");
+        fs::create_dir_all(&dest).unwrap();
+        let src = root.join("source");
+        let external = dir.path().join("external");
+        fs::write(&src, b"test").unwrap();
+        fs::write(&external, b"outside").unwrap();
+        let pair = |src: &Path, dst: &Path| Item::pair(&ctx, src, Some(dst)).unwrap();
+        let plain = [pair(&src, &dest.join("source"))];
+        let renamed = [pair(&src, &dest.join("different"))];
+        let new_parent = [pair(&src, &dest.join("deep").join("source"))];
+        let mut grant = Grant {
+            mode: Mode::Automatic,
+            folder: Some(Grant::folder(&root).unwrap()),
+            all_local: false,
+            recycle: true,
+            auto: Some(access::AutoApprove {move_items:true, ..Default::default()}),
+        };
+        assert!(automatic(&grant, Kind::Move, &plain));
+        assert!(!automatic(&grant, Kind::Copy, &plain));
+        assert!(!automatic(&grant, Kind::Move, &renamed));
+        assert!(!automatic(&grant, Kind::Rename, &renamed));
+        assert!(!automatic(&grant, Kind::Move, &new_parent));
+        grant.auto = Some(access::AutoApprove {mkdir:true,copy:true,move_items:true,rename:true});
+        assert!(automatic(&grant, Kind::Move, &new_parent));
+        assert!(automatic(&grant, Kind::Move, &renamed));
+        assert!(automatic(&grant, Kind::Rename, &[pair(&src, &root.join("changed"))]));
+        assert!(automatic(&grant, Kind::Copy, &plain));
+        for kind in [Kind::Recycle, Kind::OverwriteCopy, Kind::OverwriteMove, Kind::Restore] {
+            assert!(!automatic(&grant, kind, &plain));
+        }
+        for item in [pair(&src,&dir.path().join("outside")),pair(&external,&dest.join("in")),pair(&src,&dest)] {
+            assert!(!automatic(&grant, Kind::Copy, &[plain[0].clone(), item]));
+        }
+        fs::rename(&root, dir.path().join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(!automatic(&grant, Kind::Move, &plain));
+    }
+
     #[test]
     fn no_claimed_approval_or_malformed_argument_can_recycle_files() {
         let dir = tempfile::tempdir().unwrap();

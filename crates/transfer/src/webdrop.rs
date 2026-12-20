@@ -652,19 +652,55 @@ async fn handle_delete_text<S: AsyncWrite + Unpin>(
     .await
 }
 
+// Older Android downloaders may only use the quoted ASCII filename or
+// the last URL segment. Preserve the extension in both as well as filename*.
+fn download_disposition(leaf: &str, attachment: bool) -> String {
+    let kind = if attachment { "attachment" } else { "inline" };
+    let mut fallback = String::new();
+    for ch in leaf.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ' | '(' | ')') {
+            fallback.push(ch);
+        } else if !fallback.ends_with('_') {
+            fallback.push('_');
+        }
+    }
+    let fallback = fallback.trim();
+    let (stem, ext) = fallback.rsplit_once('.').unwrap_or((fallback, ""));
+    let fallback = if stem.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        fallback.to_owned()
+    } else if ext.is_empty() {
+        "FilesMate".to_owned()
+    } else {
+        format!("FilesMate.{ext}")
+    };
+    const ESCAPE: &percent_encoding::AsciiSet =
+        &percent_encoding::NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_');
+    let encoded = percent_encoding::utf8_percent_encode(leaf, ESCAPE);
+    format!(r#"{kind}; filename="{fallback}"; filename*=UTF-8''{encoded}"#)
+}
+
 async fn serve_shared_file<S: AsyncWrite + Unpin>(
     stream: &mut S,
     head: &ParsedRequestHead,
     state: &WebDropState,
-    id: &str,
+    route: &str,
     as_attachment: bool,
 ) -> Result<(), String> {
+    // Keep previous /file/{id} links. Only the id resolves a catalog entry.
+    // Never turn the optional name supplied by the browser into a file path.
+    let (id, hint) = match route.split_once('/') {
+        Some((id, leaf)) if as_attachment => (id, Some(leaf)),
+        _ => (route, None),
+    };
     let found = state
         .shared
         .read()
         .ok()
         .and_then(|g| g.by_id.get(id).map(|&index| g.files[index].clone()));
-    let Some(item) = found else {
+    let Some(item) = found.filter(|item| hint.is_none_or(|name| {
+        percent_encoding::percent_decode_str(name).decode_utf8()
+            .is_ok_and(|decoded| decoded == item.download_name)
+    })) else {
         return write_text(stream, StatusCode::NOT_FOUND, "File not found").await;
     };
     let mut file = match item.open_verified().await {
@@ -686,13 +722,7 @@ async fn serve_shared_file<S: AsyncWrite + Unpin>(
     let head_only = head.method == "HEAD";
     let range = head.header("range");
 
-    let encoded = percent_encoding::utf8_percent_encode(
-        &item.download_name,
-        percent_encoding::NON_ALPHANUMERIC,
-    )
-    .to_string();
-    let disp_kind = if as_attachment { "attachment" } else { "inline" };
-    let disp = format!("{disp_kind}; filename*=UTF-8''{encoded}");
+    let disp = download_disposition(&item.download_name, as_attachment);
     let cache = if as_attachment {
         "no-store"
     } else {
@@ -1706,6 +1736,11 @@ function updateDownloadButtons() {
   });
 }
 
+function downloadUrl(file) {
+  const leaf = file.downloadName || file.name.split('/').pop();
+  return API_BASE + '/file/' + encodeURIComponent(file.id) + '/' + encodeURIComponent(leaf);
+}
+
 function setDownloadLink(button, key, href, label) {
   button.dataset.downloadKey = key;
   button.dataset.defaultLabel = label;
@@ -1832,7 +1867,7 @@ async function copyText(str) {
 // Lightbox
 function openLightbox(file) {
   const previewUrl = `${API_BASE}/preview/${encodeURIComponent(file.id)}`;
-  const dlUrl = `${API_BASE}/file/${encodeURIComponent(file.id)}`;
+  const dlUrl = downloadUrl(file);
   els.lbName.textContent = file.downloadName || file.name;
   setDownloadLink(els.lbDl, file.id, dlUrl, '[[tr:下载原文件]]');
   els.lbDl.download = file.downloadName || file.name;
@@ -1893,7 +1928,7 @@ function renderSharedFiles(files, totalSizeLabel, total) {
     const ico = fileIconVisual(leaf, f.mime);
     const ext = fileExt(leaf).toUpperCase() || 'FILE';
     const previewUrl = `${API_BASE}/preview/${encodeURIComponent(f.id)}`;
-    const dlUrl = `${API_BASE}/file/${encodeURIComponent(f.id)}`;
+    const dlUrl = downloadUrl(f);
     const thumbHtml = img
       ? `<div class="thumb-box" data-preview="${idx}" style="background:var(--surface-soft)">
            <img src="${previewUrl}" loading="lazy" alt="${esc(leaf)}"/>
@@ -2465,6 +2500,61 @@ mod tests {
             data = &data[len + 2..];
         }
         out
+    }
+
+    #[test]
+    fn mobile_download_names_keep_an_ascii_suffix_and_original_utf8() {
+        let ascii = download_disposition("Kivio-1.0.11.apk", true);
+        assert_eq!(ascii, r#"attachment; filename="Kivio-1.0.11.apk"; filename*=UTF-8''Kivio-1.0.11.apk"#);
+        let name = "应用 安装包.APK";
+        let disp = download_disposition(name, true);
+        assert!(disp.starts_with(r#"attachment; filename="FilesMate.APK"; filename*=UTF-8''"#));
+        assert_eq!(percent_encoding::percent_decode_str(disp.split_once("UTF-8''").unwrap().1)
+            .decode_utf8().unwrap(), name);
+        assert!(download_disposition("编号 100% #1.pdf", true).contains("100%25%20%231.pdf"));
+        let safe = download_disposition("a\";\r\n/x.apk", true);
+        assert!(!safe.contains(['\r', '\n', '/']));
+        assert_eq!(safe.matches('"').count(), 2);
+        assert_eq!(crate::localsend::guess_mime(name), "application/vnd.android.package-archive");
+    }
+
+    #[tokio::test]
+    async fn android_named_and_legacy_urls_return_the_same_apk() {
+        let base = std::env::temp_dir().join(format!("fm-apk-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&base).unwrap();
+        let leaf = "应用 100% #1+2.apk";
+        let bytes = b"PK\x03\x04\xff\0\xfe\x80";
+        let path = base.join(leaf);
+        std::fs::write(&path, bytes).unwrap();
+        let mut wd = start_web_drop(
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), "QA".into(), vec![path.clone()],
+            base.clone(), Arc::new(DownloadEvents::default()),
+        ).await.unwrap();
+        let url = Url::parse(&wd.url).unwrap();
+        let port = url.port().unwrap();
+        let prefix = url.path();
+        let (_, _, data) = http_get(port, &format!("{prefix}/api/state"), "").await;
+        let data: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        let info = &data["files"][0];
+        assert_eq!(info["downloadName"], leaf);
+        let path_id = format!("{prefix}/file/{}", info["id"].as_str().unwrap());
+        let named = format!("{path_id}/%E5%BA%94%E7%94%A8%20100%25%20%231%2B2.apk");
+        for link in [&path_id, &named] {
+            let (status, head, body) = http_get(port, link, "").await;
+            assert_eq!(status, 200);
+            assert!(head.contains("Content-Type: application/vnd.android.package-archive"));
+            assert!(head.contains(&download_disposition(leaf, true)));
+            assert_eq!(body, bytes);
+        }
+        let (status, _, body) = http_get(port, &named, "Range: bytes=3-\r\n").await;
+        assert_eq!(status, 206);
+        assert_eq!(body, &bytes[3..]);
+        for bad in ["wrong.exe", "..%2Fother.apk", "file/other.apk", "%FF.apk"] {
+            assert_eq!(http_get(port, &format!("{path_id}/{bad}"), "").await.0, 404);
+        }
+        wd.stop();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(base).unwrap();
     }
 
     #[tokio::test]

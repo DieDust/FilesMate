@@ -1186,6 +1186,7 @@ pub fn guess_mime(filename: &str) -> String {
         "mp4" => "video/mp4",
         "mkv" => "video/x-matroska",
         "zip" => "application/zip",
+        "apk" => "application/vnd.android.package-archive",
         _ => "application/octet-stream",
     }
     .to_owned()

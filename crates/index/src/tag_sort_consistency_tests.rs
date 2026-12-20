@@ -36,7 +36,9 @@ fn page(
     options: &mut ViewOptions,
 ) -> Vec<DirectoryRow> {
     let mut rows = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
     while rows.len() < view.total {
+        assert!(Instant::now() < deadline, "unstable page revision {}", view.revision);
         let start = rows.len() - options.query_offset;
         if start == view.rows {
             options.query_offset = rows.len();
@@ -64,7 +66,18 @@ fn page(
             }))
             .unwrap();
         loop {
-            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|error|
+                panic!("{error:?} session={} revision={} start={start}", view.ticket.session, view.revision)) {
+                // Registration can publish another completed view after the
+                // first page becomes available. The actor rejects stale pages.
+                DirectoryUpdate::View(next) if next.ticket == view.ticket
+                    && next.query_generation == view.query_generation && next.revision > view.revision
+                    && next.total == view.total && matches!(next.state, LoadState::Complete) =>
+                {
+                    rows.truncate(options.query_offset);
+                    *view = next;
+                    break;
+                }
                 DirectoryUpdate::Page {
                     ticket,
                     revision,
@@ -224,9 +237,10 @@ fn tags_full_index_scopes_paging_and_live_changes_do_not_rescan_roots() {
         }
     }
     let (old, mut search_options) = last_view.unwrap();
-    let inspect = Connection::open_with_flags(
-        base.join("cache/index-v4.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    let inspect = crate::capacity_runtime::callers::open_for_cache(
+        &base.join("cache"),
+        &base.join("cache/index-v4.sqlite"),
+        crate::capacity_runtime::Role::ReadOnlyCatalog,
     )
     .unwrap();
     let epochs = || {

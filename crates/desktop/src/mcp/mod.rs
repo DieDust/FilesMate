@@ -8,6 +8,7 @@ pub(crate) mod bridge;
 pub(crate) mod clients;
 mod connect_ui;
 mod readonly;
+mod jobs;
 mod policy;
 pub(crate) mod review;
 #[cfg(windows)]
@@ -129,6 +130,7 @@ fn run_stdio(options: ServerOptions) -> i32 {
     use std::sync::{Arc, Mutex, mpsc};
     // Discovery uses static metadata. Resolve the profile (including the installed
     // executable hash) once, before any tool or resource can access user data.
+    let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let forced = options.read_only;
     let link=options.link.clone();
     let mut context = std::cell::LazyCell::new(|| resolve_context(options));
@@ -140,13 +142,16 @@ fn run_stdio(options: ServerOptions) -> i32 {
     {
         let stop = Arc::downgrade(&tx);
         let calls = pending.clone();
+        let exit = closing.clone();
         setup_exit::listen(move || {
+            exit.store(true, std::sync::atomic::Ordering::Release);
             let Some(tx) = stop.upgrade() else { return };
             for (_, token) in calls.lock().unwrap().iter() { token.cancel(); }
             let _ = tx.send(None);
         });
     }
     let active = pending.clone();
+    let eof = closing.clone();
     let input = std::thread::Builder::new().name("mcp-input".into()).spawn(move || {
         let mut reader = BufReader::new(io::stdin().lock());
         let mut framing = Framing::Line;
@@ -173,6 +178,7 @@ fn run_stdio(options: ServerOptions) -> i32 {
             }
             if tx.send(Some((Ok(msg), framing, token))).is_err() { break; }
         }
+        eof.store(true, std::sync::atomic::Ordering::Release);
         // Never leave a pending consent prompt executable after the client disconnects.
         for (_,token) in active.lock().unwrap().iter(){ token.cancel(); }
     });
@@ -192,6 +198,7 @@ fn run_stdio(options: ServerOptions) -> i32 {
                         let ctx = std::cell::LazyCell::force_mut(&mut context)
                             .as_mut().map_err(|err| err.clone())?;
                         ctx.cancel = token.clone();
+                        ctx.auth.jobs.closing = closing.clone();
                         ctx.read_only=ctx.auth.refresh()?;
                         Ok(&*ctx)
                     })
@@ -305,15 +312,15 @@ fn dispatch_jsonrpc<'a>(
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION
                 },
-                "instructions": if read_only { "Read only. Check coverage and cursors. Reuse IDs, release_snapshot when done. Never poll or execute changes." } else { "Reuse IDs and check coverage. Check workspace_status(view=permissions) before changes. Preview first. Only FilesMate can collect user approval. If recycling is disabled relay the settings hint once on request. Never bypass a refusal." }
+                "instructions": if read_only { "Read only. Check coverage and cursors. Reuse IDs, release_snapshot when done. Never poll or execute changes." } else { "Reuse IDs and check coverage. Check workspace_status(view=permissions) before changes. Preview first. A job_id is not success. Tell the user when pending_approval, then use operation_status after their response. Never replay an uncertain write. Only FilesMate can collect user approval. If recycling is disabled relay the settings hint once on request. Never bypass a refusal." }
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": if read_only { readonly::catalog(tools::list_tools()) } else { tools::list_tools() } })),
+        "tools/list" => Ok(json!({ "tools": if read_only { readonly::catalog(tools::list_tools()) } else { jobs::catalog(tools::list_tools()) } })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match context().and_then(|ctx| tools::call_tool(ctx, name, &args)) {
+            match context().and_then(|ctx| jobs::call(ctx, name, &args)) {
                 Ok(payload) => Ok(json!({
                     "content": [{
                         "type": "text",

@@ -24,6 +24,7 @@ pub(crate) struct RehostSnapshot {
     draft: SavedSearch,
     accepted: Option<(ResultIdentity, SavedSearch)>,
     query_buffer: TextBuffer,
+    column_order: Option<fm_query::ordering::SearchSort>,
     #[cfg(feature="experimental-compact-index")]
     admission_error: Option<String>,
     recorded_generation: Option<u64>,
@@ -64,6 +65,7 @@ impl SearchBinding {
             #[cfg(feature="experimental-compact-index")]
             admission_error: page.admission_error_value(),
             recorded_generation: self.recorded_generation,
+            column_order: panel.read(cx).page_order(),
         })
     }
     /// Call only when workspace ownership moves; the old window cannot keep receiving events.
@@ -606,6 +608,9 @@ impl Browser {
         binding.editor.update(cx, |page, cx| {
             #[cfg(feature="experimental-compact-index")]
             page.admission_error(snapshot.admission_error,cx);
+            if let Some(order) = snapshot.column_order {
+                page.panel().update(cx, |panel, _| panel.set_page_order(order));
+            }
             if let Some((identity, saved)) = snapshot.accepted {
                 page.accepted(identity, saved, cx);
             }

@@ -61,7 +61,14 @@ List source paths, destinations, conflicts and coverage gaps. State that nothing
 
 ## Execution and consent
 
-- Check `workspace_status` with `view:"permissions"` before execution. Stop at previews in read-only mode. FilesMate prompts locally in Safe mode. Automatic mode covers only creating folders and copying files without overwriting in the authorized folder.
+- Check `workspace_status` with `view:"permissions"` for this client. Stop at previews in read-only mode. Check each `auto_approve` flag and `automatic_scope`. `all_local` allows different local folders within client path restrictions. For `folder`, both paths must be inside `automatic_folder` or the user must confirm. `none` grants no automatic actions. Moving and renaming together needs both flags. Overwrites, restores and recycling always require confirmation.
+- Pass up to 2048 `paths` in one `create_directory` call. Independent requests can share a window. Save each `job_id` and never treat one approval as consent to all.
 - Batch related items in one request when the tool supports it. The user can review multiple folders and grant access for this connection. Never check boxes for them or prompt separately for each item.
 - A cleanup report is not a deletion request. For an explicit request, preview exact paths with `recycle_files` and `dry_run:true`. If `recycle_enabled:false`, relay the settings path in `recycle_hint` once and stop. Only the user may enable it. Never edit permissions, click approval for the user or switch tools to bypass a restriction.
 - For authorized execution use `dry_run:false` only on reviewed paths. The user selects and confirms every recycling request in FilesMate. Report recycled, excluded, failed and unknown outcomes separately. Never retry a cancellation, timeout or unknown outcome. Never permanently delete or empty the bin.
+
+## Review and results
+
+- Submit a write once. Optionally provide a unique `request_id` (1–128 characters) and keep it stable for that request. Save the returned `job_id`.
+- `queued` means preparation. For `pending_approval`, ask the user to review the separate FilesMate window and keep the connection open. `running` means work is in progress. Never report these as success.
+- After the user responds or asks for an update, call `operation_status` with the original `job_id`. Registered clients can omit it to recover recent jobs. Use `next_offset` to page through individual results. Avoid polling. Explain `partial` item by item. Stop on `cancelled`. For `unknown`, check operation history and never resubmit.

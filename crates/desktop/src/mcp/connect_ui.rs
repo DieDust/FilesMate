@@ -438,50 +438,46 @@ impl Browser {
                 .gap(px(8.))
                 .items_center()
         };
+        let busy = page.read(cx).mcp_setup.busy;
+        let writable = g.mode != Mode::ReadOnly;
         let mut modes = row();
-        for (i, mode) in [Mode::ReadOnly, Mode::Safe, Mode::Automatic]
+        for (i, (write, label)) in [(false, "mcp.access.read"), (true, "mcp.access.write")]
             .into_iter()
             .enumerate()
         {
             let pg = page.clone();
+            let original = old.cloned();
             let select = move |_: &mut Browser, cx: &mut Context<Browser>| {
                 draft(&pg, client, cx, |g| {
-                    g.mode = mode;
-                    if mode == Mode::ReadOnly {
-                        g.recycle = false;
-                    }
-                    if mode != Mode::Automatic {
-                        g.folder = None;
-                    }
+                    g.set_writable(write, original.as_ref())
                 })
             };
             let key = id + 1 + i as u64;
-            if g.mode == mode {
-                modes = modes.child(self.settings_primary_button(
-                    key,
-                    tr(mode.key()),
-                    true,
-                    select,
-                    cx,
-                ));
+            if writable == write {
+                modes =
+                    modes.child(self.settings_primary_button(key, tr(label), !busy, select, cx));
             } else {
-                modes = modes.child(self.settings_button(key, tr(mode.key()), true, select, cx));
+                modes = modes.child(self.settings_button(key, tr(label), !busy, select, cx));
             }
         }
         card = card.child(modes).child(self.settings_note(
-            tr(match g.mode {
-                Mode::ReadOnly => "mcp.access.read_note",
-                Mode::Safe => "mcp.access.safe_note",
-                Mode::Automatic => "mcp.access.auto_note",
+            tr(if writable {
+                "mcp.access.write_note"
+            } else {
+                "mcp.access.read_note"
             }),
             cx,
         ));
-        if g.mode == Mode::Automatic {
+        if writable {
             let pg = page.clone();
             let choose = self.settings_button(
                 id + 4,
-                tr("mcp.access.pick"),
-                true,
+                tr(if g.folder.is_some() {
+                    "mcp.access.change"
+                } else {
+                    "mcp.access.pick"
+                }),
+                !busy,
                 move |_, cx| {
                     let response = crate::file_dialog::prompt_for_paths(
                         PathPromptOptions {
@@ -504,11 +500,11 @@ impl Browser {
                             let _ = pg.update(cx, |ui, cx| {
                                 if let Some((who, g)) = &mut ui.mcp_setup.editing
                                     && *who == client
-                                    && g.mode == Mode::Automatic
+                                    && g.mode != Mode::ReadOnly
                                 {
                                     match result {
                                         Ok(f) => {
-                                            g.folder = Some(f);
+                                            g.set_folder(Some(f));
                                             ui.mcp_setup.message = None;
                                         }
                                         Err(_) => {
@@ -524,55 +520,138 @@ impl Browser {
                 },
                 cx,
             );
-            let mut line = row().child(choose);
-            if let Some(folder) = &g.folder {
-                line = line.child(
-                    self.settings_note(&folder.path.display().to_string(), cx)
-                        .flex_1()
-                        .min_w_0(),
-                );
-            }
-            card = card.child(line);
-        }
-        let pg = page.clone();
-        let toggle = self.settings_toggle_available(
-            id + 5,
-            tr("mcp.access.recycle"),
-            g.recycle,
-            g.mode != Mode::ReadOnly,
-            move |_, cx| {
-                draft(&pg, client, cx, |g| {
-                    if g.mode != Mode::ReadOnly {
-                        g.recycle = !g.recycle
-                    }
-                })
-            },
-            cx,
-        );
-        let d = self.settings_design(cx);
-        card = card.child(self.settings_divider(cx)).child(
-            row()
+            let design = self.settings_design(cx);
+            let scope = g
+                .folder
+                .as_ref()
+                .map(|f| f.path.display().to_string())
+                .unwrap_or_else(|| tr("mcp.access.all_local").to_string());
+            let mut line = row()
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
+                        .gap(px(2.))
                         .child(
                             div()
-                                .text_size(px(d.field))
+                                .text_size(px(design.field))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(tr("mcp.access.recycle")),
+                                .child(tr("mcp.access.scope")),
                         )
-                        .child(self.settings_note(tr("mcp.access.recycle_note"), cx)),
+                        .child(self.settings_note(&scope, cx))
+                        .when(g.folder.is_some(), |d| {
+                            d.child(self.settings_note(tr("mcp.access.limited"), cx))
+                        }),
                 )
-                .child(toggle),
-        );
+                .child(choose);
+            if g.folder.is_some() {
+                let pg = page.clone();
+                line = line.child(self.settings_button(
+                    id + 12,
+                    tr("mcp.access.clear"),
+                    !busy,
+                    move |_, cx| draft(&pg, client, cx, |g| g.set_folder(None)),
+                    cx,
+                ));
+            }
+            card = card.child(self.settings_divider(cx)).child(line);
+            let a = g.approvals();
+            let fields = [
+                ("mcp.access.mkdir", a.mkdir),
+                ("mcp.access.copy", a.copy),
+                ("mcp.access.move", a.move_items),
+                ("mcp.access.rename", a.rename),
+            ];
+            let mut options = row();
+            for (i, &(label, enabled)) in fields.iter().enumerate() {
+                let pg = page.clone();
+                let toggle = self.settings_toggle_available(
+                    id + 8 + i as u64,
+                    tr(label),
+                    enabled,
+                    !busy,
+                    move |_, cx| {
+                        draft(&pg, client, cx, |g| {
+                            let mut a = g.approvals();
+                            match i {
+                                0 => a.mkdir = !a.mkdir,
+                                1 => a.copy = !a.copy,
+                                2 => a.move_items = !a.move_items,
+                                _ => a.rename = !a.rename,
+                            }
+                            g.set_actions(a);
+                        })
+                    },
+                    cx,
+                );
+                if i == 2 {
+                    card = card.child(options);
+                    options = row();
+                }
+                options = options.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w(px(204.))
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(ui_style::CornerRadii::new(&t).control))
+                        .bg(rgb(ui_style::blend(t.accent, t.panel, 0.055)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(design.field))
+                                .child(tr(label)),
+                        )
+                        .child(toggle),
+                );
+            }
+            card = card.child(options);
+            let pg = page.clone();
+            let toggle = self.settings_toggle_available(
+                id + 5,
+                tr("mcp.access.recycle"),
+                g.recycle,
+                !busy,
+                move |_, cx| {
+                    draft(&pg, client, cx, |g| {
+                        if g.mode != Mode::ReadOnly {
+                            g.recycle = !g.recycle
+                        }
+                    })
+                },
+                cx,
+            );
+            let d = self.settings_design(cx);
+            card = card.child(self.settings_divider(cx)).child(
+                row()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(d.field))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(tr("mcp.access.recycle")),
+                            )
+                            .child(self.settings_note(tr("mcp.access.recycle_note"), cx)),
+                    )
+                    .child(toggle),
+            );
+        }
         if legacy {
             card = card.child(self.settings_note(tr("mcp.access.migrate"), cx));
         }
-        let can_save = Some(g) != old && (g.mode != Mode::Automatic || g.folder.is_some());
+        let can_save = !busy && Some(g) != old && g.check().is_ok();
         let pg = page.clone();
         card.child(
             row()

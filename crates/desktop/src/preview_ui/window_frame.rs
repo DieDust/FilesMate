@@ -79,7 +79,7 @@ impl Frame {
                 let _ = DwmSetWindowAttribute(handle, DWMWA_BORDER_COLOR,
                     std::ptr::from_ref(&CAPTION_SHADOW_ONLY).cast(), size_of_val(&CAPTION_SHADOW_ONLY) as u32);
                 if self.composition.is_none() {
-                    SetWindowSubclass(hwnd, Some(frame_hit_test), FRAME_SUBCLASS, 0);
+                    install_resize_edges(hwnd);
                 }
             }
             self.composition = Some(composited);
@@ -88,6 +88,13 @@ impl Frame {
         if composited { effective_radius } else if radius > 0. { radius.min(8.) } else { 0. }
     }
 }
+/// Install on the owner thread. The subclass releases itself at WM_NCDESTROY.
+pub(crate) fn install_resize_edges(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe { SetWindowSubclass(hwnd, Some(frame_hit_test), FRAME_SUBCLASS, 0); }
+    }
+}
+
 unsafe extern "system" fn frame_hit_test(hwnd: isize, message: u32, wparam: usize, lparam: isize,
     id: usize, _: usize) -> isize {
     if message == WM_NCDESTROY {

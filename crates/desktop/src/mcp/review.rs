@@ -17,58 +17,67 @@ use std::{
 
 struct Pending {
     plan: Rc<Review>,
-    started: Instant,
-    heartbeat: Instant,
+    heartbeat: Duration,
     decision: Option<(Vec<usize>, Vec<usize>)>,
     operation: Option<u64>,
     result: Option<Value>,
 }
-thread_local! {static ACTIVE:RefCell<Option<Pending>>=const{RefCell::new(None)};}
+mod inbox;
+mod sizing;
+use inbox::Inbox;
+thread_local! {
+    static ACTIVE: RefCell<Vec<Pending>> = const {RefCell::new(Vec::new())};
+    static INBOX: RefCell<Option<WindowHandle<Inbox>>> = const {RefCell::new(None)};
+}
+// The worker, not the person at the keyboard, keeps a request alive.
+// Use awake time so suspending Windows cannot look like a disconnected worker.
+fn awake_time() -> Option<Duration> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryUnbiasedInterruptTime(time: *mut u64) -> i32;
+    }
+    let mut ticks = 0;
+    // SAFETY: the output is a writable u64, in units of 100 ns.
+    (unsafe { QueryUnbiasedInterruptTime(&mut ticks) } != 0)
+        .then(|| Duration::from_nanos(ticks.saturating_mul(100)))
+}
+
 impl Pending {
+    fn live_at(&self, now: Duration) -> bool {
+        let grace = if self.operation.is_some() || self.decision.is_some() { 10 } else { 7 };
+        now.saturating_sub(self.heartbeat) < Duration::from_secs(grace)
+    }
     fn live(&self) -> bool {
-        if self.operation.is_some() {
-            return self.heartbeat.elapsed() < Duration::from_secs(10);
-        }
-        self.started.elapsed() < Duration::from_secs(90)
-            && self.heartbeat.elapsed() < Duration::from_secs(7)
+        awake_time().is_some_and(|now| self.live_at(now))
     }
 }
 fn state(name: &str) -> BridgeResponse {
     BridgeResponse::ok(json!({"state":name}))
 }
-fn dismiss(id: &str) {
-    ACTIVE.with_borrow_mut(|slot| {
-        if slot
-            .as_ref()
-            .is_some_and(|p| p.plan.id == id && p.decision.is_none())
-        {
-            *slot = None;
-        }
-    });
+fn dismiss(id:&str){
+    ACTIVE.with_borrow_mut(|all|all.retain(|p|p.plan.id!=id || p.decision.is_some()))
 }
-
-pub(crate) fn in_progress() -> bool {
-    ACTIVE.with_borrow(|slot| slot.as_ref().is_some_and(Pending::live))
+pub(crate) fn in_progress()->bool {
+    ACTIVE.with_borrow(|all|all.iter().any(Pending::live))
 }
 pub(super) fn open(theme: Entity<ThemeSnapshot>, request: Review, cx: &mut App) -> BridgeResponse {
-    if request.items.is_empty()
-        || request.items.len() > 2048
-        || !super::clients::access::valid(&request.id)
-        || ACTIVE.with_borrow(|slot| slot.as_ref().is_some_and(Pending::live))
-    {
-        return state("busy");
+    if request.items.is_empty() || request.items.len()>2048 || !super::clients::access::valid(&request.id) {
+        return state("failed");
     }
-    let plan = Rc::new(request);
-    let id = plan.id.clone();
-    let now = Instant::now();
-    ACTIVE.set(Some(Pending {
-        plan: plan.clone(),
-        started: now,
-        heartbeat: now,
-        decision: None,
-        operation: None,
-        result: None,
-    }));
+    let plan=Rc::new(request);
+    let id=plan.id.clone();
+    let Some(now) = awake_time() else { return state("failed") };
+    let added=ACTIVE.with_borrow_mut(|all|{
+        all.retain(Pending::live);
+        if all.len()>=24 || all.iter().any(|p|p.plan.id==id){return false}
+        all.push(Pending{plan:plan.clone(),heartbeat:now,decision:None,operation:None,result:None});
+        true
+    });
+    if !added{return state("busy")}
+    let window=INBOX.with_borrow(|h|*h);
+    if let Some(h)=window && h.update(cx,|inbox,w,cx|inbox.append(plan.clone(),w,cx)).is_ok(){
+        return state("waiting")
+    }
     let layout = Layout::new(&plan, theme.read(cx));
     let dim = size(px(layout.width), px(layout.extent(layout.lines).min(710.)));
     let result = cx.open_window(
@@ -86,38 +95,31 @@ pub(super) fn open(theme: Entity<ThemeSnapshot>, request: Review, cx: &mut App) 
             )),
             show: true,
             focus: true,
+            is_resizable: true,
             is_minimizable: false,
             ..Default::default()
         },
         move |w, cx| {
             crate::ui_scale::observe(w, cx);
-            cx.new(|cx| Card::new(plan, theme, w, cx))
+            cx.new(|cx| Inbox::new(plan, theme, w, cx))
         },
     );
-    if result.is_err() {
+    let Ok(handle)=result else {
         dismiss(&id);
         return state("failed");
-    }
-    // The window may already be gone when the caller disconnects after
-    // consent. Drop any unclaimed decision or receipt on heartbeat expiry.
+    };
+    INBOX.set(Some(handle));
+    // A closed review host may still own a recycle receipt. Expire it even
+    // when the last confirmation window has already gone away.
     cx.spawn(async move |_| {
         loop {
             Timer::after(Duration::from_secs(2)).await;
-            if !ACTIVE.with_borrow_mut(|slot| {
-                let Some(p) = slot.as_ref().filter(|p| p.plan.id == id) else {
-                    return false;
-                };
-                if p.live() {
-                    return true;
-                }
-                *slot = None;
-                false
-            }) {
-                break;
-            }
+            if !ACTIVE.with_borrow_mut(|all|{
+                all.retain(Pending::live);
+                all.iter().any(|p|p.plan.id==id)
+            }){break}
         }
-    })
-    .detach();
+    }).detach();
     state("waiting")
 }
 
@@ -129,16 +131,17 @@ pub(super) fn check(
     cx: &mut App,
 ) -> BridgeResponse {
     ACTIVE.with_borrow_mut(|slot| {
-        let Some(p) = slot.as_mut().filter(|p| p.plan.id == id) else {
+        let Some(index) = slot.iter().position(|p| p.plan.id == id) else {
             return state("cancelled");
         };
-        if !p.live() || abandon {
-            *slot = None;
+        let p=&mut slot[index];
+        let Some(now) = awake_time().filter(|&t| !abandon && p.live_at(t)) else {
+            slot.remove(index);
             return state("cancelled");
-        }
-        p.heartbeat = Instant::now();
+        };
+        p.heartbeat = now;
         if let Some(result) = p.result.take() {
-            *slot = None;
+            slot.remove(index);
             return BridgeResponse::ok(json!({"state":"done","result":result}));
         }
         if p.operation.is_some() {
@@ -152,7 +155,7 @@ pub(super) fn check(
                 json!({"state":"accepted","selected":selected,"folders":folders}),
             );
             if p.plan.kind != Kind::Recycle {
-                *slot = None;
+                slot.remove(index);
             }
             return result;
         }
@@ -161,12 +164,12 @@ pub(super) fn check(
             .map(|&i| p.plan.items.get(i)?.source.as_ref().map(|s| s.file.clone()))
             .collect();
         let Some(sources) = sources.filter(|f| !f.is_empty()) else {
-            *slot = None;
+            slot.remove(index);
             return state("failed");
         };
         let op = crate::next();
         if !hub.update(cx, |h, cx| h.start_mcp_recycle(op, sources, cx)) {
-            *slot = None;
+            slot.remove(index);
             return state("failed");
         }
         p.operation = Some(op);
@@ -177,7 +180,7 @@ pub(super) fn check(
 // Called only from the operation hub. Do not offer a second, elevated execution.
 pub(crate) fn finished(report: &FileReport) -> bool {
     ACTIVE.with_borrow_mut(|slot|{
-        let Some(p)=slot.as_mut().filter(|p|p.operation==Some(report.operation)) else{return false};
+        let Some(p)=slot.iter_mut().find(|p|p.operation==Some(report.operation)) else{return false};
         let mut rows=Vec::new();
         let mut count=0usize;
         let mut undoable=0usize;
@@ -209,6 +212,8 @@ struct Card {
     scroll: UniformListScrollHandle,
     cursor: Option<usize>,
     began: Instant,
+    grouped: bool,
+    chosen: bool,
 }
 impl Drop for Card {
     fn drop(&mut self) {
@@ -223,28 +228,7 @@ impl Card {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        window.focus(&focus);
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                Timer::after(Duration::from_millis(600)).await;
-                if !matches!(
-                    this.update_in(cx, |card, w, _| {
-                        let current = ACTIVE.with_borrow(|s| {
-                            s.as_ref()
-                                .is_some_and(|p| p.plan.id == card.plan.id && p.live())
-                        });
-                        if !current {
-                            w.remove_window();
-                        }
-                        current
-                    }),
-                    Ok(true)
-                ) {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let _ = window;
         Self {
             cursor: None,
             include: vec![true; plan.items.len()],
@@ -255,21 +239,27 @@ impl Card {
             focus,
             scroll: Default::default(),
             began: Instant::now(),
+            grouped:false,
+            chosen:true,
         }
     }
-    fn accept(&self, window: &mut Window) {
+    fn select_group(&mut self,on:bool){
+        self.chosen=on;
+        if self.plan.kind==Kind::Recycle {self.include.fill(on)}
+        if !on {self.grants.fill(false)}
+    }
+    fn approve(&self) -> bool {
         let selected: Vec<_> = self
             .include
             .iter()
             .enumerate()
             .filter_map(|(i, &on)| on.then_some(i))
             .collect();
-        if selected.is_empty() || self.began.elapsed() < Duration::from_millis(450) {
-            return;
+        if !self.chosen || selected.is_empty() || self.began.elapsed() < Duration::from_millis(450) {
+            return false;
         }
         ACTIVE.with_borrow_mut(|s| {
-            if let Some(p) = s.as_mut()
-                && p.plan.id == self.plan.id
+            if let Some(p) = s.iter_mut().find(|p|p.plan.id==self.plan.id)
                 && p.live()
                 && p.decision.is_none()
             {
@@ -280,9 +270,12 @@ impl Card {
                     .filter_map(|(i, on)| on.then_some(i))
                     .collect();
                 p.decision = Some((selected, grants));
-            }
-        });
-        window.remove_window();
+                true
+            } else {false}
+        })
+    }
+    fn accept(&self, window:&mut Window) {
+        if !self.grouped && self.approve(){window.remove_window()}
     }
 }
 
@@ -516,13 +509,14 @@ impl Card {
         lead = lead.child(div().when(!checked, |d| d.opacity(0.6)).child(
             crate::ui_icons::file_icon(&name, dir, if recycle { 26. } else { 32. }),
         ));
+        let inset = if self.grouped { ui_style::CornerRadii::new(t).control } else { 0. };
         let mut row = div()
             .id(("review-item", index))
             .w_full()
             .h(px(height))
             .flex()
             .items_center()
-            .px(px(PAD))
+            .px(px(PAD - inset))
             .gap(px(GAP))
             .when(index > 0, |d| {
                 d.border_t_1()
@@ -553,10 +547,15 @@ impl Card {
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.cursor = None;
                     s.include[index] = !s.include[index];
+                    s.chosen=s.include.iter().any(|v|*v);
                     cx.notify();
                 }));
         }
-        row.into_any_element()
+        if inset > 0. {
+            div().w_full().px(px(inset)).child(row).into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = &*e.keystroke.key;
@@ -585,6 +584,7 @@ impl Card {
             "a" if e.keystroke.modifiers.control => self.include.fill(true),
             _ => return,
         }
+        self.chosen=self.include.iter().any(|v|*v);
         cx.stop_propagation();
         cx.notify();
     }
@@ -595,7 +595,7 @@ impl Render for Card {
         let t = self.theme.read(cx).clone();
         let layout = Layout::new(&self.plan, &t);
         let radius = ui_style::CornerRadii::new(&t);
-        let frame = ui_style::sync_popup_corners(w, cx, radius.surface);
+        let frame = if self.grouped {ui_style::inset_radius(radius.control, 1.)} else {ui_style::sync_popup_corners(w, cx, radius.surface)};
         let kind = self.plan.kind;
         let recycle = kind == Kind::Recycle;
         let overwrite = matches!(kind, Kind::OverwriteCopy | Kind::OverwriteMove);
@@ -646,7 +646,7 @@ impl Render for Card {
             .flex()
             .gap(px(GAP))
             .items_center()
-            .window_control_area(WindowControlArea::Drag)
+            .when(!self.grouped, |d|d.window_control_area(WindowControlArea::Drag))
             .child(
                 centered(LEAD)
                     .h(px(LEAD))
@@ -674,8 +674,17 @@ impl Render for Card {
                             .child(hint),
                     ),
             )
-            .child(
-                centered(30.)
+            .when_else(self.grouped,|d|{
+                let counter=if recycle {
+                    localization::format("mcp.review.summary",&[("count",selected.to_string()),("total",count.to_string())])
+                }else{localization::format("mcp.review.items",&[("count",count.to_string())])};
+                d.child(div().flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(counter))
+                .child(centered(32.).h(px(36.)).id("group-pick").cursor_pointer()
+                    .child(selection_mark(&t,self.chosen && (!recycle||selected==count),recycle && selected>0 && selected<count))
+                    .on_click(cx.listener(|s,_,_,cx|{
+                        s.select_group(!s.chosen || !s.include.iter().all(|v|*v));cx.notify();
+                    })))
+            },|d|d.child(centered(30.)
                     .h(px(30.))
                     .id("review-close")
                     .rounded(px(radius.control))
@@ -683,9 +692,8 @@ impl Render for Card {
                     .hover(|s| s.bg(rgb(t.hover)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, w, _| w.remove_window())
-                    .child(ui_style::glyph(Glyph::Close, 16., t.muted)),
-            );
-        let height = layout.fit_row(w.viewport_size().height.into());
+                    .child(ui_style::glyph(Glyph::Close, 16., t.muted))));
+        let height = if self.grouped {layout.row} else {layout.fit_row(w.viewport_size().height.into())};
         let path_width = if self.plan.items.iter().any(different_folders) {
             measure(tr("来源"), t.details_font_size, &t, w).max(measure(
                 tr("目标"),
@@ -715,7 +723,9 @@ impl Render for Card {
             .text_size(px(t.font_size))
             .line_height(relative(1.4))
             .text_color(rgb(t.text))
-            .bg(rgb(t.panel))
+            // GPUI clips overflow to a rectangle. The grouped wrapper paints
+            // both fill and outline, so no square child can cover its corners.
+            .when(!self.grouped, |body| body.bg(rgb(t.panel)))
             .flex()
             .flex_col()
             .track_focus(&self.focus)
@@ -772,6 +782,7 @@ impl Render for Card {
                 } else {
                     scope_row(&t)
                 }))
+                .when(self.grouped && total == 1, |r| r.rounded_b(px(frame)))
                 .hover(|r| r.bg(rgb(t.hover)))
                 .child(centered(LEAD).child(selection_mark(&t, all, selected != 0 && !all)))
                 .child(wording)
@@ -848,6 +859,7 @@ impl Render for Card {
                     ),
             );
         }
+        if self.grouped {return body;}
         let mut summary = if recycle {
             localization::format(
                 "mcp.review.summary",
@@ -880,6 +892,7 @@ impl Render for Card {
                     .on_click(cx.listener(|s, _, _, cx| {
                         let select = !s.include.iter().all(|v| *v);
                         s.include.fill(select);
+                        s.chosen=select;
                         s.cursor = None;
                         cx.notify();
                     }))
@@ -935,7 +948,28 @@ impl Render for Card {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, Kind, Layout, Review};
+    use super::{Duration, Item, Kind, Layout, Pending, Review};
+
+    #[test]
+    fn an_idle_review_lives_with_its_worker_only() {
+        let mut p = Pending {
+            plan: Review {
+                id: "sample".into(), kind: Kind::Recycle, client: None,
+                items: vec![Item::reference("sample".into())], folders: vec![],
+            }.into(),
+            heartbeat: Duration::ZERO, decision: None, operation: None, result: None,
+        };
+        for second in 1..=3600 {
+            let now = Duration::from_secs(second);
+            assert!(p.live_at(now));
+            p.heartbeat = now;
+        }
+        assert!(p.decision.is_none() && p.operation.is_none());
+        assert!(!p.live_at(p.heartbeat + Duration::from_secs(7)));
+        p.decision = Some((vec![0], vec![]));
+        assert!(!p.live_at(p.heartbeat + Duration::from_secs(10)));
+    }
+
     #[test]
     fn one_to_six_rows_share_the_same_insets_at_every_size() {
         let mut theme = fm_settings::Preferences::default().theme(1);

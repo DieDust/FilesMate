@@ -5,9 +5,9 @@
 <p align="center">用 Rust 编写的 Windows 11 x64 开源文件管理器</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Rust-Polish410-Upgrade-x64.exe">安装版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261217.polish410/FilesMate-Polish410-Portable-x64.zip">便携版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261217.polish410.md#简体中文">更新日志</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Rust-Polish415-Upgrade-x64.exe">安装版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Polish415-Portable-x64.zip">便携版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261220.polish415.md#简体中文">更新日志</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a> ·
   <a href="#下载与构建">构建指南</a>
 </p>
@@ -325,8 +325,9 @@ FilesMate 不内置 AI，也不会自动为客户端添加配置。需要时，�
 - **分析占用**　一次扫描可同时列出清理候选。同一连接中，搜索和空间快照按大小保留 30、60 或 120 秒，可查看预计占用和剩余时间。任务结束时可用 `release_snapshot` 主动释放，内存不足时也会提前回收。
 - **联动窗口**　允许窗口联动后，可以询问当前标签页、定位文件或打开预览。也可查询标签、收纳箱和回收站。
 - **按标签查找**　试试“找出带有复习标签的文件”。`tags_manage` 支持分页查询。预演本地复制和移动时不会向远端发送文件。
-- **客户端权限**　新连接默认使用安全操作。进入「设置 → MCP 接入」，点客户端旁边的「权限」，分别选择只读、安全操作或自动操作。自动操作只在指定目录内新建文件夹和复制文件，不覆盖同名文件。旧只读连接保持不变。这些权限只约束 FilesMate 提供的工具。
-- **确认回收**　删除默认关闭。先让客户端预演清理，确有需要时再为它打开「允许移入回收站」。在 FilesMate 核对路径，取消勾选要保留的项目。即使开启自动操作，每次回收也需要本人确认。结果及可用的撤销操作见操作记录。手动配置的 `--read-only` 禁止修改，可用 `--allowed-root` 限定文件操作范围。
+- **客户端权限**　在「设置 → MCP 接入 → 权限」中为每个客户端选择「只读」或「可读写」。新建文件夹、复制、移动和重命名可分别开启自动执行。未限定目录时，自动操作适用于客户端有权访问的本地磁盘。限定目录后，来源和目标都在范围内才能自动执行。覆盖和还原始终需要确认。
+- **批量确认**　多个请求会汇总到同一个可缩放窗口。只要保持连接，就能稍后回来逐项核对。询问进度时，客户端可用原任务编号查询结果，避免重复提交。
+- **确认回收**　删除默认关闭。先让客户端预演清理，确有需要时再为它打开「允许请求移入回收站」。在 FilesMate 核对路径，取消勾选要保留的项目。即使开启自动操作，每次回收也需要本人确认。结果及可用的撤销操作见操作记录。手动配置的 `--read-only` 禁止修改，可用 `--allowed-root` 限定文件操作范围。
 
 **可检测的客户端**　Codex · Claude Code · Cursor · Gemini CLI · Antigravity · OpenCode · WorkBuddy · GitHub Copilot · Kivio · DeepSeek Harness
 
@@ -391,7 +392,7 @@ FilesMate 不内置 AI，也不会自动为客户端添加配置。需要时，�
 
 FilesMate 使用 Rust 开发，通过 GPUI 提供 GPU 加速界面。
 
-[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261217.polish410.md#简体中文)
+[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261220.polish415.md#简体中文)
 
 ## 致谢
 
