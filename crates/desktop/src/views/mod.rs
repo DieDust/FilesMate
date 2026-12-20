@@ -509,9 +509,14 @@ impl Browser {
             let tab = &self.tabs[self.active];
             tab.view.as_ref().map(|view| tab.hidden_visibility.alpha(view.ticket, view.query_generation, std::time::Instant::now())).unwrap_or(1.)
         } else { 1. };
-        let text_ink = |color| Hsla::from(rgb(color)).opacity(hidden.text_opacity * hidden_reveal_alpha);
-        let name_ink = Hsla::from(rgb(t.text)).opacity(
-            if !read_only && self.inline_rename_matches(entry) { 1. } else { hidden.text_opacity * hidden_reveal_alpha });
+        let cut = theme_override.is_none() && self.operations.read(cx).clipboard.as_ref()
+            .is_some_and(|published| published.marks(&entry.file));
+        // Keep the selection control, focus ring and editor at full contrast.
+        let icon_alpha = if cut { 0.34 } else { hidden.icon_opacity } * hidden_reveal_alpha;
+        let text_alpha = if cut { 0.72 } else { hidden.text_opacity } * hidden_reveal_alpha;
+        let text_ink = |color| Hsla::from(rgb(color)).opacity(text_alpha);
+        let name_ink = if !read_only && self.inline_rename_matches(entry) { Hsla::from(rgb(t.text)) }
+            else { text_ink(if cut { t.muted } else { t.text }) };
         let name_hover = !read_only && row.available && self.directory_projection_current()
             && self.preferences.read(cx).prefs.opening.mode(entry.is_dir)
                 == fm_contracts::item_interaction::ItemOpeningMode::NameClick;
@@ -592,8 +597,8 @@ impl Browser {
                 self.view_thumbnail_icon(index, row, edge, &t, cx).into_any_element()
             };
             // Fade the picture before composing the independent selection control.
-            let icon = if hidden.icon_opacity < 1. {
-                div().size_full().opacity(hidden.icon_opacity * hidden_reveal_alpha).child(icon).into_any_element()
+            let icon = if icon_alpha < 1. {
+                div().size_full().opacity(icon_alpha).child(icon).into_any_element()
             } else { icon };
             let expected=self.interaction_key(index);
             let enabled=!read_only&&row.available&&expected.is_some()&&!self.inline_rename_matches(entry);
@@ -722,7 +727,7 @@ impl Browser {
                     } else if column == fm_settings::Column::Type {
                         presentation::table_parts::type_cell(cell, width, &details).child(
                             presentation::table_parts::type_badge(columns::type_badge(entry), &entry.name, entry.is_dir,
-                                row.selected, hidden.text_opacity * hidden_reveal_alpha, &t, &details)
+                                row.selected, text_alpha, &t, &details)
                         )
                     } else if let Some(color) = tag_color {
                         cell.px(px(details.cell_padding)).flex().items_center().gap(px(5.))

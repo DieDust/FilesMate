@@ -45,6 +45,20 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    // Preparing the same selection assigns fresh temporary IDs. Compare the
+    // ordered files instead so reopening the QR view won't reset every phone.
+    pub fn matches(&self, next: &Prepared) -> bool {
+        self.sources == next.sources
+            && self.files.len() == next.files.len()
+            && self.files.iter().zip(&next.files).all(|(a, b)| {
+                a.path == b.path
+                    && a.name == b.name
+                    && a.size == b.size
+                    && a.modified == b.modified
+                    && a.mime == b.mime
+            })
+    }
+
     pub fn new(mut prepared: Prepared, old: Option<&Self>) -> Self {
         if let Some(old) = old {
             let previous: HashMap<_, _> = old.files.iter().map(|f| (&f.path, f)).collect();

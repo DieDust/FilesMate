@@ -566,16 +566,17 @@ impl Browser {
                 move |host, cx| host.request_operation_details(operation, cx), frame, cx));
         }
         if let Some(summary) = n.completed_items {
-            let text = div().min_w_0().whitespace_normal()
+            let text = div().w_full().min_w_0().whitespace_normal()
                 .text_size(px(theme.details_font_size))
                 .line_height(px((theme.details_font_size * 1.25).ceil()))
                 .text_color(rgb(theme.muted))
                 .child(summary.clone());
             let text = semantic::element(text, node + 3, 1, Role::Label, summary, None, None, frame);
-            body = body.child(div().w_full().min_w_0().flex().flex_wrap().justify_between().items_center().gap(px(theme.gap))
-                .child(text)
-                .when(view_history || can_retry || show_explorer, |row| row.child(actions.flex_wrap())));
-        } else if can_retry || view_history || show_explorer {
+            // Give the localized count a definite line width even when the
+            // history or retry controls wrap to a second row.
+            body = body.child(text);
+        }
+        if can_retry || view_history || show_explorer {
             body = body.child(actions.w_full().flex_wrap());
         }
         body

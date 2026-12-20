@@ -12,6 +12,12 @@ pub(super) struct Intent {
     auto: bool,
 }
 
+pub(super) fn qr_selection(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut batch = Vec::new();
+    append_unique(&mut batch, paths);
+    batch
+}
+
 pub(super) fn append_unique(items: &mut Vec<PathBuf>, paths: Vec<PathBuf>) -> usize {
     if items.is_empty() && paths.len() <= 1 {
         *items = paths;
@@ -215,6 +221,19 @@ impl TransferHubView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn a_fresh_qr_selection_replaces_previous_files_but_explicit_adds_accumulate() {
+        let a = PathBuf::from(r"C:\下载\one.apk");
+        let b = PathBuf::from(r"C:\下载\two.apk");
+        let mut current = qr_selection(vec![a.clone()]);
+        assert_eq!(append_unique(&mut current, vec![b.clone()]), 1);
+        assert_eq!(current, [a.clone(), b.clone()]);
+        current = qr_selection(vec![b.clone(), b.clone()]);
+        assert_eq!(current, [b]);
+        assert_eq!(append_unique(&mut current, vec![a]), 1);
+        assert!(qr_selection(vec![]).is_empty());
+    }
+
     #[::core::prelude::v1::test]
     fn duplicate_free_staging_preserves_exact_order_and_different_folders() {
         let mut v = vec![PathBuf::from(r"C:\一\a.zip")];

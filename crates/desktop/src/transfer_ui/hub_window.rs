@@ -201,10 +201,8 @@ pub(crate) fn open_or_focus_hub(
         && let Some(existing) = *guard
     {
         let updated = existing.update(cx, |view, window, cx| {
-            // Apply QR edits before opening the tab to avoid starting an empty
-            // session immediately followed by a second start with the files.
-            if initial_tab == HubTab::QrDrop && !initial_paths.is_empty() {
-                view.add_qr_share_files(initial_paths.clone(), cx);
+            if initial_tab == HubTab::QrDrop {
+                view.open_qr_selection(initial_paths.clone(), cx);
             }
             view.apply_open_intent(initial_tab, Some(window), cx);
             if initial_tab == HubTab::Send && !initial_paths.is_empty() {
@@ -385,11 +383,9 @@ impl TransferHubView {
             HubTab::Send => (HubTab::Send, false, AddDeviceKind::FixedIp),
         };
         let mut staged_paths = Vec::new();
-        let mut qr_shared_paths = Vec::new();
-        if initial_tab == HubTab::QrDrop {
-            append_unique(&mut qr_shared_paths, initial_paths);
-        } else {
-            append_unique(&mut staged_paths, initial_paths);
+        let mut initial_paths = initial_paths;
+        if initial_tab != HubTab::QrDrop {
+            append_unique(&mut staged_paths, std::mem::take(&mut initial_paths));
         }
 
         let mut view = Self {
@@ -431,24 +427,17 @@ impl TransferHubView {
             qr_starting: false,
             qr_resync: false,
             qr_rotating: false,
-            qr_shared_paths,
+            qr_shared_paths: Vec::new(),
             qr_text_input,
             attachment_stagings: Vec::new(),
             _subs: subs,
         };
         view.refresh_service_handle(cx);
         view.trigger_scan_with_anim(cx);
-        if let Some(session) = &view.snapshot.web_drop {
-            let incoming = std::mem::replace(&mut view.qr_shared_paths, session.shared_sources.to_vec());
-            if !incoming.is_empty() {
-                view.add_qr_share_files(incoming, cx);
-            }
-        } else if visual_tab == HubTab::QrDrop {
-            if view.qr_shared_paths.is_empty() {
-                view.ensure_qr_started(cx);
-            } else {
-                view.sync_qr_shared_files(None, cx);
-            }
+        if visual_tab == HubTab::QrDrop {
+            view.open_qr_selection(initial_paths, cx);
+        } else if let Some(session) = &view.snapshot.web_drop {
+            view.qr_shared_paths = session.shared_sources.to_vec();
         }
         view
     }
@@ -883,16 +872,25 @@ impl TransferHubView {
 
     // ── QR Web Drop (Independent Editable File List + Text Drop) ────────────
 
+    // Launching from the file manager replaces the batch, including an
+    // empty selection. In-window Add, import and drop intentionally append.
+    fn open_qr_selection(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.qr_shared_paths = staging::qr_selection(paths);
+        self.refresh_service_handle(cx);
+        if self.service.is_some() {
+            self.sync_qr_shared_files(None, cx);
+        }
+    }
+
     fn ensure_qr_started(&mut self, cx: &mut Context<Self>) {
         self.refresh_service_handle(cx);
-        if self.service.is_none() {return;}
+        // Switching tabs while the old QR token rotates must not restore an
+        // obsolete snapshot over the selection queued for the next sync.
+        if self.service.is_none() || self.qr_starting || self.qr_rotating || self.qr_resync { return; }
         if let Some(session) = &self.snapshot.web_drop {
-            if !self.qr_starting {
-                self.qr_shared_paths = session.shared_sources.to_vec();
-            }
-            return;
-        }
-        if !self.qr_starting {
+            self.qr_shared_paths = session.shared_sources.to_vec();
+        } else {
             self.qr_copied = false;
             self.sync_qr_shared_files(None, cx);
         }

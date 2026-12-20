@@ -67,6 +67,40 @@ impl State {
     }
 }
 
+/// Retain clipboard order for paste. Only index a cut, once per successful
+/// publication, so a large selection doesn't need a scan for every visible row.
+pub(super) struct Published {
+    pub(super) sequence: u32,
+    pub(super) files: Vec<LocatedFile>,
+    cut: Option<std::collections::HashMap<fm_contracts::FileId, Vec<usize>>>,
+}
+
+impl Published {
+    pub(super) fn new(sequence: u32, files: Vec<LocatedFile>, cut: bool) -> Self {
+        let cut = cut.then(|| {
+            let mut index = std::collections::HashMap::new();
+            for (i, file) in files.iter().enumerate() {
+                index.entry(file.id).or_insert_with(Vec::new).push(i);
+            }
+            index
+        });
+        Self { sequence, files, cut }
+    }
+
+    pub(super) fn is_cut(&self) -> bool {
+        self.cut.is_some()
+    }
+
+    pub(super) fn marks(&self, file: &LocatedFile) -> bool {
+        self.cut.as_ref().and_then(|rows| rows.get(&file.id)).is_some_and(|rows| {
+            rows.iter().any(|&i| {
+                let path = &self.files[i].path;
+                path == &file.path || fm_contracts::path_key(path) == fm_contracts::path_key(&file.path)
+            })
+        })
+    }
+}
+
 impl OperationHub {
     pub(super) fn finish_cut_paste(&mut self, report: &FileReport) {
         let Some((_, sequence, owner)) = self.cut_paste.filter(|(request, _, _)| *request == report.operation) else {
@@ -77,18 +111,18 @@ impl OperationHub {
             matches!(item.state, ItemState::Complete) && item.source_removed)
         {
             let _ = file_clipboard::clear_if_sequence(owner, sequence);
-            if self.clipboard.as_ref().is_some_and(|(current, _, _)| *current == sequence) {
+            if self.clipboard.as_ref().is_some_and(|current| current.sequence == sequence) {
                 self.clipboard = None;
             }
             return;
         }
-        let Some((_, files, _)) = self.clipboard.as_ref().filter(|(current, _, cut)| *current == sequence && *cut) else {
+        let Some(published) = self.clipboard.as_ref().filter(|c| c.sequence == sequence && c.is_cut()) else {
             return;
         };
         // Keep exact uncompleted paths retryable after a partial cut.
-        let Some(remaining) = remaining_cut_files(files, report) else { return; };
+        let Some(remaining) = remaining_cut_files(&published.files, report) else { return; };
         if let Ok(sequence) = file_clipboard::write_if_sequence(owner, &remaining, true, sequence) {
-            self.clipboard = Some((sequence, remaining, true));
+            self.clipboard = Some(Published::new(sequence, remaining, true));
         }
     }
 }
@@ -109,6 +143,28 @@ fn remaining_cut_files(files: &[LocatedFile], report: &FileReport) -> Option<Vec
 }
 
 impl Browser {
+    pub(super) fn cancel_file_cut(&mut self, cx: &mut Context<Self>) -> bool {
+        let hub = self.operations.read(cx);
+        let Some(cut) = hub.clipboard.as_ref().filter(|c| c.is_cut()) else { return false; };
+        let sequence = cut.sequence;
+        // Esc may race another app replacing the clipboard. Only clear our
+        // own publication and check its sequence while holding OpenClipboard.
+        match file_clipboard::clear_if_sequence(self.native_handle, sequence) {
+            Ok(cleared) => {
+                self.operations.update(cx, |hub, cx| {
+                    hub.clipboard = None;
+                    if cleared { hub.message = tr("已取消").into(); }
+                    cx.notify();
+                });
+                cleared
+            }
+            Err(error) => {
+                self.operation_error(clipboard_error(error), cx);
+                true
+            }
+        }
+    }
+
     pub(super) fn capture_file_clipboard(&mut self, cut: bool, cx: &mut Context<Self>) {
         self.waiting_file_paste = None;
         let claim = Claim {
@@ -188,7 +244,7 @@ impl Browser {
             Ok((sequence, files)) => self.operations.update(cx, |hub, cx| {
                 hub.file_clipboard_transfer = State::Finished(capture.claim, Some(sequence));
                 hub.message = crate::operation_feedback_model::clipboard_prepared(files.len(), capture.cut);
-                hub.clipboard = Some((sequence, files, capture.cut));
+                hub.clipboard = Some(Published::new(sequence, files, capture.cut));
                 cx.notify();
             }),
             Err(error) => {
@@ -264,6 +320,20 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_marks_only_the_selected_names_and_identities_until_replaced() {
+        let first = LocatedFile { id: fm_contracts::FileId { volume: 2, object: 13 }, path: r"D:\Docs\one.md".into() };
+        let link = LocatedFile { path: r"D:\Docs\other.md".into(), ..first.clone() };
+        let unselected = LocatedFile { path: r"D:\more\one.md".into(), ..first.clone() };
+        let replaced = LocatedFile { id: fm_contracts::FileId { volume: 2, object: 14 }, ..first.clone() };
+        let cut = Published::new(12, vec![first.clone(), link.clone()], true);
+        assert!(cut.marks(&first) && cut.marks(&link));
+        assert!(cut.marks(&LocatedFile { path: r"\\?\d:\docs\one.md".into(), ..first.clone() }));
+        assert!(!cut.marks(&unselected) && !cut.marks(&replaced));
+        let copy = Published::new(13, cut.files, false);
+        assert!(!copy.marks(&first) && !copy.marks(&link));
+    }
 
     #[test]
     fn clipboard_retries_only_transient_access_and_stops_within_a_short_budget() {

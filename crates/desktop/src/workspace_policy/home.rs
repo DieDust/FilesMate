@@ -644,7 +644,7 @@ impl Browser {
                 self.workspace_policy.home.load.is_none(), false, std::rc::Rc::new(move |s, cx| {
                     if s.home_current(owner, generation) { s.refresh_home(cx); }
                 }), frame, cx);
-            let body = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(theme.gap * 2.)).children(quick)
+            let body = div().w_full().min_w_0().flex_grow().flex_shrink_0().flex().flex_col().gap(px(theme.gap * 2.)).children(quick)
                 .when(show_drives, |d| d.child(sections::section("驱动器", crate::chrome_ui::Icon::SidebarDrive(None),
                     columns, drives, empty_drives, Some(refresh), &theme)))
                 .children(lower);

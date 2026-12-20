@@ -1,13 +1,13 @@
-<h1 align="center"><img src="crates/desktop/assets/brand.png" width="34" alt=""> FilesMate</h1>
+<h1 align="center"><img src="crates/desktop/assets/brand-c.svg" width="34" alt=""> FilesMate</h1>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <strong>日本語</strong></p>
 
 <p align="center">Rust で開発した Windows 11 x64 向けのオープンソースファイルマネージャー</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Rust-Polish415-Upgrade-x64.exe">インストーラー</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Polish415-Portable-x64.zip">ZIP 版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261220.polish415.md#日本語">更新履歴</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish417/FilesMate-Rust-Polish417-Upgrade-x64.exe">インストーラー</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish417/FilesMate-Polish417-Portable-x64.zip">ZIP 版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261220.polish417.md#日本語">更新履歴</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全リリース</a> ·
   <a href="#ダウンロードとビルド">ビルド手順</a>
 </p>
@@ -66,6 +66,8 @@
 <a href="docs/screenshots/ja-JP/address-bar.png"><img src="docs/screenshots/ja-JP/address-bar.png" alt="アドレスバーと移動" width="100%"></a>
 
 <kbd>Ctrl+L</kbd> でパス全体を編集したり、移動先を貼り付けたりできます。マウスのサイドボタンで現在のペインの履歴を前後に移動できます。一覧の空白をダブルクリックして上の階層に戻る設定もあります。
+
+アドレスバーの上位フォルダーにファイルをドラッグすると、同じボリュームでは移動し、別のボリュームではコピーします。<kbd>Ctrl</kbd> を押しながらドラッグするとコピー、<kbd>Shift</kbd> なら移動になります。切り取った項目は薄く表示され、<kbd>Esc</kbd> で切り取りを取り消せます。
 
 </td>
 </tr>
@@ -149,7 +151,7 @@ FilesMate または LocalSend のデバイスを 1 台以上選び、ファイ�
 </tr>
 </table>
 
-PC でファイルを追加すると、スマートフォンのページに自動で反映されます。QR コードを読み取り直す必要はありません。進捗は転送カードで、結果は **操作履歴** で確認できます。ファイルが多い場合は、スマートフォンでページをめくったり、ページ番号を指定したりできます。共有中の全ファイルを ZIP でまとめてダウンロードすることもできます。
+ファイル一覧から QR 共有をやり直すと、前回のファイルが今回の選択内容に入れ替わります。追加するには、QR ウィンドウの追加ボタンを使うか、ファイルを直接ドラッグします。PC でファイルを追加すると、スマートフォンのページに自動で反映されます。QR コードを読み取り直す必要はありません。進捗は転送カードで、結果は **操作履歴** で確認できます。ファイルが多い場合は、スマートフォンでページをめくったり、ページ番号を指定したりできます。共有中の全ファイルを ZIP でまとめてダウンロードすることもできます。
 
 ## テーマ
 
@@ -392,7 +394,7 @@ Git をインストールし、**設定 → 全般** で **Git 連携を有効�
 
 Rust で開発し、GPU アクセラレーション対応の GPUI で画面を描画します。
 
-[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261220.polish415.md#日本語)
+[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261220.polish417.md#日本語)
 
 ## 謝辞
 

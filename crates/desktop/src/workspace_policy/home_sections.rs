@@ -212,7 +212,8 @@ impl Browser {
                         host.open_settings_category(crate::settings_tab::category::Category::History.index(), cx);
                     }
                 }), frame, cx);
-            panels.push(div().w(px(width)).min_w_0().flex_shrink_0()
+            panels.push(div().w(px(width)).min_w_0().flex_shrink_0().flex().flex_col()
+                .when(!slots.side_by_side, |panel| panel.flex_grow())
                 .child(recent::section(self, width, if closed { "最近关闭" } else { "home.recent.used" },
                     heading, "暂无记录", items, Some(history), usize::from(closed), &t, cx))
                 .into_any_element());
@@ -268,11 +269,12 @@ impl Browser {
                     if s.home_current(owner, generation) { s.open_bookmark_management(cx); }
                 }), frame, cx);
             let empty = "暂无书签，可在文件或文件夹菜单中添加。";
-            panels.push(div().w(px(width)).min_w_0().flex_shrink_0()
+            panels.push(div().w(px(width)).min_w_0().flex_shrink_0().flex().flex_col()
+                .when(!slots.side_by_side, |panel| panel.flex_grow())
                 .when(slots.side_by_side, |d| d.border_l_1().border_color(rgb(t.border)).pl(px(t.gap * 2.)))
                 .child(recent::section(self, (width-inset).max(1.), "书签", None, empty, items, Some(tools), 2, &t, cx)).into_any_element());
         }
-        let lower = (!panels.is_empty()).then(|| div().w_full().min_w_0().flex_none().flex().items_start()
+        let lower = (!panels.is_empty()).then(|| div().w_full().min_w_0().flex_grow().flex_shrink_0().flex()
             .when(!slots.side_by_side, |row|row.flex_col())
             .gap(px(t.gap * 2.)).children(panels).into_any_element());
         (quick, lower)

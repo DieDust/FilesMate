@@ -311,7 +311,7 @@ impl Browser {
         match fm_platform_windows::file_clipboard::write(self.native_handle,&files,cut) {
             Ok(seq)=>self.operations.update(cx,|hub,cx| {
                 let count=files.len();
-                hub.clipboard=Some((seq,files,cut));
+                hub.clipboard=Some(crate::clipboard_transfer::Published::new(seq,files,cut));
                 hub.message=crate::operation_feedback_model::clipboard_prepared(count,cut);cx.notify();
             }),
             Err(error)=>self.operation_error(error.to_string(),cx),

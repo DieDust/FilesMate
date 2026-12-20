@@ -1208,7 +1208,7 @@ fn saved_layout<'a>(
 /// Embedded directory panes use their owning tab's existing navigation namespace.
 /// Separate Host windows keep their prior in-memory persistence boundary.
 pub(crate) fn session_memory_enabled(s: &Browser) -> bool {
-    s.workspace.as_ref().is_none_or(|b| b.embedded.as_ref().is_some_and(|e| e.session_memory))
+    !s.is_picker() && s.workspace.as_ref().is_none_or(|b| b.embedded.as_ref().is_some_and(|e| e.session_memory))
 }
 pub(crate) fn persist_owner(s: &Browser, cx: &mut Context<Browser>) -> bool {
     let Some(binding) = embedded(s) else { return false };

@@ -1,13 +1,13 @@
-<h1 align="center"><img src="crates/desktop/assets/brand.png" width="34" alt=""> FilesMate</h1>
+<h1 align="center"><img src="crates/desktop/assets/brand-c.svg" width="34" alt=""> FilesMate</h1>
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">用 Rust 编写的 Windows 11 x64 开源文件管理器</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Rust-Polish415-Upgrade-x64.exe">安装版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Polish415-Portable-x64.zip">便携版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261220.polish415.md#简体中文">更新日志</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish417/FilesMate-Rust-Polish417-Upgrade-x64.exe">安装版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish417/FilesMate-Polish417-Portable-x64.zip">便携版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261220.polish417.md#简体中文">更新日志</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a> ·
   <a href="#下载与构建">构建指南</a>
 </p>
@@ -66,6 +66,8 @@
 <a href="docs/screenshots/zh-CN/address-bar.png"><img src="docs/screenshots/zh-CN/address-bar.png" alt="地址栏与导航" width="100%"></a>
 
 按 <kbd>Ctrl+L</kbd> 编辑完整路径，或粘贴地址直接前往。鼠标侧键在当前分栏的历史中前进、后退，也可设置双击文件列表空白处返回上一级。
+
+把文件拖到地址栏中的上级目录，同盘默认移动，跨盘默认复制。按住 <kbd>Ctrl</kbd> 复制，按住 <kbd>Shift</kbd> 移动。剪切后图标和文字会变淡，按 <kbd>Esc</kbd> 可取消剪切。
 
 </td>
 </tr>
@@ -149,7 +151,7 @@
 </tr>
 </table>
 
-电脑上追加文件后，手机网页会自动更新，无需重新扫码。传输卡片显示进度，完成后可在 **操作记录** 中查看结果。文件多时，可以在手机上翻页、跳到指定页，或一次下载全部文件的 ZIP 压缩包。
+从文件列表重新发起扫码分享会替换上一批文件。要追加文件，可在扫码窗口点击添加或直接拖入。电脑上追加文件后，手机网页会自动更新，无需重新扫码。传输卡片显示进度，完成后可在 **操作记录** 中查看结果。文件多时，可以在手机上翻页、跳到指定页，或一次下载全部文件的 ZIP 压缩包。
 
 ## 内置皮肤
 
@@ -392,7 +394,7 @@ FilesMate 不内置 AI，也不会自动为客户端添加配置。需要时，�
 
 FilesMate 使用 Rust 开发，通过 GPUI 提供 GPU 加速界面。
 
-[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261220.polish415.md#简体中文)
+[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261220.polish417.md#简体中文)
 
 ## 致谢
 

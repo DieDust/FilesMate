@@ -1,13 +1,13 @@
-<h1 align="center"><img src="crates/desktop/assets/brand.png" width="34" alt=""> FilesMate</h1>
+<h1 align="center"><img src="crates/desktop/assets/brand-c.svg" width="34" alt=""> FilesMate</h1>
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">An open-source file manager for Windows 11 x64, built with Rust.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Rust-Polish415-Upgrade-x64.exe">Installer</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish415/FilesMate-Polish415-Portable-x64.zip">Portable ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261220.polish415.md#english">What’s new</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish417/FilesMate-Rust-Polish417-Upgrade-x64.exe">Installer</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261220.polish417/FilesMate-Polish417-Portable-x64.zip">Portable ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261220.polish417.md#english">What’s new</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">Releases</a> ·
   <a href="#download-and-build">Build</a>
 </p>
@@ -66,6 +66,8 @@ Right-click a tab to pin it, rename it or restore its default name. Right-click 
 <a href="docs/screenshots/en-US/address-bar.png"><img src="docs/screenshots/en-US/address-bar.png" alt="Address bar and navigation" width="100%"></a>
 
 Press <kbd>Ctrl+L</kbd> to edit the full path or paste a location. Use the mouse side buttons to go back and forward in the active pane. You can also enable a double-click on empty space to go up one level.
+
+Drag files onto a parent folder in the address bar. Files move on the same volume and copy across volumes. Hold <kbd>Ctrl</kbd> to copy or <kbd>Shift</kbd> to move. Cut items appear dimmed until you paste them or press <kbd>Esc</kbd> to cancel.
 
 </td>
 </tr>
@@ -149,7 +151,7 @@ Connect your phone to the same network and scan the QR code in your Transfer Hub
 </tr>
 </table>
 
-Add more files on your PC and the page on your phone updates without another scan. Transfer cards show progress. Check **Operation history** for the results. For large folders, browse by page, jump to a page number or download all shared files in one ZIP.
+Sharing a new selection from the file list replaces the previous batch. To add to it, drag files into the QR window or use the add buttons there. Add more files on your PC and the page on your phone updates without another scan. Transfer cards show progress. Check **Operation history** for the results. For large folders, browse by page, jump to a page number or download all shared files in one ZIP.
 
 ## Skins
 
@@ -392,7 +394,7 @@ FilesMate runs on **Windows 11 x64**.
 
 FilesMate is written in Rust and uses GPUI for GPU-accelerated rendering.
 
-[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261220.polish415.md#english)
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261220.polish417.md#english)
 
 ## Credits
 

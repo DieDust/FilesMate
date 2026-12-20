@@ -161,8 +161,10 @@ impl ActiveWebDrop {
 
     pub(crate) fn replace_prepared_files(&self, next: Prepared) -> WebDropSessionSnapshot {
         let previous = self.shared.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let replacement = Arc::new(Catalog::new(next, Some(&previous)));
-        *self.shared.write().unwrap_or_else(|e| e.into_inner()) = replacement;
+        if !previous.matches(&next) {
+            let replacement = Arc::new(Catalog::new(next, Some(&previous)));
+            *self.shared.write().unwrap_or_else(|e| e.into_inner()) = replacement;
+        }
         self.snapshot()
     }
 
@@ -1468,7 +1470,16 @@ body{
 #share-page{appearance:textfield;font:inherit;width:4.5em;height:34px;text-align:center;color:var(--text);background:var(--surface-soft);border:1px solid var(--border);border-radius:8px;padding:4px}
 #share-page::-webkit-inner-spin-button{appearance:none}
 #conn-text{white-space:normal;overflow-wrap:anywhere}
-@media(max-width:460px){.lan-chip:not(.offline){display:none}.brand-title{font-size:15px}}
+@media(max-width:460px){
+  /* Allow two lines of connection status without moving the file list. */
+  .hero{padding-block:8px;}
+  .brand-info{min-height:54px;display:flex;flex-direction:column;justify-content:center;}
+  .brand-title{font-size:15px;}
+  .lan-chip{display:none;}
+}
+@media(pointer:coarse),(prefers-reduced-motion:reduce){
+  .pulse,.panel{animation:none;}
+}
 </style>
 <style id="host-theme">__HOST_THEME__</style>
 </head>
@@ -1729,10 +1740,11 @@ function updateDownloadButtons() {
       : pending ? '[[tr:下载中…]]' : state ? '[[tr:查看下载 / 重试]]' : button.dataset.defaultLabel;
     const status = state?.done ? 'done' : pending ? 'pending' : '';
     if (button.textContent !== label) button.textContent = label;
-    button.dataset.state = status;
-    button.title = state?.done ? '[[tr:已传输到浏览器，点击可重新下载]]'
+    if (button.dataset.state !== status) button.dataset.state = status;
+    const title = state?.done ? '[[tr:已传输到浏览器，点击可重新下载]]'
       : status === 'pending' ? '[[tr:正在传输到浏览器]]'
       : state ? '[[tr:可在浏览器下载列表查看，点击可重新下载]]' : label;
+    if (button.title !== title) button.title = title;
   });
 }
 
@@ -1757,7 +1769,7 @@ function setDownloadLink(button, key, href, label) {
     button.href = href + (href.includes('?') ? '&' : '?') + 'download=' + encodeURIComponent(request);
     saveDownloadStates();
     updateDownloadButtons();
-    setTimeout(refreshState, 350);
+    setTimeout(() => { if (!document.hidden) refreshState(); }, 350);
   };
 }
 
@@ -2328,11 +2340,51 @@ els.textInput.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); sendText(); }
 });
 
-// Only one state check runs at a time, including checks triggered by retries.
+// Each page owns its state and receipts. A rotated QR link is terminal for
+// automatic checks, even if the browser keeps both tabs visible.
+const connectedLabel = Array.from(els.connText.childNodes);
+let connection = 'connected';
+function showConnection(next) {
+  if (connection === next) return;
+  connection = next;
+  const offline = next !== 'connected';
+  els.connDot.classList.toggle('offline', offline);
+  els.lanChip.classList.toggle('offline', offline);
+  els.lanChip.hidden = next === 'reconnecting';
+  if (next === 'expired') {
+    els.lanChip.textContent = '[[tr:扫码链接已失效]]';
+    els.connText.textContent = '[[tr:请扫电脑上的最新二维码]]';
+  } else if (offline) {
+    els.lanChip.textContent = '[[tr:正在重连…]]';
+    els.connText.textContent = '[[tr:正在重连…]]';
+  } else {
+    els.lanChip.textContent = '[[tr:局域网直连]]';
+    els.connText.replaceChildren(...connectedLabel);
+  }
+}
+
 let stateInFlight = null;
 let consecutiveFailures = 0;
-function refreshState() {
-  if (!stateInFlight) stateInFlight = loadState().finally(() => { stateInFlight = null; });
+let stateTimer = null;
+let lastCheck = -Infinity;
+function scheduleCheck(resume = false) {
+  clearTimeout(stateTimer);
+  if (document.hidden || connection === 'expired' || stateInFlight) return;
+  // Measure from completion. Rapid visibility and online events must not
+  // multiply requests, and a slow or disconnected PC needs room to recover.
+  const interval = resume ? 2000 : 2000 * 2 ** Math.min(consecutiveFailures, 4);
+  const delay = Math.max(0, interval - (performance.now() - lastCheck));
+  stateTimer = setTimeout(() => { if (!document.hidden) refreshState(); }, delay);
+}
+function refreshState(manual = false) {
+  if (stateInFlight) return stateInFlight;
+  if (connection === 'expired' && !manual) return Promise.resolve(null);
+  clearTimeout(stateTimer);
+  stateInFlight = loadState().finally(() => {
+    stateInFlight = null;
+    lastCheck = performance.now();
+    scheduleCheck();
+  });
   return stateInFlight;
 }
 
@@ -2345,21 +2397,16 @@ async function loadState() {
     if (revision) params.set('revision', revision);
     const res = await fetch(API_BASE + '/api/state?' + params,
       { cache: 'no-store', signal: controller.signal });
-    if (res.status === 404) {
-      els.connDot.classList.add('offline');
-      els.lanChip.classList.add('offline');
-      els.lanChip.textContent = '[[tr:扫码链接已失效]]';
-      els.connText.textContent = '[[tr:请扫电脑上的最新二维码]]';
+    if (res.status === 404 || res.status === 410) {
+      showConnection('expired');
       return null;
     }
     if (!res.ok) throw new Error('status ' + res.status);
-    consecutiveFailures = 0;
     const data = await res.json();
+    consecutiveFailures = 0;
     const themeCss = data.themeCss || '';
     if (hostTheme.textContent !== themeCss) hostTheme.textContent = themeCss;
-    els.connDot.classList.remove('offline');
-    els.lanChip.classList.remove('offline');
-    els.lanChip.textContent = '[[tr:局域网直连]]';
+    showConnection('connected');
     const completed = new Set(data.completedDownloads || []);
     let changed = false;
     for (const state of downloadStates.values()) {
@@ -2411,11 +2458,7 @@ async function loadState() {
     updateDownloadButtons();
     return data;
   } catch (_) {
-    if (++consecutiveFailures >= 2) {
-      els.connDot.classList.add('offline');
-      els.lanChip.classList.add('offline');
-      els.lanChip.textContent = '[[tr:正在重连…]]';
-    }
+    if (connection !== 'expired' && ++consecutiveFailures >= 2) showConnection('reconnecting');
     return null;
   } finally {
     clearTimeout(timeout);
@@ -2423,14 +2466,16 @@ async function loadState() {
 }
 
 els.btnRefresh.addEventListener('click', async () => {
-  const data = await refreshState();
+  const data = await refreshState(true);
   if (data) showToast('[[tr:已刷新]]');
 });
 
-refreshState();
-setInterval(() => { if (!document.hidden) refreshState(); }, 2000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshState(); });
-window.addEventListener('online', refreshState);
+const resumeChecks = () => scheduleCheck(true);
+document.addEventListener('visibilitychange', resumeChecks);
+window.addEventListener('pagehide', () => clearTimeout(stateTimer));
+window.addEventListener('pageshow', resumeChecks);
+window.addEventListener('online', resumeChecks);
+resumeChecks();
 </script>
 </body>
 </html>
@@ -2516,6 +2561,53 @@ mod tests {
         assert!(!safe.contains(['\r', '\n', '/']));
         assert_eq!(safe.matches('"').count(), 2);
         assert_eq!(crate::localsend::guess_mime(name), "application/vnd.android.package-archive");
+    }
+
+    #[tokio::test]
+    async fn repeated_qr_selection_keeps_both_tabs_on_their_pages_until_files_change() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("A.apk");
+        let second = root.path().join("B.pdf");
+        std::fs::write(&first, b"old").unwrap();
+        std::fs::write(&second, b"pdf").unwrap();
+        let files = vec![first.clone(), second.clone()];
+        let mut share = start_web_drop(
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), "QA".into(), files.clone(),
+            root.path().join("receive"), Arc::new(DownloadEvents::default()),
+        ).await.unwrap();
+        let url = Url::parse(&share.url).unwrap();
+        let port = url.port().unwrap();
+        let api = format!("{}/api/state", url.path());
+        let (_, _, initial) = http_get(port, &api, "").await;
+        let initial: serde_json::Value = serde_json::from_slice(&initial).unwrap();
+        let revision = initial["revision"].as_str().unwrap();
+        let poll = |page| format!("{api}?page={page}&limit=1&knownPage={page}&revision={revision}");
+
+        share.replace_shared_files(files.clone()).unwrap();
+        for page in [1, 2] {
+            let (status, _, data) = http_get(port, &poll(page), "").await;
+            assert_eq!(status, 200);
+            let data: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(data["unchanged"], true);
+            assert_eq!(data["page"], page);
+            assert_eq!(data["files"], serde_json::json!([]));
+        }
+
+        std::fs::write(first, b"updated").unwrap();
+        share.replace_shared_files(files).unwrap();
+        let (_, _, data) = http_get(port, &poll(2), "").await;
+        let data: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(data["unchanged"], false);
+        assert_eq!(data["page"], 1);
+        assert_eq!(data["files"][0]["size"], 7);
+        assert_ne!(data["revision"], revision);
+
+        // Rotating the QR code must invalidate the old API even with an unchanged catalog.
+        share.rotate(&root.path().join("endpoint.json")).unwrap();
+        assert_eq!(http_get(port, &poll(1), "").await.0, 404);
+        let current = format!("/s/{}/api/state", share.token);
+        assert_eq!(http_get(port, &current, "").await.0, 200);
+        share.stop();
     }
 
     #[tokio::test]

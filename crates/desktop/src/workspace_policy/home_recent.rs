@@ -1,4 +1,4 @@
-//! Recent records own a fixed viewport; switching modes never resizes its header or list.
+//! Keep a five-row minimum, then stretch both lists to the bottom of their shared section.
 use super::*;
 use std::{cell::Cell, rc::Rc};
 
@@ -30,7 +30,7 @@ pub(super) fn section(host: &Browser, width: f32, title: &str, heading: Option<A
     let scroll = host.workspace_policy.home.recent_scroll.handles[slot].clone();
     let hover = host.workspace_policy.home.recent_scroll.hover[slot].clone();
     let grab = host.workspace_policy.home.recent_scroll.grab.clone();
-    let height = super::sections::layout::recent_viewport_height(width,
+    let min_height = super::sections::layout::recent_viewport_height(width,
         t.font_size, t.details_font_size, t.gap);
     let is_empty = items.is_empty();
     let list = div().w_full().min_w_0().flex().flex_col().flex_none().gap(px(t.gap * 0.5)).children(items);
@@ -81,8 +81,11 @@ pub(super) fn section(host: &Browser, width: f32, title: &str, heading: Option<A
             size(px(width), px(geometry.thumb))), crate::scrollbar::ink(ink,alpha)).corner_radii(px(width / 2.)));
     }).absolute().top_0().left_0().size_full();
     let down_scroll = scroll.clone(); let down_grab = grab.clone();
-    let viewport = div().id(("home-recent-viewport",slot)).w(px(width)).min_w_0().h(px(height)).flex_none().relative()
-        .child(div().id(("home-recent-records", slot)).size_full().overflow_y_scroll().track_scroll(&scroll)
+    // Exclude the list's intrinsic height from the flex calculation. Otherwise
+    // the page grows to the entire history while its inner wheel handler traps scrolling.
+    let viewport = div().id(("home-recent-viewport",slot)).w(px(width)).min_w_0()
+        .min_h(px(min_height)).flex_1().relative()
+        .child(div().id(("home-recent-records", slot)).absolute().inset_0().size_full().overflow_y_scroll().track_scroll(&scroll)
             .child(list))
         .child(paint)
         .child(div().id(("home-recent-rail", slot)).absolute().right_0().top_0().bottom_0()
@@ -99,9 +102,22 @@ pub(super) fn section(host: &Browser, width: f32, title: &str, heading: Option<A
                 down_scroll.set_offset(point(px(0.), px(-crate::scroll_drag::offset(height, height + overflow, y, fraction))));
                 cx.notify(); cx.stop_propagation();
             })))
-        // The inner viewport consumes the wheel before its parent; prevent page scroll chaining.
-        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()));
-    div().w(px(width)).min_w_0().flex_none().flex().flex_col().gap(px(t.gap))
+        // Change one offset per wheel event. With nested GPUI scrollers a
+        // bubble-only stop can also swallow the list's own scroll listener.
+        .capture_scroll_wheel(cx.listener(move |_, event: &ScrollWheelEvent, window, cx| {
+            let overflow = f32::from(scroll.max_offset().height);
+            if overflow <= 0. { return; }
+            let delta = f32::from(event.delta.pixel_delta(window.line_height()).y);
+            if delta == 0. { return; }
+            let y = f32::from(scroll.offset().y);
+            let next = (y + delta).clamp(-overflow, 0.);
+            if next != y {
+                scroll.set_offset(point(px(0.), px(next)));
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }));
+    div().w(px(width)).min_w_0().flex_grow().flex_shrink_0().flex().flex_col().gap(px(t.gap))
         .border_t_1().border_color(rgb(ui_style::blend(t.border, t.canvas, 0.50))).pt(px(t.gap * 2.))
         .child(header).child(viewport).into_any_element()
 }

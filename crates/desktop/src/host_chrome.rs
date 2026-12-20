@@ -289,6 +289,9 @@ impl Browser {
                                     .hover(|d| d.bg(ui_style::command_hover_surface(&t, false)))
                                     .child(div().flex_1().min_w_0().overflow_hidden()
                                         .child(crate::ui_elided_label::label(label.clone(),font_size,crate::ui_elided_label::Elide::Middle)));
+                            let face = face.when(tab.kind == TabKind::Directory, |face| {
+                                crate::drag_destination::bind_breadcrumb(face, target, &t, cx)
+                            });
                             let crumb = semantic::element(
                                 crate::navigation::folder_navigation_button(face, run.clone(), None, cx),
                                 57000 + index as u64,

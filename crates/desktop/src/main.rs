@@ -355,7 +355,7 @@ struct OperationHub {
     history_ui_revision: u64,
     history_pending: Option<u64>,
     journals: Vec<operation_history::JournalReview>,
-    clipboard: Option<(u32, Vec<LocatedFile>, bool)>,
+    clipboard: Option<clipboard_transfer::Published>,
     file_clipboard_transfer: clipboard_transfer::State,
     cut_paste: Option<(u64, u32, isize)>,
     locations: std::collections::VecDeque<(u64, Vec<fm_application::LocationChange>)>,
@@ -2203,9 +2203,8 @@ impl Browser {
                     .collect();
             }
             self.normalize_restored_folder_scope(self.tabs.len() - 1, cx);
-            let picker_patterns = self.picker_active_file_patterns();
-            if !picker_patterns.is_empty() {
-                self.tabs[inserted].options.allowed_file_patterns = picker_patterns;
+            if saved.is_none() && self.is_picker() {
+                self.tabs[inserted].options.allowed_file_patterns = self.picker_active_file_patterns();
             }
             if defer_io {return inserted;}
             if kind==TabKind::Search {
@@ -2250,6 +2249,7 @@ impl Browser {
         // this is a new editor, not restoration of an unavailable saved page.
         let index=self.insert_tab_saved_record(record.directory.path.clone(),TabKind::Search,None,true,cx);
         self.tabs[index].options=record.options.clone();
+        self.tabs[index].options.allowed_file_patterns = self.picker_active_file_patterns();
         self.tabs[index].search_scope=match record.scope {
             fm_settings::SearchScope::Directory=>SearchScope::Directory,
             fm_settings::SearchScope::Subtree=>SearchScope::Subtree,
@@ -2988,13 +2988,12 @@ impl Browser {
             self.install_saved(index, saved);
         }
         self.normalize_restored_folder_scope(index, cx);
-        let picker_patterns = self.picker_active_file_patterns();
-        if self.is_picker() {
-            self.tabs[index].options.allowed_file_patterns = picker_patterns;
-            if let Some(session) = self.picker_session.as_mut() {
-                session.user_navigated = true;
-                session.filter_menu_open = false;
+        if let Some(session) = self.picker_session.as_mut() {
+            if saved.is_none() {
+                self.tabs[index].options.allowed_file_patterns = session.active_patterns();
             }
+            session.user_navigated = true;
+            session.filter_menu_open = false;
         }
         self.tabs[index].pending_navigation = self.saved_tab(index).map(|point| {
             let mut point = point.navigation_only();
@@ -5296,9 +5295,9 @@ impl Browser {
             .read(cx)
             .clipboard
             .as_ref()
-            .filter(|(seq, files, cut)| *seq == clipboard.sequence && *cut == clipboard.cut
-                && files.iter().map(|file| &file.path).eq(clipboard.paths.iter()))
-            .map(|(_, files, _)| files.clone());
+            .filter(|published| published.sequence == clipboard.sequence && published.is_cut() == clipboard.cut
+                && published.files.iter().map(|file| &file.path).eq(clipboard.paths.iter()))
+            .map(|published| published.files.clone());
         let files = match own {
             Some(files) => Ok(files),
             None => clipboard
@@ -5640,6 +5639,8 @@ impl Browser {
         self.close_file_context(cx);
         self.workspace_policy.cancel_rename();
         if self.tabs[self.active].kind == TabKind::Recycle {self.cancel_recycle(cx);return;}
+        if matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search)
+            && self.cancel_file_cut(cx) { return; }
         if self.clear_focused_file_selection(cx) {return;}
         // Decide before dispatch. Cancelling the page revokes its ticket and
         // would make a completed projection look obsolete to the shared path.

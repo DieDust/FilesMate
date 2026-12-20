@@ -10,6 +10,70 @@ use std::{path::PathBuf, time::{Duration, Instant}};
 #[derive(PartialEq, Eq)]
 enum SaveReason { Maintenance, Explicit, TabClosed }
 
+// A picker can temporarily show folders only ("/") or a file-type glob.
+// Older profiles saved these constraints with ordinary tabs and history.
+// The live window owns the filter, including when it has no active filter.
+fn for_current_window(saved: &SavedTab, patterns: Vec<String>) -> std::borrow::Cow<'_, SavedTab> {
+    if saved.options.allowed_file_patterns == patterns {
+        return std::borrow::Cow::Borrowed(saved);
+    }
+    let mut tab = saved.clone();
+    tab.options.allowed_file_patterns = patterns;
+    // Its captured selection and offset belong to a different projection.
+    tab.view = None;
+    std::borrow::Cow::Owned(tab)
+}
+
+#[cfg(test)]
+mod picker_navigation_tests {
+    use super::*;
+
+    fn saved_with(pattern: &str) -> SavedTab {
+        SavedTab::from_point(fm_settings::NavigationPoint {
+            directory: SavedRoot { id: None, path: PathBuf::from(r"C:\Projects") },
+            options: ViewOptions {
+                allowed_file_patterns: vec![pattern.into()],
+                sort: SortKey::Modified, descending: true, show_hidden: false,
+                ..Default::default()
+            },
+            scope: fm_settings::SearchScope::Subtree, depth: 1, recursive: Some(false),
+            sleeping: false, unavailable: None,
+            view: Some(fm_settings::ViewReference { key: None, notice: None }),
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn legacy_picker_history_cannot_hide_received_files() {
+        for pattern in ["/", "*.pdf"] {
+            let saved = saved_with(pattern);
+            let history = SavedTab::from_point(saved.point());
+            let clean = for_current_window(&history, vec![]);
+            assert!(clean.view.is_none());
+            for name in ["新建TXT 文本.env", "最终效果.png"] {
+                assert!(matches_allowed_file_patterns(false, name, &clean.options.allowed_file_patterns));
+            }
+            let mut expected = saved.clone();
+            expected.options.allowed_file_patterns.clear();
+            expected.view = None;
+            assert_eq!(*clean, expected);
+            assert!(matches!(for_current_window(&clean, vec![]), std::borrow::Cow::Borrowed(_)));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn live_picker_filter_takes_precedence_over_history() {
+        let saved = saved_with("/");
+        let folders = for_current_window(&saved, vec!["/".into()]);
+        assert_eq!(*folders, saved);
+        assert!(!matches_allowed_file_patterns(false, "photo.png", &folders.options.allowed_file_patterns));
+        let images = for_current_window(&saved, vec!["*.png".into()]);
+        let patterns = &images.options.allowed_file_patterns;
+        assert!(matches_allowed_file_patterns(true, "Folder", patterns));
+        assert!(matches_allowed_file_patterns(false, "photo.PNG", patterns));
+        assert!(!matches_allowed_file_patterns(false, "notes.txt", patterns));
+    }
+}
+
 // Only selection changes may wait. Keep a deadline even when cycling through
 // many tabs, and reuse the browser's maintenance wake instead of a new timer.
 pub(super) struct TabCheckpoint {
@@ -514,6 +578,8 @@ impl Browser {
         });
     }
     pub(super) fn install_saved(&mut self, i: usize, saved: &SavedTab) {
+        let restored = for_current_window(saved, self.picker_active_file_patterns());
+        let saved = restored.as_ref();
         let show_hidden=self.applied_preferences.view.show_hidden;
         let prefs=&self.applied_preferences;
         let sort=(self.is_primary && saved.page_kind==fm_settings::SavedPageKind::Directory
@@ -614,6 +680,8 @@ impl Browser {
     }
 
     fn persist_workspace_state(&mut self, reason: SaveReason, cx: &mut Context<Self>) {
+        // Pickers share the primary browser's preferences, never its tab session.
+        if self.is_picker() { return; }
         let _timing=fm_contracts::directory_timing::Span::new("ui_workspace_snapshot_queue",std::path::Path::new(""));
         if crate::workspace_host::persist_pane_owner(self,cx) { return; }
         // New hosts stay in memory until persistence and GC support keyed windows.

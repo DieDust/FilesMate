@@ -20,8 +20,8 @@ struct Offer {
     target: StoredTarget,
 }
 
-enum Target<'a> { Folder(&'a LocatedFile), CopyTo(&'a LocatedFile), Recycle, Transfer(String) }
-enum StoredTarget { Folder(LocatedFile), CopyTo(LocatedFile), Recycle, Transfer(String) }
+enum Target<'a> { Breadcrumb(&'a std::path::Path), Folder(&'a LocatedFile), CopyTo(&'a LocatedFile), Recycle, Transfer(String) }
+enum StoredTarget { Breadcrumb(PathBuf), Folder(LocatedFile), CopyTo(LocatedFile), Recycle, Transfer(String) }
 
 const INVALID: &str = "drag.destination.invalid";
 
@@ -48,6 +48,10 @@ impl Hint {
             tr(message).replace("{folder}", &crate::known_folder_labels::caption(&folder.path))
         };
         match target {
+            StoredTarget::Breadcrumb(path) => {
+                let message = breadcrumb_operation(&state.sources, count, path, modifiers);
+                Some(tr(message).replace("{folder}", &crate::known_folder_labels::caption(path)))
+            }
             StoredTarget::Folder(folder) => {
                 let message = operation(&state.sources, count, folder, modifiers);
                 Some(folder_label(message, folder))
@@ -59,6 +63,53 @@ impl Hint {
             StoredTarget::Transfer(label) => (count > 0).then(|| label.clone()),
         }
     }
+}
+
+// An ancestor can be above a mounted volume. Its path is known now but its
+// identity is checked only on drop, so do not guess a volume or open it on hover.
+fn breadcrumb_operation(files: &[LocatedFile], count: usize, folder: &std::path::Path, m: Modifiers) -> &'static str {
+    if !(1..=fm_contracts::DIRECTORY_OPERATION_LIMIT).contains(&count) || m.alt || (m.control && m.shift)
+        || files.iter().any(|f| folder.starts_with(&f.path) || f.path.parent() == Some(folder))
+    {
+        INVALID
+    } else if m.control {
+        "drag.destination.copy"
+    } else if m.shift {
+        "drag.destination.move"
+    } else {
+        "drag.destination.drop"
+    }
+}
+
+pub(crate) fn bind_breadcrumb(
+    face: Stateful<Div>, path: PathBuf, theme: &ThemeSnapshot, cx: &Context<Browser>,
+) -> Stateful<Div> {
+    let highlight = ui_style::role_surface(theme, ui_style::SurfaceRole::FileSelected);
+    let hint = path.clone();
+    let hover = path.clone();
+    let local = path.clone();
+    face.drag_over::<FileDrag>(move |style, drag, window, _| {
+            if drag.claim.valid() && breadcrumb_operation(&drag.destination.0.borrow().sources,
+                drag.count, &hover, window.modifiers()) != INVALID {
+                style.bg(highlight)
+            } else { style }
+        })
+        .drag_over::<ExternalPaths>(move |style, files, _, _| {
+            if (1..=fm_contracts::DIRECTORY_OPERATION_LIMIT).contains(&files.paths().len()) {
+                style.bg(highlight)
+            } else { style }
+        })
+        .on_drag_move(move |event: &DragMoveEvent<FileDrag>, window, cx| {
+            offer_target(event, window, cx, Target::Breadcrumb(&hint), 2, event.bounds);
+        })
+        .on_drop(cx.listener(move |host, files: &FileDrag, window, cx| {
+            cx.stop_propagation();
+            host.drop_files_checked(files, local.clone(), None, window.modifiers(), CommandOrigin::Toolbar, cx);
+        }))
+        .on_drop(cx.listener(move |host, files: &ExternalPaths, _, cx| {
+            cx.stop_propagation();
+            host.external_checked(files, path.clone(), None, CommandOrigin::Toolbar, cx);
+        }))
 }
 
 pub(crate) fn folder_highlight_allowed(drag: &FileDrag, folder: &LocatedFile, modifiers: Modifiers) -> bool {
@@ -179,6 +230,7 @@ fn set_offer(hint: &Hint, window: &Window, position: Point<Pixels>, target: Targ
         position,
         priority,
         target: match target {
+            Target::Breadcrumb(path) => StoredTarget::Breadcrumb(path.to_path_buf()),
             Target::Folder(folder) => StoredTarget::Folder(folder.clone()),
             Target::CopyTo(folder) => StoredTarget::CopyTo(folder.clone()),
             Target::Recycle => StoredTarget::Recycle,
@@ -209,6 +261,18 @@ mod tests {
             id: FileId { volume, object },
             path: path.into(),
         }
+    }
+
+    #[test]
+    fn breadcrumb_accepts_parents_without_guessing_volume_or_allowing_circular_drops() {
+        let files = [file(2, 7, r"D:\one\two\a.md"), file(2, 8, r"D:\one\two\folder")];
+        let preview = |path: &str, m| breadcrumb_operation(&files, files.len(), std::path::Path::new(path), m);
+        assert_eq!(preview(r"D:\one", Modifiers::default()), "drag.destination.drop");
+        assert_eq!(preview(r"D:\", Modifiers {control:true, ..Default::default()}), "drag.destination.copy");
+        assert_eq!(preview(r"D:\one", Modifiers {shift:true, ..Default::default()}), "drag.destination.move");
+        assert_eq!(preview(r"D:\one", Modifiers {alt:true, ..Default::default()}), INVALID);
+        assert_eq!(preview(r"D:\one\two", Modifiers::default()), INVALID);
+        assert_eq!(preview(r"D:\one\two\folder\child", Modifiers::default()), INVALID);
     }
 
     #[test]

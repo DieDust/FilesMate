@@ -321,6 +321,17 @@ fn poll(cx: &mut App) {
     // restoration of a registered live window, never an arbitrary external HWND.
     cull(cx);
     if !exiting() { poll_drives(cx); }
+    // One sequence check per hub on the existing maintenance tick. Never open
+    // the clipboard during paint, and wake panes only when ownership changes.
+    let operations = &cx.global::<Coordinator>().operations;
+    if operations.read(cx).clipboard.as_ref().is_some_and(|published|
+        published.sequence != fm_platform_windows::file_clipboard::sequence())
+    {
+        operations.clone().update(cx, |hub, cx| {
+            hub.clipboard = None;
+            cx.notify();
+        });
+    }
     if no_file_windows(cx) && !exiting() {
         shared_preferences::entity(cx).update(cx, |state, cx| state.poll(cx));
     }
