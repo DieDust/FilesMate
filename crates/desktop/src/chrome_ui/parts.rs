@@ -820,7 +820,7 @@ pub fn drive_with_letter(
     id: impl Into<ElementId>, label: impl Into<SharedString>, capacity_label: impl Into<SharedString>,
     used: u64, total: u64, density: Density, t: &ThemeSnapshot, letter: Option<char>,
 ) -> Stateful<Div> {
-    crate::sidebar::presentation::drive(id,label,capacity_label,used,total,density,t,letter,None,true)
+    crate::sidebar::presentation::drive(id,label,capacity_label,used,total,density,t,letter,false,true)
 }
 
 /// Home shares the approved drive icon, capacity bar, theme and interaction style.

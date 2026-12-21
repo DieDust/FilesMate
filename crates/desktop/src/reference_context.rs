@@ -218,6 +218,11 @@ impl Browser {
                 }));
         }
         primary.push(remove);
+        if capture.surface == Surface::Sidebar {
+            let mut groups = crate::chrome_context::Menu::default();
+            groups.sidebar_groups(self, Some(fm_settings::sidebar::Group::Pins), cx);
+            groups.append_to(&mut primary, &mut b.icons, &mut b.actions);
+        }
         if let Some(message)=reason(state){primary.push(Item::heading(message));}
         let model=Model::context(quick,primary,None,Vec::new(),Some(full_menu),properties);
         (model,b.icons,b.actions)

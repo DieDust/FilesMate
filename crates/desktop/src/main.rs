@@ -9055,6 +9055,7 @@ fn main() {
             &exe,
         ))
     };
+    let restart_exe = exe.clone();
     application.run(move |cx| {
         if backup_available {
             profile_backup_ui::install(backup_paths, backup_result, cx);
@@ -9207,6 +9208,9 @@ fn main() {
     }
     lifecycle::stopped();
     drop(instance);
+    if app_lifecycle::take_import_restart() {
+        profile_backup_ui::restart(&restart_exe, &profile_request);
+    }
 }
 
 #[cfg(all(test,windows))]

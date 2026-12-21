@@ -259,6 +259,64 @@ pub(crate) fn heading(
             d.child(icon.render(t, m.icon, t.muted))
         })
 }
+/// Use the final space after the icon, padding and any sidebar animation.
+/// Both fonts share one baseline, even when the two text sizes differ.
+fn drive_caption(
+    label: SharedString,
+    letter: Option<char>,
+    capacity: SharedString,
+    fraction: Option<f32>,
+    muted: u32,
+    m: Metrics,
+) -> impl IntoElement {
+    use crate::operation_history::middle_ellipsis::fit_middle;
+    canvas(move |bounds, window, _| {
+        let style = window.text_style();
+        let shape = |s: &str, size, color| {
+            let run = TextRun {
+                len: s.len(), font: style.font(), color, background_color: None,
+                underline: None, strikethrough: None,
+            };
+            window.text_system().shape_line(s.to_owned().into(), px(size), &[run], None)
+        };
+        let name = |s: &str| shape(s, m.label, style.color);
+        let usage = |s: &str| shape(s, m.secondary, rgb(muted).into());
+        let width = bounds.size.width;
+        let gap = px(m.gap.max(5.));
+        let short = letter.map(|c| format!("{c}:")).unwrap_or_else(|| label.to_string());
+        let root = name(&short);
+        let available = (width - root.width - gap).max(px(0.));
+        let mut right = usage(&capacity);
+        if right.width > available {
+            let text = if let Some(fraction) = fraction {
+                super::capacity_text::fit_reading(&capacity, fraction, |s| usage(s).width <= available)
+            } else {
+                fit_middle(&capacity, available.into(), |s| usage(s).width.into())
+            };
+            right = usage(&text);
+        }
+        let left = if &label[..] == short.as_str() {
+            root
+        } else {
+            let room = width - right.width - gap;
+            let shown = fit_middle(&label, room.into(), |s| name(s).width.into());
+            // A shortened share name must still identify its mapped drive.
+            if shown.ends_with(&format!("({short})")) { name(&shown) } else { root }
+        };
+        (left, right)
+    }, |bounds, (left, right), window, cx| {
+        let ascent = left.ascent.max(right.ascent);
+        let descent = left.descent.max(right.descent);
+        let baseline = bounds.top() + (bounds.size.height + ascent - descent) / 2.;
+        for (x, line) in [(bounds.left(), left), (bounds.right() - right.width, right)] {
+            if !line.text.is_empty() && line.width <= bounds.size.width {
+                let origin = point(x, baseline - line.ascent);
+                let _ = line.paint(origin, line.ascent + line.descent, window, cx);
+            }
+        }
+    }).flex_1().min_w_0().h(px((m.label.max(m.secondary) * 1.5).ceil()))
+}
+
 pub(crate) fn drive(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -268,31 +326,19 @@ pub(crate) fn drive(
     density: Density,
     t: &ThemeSnapshot,
     letter: Option<char>,
-    sidebar: Option<(bool, f32)>,
+    is_selected: bool,
     show_hint: bool,
 ) -> Stateful<Div> {
-    let is_selected = sidebar.is_some_and(|(selected, _)| selected);
     let m = metrics(t);
     let label = label.into();
     let capacity = capacity.into();
     let hint = format!("{label}\n{capacity}");
-    let named_drive = letter.is_some() && label.len() > 2;
     let capacity: SharedString =
         super::capacity_text::compact(&capacity, fm_settings::localization::tr(" · 已用")).into();
     let theme = t.clone();
     let bar = chrome::capacity_fraction(used, total);
     let icon =
         Icon::SidebarDrive(letter).render(t, m.icon, if is_selected { t.accent } else { t.text });
-    // The Home card and sidebar share the same measured capacity label.
-    // Only split a sidebar row, keeping numbers and units on one line.
-    let split = density.sidebar_labels() && sidebar.is_some_and(|(_, width)| {
-        let reserved = 16. + 2. * m.padding + m.icon + m.gap + m.label * 1.1;
-        // Reserve space for two four-digit amounts with decimals and the unit.
-        named_drive || width - reserved < m.secondary * 9.5
-    });
-    let capacity_label = || ui_elided_label::label(
-        capacity.clone(), m.secondary, ui_elided_label::Elide::Middle,
-    ).align_right();
     let row = div()
         .id(id).w_full()
         .h_auto().min_h(px(if density.sidebar_labels() {m.drive}else{m.row}))
@@ -314,16 +360,11 @@ pub(crate) fn drive(
                 .items_center()
                 .gap(px(if letter.is_some() { m.gap * 0.5 } else { m.gap }))
                 .child(div().w(px(m.icon)).flex_none().flex().items_center().justify_center().child(icon))
-                .when(density.sidebar_labels(), |d| d
-                    .child(div().w(px(m.label * if named_drive {11.} else if letter.is_some() {1.1} else {4.}))
-                        .max_w(relative(if named_drive {0.56} else {0.32})).min_w_0().flex_shrink_0().child(ui_elided_label::label(
-                        label, m.label, ui_elided_label::Elide::Tail)))
-                    .when(!split, |d| d.child(div().flex_1().min_w_0()
-                        .text_color(rgb(t.muted)).child(capacity_label()))))
+                .when(density.sidebar_labels(), |d| d.child(
+                    drive_caption(label, letter, capacity, bar, t.muted, m)
+                ))
                 .when(!density.sidebar_labels(), |d| d.justify_center()),
         )
-        .when(split, |d| d.py(px(4.)).child(div().flex_none().w_full().min_w_0()
-            .text_color(rgb(t.muted)).child(capacity_label())))
         .when(density.sidebar_labels(), |d| {
             d.children(bar.map(|fraction| {
                         let fill_color = if fraction >= 0.90 { t.danger } else { t.accent };

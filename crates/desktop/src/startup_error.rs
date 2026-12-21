@@ -14,8 +14,12 @@ pub(super) fn directory_runtime_detail(index_directory: &Path, detail: &str) -> 
 }
 
 pub fn exit(stage: &str, detail: &str, executable: &Path) -> ! {
-    let text = message(stage, detail, executable);
-    crate::diagnostics::append(crate::diagnostics::Log::Startup, &text);
+    report("FilesMate 启动失败", &message(stage, detail, executable));
+    std::process::exit(2)
+}
+
+pub(super) fn report(title: &str, text: &str) {
+    crate::diagnostics::append(crate::diagnostics::Log::Startup, text);
     eprintln!("{text}");
     #[cfg(windows)]
     {
@@ -24,11 +28,10 @@ pub fn exit(stage: &str, detail: &str, executable: &Path) -> ! {
             fn MessageBoxW(owner: *mut core::ffi::c_void, text: *const u16, title: *const u16, flags: u32) -> i32;
         }
         let wide: Vec<u16> = text.replace('\0', "�").encode_utf16().chain(Some(0)).collect();
-        let title: Vec<u16> = "FilesMate 启动失败".encode_utf16().chain(Some(0)).collect();
+        let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
         // A native dialog works before GPUI or the profile store initializes.
         unsafe { MessageBoxW(std::ptr::null_mut(), wide.as_ptr(), title.as_ptr(), 0x10 | 0x10000); }
     }
-    std::process::exit(2)
 }
 
 #[cfg(test)]

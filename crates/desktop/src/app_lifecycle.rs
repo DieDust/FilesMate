@@ -13,6 +13,8 @@ use std::{collections::BTreeMap, sync::{Arc, OnceLock, atomic::{AtomicBool, Orde
 
 static NATIVE_STATUS: OnceLock<Arc<Status>> = OnceLock::new();
 static EXITING: AtomicBool = AtomicBool::new(false);
+// Hand off only a completed exit to main, after the UI has saved its state.
+static RESTART_AFTER_IMPORT: AtomicBool = AtomicBool::new(false);
 static LAUNCHER_ONLY: AtomicBool = AtomicBool::new(false);
 struct Coordinator {
     activation: Option<Arc<fm_settings::single_instance::Primary>>,
@@ -29,6 +31,7 @@ struct Coordinator {
     last_visible_trim: Option<Instant>,
     last: Option<isize>,
     exit_started: Option<Instant>,
+    restart_after_import: bool,
     observed: Option<(bool, u32, u32)>,
     last_tray_config: Option<(bool, bool, &'static str)>,
     drives: Option<u32>,
@@ -57,7 +60,8 @@ pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<f
     };
     cx.set_global(Coordinator { activation, mcp_profile: None, mcp_bridge: None, tray, operations, windows: BTreeMap::new(),
         review_deadline: review_only.then(||Instant::now()+Duration::from_secs(12)),
-        registered_window: review_only, last: None, exit_started: None, observed: None, last_tray_config: None, memory_release_at: None,
+        registered_window: review_only, last: None, exit_started: None, restart_after_import: false,
+        observed: None, last_tray_config: None, memory_release_at: None,
         next_memory_check: Instant::now() + Duration::from_secs(2),
         was_actively_shown: true,
         last_visible_trim: None,
@@ -254,6 +258,18 @@ pub(crate) fn compact_owns_window_close(cx:&mut App)->bool {
     let _=cx;
     false
 }
+pub(crate) fn request_import_restart(cx: &mut App) {
+    if exiting() { return; }
+    request_exit(cx);
+    if exiting() {
+        cx.global_mut::<Coordinator>().restart_after_import = true;
+    }
+}
+
+pub(super) fn take_import_restart() -> bool {
+    RESTART_AFTER_IMPORT.swap(false, Ordering::AcqRel)
+}
+
 pub(super) fn request_exit(cx: &mut App) {
     #[cfg(feature="experimental-compact-index")]
     if crate::compact_owner::is_present(cx){
@@ -492,7 +508,9 @@ fn progress_exit(cx: &mut App) {
     // Bound the entire exit sequence, including those gates, not only hub tasks.
     if started.is_some_and(|at|at.elapsed()>=Duration::from_secs(10)) {
             EXITING.store(false,Ordering::Release);
-            cx.global_mut::<Coordinator>().exit_started=None;
+            let coordinator = cx.global_mut::<Coordinator>();
+            coordinator.exit_started = None;
+            coordinator.restart_after_import = false;
             ui_icons::system::resume_after_shutdown_cancel();
             operations.update(cx,|hub,cx| {
                 hub.runtime.resume_after_shutdown_cancel();
@@ -589,6 +607,9 @@ fn finish(cx: &mut App) {
         settings::entity(cx).update(cx, |state, _| state.flush());
     }
     record(serde_json::json!({"event":"app_exit_native_cleanup","tray":native_snapshot()}));
+    if cx.try_global::<Coordinator>().is_some_and(|c| c.restart_after_import) {
+        RESTART_AFTER_IMPORT.store(true, Ordering::Release);
+    }
     cx.quit();
 }
 pub(super) fn after_window_closed(cx: &mut App) {

@@ -36,6 +36,8 @@ pub struct Sidebar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u16>,
     pub collapsed: BTreeSet<Group>,
+    /// Visibility is independent of folding and never removes the group's contents.
+    pub hidden: BTreeSet<Group>,
     #[serde(deserialize_with = "deserialize_order")]
     pub order: Vec<Group>,
     pub retracted: bool,
@@ -43,9 +45,27 @@ pub struct Sidebar {
     pub next_cloud_id: u64,
 }
 impl Default for Sidebar {
-    fn default() -> Self { Self { width: None, collapsed: BTreeSet::new(), order:Group::ALL.to_vec(), retracted:false, cloud_folders: Vec::new(), next_cloud_id: 1 } }
+    fn default() -> Self { Self { width: None, collapsed: BTreeSet::new(), hidden: BTreeSet::new(), order:Group::ALL.to_vec(), retracted:false, cloud_folders: Vec::new(), next_cloud_id: 1 } }
 }
 impl Sidebar {
+    pub fn visible_order(&self, transfer_enabled: bool) -> Vec<Group> {
+        self.order.iter().copied()
+            .filter(|g| !self.hidden.contains(g) && (*g != Group::Devices || transfer_enabled))
+            .collect()
+    }
+
+    /// Reorder only visible slots so a restored group keeps its previous position.
+    pub fn reorder_visible(&mut self, order: &[Group], transfer_enabled: bool) -> bool {
+        let visible = self.visible_order(transfer_enabled);
+        if visible.len() != order.len() || !visible.iter().all(|g| order.contains(g)) {
+            return false;
+        }
+        for (slot, group) in self.order.iter_mut().filter(|g| visible.contains(g)).zip(order) {
+            *slot = *group;
+        }
+        true
+    }
+
     pub fn move_to(&mut self,source:Group,target:Group)->Result<(),String> {
         if source==target {return Ok(());}
         let mut next=self.clone();
@@ -153,6 +173,27 @@ mod tests {
         let s: Sidebar = serde_json::from_str(r#"{"order":["pins","drives","tags","cloud","tools"]}"#).unwrap();
         assert_eq!(s.order, [Group::Pins, Group::Drives, Group::Tags, Group::Cloud, Group::Devices, Group::Tools]);
         assert!(s.validate().is_ok());
+    }
+    #[test]
+    fn hiding_groups_preserves_references_and_reorders_only_visible_slots() {
+        use Group::*;
+        let mut s: Sidebar = serde_json::from_str(r#"{"collapsed":["cloud"]}"#).unwrap();
+        assert_eq!(s.visible_order(true), Group::ALL);
+        s.add(file(r"C:\Sync", 1)).unwrap();
+        s.hidden.extend([Cloud, Tags]);
+        let mut s: Sidebar = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(s.visible_order(false), [Pins, Drives, Tools]);
+        assert!(!s.reorder_visible(&[Cloud, Pins, Tools], false));
+        assert!(!s.reorder_visible(&[Pins, Pins, Tools], false));
+        assert!(s.reorder_visible(&[Tools, Drives, Pins], false));
+        assert_eq!(s.order, [Tools, Drives, Tags, Cloud, Devices, Pins]);
+        assert!(s.validate().is_ok());
+        s.hidden.extend(Group::ALL);
+        assert!(s.visible_order(true).is_empty());
+        s.hidden.remove(&Cloud);
+        assert_eq!(s.visible_order(true), [Cloud]);
+        assert!(s.collapsed.contains(&Cloud));
+        assert_eq!(s.cloud_folders.len(), 1);
     }
     #[test]
     fn sidebar_limits_reject_without_mutation() {

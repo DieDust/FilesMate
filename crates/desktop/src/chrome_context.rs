@@ -3,6 +3,7 @@ pub(crate) mod policy;
 mod tab_menu;
 use crate::*;
 use crate::ui_catalog::Glyph;
+use fm_settings::sidebar::Group;
 use chrome_ui::{
     Icon,
     model::{Item, Model},
@@ -43,6 +44,44 @@ impl Menu {
         self.icons.extend(child.icons);
         self.commands.extend(child.commands);
     }
+    pub(crate) fn sidebar_groups(&mut self, host: &Browser, current: Option<Group>, cx: &App) {
+        use fm_settings::localization::tr;
+        if !host.is_primary { return; }
+        let prefs = host.preferences.read(cx);
+        let enabled = prefs.sidebar_writable();
+        let mut show = Menu::default();
+        for &group in &prefs.prefs.sidebar.order {
+            if !prefs.prefs.sidebar.hidden.contains(&group)
+                || (group == Group::Devices && !prefs.prefs.transfer.enabled) {
+                continue;
+            }
+            let (name, icon) = match group {
+                Group::Pins => ("已固定", Glyph::Pin.into()),
+                Group::Drives => ("驱动器", Icon::SidebarDrive(None)),
+                Group::Tags => ("标签", Icon::Tag),
+                Group::Cloud => ("云盘", Icon::Cloud),
+                Group::Devices => ("附近与远程", Glyph::Devices.into()),
+                Group::Tools => ("系统工具", Icon::Tools),
+            };
+            show.add(62982 + group as u64, tr(name), icon, enabled,
+                move |s, cx| s.set_sidebar_hidden(group, false, cx));
+        }
+        if current.is_none() && show.items.is_empty() { return; }
+        self.separator();
+        if let Some(group) = current {
+            self.add(62980, tr("sidebar.group.hide"), Glyph::Hidden.into(), enabled,
+                move |s, cx| s.set_sidebar_hidden(group, true, cx));
+        }
+        self.submenu(62981, tr("sidebar.group.show"), Glyph::View.into(), show);
+    }
+
+    pub(crate) fn append_to(self, items: &mut Vec<Item>, icons: &mut BTreeMap<u64, Icon>,
+        commands: &mut BTreeMap<u64, semantic::Command>) {
+        items.extend(self.items);
+        icons.extend(self.icons);
+        commands.extend(self.commands);
+    }
+
     pub(crate) fn open(
         self,
         s: &mut Browser,
@@ -65,7 +104,7 @@ fn inspect_directory(path: PathBuf) -> Option<LocatedFile> {
     entry.is_dir.then_some(entry.file)
 }
 impl Browser {
-    pub(crate) fn tag_sidebar_context(&mut self, tag: Option<i64>, anchor: Point<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn tag_sidebar_context(&mut self, in_sidebar: bool, tag: Option<i64>, anchor: Point<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
         use fm_settings::localization::tr;
         let mut menu = Menu::default();
         if let Some(id) = tag {
@@ -82,6 +121,7 @@ impl Browser {
             menu.separator();
         }
         menu.add(56673, tr("管理标签"), Glyph::Settings.into(), true, |host, cx| host.open_tag_manager(None, cx));
+        if in_sidebar { menu.sidebar_groups(self, Some(Group::Tags), cx); }
         menu.open(self, anchor, w, cx);
     }
 
@@ -146,6 +186,7 @@ impl Browser {
 
     pub(crate) fn sidebar_item_context(
         &mut self,
+        group: Option<Group>,
         label: &str,
         run: semantic::Command,
         anchor: Point<Pixels>,
@@ -160,6 +201,7 @@ impl Browser {
             true,
             move |s, cx| run(s, cx),
         );
+        menu.sidebar_groups(self, group, cx);
         menu.separator();
         menu.add(
             56604,
@@ -172,7 +214,7 @@ impl Browser {
         );
         menu.open(self, anchor, w, cx);
     }
-    pub(crate) fn sidebar_drive_context(&mut self,label:&str,path:PathBuf,run:semantic::Command,anchor:Point<Pixels>,w:&mut Window,cx:&mut Context<Self>){
+    pub(crate) fn sidebar_drive_context(&mut self,in_sidebar:bool,label:&str,path:PathBuf,run:semantic::Command,anchor:Point<Pixels>,w:&mut Window,cx:&mut Context<Self>){
         let target=crate::host_lock_owners::drive_query_path(&path);
         let mut menu=Menu::default();
         let title=fm_settings::localization::format("打开“{label}”", &[("label",label.to_owned())]);
@@ -184,6 +226,7 @@ impl Browser {
             menu.add(56642, fm_settings::localization::tr("drive.eject"), Glyph::Up.into(), true,
                 move |s, cx| s.eject_drive(path.clone(), target.clone(), cx));
         }
+        if in_sidebar { menu.sidebar_groups(self, Some(Group::Drives), cx); }
         menu.separator();
         menu.add(56604,fm_settings::localization::tr("侧栏与导航设置…"),Glyph::Settings.into(),true,|s,cx|s.open_settings_category(crate::settings_tab::category::Category::General.index(),cx));
         menu.open(self,anchor,w,cx);
@@ -208,6 +251,7 @@ impl Browser {
     }
     pub(crate) fn sidebar_context(
         &mut self,
+        group: Option<Group>,
         anchor: Point<Pixels>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -248,6 +292,7 @@ impl Browser {
                 })
             },
         );
+        menu.sidebar_groups(self, group, cx);
         menu.separator();
         menu.add(
             56604,

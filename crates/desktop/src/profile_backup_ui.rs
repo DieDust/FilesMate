@@ -8,6 +8,72 @@ use fm_settings::{
 use gpui::{prelude::*, *};
 use std::path::{Path, PathBuf};
 
+// Reopen the same profile without replaying a Shell action, file path or worker flags.
+fn restart_command(exe: &Path, request: &fm_settings::profile_paths::Request) -> std::process::Command {
+    use fm_settings::profile_paths::RequestedMode;
+    let mut command = std::process::Command::new(exe);
+    match request.mode {
+        RequestedMode::Auto => {}
+        RequestedMode::Installed => { command.arg("--installed"); }
+        RequestedMode::Portable => { command.arg("--portable"); }
+    }
+    if let Some(path) = &request.data_override {
+        command.arg("--data-dir").arg(path);
+    }
+    if let Some(path) = &request.settings_override {
+        command.arg("--settings-dir").arg(path);
+    }
+    command.arg("--wait-pid").arg(std::process::id().to_string());
+    command
+}
+
+pub(super) fn restart(exe: &Path, request: &fm_settings::profile_paths::Request) {
+    if let Err(error) = restart_command(exe, request).spawn() {
+        crate::startup_error::report(
+            "FilesMate",
+            &format("profile.backup.restart_failed", &[("error", error.to_string())]),
+        );
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use fm_settings::profile_paths::{Request, RequestedMode};
+    use std::prelude::v1::test;
+
+    #[test]
+    fn restart_waits_for_this_process_and_preserves_profile_arguments() {
+        let exe = Path::new(r"C:\FilesMate Test\filesmate-rust.exe");
+        for (mode, flag) in [
+            (RequestedMode::Auto, None),
+            (RequestedMode::Portable, Some("--portable")),
+            (RequestedMode::Installed, Some("--installed")),
+        ] {
+            let request = Request {
+                mode,
+                data_override: None,
+                settings_override: None,
+                local_app_data: None,
+            };
+            let command = restart_command(exe, &request);
+            assert_eq!(command.get_program(), exe);
+            let pid = std::process::id().to_string();
+            let expected = flag.into_iter().chain(["--wait-pid", &pid]).collect::<Vec<_>>();
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+        }
+        let explicit = Request {
+            mode: RequestedMode::Auto,
+            data_override: Some(r"D:\My Data".into()),
+            settings_override: Some(r"C:\设置 1".into()),
+            local_app_data: None,
+        };
+        let command = restart_command(exe, &explicit);
+        assert_eq!(command.get_args().take(4).collect::<Vec<_>>(),
+            ["--data-dir", r"D:\My Data", "--settings-dir", r"C:\设置 1"]);
+    }
+}
+
 const HISTORY_PAGE: usize = 20;
 
 enum Transfer {
@@ -264,9 +330,8 @@ impl Browser {
             .flex()
             .flex_col()
             .gap(gap)
-            .when(!include_export, |body| body.child(self.settings_subtitle(tr("profile.backup.import"), cx)))
-            .child(self.settings_note(tr("profile.backup.scope"), cx))
-            .child(
+            .when(!include_export && !ready, |body| body.child(self.settings_subtitle(tr("profile.backup.import"), cx)))
+            .when(ready, |body| body.child(
                 buttons()
                     .when(include_export, |buttons| buttons.child(self.settings_button(
                         913_220,
@@ -282,7 +347,7 @@ impl Browser {
                         Self::import_configuration,
                         cx,
                     )),
-            );
+            ));
         if let Some(path) = confirm {
             body = body
                 .child(self.settings_note(&path_message("profile.backup.selected", &path), cx))
@@ -306,21 +371,24 @@ impl Browser {
                 );
         }
         if queued {
-            body = body
-                .child(self.settings_note(tr("profile.backup.queued"), cx))
-                .child(
+            let enabled = !crate::app_lifecycle::exiting();
+            body = body.child(
                     buttons()
                         .child(self.settings_primary_button(
                             913_224,
-                            tr("profile.backup.quit"),
-                            true,
-                            |_, cx| cx.defer(crate::app_lifecycle::request_exit),
+                            tr("profile.backup.restart"),
+                            enabled,
+                            |_, cx| cx.defer(|cx| {
+                                if matches!(cx.global::<State>().transfer, Transfer::Queued) {
+                                    crate::app_lifecycle::request_import_restart(cx);
+                                }
+                            }),
                             cx,
                         ))
                         .child(self.settings_button(
                             913_225,
                             tr("profile.backup.cancel_pending"),
-                            true,
+                            enabled,
                             Self::cancel_configuration,
                             cx,
                         )),

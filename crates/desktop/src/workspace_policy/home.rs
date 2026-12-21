@@ -531,11 +531,11 @@ impl Browser {
             crate::chrome_ui::Density::Full,
             &theme,
             letter,
-            None,
+            false,
             !self.approved_chrome.has_popup(),
         )
         .on_mouse_down(MouseButton::Right, cx.listener(move |host, e: &MouseDownEvent, w, cx| {
-            host.sidebar_drive_context(&context_label, context_path.clone(), context.clone(), e.position, w, cx);
+            host.sidebar_drive_context(false, &context_label, context_path.clone(), context.clone(), e.position, w, cx);
             cx.stop_propagation();
         }))
         .w_full()
@@ -574,7 +574,7 @@ impl Browser {
         .into_any_element()
     }
     pub(crate) fn sidebar_drive_count(&self)->usize {self.workspace_policy.home.capacities.drives.len()}
-    pub(crate) fn render_main_drives(&mut self,density:crate::chrome_ui::Density,sidebar_width:f32,
+    pub(crate) fn render_main_drives(&mut self,density:crate::chrome_ui::Density,
         frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
         // Share Home's bounded asynchronous cache; rendering does not query native capacity.
         if self.workspace_policy.home.generation==0 {self.refresh_home(cx);}
@@ -615,11 +615,11 @@ impl Browser {
             });
             let keyboard=run.clone();let context=run.clone();let context_label=label.clone();
             let row = crate::sidebar::presentation::drive(("sidebar-drive",node),label.clone(),usage.clone(),
-                used,total,density,&t,letter,Some((selected, sidebar_width)),!self.approved_chrome.has_popup())
+                used,total,density,&t,letter,selected,!self.approved_chrome.has_popup())
                 .when(explorer_light && selected, |drive| drive.text_color(rgb(t.text)))
                 .track_focus(&focus).tab_stop(true)
                 .on_mouse_down(MouseButton::Right,cx.listener(move|s,e:&MouseDownEvent,w,cx|{
-                    s.sidebar_drive_context(&context_label,context_path.clone(),context.clone(),e.position,w,cx);cx.stop_propagation();
+                    s.sidebar_drive_context(true,&context_label,context_path.clone(),context.clone(),e.position,w,cx);cx.stop_propagation();
                 }));
             let row = navigation::folder_navigation_button(row, run.clone(), None, cx)
                 .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{

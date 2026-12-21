@@ -184,6 +184,7 @@ impl Browser {
             true,
             |host, cx| host.open_settings_category(Category::Devices.index(), cx),
         );
+        menu.sidebar_groups(self, Some(fm_settings::sidebar::Group::Devices), cx);
         menu.open(self, anchor, window, cx);
     }
 

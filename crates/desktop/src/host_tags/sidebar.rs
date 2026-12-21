@@ -139,7 +139,7 @@ impl Browser {
         if self.tags.inline_definition { rows.insert(0, self.render_inline_tag_definition(frame, cx)); }
         chrome::sidebar_group(div().child(header)
             .on_mouse_down(MouseButton::Right, cx.listener(|s, e: &MouseDownEvent, w, cx| {
-                s.tag_sidebar_context(None, e.position, w, cx);
+                s.tag_sidebar_context(true, None, e.position, w, cx);
                 cx.stop_propagation();
             })).into_any_element(), rows, false, &theme).into_any_element()
     }
@@ -169,7 +169,7 @@ impl Browser {
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |host, e: &MouseDownEvent, w, cx| {
                 match scope {
-                    Scope::Tag(id) => host.tag_sidebar_context(Some(id), e.position, w, cx),
+                    Scope::Tag(id) => host.tag_sidebar_context(true, Some(id), e.position, w, cx),
                     Scope::Type { id, .. } => host.tag_type_context(id, e.position, w, cx),
                 }
                 cx.stop_propagation();
@@ -272,6 +272,7 @@ impl Browser {
         menu.submenu(71898, tr("按颜色筛选"), chrome::Icon::Shared(ui_catalog::Glyph::Filter), colors);
         menu.add(71899, tr("管理标签"), chrome::Icon::Shared(ui_catalog::Glyph::Settings), true,
             |host, cx| host.open_tag_manager(None, cx));
+        menu.sidebar_groups(self, Some(fm_settings::sidebar::Group::Tags), cx);
         menu.open(self, position, w, cx);
     }
 

@@ -194,7 +194,7 @@ impl Browser {
         for root in &published.roots {
             let Some(index)=PROVIDERS.iter().position(|id|*id==root.id) else {continue;};let id=root.id;
             let selected=self.tabs.get(self.active).is_some_and(|tab|fm_contracts::path_key(&tab.session.directory)==fm_contracts::path_key(&root.directory.path));
-            rows.push(self.main_sidebar_link(62310+index as u64,&root.label,chrome::Icon::Cloud,selected,compact,false,
+            rows.push(self.main_sidebar_link(62310+index as u64,&root.label,chrome::Icon::Cloud,selected,compact,Some(fm_settings::sidebar::Group::Cloud),
                 Some(workspace_host::SidebarDestination::Cloud { revision, directory: root.directory.clone() }),
                 std::rc::Rc::new(move|host,cx|host.open_cloud_location(id,revision,cx)),frame,cx));
         }
@@ -202,7 +202,7 @@ impl Browser {
             let id=item.folder.id;
             let label=if item.unavailable.is_some(){fm_settings::localization::format("{} · 不可用", &[("0", format!("{}", item.folder.label))])}else{item.folder.label.clone()};
             let selected=self.tabs.get(self.active).is_some_and(|tab|fm_contracts::path_key(&tab.session.directory)==fm_contracts::path_key(&item.folder.directory.path));
-            rows.push(self.main_sidebar_link(semantic::ROW_NODE_BASE+(1<<43)+id,&label,chrome::Icon::Cloud,selected,compact,false,
+            rows.push(self.main_sidebar_link(semantic::ROW_NODE_BASE+(1<<43)+id,&label,chrome::Icon::Cloud,selected,compact,Some(fm_settings::sidebar::Group::Cloud),
                 item.unavailable.is_none().then(|| workspace_host::SidebarDestination::Cloud {
                     revision, directory: item.folder.directory.clone(),
                 }),

@@ -101,7 +101,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("托盘与后台", "托盘与后台 关闭窗口后继续后台运行 合成运行 合并运行 关闭到托盘 关闭时隐藏到托盘 关闭文件夹窗口后保留搜索启动器 保留搜索窗口 后台搜索 点击托盘图标时 恢复窗口 打开主程序 打开启动器 tray background close restore keep search available after closing the file manager open search launcher", Category::General, "settings-tray", Some(53405)),
     ("显示托盘图标", "隐藏托盘图标 通知区域 系統匣 トレイアイコン 通知領域 hide tray icon notification area", Category::General, "settings-tray", Some(super::general::SHOW_TRAY_ICON_CONTROL)),
     ("侧栏固定文件夹", "桌面 下载 文档 图片 音乐 视频 侧栏 已固定 sidebar pinned folders desktop downloads documents", Category::General, "settings-startup", None),
-    ("系统", "开机启动 随系统启动 登录时启动 默认文件管理器 接管资源管理器 硬件渲染 GPU 系统文件对话框助手 system start at sign-in explorer default file manager hardware rendering dialog companion", Category::General, "settings-system-toggles", None),
+    ("系统", "开机启动 随系统启动 登录时启动 默认文件管理器 接管资源管理器 默认资源管理器 桌面回收站 預設檔案總管 桌面資源回收筒 既定のファイルマネージャー デスクトップのごみ箱 硬件渲染 GPU 系统文件对话框助手 system start at sign-in explorer default file manager desktop recycle bin hardware rendering dialog companion", Category::General, "settings-system-toggles", None),
     ("git.enabled", "Git 版本控制 版本管理 分支 仓库 儲存庫 變更 暂存 提交 バージョン管理 ブランチ リポジトリ コミット version control branch repository commit", Category::General, crate::git_integration::SETTING, Some(crate::git_integration::TOGGLE)),
     ("mcp.client.title", "MCP 权限 只读 可读写 自动新建文件夹 自动复制 自动移动 自动重命名 自动操作范围 所有本地磁盘 限定文件夹 取消限制 唯讀 可讀寫 自動新增資料夾 自動複製 自動移動 自動重新命名 限定資料夾 本機磁碟 Read and write limit to folder remove limit all local drives auto-copy auto-move auto-rename auto-create folders 読み書き 自動操作 ローカルドライブ フォルダー 制限を解除 コピー 移動 名前の変更 安全操作 自动操作 允许移入回收站 删除 确认 權限 安全操作 自動操作 資源回收筒 刪除 permissions safety recycle delete confirmation automatic アクセス権 安全操作 自動操作 削除 ごみ箱 Skill Skills Codex Claude Code Cursor OpenCode WorkBuddy Antigravity Gemini Copilot VS Code connect disconnect install detect read only 一键接入 自动检测 客户端 只读 解除连接 技能 一鍵連接 自動偵測 用戶端 唯讀 解除連線 クライアント 自動検出 接続 解除 読み取り専用 スキル", Category::Mcp, "settings-mcp-clients", Some(897690)),
     ("mcp.section_title", "MCP 外部 AI 客户端 接入 工具 协议 自动化 窗口连接 配置 复制 只读 Claude Cursor Codex Antigravity external AI client model context protocol bridge automation copy config read-only 人工智慧 智慧 ツール 設定", Category::Mcp, crate::mcp::ui::SETTINGS_CARD_ID, Some(crate::mcp::ui::BRIDGE_TOGGLE_ID)),
@@ -448,6 +448,17 @@ impl Browser {
 mod tests {
     use super::*;
     use std::prelude::v1::test;
+
+    #[test]
+    fn system_aliases_include_the_visible_labels_in_all_languages() {
+        use fm_settings::localization::{Language, text};
+        for language in Language::ALL {
+            for key in ["默认资源管理器", "integration.desktop_recycle_bin"] {
+                let label = text(language, key);
+                assert!(results(&label.to_lowercase()).iter().any(|item| item.destination.card == Some("settings-system-toggles")), "{label}");
+            }
+        }
+    }
 
     #[test]
     fn folder_picker_aliases_find_the_real_settings_controls() {

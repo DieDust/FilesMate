@@ -86,9 +86,30 @@ impl Browser {
     pub(crate) fn sidebar_drag_tick(&mut self,cx:&mut Context<Self>) {
         if !cx.has_active_drag(){self.sidebar_drag_cancel(cx);}
     }
+    fn visible_sidebar_groups(&self, cx: &App) -> Vec<Group> {
+        let prefs = &self.preferences.read(cx).prefs;
+        prefs.sidebar.visible_order(prefs.transfer.enabled)
+    }
     pub(crate) fn sidebar_group_order(&self,cx:&App)->Vec<Group> {
-        self.sidebar_state.reorder.as_ref().map(|r|r.order.clone())
-            .unwrap_or_else(||self.preferences.read(cx).prefs.sidebar.order.clone())
+        let visible = self.visible_sidebar_groups(cx);
+        self.sidebar_state.reorder.as_ref().filter(|r| r.original == visible)
+            .map(|r| r.order.clone()).unwrap_or(visible)
+    }
+    pub(crate) fn set_sidebar_hidden(&mut self, group: Group, hidden: bool, cx: &mut Context<Self>) {
+        if !self.is_primary { return; }
+        let mut next = self.preferences.read(cx).prefs.sidebar.clone();
+        let changed = if hidden { next.hidden.insert(group) } else { next.hidden.remove(&group) };
+        if !changed { return; }
+        match self.preferences.update(cx, |prefs, cx| prefs.replace_sidebar(next, cx)) {
+            Ok(()) => {
+                self.sidebar_state.reorder = None;
+                self.sidebar_state.bounds.borrow_mut().remove(&group);
+                self.accessibility_epoch += 1;
+                record(serde_json::json!({"event":"sidebar_group_visibility","group":group,"hidden":hidden}));
+                cx.notify();
+            }
+            Err(error) => self.operation_error(error, cx),
+        }
     }
     pub(crate) fn preview_sidebar_group(&mut self,drag:&GroupDrag,y:f32,cx:&mut Context<Self>) {
         if drag.owner.entity_id()!=cx.entity_id(){return;}
@@ -110,11 +131,13 @@ impl Browser {
         if drag.owner.entity_id()!=cx.entity_id(){return;}
         let Some(state)=self.sidebar_state.reorder.take()else{return;};
         let mut next=self.preferences.read(cx).prefs.sidebar.clone();
-        if state.original!=next.order||state.source!=drag.source {
+        let transfer = self.preferences.read(cx).prefs.transfer.enabled;
+        if state.original != next.visible_order(transfer) || state.source != drag.source
+            || !next.reorder_visible(&state.order, transfer) {
             self.operation_error(fm_settings::localization::tr("侧栏顺序已改变，请重新拖动分组。").into(),cx);return;
         }
         if state.order==state.original{cx.notify();return;}
-        next.order=state.order;let source=drag.source;
+        let source=drag.source;
         match self.preferences.update(cx,|prefs,cx|prefs.replace_sidebar(next,cx)) {
             Ok(())=>{record(serde_json::json!({"event":"sidebar_group_moved","source":source,
                 "order":self.preferences.read(cx).prefs.sidebar.order}));self.accessibility_epoch+=1;cx.notify();}
@@ -196,7 +219,7 @@ impl Browser {
                     chrome::ChromeRoles::CHEVRON, t.muted))))
             .when_some(save_status, |d,status|d.child(div().absolute().right(px(action_width)).top_0()
                 .h(px(row_height)).flex().items_center().child(status)));
-        let drag=GroupDrag {source:group,owner:cx.weak_entity(),order:self.preferences.read(cx).prefs.sidebar.order.clone(),label:label.into(),theme:self.theme.clone()};
+        let drag=GroupDrag {source:group,owner:cx.weak_entity(),order:self.visible_sidebar_groups(cx),label:label.into(),theme:self.theme.clone()};
         let button = div().id(("sidebar-disclosure",node)).flex_1().min_w_0().h(px(row_height)).min_h(px(row_height)).rounded(px(ui_style::Metrics::new(&t).row_radius))
             .text_size(px(presentation::metrics(&t).secondary)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.muted)).cursor_pointer()
             .hover(|d|d.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover)))
@@ -243,6 +266,10 @@ impl Browser {
         let generation=state.map_or(0,|r|r.generation);
         let section=div().id(("sidebar-group-section",group as usize)).relative().flex_none().w_full()
             .opacity(if source{0.5}else{1.}).child(body)
+            .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                s.sidebar_context(Some(group), e.position, w, cx);
+                cx.stop_propagation();
+            }))
             .child(canvas(move|b,_,_|{bounds.borrow_mut().insert(group,b);},|_,_,_,_|{}).absolute().top_0().left_0().size_full())
             .when(source,|d|d.child(div().absolute().top_0().left(px(6.)).right(px(6.)).h(px(1.)).rounded(px(1.)).bg(rgb(t.accent))))
             .on_drag_move(cx.listener(|s,e:&DragMoveEvent<GroupDrag>,_,cx| {

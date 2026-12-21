@@ -3,6 +3,21 @@ pub use crate::shared_preferences::{Shared, State, entity};
 use crate::{Browser, TabKind, app_lifecycle, input, semantic};
 use gpui::{prelude::*, *};
 use crate::settings_tab::category::Category;
+fn settings_notice(message: &str) -> Option<&str> {
+    use fm_settings::localization::{is_text, tr};
+    if message.is_empty() || message == "Search preferences are saving" || [
+        "独立设置已初始化", "独立设置已保存", "正在保存独立设置", "Collection references are saving",
+        "正在保存侧栏设置", "正在保存设置更改", "正在保存预览尺寸",
+    ].iter().any(|key| is_text(key, message)) {
+        return None;
+    }
+    // Loading can precede publication of the selected language.
+    if is_text("已加载独立设置（旧版原件保留）", message) {
+        return Some(tr("已加载独立设置（旧版原件保留）"));
+    }
+    Some(message)
+}
+
 impl Browser {
     pub(super) fn sync_text_settings(&mut self, cx: &mut Context<Self>) {
         self.sync_font_settings(cx);
@@ -425,24 +440,18 @@ impl Browser {
                 Category::Toolbar => content.child(self.render_toolbar_settings(layout.content_width, window, cx)).child(div().mt(px(design.card_gap)).child(self.settings_card("toolbar-context-menu",fm_settings::localization::tr("右键菜单"),layout.content_width,self.render_shell_menu_preference((layout.content_width - 2. * design.card_padding - 2.).max(1.), settings_ui.clone(), frame, window, cx),cx))),
             };
         }
+        // The rail has no room for variable-length diagnostics at high zoom.
+        // Give actionable messages a full-width row in the page's scroll region.
         let notice = self.preferences.read(cx).notice.clone();
-        // Loading happens before the saved language is published. Render this
-        // known application status in the active locale, including after a switch.
-        // Preserve detailed errors and any interpolated paths verbatim.
-        let notice = if fm_settings::localization::is_text("已加载独立设置（旧版原件保留）", &notice) {
-            fm_settings::localization::tr("已加载独立设置（旧版原件保留）").to_owned()
-        } else { notice };
-        if !notice.is_empty() && !fm_settings::localization::is_text("独立设置已保存", &notice) && !fm_settings::localization::is_text("正在保存独立设置", &notice) && !fm_settings::localization::is_text("Collection references are saving", &notice) {
-            let note = semantic::element(
-                div().min_w_0().px(px(8.)).py(px(10.)).text_size(px(design.description))
-                    .text_color(rgb(t.muted)).child(notice.clone()),
+        let notice = settings_notice(&notice).map(|message| {
+            semantic::element(
+                self.settings_note(message, cx)
+                    .w(px(layout.content_width)).max_w_full().flex_none()
+                    .mb(px(design.card_gap)),
                 540, 1, fm_platform_windows::accessibility::Role::Label,
-                fm_settings::localization::tr("\u{8bbe}\u{7f6e}\u{63d0}\u{793a}"), None, None, frame,
-            ).value(notice);
-            if layout.compact_navigation {
-                content=content.child(div().w_full().min_w_0().mt(px(design.card_gap)).child(note));
-            } else {navigation=navigation.child(note);}
-        }
+                fm_settings::localization::tr("设置提示"), None, None, frame,
+            ).value(message.to_owned())
+        });
         let actions = if category == Category::FilterSort
             && self.filter_sort_footer_available(&settings_ui, cx) {
             Some(div().w_full().min_w_0().flex_none().flex().justify_center()
@@ -471,6 +480,7 @@ impl Browser {
             .px(px(layout.padding))
             .pt(px(layout.padding))
             .pb(px(layout.padding))
+            .children(notice)
             .child(crate::ui_style::appear_page(entry, content, &t));
         div().id("settings-surface")
             .relative()

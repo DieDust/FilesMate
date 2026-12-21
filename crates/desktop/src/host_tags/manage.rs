@@ -185,7 +185,7 @@ impl Browser {
                                 .absolute().inset_0().size_full())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, cx.listener(move |host, event: &MouseDownEvent, window, cx| {
-                                host.tag_sidebar_context(Some(id), event.position, window, cx);
+                                host.tag_sidebar_context(false, Some(id), event.position, window, cx);
                                 cx.stop_propagation();
                             }))).child(choice).into_any_element();
                     (span, chip)

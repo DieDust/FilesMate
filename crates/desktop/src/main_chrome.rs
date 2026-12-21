@@ -651,33 +651,29 @@ impl Browser {
         if self.main_sidebar_retracted(cx) && displayed<=crate::sidebar::motion::COLLAPSED+0.5 {
             return chrome::sidebar(vec![toggle],Density::Rail,&theme).w(px(28.)).into_any_element();
         }
-        let home=self.main_sidebar_link(62000,fm_settings::localization::tr("主页"),chrome::Icon::Home,self.tabs[self.active].kind==TabKind::Home,compact,false,
+        let home=self.main_sidebar_link(62000,fm_settings::localization::tr("主页"),chrome::Icon::Home,self.tabs[self.active].kind==TabKind::Home,compact,None,
             None,std::rc::Rc::new(|s,cx|s.open_home_page(cx)),frame,cx);
         let home = div().w_full().flex().items_center().gap(px(3.))
             .child(div().flex_1().min_w_0().child(home)).child(toggle).into_any_element();
         let expanded=self.main_sidebar_expanded_width(viewport_width,density,cx);
         let mut groups=vec![home];
-        let transfer_enabled = self.preferences.read(cx).prefs.transfer.enabled;
         for group in self.sidebar_group_order(cx) {
             use fm_settings::sidebar::Group;
-            if group == Group::Devices && !transfer_enabled {
-                continue;
-            }
             let body=match group {
                 Group::Pins=>div().mt(px(if compact {0.}else{12.})).flex_shrink_0().child(self.render_pins(compact,expanded,frame,cx)).into_any_element(),
-                Group::Drives=>self.render_main_drives(density,displayed,frame,cx),
+                Group::Drives=>self.render_main_drives(density,frame,cx),
                 Group::Tags=>self.render_tag_sidebar(density,frame,cx),
                 Group::Cloud=>self.render_cloud_sidebar(density,frame,cx),
                 Group::Devices=>self.render_devices_sidebar(density,frame,cx),
                 Group::Tools=>chrome::sidebar_group(self.sidebar_group_heading(Group::Tools,fm_settings::localization::tr("系统工具"),chrome::Icon::Tools,None,density,frame,cx),
                     if self.sidebar_collapsed(Group::Tools,cx){Vec::new()}else{vec![
-                        self.main_sidebar_link(935,fm_settings::localization::tr("回收站"),chrome::Icon::RecycleBin,self.tabs[self.active].kind==TabKind::Recycle,compact,true,
+                        self.main_sidebar_link(935,fm_settings::localization::tr("回收站"),chrome::Icon::RecycleBin,self.tabs[self.active].kind==TabKind::Recycle,compact,Some(Group::Tools),
                             Some(workspace_host::SidebarDestination::RecycleBin),
                             std::rc::Rc::new(|s,cx|s.open_recycle_page(cx)),frame,cx),
-                        self.main_sidebar_link(55004,fm_settings::localization::tr("全局搜索"),ui_catalog::Glyph::Search.into(),self.tags.mode == crate::host_tags::Mode::Closed && self.tabs[self.active].kind==TabKind::Search,compact,true,
+                        self.main_sidebar_link(55004,fm_settings::localization::tr("全局搜索"),ui_catalog::Glyph::Search.into(),self.tags.mode == crate::host_tags::Mode::Closed && self.tabs[self.active].kind==TabKind::Search,compact,Some(Group::Tools),
                             Some(workspace_host::SidebarDestination::GlobalSearch),
                             std::rc::Rc::new(|s,cx|s.open_global_search_page(cx)),frame,cx),
-                        self.main_sidebar_link(55005,fm_settings::localization::tr("磁盘空间分析"),ui_catalog::Glyph::View.into(),self.tabs[self.active].kind==TabKind::Space,compact,true,
+                        self.main_sidebar_link(55005,fm_settings::localization::tr("磁盘空间分析"),ui_catalog::Glyph::View.into(),self.tabs[self.active].kind==TabKind::Space,compact,Some(Group::Tools),
                             None,
                             std::rc::Rc::new(|s,cx|s.open_space_picker(cx)),frame,cx),
                         div().w_full().flex().items_center().gap(px(3.))
@@ -699,14 +695,14 @@ impl Browser {
                 s.preview_sidebar_group(drag,f32::from(w.mouse_position().y),cx);
                 s.move_sidebar_group(drag,cx);cx.stop_propagation();
             }))
-            .on_mouse_down(MouseButton::Right,cx.listener(|s,e:&MouseDownEvent,w,cx|{s.sidebar_context(e.position,w,cx);cx.stop_propagation();}));
+            .on_mouse_down(MouseButton::Right,cx.listener(|s,e:&MouseDownEvent,w,cx|{s.sidebar_context(None,e.position,w,cx);cx.stop_propagation();}));
         div().w(px(displayed)).h_full().min_h_0().flex_none().overflow_hidden().relative()
             .child(div().w(px(expanded)).h_full().flex().flex_col().child(body))
             .into_any_element()
     }
 
     pub(crate) fn main_sidebar_link(&self,node:u64,label:&str,icon:chrome::Icon,selected:bool,
-        compact:bool,tool:bool,destination:Option<workspace_host::SidebarDestination>,
+        compact:bool,group:Option<fm_settings::sidebar::Group>,destination:Option<workspace_host::SidebarDestination>,
         run:semantic::Command,frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
         let theme=self.theme.read(cx).clone();
         let t=&theme;
@@ -718,11 +714,11 @@ impl Browser {
         semantic::element(chrome::sidebar_item(("main-sidebar",node),label.to_owned(),
             icon.render(t,crate::sidebar::presentation::metrics(t).icon,if selected {t.accent}else{t.text}).into_any_element(),selected,
             if compact {Density::Rail} else {Density::Full},t)
-            .when(tool,|d|d.h(px(chrome::sidebar_tool_height(t))))
+            .when(group == Some(fm_settings::sidebar::Group::Tools),|d|d.h(px(chrome::sidebar_tool_height(t))))
             .when(recycle_target, |row| self.recycle_file_drop_target(row, CommandOrigin::Sidebar, 3, cx))
             .when_some(drag, |row, drag| row.on_drag(drag, workspace_host::SidebarDrag::preview))
             .on_mouse_down(MouseButton::Right,cx.listener(move|s,e:&MouseDownEvent,w,cx|{
-                s.sidebar_item_context(&context_label,context.clone(),e.position,w,cx);cx.stop_propagation();
+                s.sidebar_item_context(group,&context_label,context.clone(),e.position,w,cx);cx.stop_propagation();
             }))
             .track_focus(&focus).tab_stop(true)
             .on_click(cx.listener(move|s,event:&ClickEvent,_,cx|{
