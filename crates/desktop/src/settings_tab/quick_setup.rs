@@ -276,6 +276,7 @@ impl Browser {
 
     fn setup_pinned_layout(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
         use super::appearance::SettingsActionState;
+        use crate::sidebar::presentation::{PIN_GRID_GAP, PIN_TILE_ICON};
         use fm_platform_windows::accessibility::Role;
 
         let d = self.settings_design(cx);
@@ -285,31 +286,41 @@ impl Browser {
         let current = state.prefs.workspace.pinned_grid;
         let choices = [(false, tr("setup.pins_list")), (true, tr("setup.pins_grid"))]
             .map(|(grid, label)| (grid, label, self.settings_text_width(label, d.field, FontWeight::MEDIUM, window, cx)));
-        let label_width = choices[0].2.max(choices[1].2);
-        let tile_width = label_width + 56. + 3. * d.card_gap + 2.;
-        let desired = (420. * d.text_scale).max(2. * tile_width + d.card_gap);
+        // The same localized examples in both layouts keep the comparison independent of
+        // how many pins a new profile has, without reading directories or exposing paths.
+        let examples = [tr("图片"), tr("音乐"), tr("视频")];
+        let size = t.details_font_size.clamp(12., 14.);
+        let name_width = examples.iter().map(|name|
+            self.settings_text_width(name, size, FontWeight::NORMAL, window, cx)
+        ).fold(0_f32, f32::max);
+        let column = (name_width + 4.).max(56.);
+        let sample_width = 3. * column + 2. * PIN_GRID_GAP;
+        let tile_width = sample_width.max(choices[0].2).max(choices[1].2) + 2. * d.card_gap + 2.;
+        let desired = (476. * d.text_scale).max(2. * tile_width + d.card_gap);
         let available = d.content_row(width, desired).action;
         let options = div().w(px(available)).min_w_0().grid().gap(px(d.card_gap))
             .grid_cols(if available >= 2. * tile_width + d.card_gap { 2 } else { 1 })
             .children(choices.map(|(grid, label, text_width)| {
                 let selected = current == grid;
-                // Illustrate the actual icon/name placement, even before the user has pinned anything.
-                let preview = div().flex_none().w(px(56.)).h(px(44.)).flex().items_center()
-                    .justify_center().gap(px(if grid { 4. } else { 2. }))
+                let preview = div().flex_none().w_full().h(px(74.)).flex().items_center()
+                    .justify_center().gap(px(PIN_GRID_GAP)).text_size(px(size))
+                    .line_height(px((size * 1.3).ceil()))
                     .when(!grid, |p| p.flex_col())
-                    .children([30., 24., 30.].map(|line| {
-                        div().flex().items_center().gap(px(3.))
-                            .when(grid, |p| p.flex_col())
-                            .when(!grid, |p| p.w(px(46.)))
-                            .child(crate::ui_icons::bundled_file_icon("", true, if grid { 16. } else { 13. }))
-                            .child(div().w(px(if grid { 14. } else { line })).h(px(3.)).rounded_full()
-                                .bg(rgb(if selected && writable { t.accent } else { t.muted })))
+                    .children(examples.map(|name| {
+                        let side = if grid { PIN_TILE_ICON } else { 18. };
+                        div().flex_none().flex().items_center().gap(px(if grid { 3. } else { 8. }))
+                            .when(grid, |p| p.flex_col().w(px(column)))
+                            .when(!grid, |p| p.w(px(name_width + side + 8.)))
+                            .child(crate::ui_icons::navigation_directory(None, side, &t))
+                            .child(div().w(px(name_width)).flex_none().whitespace_nowrap()
+                                .when(grid, |p| p.text_center()).child(name))
                     }));
                 let body = ui_style::choice_card(&t, ui_style::ChoiceCardState { selected, enabled: writable })
-                    .w_full().min_w_0().px(px(d.card_gap)).py(px(5.)).flex().items_center().justify_center()
-                    .gap(px(d.card_gap)).when(available >= tile_width, |card| card.child(preview))
-                    .child(div().w(px(text_width)).max_w_full().flex_none()
-                        .text_size(px(d.field)).font_weight(FontWeight::MEDIUM).child(label));
+                    .w_full().min_w_0().p(px(d.card_gap)).flex().flex_col().items_center()
+                    .gap(px(8.)).when(available >= tile_width, |card| card.child(preview))
+                    .child(div().w(px(text_width)).max_w_full().flex_none().text_center()
+                        .text_size(px(d.field)).font_weight(FontWeight::MEDIUM)
+                        .when(selected && writable, |title| title.text_color(rgb(t.accent))).child(label));
                 self.settings_visual_action(CONTROL + 16 + u64::from(grid), label, Role::RadioButton,
                     SettingsActionState::Checked(selected), writable, body, move |host, cx| {
                         if host.preferences.read(cx).prefs.workspace.pinned_grid != grid {
