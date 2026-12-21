@@ -358,7 +358,7 @@ impl Browser {
                 },
             ));
         div().w_full().flex().flex_col().gap(px(gap))
-            .child(self.setup_pinned_layout(width, cx))
+            .child(self.setup_pinned_layout(width, window, cx))
             .child(controls)
             .child(self.folder_view_scope_row(width, cx))
             .into_any_element()
