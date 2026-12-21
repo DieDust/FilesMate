@@ -4,8 +4,8 @@ use std::{cell::Cell, rc::Rc};
 
 #[derive(Default)]
 pub(super) struct State {
-    handles: [ScrollHandle; 3],
-    hover: [Rc<Cell<bool>>; 3],
+    handles: [ScrollHandle; 4],
+    hover: [Rc<Cell<bool>>; 4],
     pub(super) grab: Rc<Cell<Option<(usize, f32)>>>,
 }
 

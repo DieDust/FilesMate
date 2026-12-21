@@ -163,6 +163,10 @@ fn results(query: &str) -> Vec<Item> {
         id: 61170 + i as u64,
         title: format!("{} / {}", tr("主页"), tr(component.label())),
         words: match component {
+            fm_settings::workspace_policy::home::Component::QuickAccess =>
+                "首页 主页 主頁 显示 快速访问 快速存取 快速訪問 home component quick access クイックアクセス",
+            fm_settings::workspace_policy::home::Component::FrequentFolders =>
+                "首页 主页 主頁 显示 常用文件夹 常用資料夾 常用文件夾 常去目录 home component frequent folders よく使うフォルダー",
             fm_settings::workspace_policy::home::Component::Bookmarks =>
                 "首页 主页 显示 书签 書籤 home component bookmarks favourites favorites",
             _ => "首页 主页 显示 home component",
@@ -478,13 +482,19 @@ mod tests {
     }
 
     #[test]
-    fn home_search_skips_quick_access_and_preserves_the_other_switch_ids() {
+    fn home_search_keeps_quick_access_and_frequent_folders_independent() {
         let mut ids = results("home component").into_iter()
             .filter(|hit| hit.destination.card == Some(HOME_SWITCHES_REVEAL))
             .filter_map(|hit| hit.destination.control)
             .collect::<Vec<_>>();
         ids.sort_unstable();
-        assert_eq!(ids, (62701..=62704).map(|id| (1u64 << 43) + id).collect::<Vec<_>>());
+        assert_eq!(ids, (62700..=62705).map(|id| (1u64 << 43) + id).collect::<Vec<_>>());
+        for (id, words) in [(62700, ["快速访问", "快速存取", "quick access", "クイックアクセス"]),
+                            (62705, ["常用文件夹", "常用資料夾", "frequent folders", "よく使うフォルダー"])] {
+            for query in words {
+                assert!(results(query).iter().any(|hit| hit.destination.control == Some((1u64 << 43) + id)), "{query}");
+            }
+        }
     }
 
     #[test]

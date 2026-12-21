@@ -16,12 +16,21 @@ const COMPUTER: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
 const CONTROL_PANEL: &str = "::{26EE0668-A00A-44D7-9371-BEB064C98683}";
 const CONTROL_PANEL_ROOT: &str = r"::{26EE0668-A00A-44D7-9371-BEB064C98683}\0";
+const SYSTEM: &str = "::{BB06C0E4-D293-4F75-8A90-CB05B6477EEE}";
+const SYSTEM_CATEGORY: &str = r"::{26EE0668-A00A-44D7-9371-BEB064C98683}\5";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Target {
     Home,
+    SystemAbout,
     Directory(PathBuf),
     Explorer(ExplorerLocation),
+}
+
+pub fn open_system_about() -> Result<(), isize> {
+    // Launch the fixed Settings page directly. Opening the folder verb again
+    // would dispatch back to the registered default file manager.
+    super::native::open_settings_page("ms-settings:about")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,6 +67,14 @@ pub fn resolve(name: &str) -> Result<Target, String> {
 fn standard_alias(name: &str) -> Option<Target> {
     if name.eq_ignore_ascii_case(COMPUTER) {
         return Some(Target::Home);
+    }
+    // This PC > Properties uses Microsoft.System under category 5 (or 0 in
+    // All Control Panel Items). No other child of that category is admitted.
+    if name.eq_ignore_ascii_case(SYSTEM) || name.rsplit_once('\\').is_some_and(|(parent, child)| {
+        (parent.eq_ignore_ascii_case(SYSTEM_CATEGORY) || parent.eq_ignore_ascii_case(CONTROL_PANEL_ROOT))
+            && child.eq_ignore_ascii_case(SYSTEM)
+    }) {
+        return Some(Target::SystemAbout);
     }
     let normalized = name.to_ascii_lowercase();
     let location = match normalized.as_str() {
@@ -178,6 +195,24 @@ mod tests {
             Ok(Target::Explorer(ExplorerLocation(CONTROL_PANEL_ROOT.into()))));
         assert_eq!(input_name(r"\\server\share"), None);
         assert_eq!(input_name(r"C:\Documents"), None);
+    }
+
+    #[test]
+    fn this_pc_properties_routes_only_the_system_applet_to_about() {
+        for name in [SYSTEM.to_owned(), format!(r"{SYSTEM_CATEGORY}\{SYSTEM}"), format!(r"{CONTROL_PANEL_ROOT}\{SYSTEM}")] {
+            for arg in [name.clone(), format!("ShElL:{}", name.to_ascii_lowercase())] {
+                assert_eq!(resolve(input_name(&arg).unwrap()), Ok(Target::SystemAbout));
+            }
+        }
+        for name in [
+            SYSTEM_CATEGORY.to_owned(), format!(r"{SYSTEM_CATEGORY}\{COMPUTER}"),
+            format!(r"{CONTROL_PANEL}\6\{SYSTEM}"), format!(r"{COMPUTER}\5\{SYSTEM}"),
+            format!(r"{SYSTEM_CATEGORY}\{SYSTEM}\child"), format!(r"{SYSTEM_CATEGORY}\{SYSTEM},extra"),
+            format!("{SYSTEM}\r\n"), format!(r#"{SYSTEM}" /select,C:\"#),
+        ] {
+            assert!(resolve(&name).is_err(), "{name}");
+        }
+        assert_eq!(input_name("ms-settings:about"), None);
     }
 
     #[test]

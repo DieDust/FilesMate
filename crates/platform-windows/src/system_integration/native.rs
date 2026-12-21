@@ -56,7 +56,11 @@ impl Registry for CurrentUser {
     }
 }
 pub(super) fn open_settings(startup:bool)->Result<(),String>{
-    let verb=wide("open");let uri=wide(if startup{"ms-settings:startupapps"}else{"ms-settings:defaultapps"});
+    open_settings_page(if startup{"ms-settings:startupapps"}else{"ms-settings:defaultapps"})
+        .map_err(|result|format!("Windows 设置打开失败（{result}）"))
+}
+pub(super) fn open_settings_page(page: &'static str) -> Result<(), isize> {
+    let verb=wide("open");let uri=wide(page);
     let result=unsafe{ShellExecuteW(ptr::null_mut(),verb.as_ptr(),uri.as_ptr(),ptr::null(),ptr::null(),1)} as isize;
-    if result<=32{Err(format!("Windows 设置打开失败（{result}）"))}else{Ok(())}
+    if result<=32{Err(result)}else{Ok(())}
 }

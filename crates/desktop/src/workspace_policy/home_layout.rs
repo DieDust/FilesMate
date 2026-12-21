@@ -82,12 +82,55 @@ pub(crate) fn recent_viewport_height(width: f32, font_size: f32, details_size: f
     recent_row_height((width - RECENT_RAIL_WIDTH).max(1.), font_size, details_size, gap) * 5.
         + sane(gap, 8.).max(0.) * 0.5 * 4.
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecentView { Used, Closed }
-pub(crate) fn recent_view(prefer_closed: bool, used: bool, closed: bool) -> Option<RecentView> {
-    match (prefer_closed, used, closed) {
-        (_, false, false) => None,
-        (true, _, true) | (_, false, true) => Some(RecentView::Closed),
-        _ => Some(RecentView::Used),
+use fm_settings::workspace_policy::home::{Component, HomePreferences};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RecentView { #[default] Used, Closed, Frequent }
+impl RecentView {
+    pub const ALL: [Self; 3] = [Self::Used, Self::Closed, Self::Frequent];
+
+    pub fn component(self) -> Component {
+        match self {
+            Self::Used => Component::RecentUsed,
+            Self::Closed => Component::RecentClosed,
+            Self::Frequent => Component::FrequentFolders,
+        }
+    }
+
+    pub fn offset(self) -> u64 {
+        match self { Self::Used => 10, Self::Closed => 11, Self::Frequent => 14 }
+    }
+
+    pub fn scroll_slot(self) -> usize {
+        // Slot 2 belongs to the adjacent bookmarks list.
+        match self { Self::Used => 0, Self::Closed => 1, Self::Frequent => 3 }
+    }
+
+    pub fn visible(prefs: &HomePreferences) -> impl Iterator<Item = Self> + '_ {
+        Self::ALL.into_iter().filter(|view| prefs.visible(view.component()))
+    }
+
+    pub fn resolve(self, prefs: &HomePreferences) -> Option<Self> {
+        if prefs.visible(self.component()) { Some(self) } else { Self::visible(prefs).next() }
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+    #[test]
+    fn every_combination_keeps_the_selected_visible_view_or_uses_the_first_remaining_one() {
+        for mask in 0..8 {
+            let prefs = HomePreferences {
+                show_recent_used: mask & 1 != 0, show_recent_closed: mask & 2 != 0,
+                show_frequent_folders: mask & 4 != 0, ..Default::default()
+            };
+            let visible = RecentView::visible(&prefs).collect::<Vec<_>>();
+            assert_eq!(visible.len(), (mask as u32).count_ones() as usize);
+            for view in RecentView::ALL {
+                let wanted = if visible.contains(&view) { Some(view) } else { visible.first().copied() };
+                assert_eq!(view.resolve(&prefs), wanted);
+            }
+        }
     }
 }

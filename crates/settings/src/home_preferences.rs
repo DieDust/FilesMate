@@ -8,9 +8,10 @@ pub const RECENT_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Component { QuickAccess, Drives, RecentUsed, RecentClosed, Bookmarks }
+pub enum Component { QuickAccess, Drives, RecentUsed, RecentClosed, Bookmarks, FrequentFolders }
 impl Component {
-    pub const ALL: [Self; 5] = [Self::QuickAccess, Self::Drives, Self::RecentUsed, Self::RecentClosed, Self::Bookmarks];
+    // Existing positions identify the switches in settings search and Home customization.
+    pub const ALL: [Self; 6] = [Self::QuickAccess, Self::Drives, Self::RecentUsed, Self::RecentClosed, Self::Bookmarks, Self::FrequentFolders];
     pub fn setting_key(self) -> &'static str {
         match self {
             Self::QuickAccess => "workspace.home.show_quick_access",
@@ -18,12 +19,14 @@ impl Component {
             Self::RecentUsed => "workspace.home.show_recent_used",
             Self::RecentClosed => "workspace.home.show_recent_closed",
             Self::Bookmarks => "workspace.home.show_bookmarks",
+            Self::FrequentFolders => "workspace.home.show_frequent_folders",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::QuickAccess => "快速访问", Self::Drives => "驱动器",
             Self::RecentUsed => "home.recent.used", Self::RecentClosed => "最近关闭", Self::Bookmarks => "书签",
+            Self::FrequentFolders => "home.frequent.folders",
         }
     }
 }
@@ -45,6 +48,7 @@ pub struct HomePreferences {
     pub show_recent_used: bool,
     pub show_recent_closed: bool,
     pub show_bookmarks: bool,
+    pub show_frequent_folders: bool,
     /// Most recent successful receipt first. Visibility never deletes history.
     pub recent_used: Vec<RecentUsed>,
     #[serde(flatten)]
@@ -52,22 +56,26 @@ pub struct HomePreferences {
 }
 impl Default for HomePreferences {
     fn default() -> Self {
-        Self { show_quick_access: true, show_drives: true, show_recent_used: true,
-            show_recent_closed: true, show_bookmarks: true, recent_used: Vec::new(), extensions: BTreeMap::new() }
+        Self { show_quick_access: false, show_drives: true, show_recent_used: true,
+            show_recent_closed: true, show_bookmarks: true, show_frequent_folders: true,
+            recent_used: Vec::new(), extensions: BTreeMap::new() }
     }
 }
 impl HomePreferences {
     pub fn visible(&self, component: Component) -> bool {
         match component { Component::QuickAccess => self.show_quick_access, Component::Drives => self.show_drives,
             Component::RecentUsed => self.show_recent_used, Component::RecentClosed => self.show_recent_closed,
-            Component::Bookmarks => self.show_bookmarks }
+            Component::Bookmarks => self.show_bookmarks, Component::FrequentFolders => self.show_frequent_folders }
     }
     pub fn set_visible(&mut self, component: Component, visible: bool) {
         match component { Component::QuickAccess => self.show_quick_access = visible, Component::Drives => self.show_drives = visible,
             Component::RecentUsed => self.show_recent_used = visible, Component::RecentClosed => self.show_recent_closed = visible,
-            Component::Bookmarks => self.show_bookmarks = visible }
+            Component::Bookmarks => self.show_bookmarks = visible, Component::FrequentFolders => self.show_frequent_folders = visible }
     }
-    pub fn reset_visibility(&mut self) { for component in Component::ALL { self.set_visible(component, true); } }
+    pub fn reset_visibility(&mut self) {
+        let defaults = Self::default();
+        for component in Component::ALL { self.set_visible(component, defaults.visible(component)); }
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.recent_used.len() > RECENT_LIMIT { return Err("Home recent item limit exceeded".into()); }
         for (index, item) in self.recent_used.iter().enumerate() {
@@ -78,7 +86,7 @@ impl HomePreferences {
                 return Err("Invalid Home recent reference".into());
             }
         }
-        if ["show_quick_access", "show_drives", "show_recent_used", "show_recent_closed", "show_bookmarks", "recent_used"]
+        if ["show_quick_access", "show_drives", "show_recent_used", "show_recent_closed", "show_bookmarks", "show_frequent_folders", "recent_used"]
             .iter().any(|key| self.extensions.contains_key(*key)) {
             return Err("Home extension collides with a known setting".into());
         }
@@ -112,5 +120,44 @@ impl HomePreferences {
         let changed = next != *self;
         if changed { *self = next; }
         Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_policy::{WorkspaceCommand, WorkspacePreferences};
+
+    #[test]
+    fn quick_access_is_opt_in_and_saved_choices_survive_loading() {
+        let defaults = HomePreferences::default();
+        assert!(!defaults.show_quick_access);
+        assert!(defaults.show_frequent_folders);
+        assert_eq!(serde_json::from_str::<HomePreferences>("{}").unwrap(), defaults);
+        for visible in [true, false] {
+            let mut home: HomePreferences = serde_json::from_value(
+                serde_json::json!({"show_quick_access": visible})
+            ).unwrap();
+            assert_eq!(home.show_quick_access, visible);
+            assert!(home.show_frequent_folders);
+            home.set_visible(Component::FrequentFolders, false);
+            assert_eq!(home.show_quick_access, visible);
+            let saved = serde_json::to_vec(&home).unwrap();
+            assert_eq!(serde_json::from_slice::<HomePreferences>(&saved).unwrap(), home);
+        }
+    }
+
+    #[test]
+    fn workspace_reset_restores_visibility_defaults_and_keeps_history_options() {
+        let mut prefs = WorkspacePreferences::default();
+        prefs.home.extensions.insert("record_open_history".into(), false.into());
+        let original = prefs.home.clone();
+        for component in Component::ALL {
+            let visible = original.visible(component);
+            prefs.apply(WorkspaceCommand::SetHomeComponent(component, !visible)).unwrap();
+            assert_eq!(prefs.home.visible(component), !visible);
+        }
+        prefs.apply(WorkspaceCommand::Reset).unwrap();
+        assert_eq!(prefs.home, original);
     }
 }

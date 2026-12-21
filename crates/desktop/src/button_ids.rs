@@ -207,6 +207,7 @@ pub fn node(id: &str) -> u64 {
         "workspace.home.show_recent_used" => (1u64<<43)+62722,
         "workspace.home.show_recent_closed" => (1u64<<43)+62723,
         "workspace.home.show_bookmarks" => (1u64<<43)+62724,
+        "workspace.home.show_frequent_folders" => (1u64<<43)+62731,
         _ => unreachable!("button must have a stable semantic id: {id}"),
     }
 }

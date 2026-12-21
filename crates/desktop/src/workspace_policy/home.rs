@@ -18,10 +18,8 @@ use fm_platform_windows::shell_commands::features::home as locations;
 use fm_settings::{single_instance::activation_reply::Reply, workspace_policy::OpenTarget};
 use fm_settings::workspace_policy::home::Component;
 
-/// Pins live in the sidebar. Keep saved visibility and the other controls' IDs
-/// stable for profiles shared with builds that also display pins on Home.
 pub(crate) fn home_components() -> impl Iterator<Item = (usize, Component)> {
-    Component::ALL.into_iter().enumerate().filter(|(_, component)| *component != Component::QuickAccess)
+    Component::ALL.into_iter().enumerate()
 }
 
 const HOME_NODE: u64 = 62000;
@@ -39,18 +37,24 @@ pub(crate) struct State {
     reconnect_attempts: usize,
     last_reconnect: Option<Instant>,
     ejecting: bool,
-    open: Option<DriveOpen>,
+    open: Option<HomeOpen>,
     message: String,
     customize_pending: bool,
-    recent_closed: bool,
+    recent_view: sections::layout::RecentView,
     recent_scroll: recent::State,
 }
 
-struct DriveOpen {
+#[derive(Clone, Copy)]
+enum HomeTarget {
+    Drive(Option<OpenTarget>),
+    FrequentFolder,
+}
+
+struct HomeOpen {
     path: PathBuf,
     owner: u64,
     request: u64,
-    target: Option<OpenTarget>,
+    target: HomeTarget,
     _read: Task<()>,
     _deadline: Task<()>,
 }
@@ -344,24 +348,29 @@ impl Browser {
         }
     }
 
-    fn request_drive_open(
+    fn request_home_open(
         &mut self,
         owner: u64,
         path: PathBuf,
-        target: Option<OpenTarget>,
+        target: HomeTarget,
         cx: &mut Context<Self>,
     ) {
         let home = &self.workspace_policy.home;
-        let Some(drive) = home.capacities.drives.iter().find(|drive| drive.path == path) else { return };
+        let timeout = match target {
+            HomeTarget::Drive(_) => {
+                let Some(drive) = home.capacities.drives.iter().find(|drive| drive.path == path) else { return };
+                if drive.mapped { 3 } else { 8 }
+            }
+            HomeTarget::FrequentFolder => 8,
+        };
         if self.session_closing.is_some() || self.tabs[self.active].session.id != owner
-            || (target.is_none() && !self.home_owner_current(owner))
+            || (!matches!(target, HomeTarget::Drive(Some(_))) && !self.home_owner_current(owner))
             || home.open.as_ref().is_some_and(|open| {
                 open.path == path && self.operations.read(cx).navigation_intents.current(owner, open.request)
             })
         {
             return;
         }
-        let timeout = if drive.mapped { 3 } else { 8 };
         let request = next();
         self.operations.update(cx, |hub, _| hub.navigation_intents.begin(owner, request));
         self.workspace_policy.home.message = fm_settings::localization::format("正在打开 {}", &[("0", format!("{}", path.display()))]);
@@ -377,25 +386,29 @@ impl Browser {
         let read = cx.spawn(async move |host, cx| {
             let result = probe.await;
             let _ = host.update(cx, |host, cx| {
-                host.finish_home_drive(owner, request, result.map_err(|error| (error.raw_os_error(), error.to_string())), cx);
+                host.finish_home_open(owner, request, result.map_err(|error| (error.raw_os_error(), error.to_string())), cx);
             });
         });
         let timer = cx.background_executor().timer(Duration::from_secs(timeout));
         let deadline = cx.spawn(async move |host, cx| {
             timer.await;
             let _ = host.update(cx, |host, cx| {
-                let error = fm_settings::localization::tr("home.drive_read_timeout");
-                host.finish_home_drive(owner, request, Err((Some(1460), error.to_owned())), cx);
+                let error = fm_settings::localization::tr(match target {
+                    HomeTarget::Drive(_) => "home.drive_read_timeout",
+                    HomeTarget::FrequentFolder => "目标响应超时，请重试",
+                });
+                host.finish_home_open(owner, request, Err((Some(1460), error.to_owned())), cx);
             });
         });
-        self.workspace_policy.home.open = Some(DriveOpen { path, owner, request, target, _read: read, _deadline: deadline });
+        self.workspace_policy.home.open = Some(HomeOpen { path, owner, request, target, _read: read, _deadline: deadline });
         cx.notify();
     }
 
-    fn finish_home_drive(&mut self, owner: u64, request: u64, result: Result<LocatedFile, (Option<i32>, String)>, cx: &mut Context<Self>) {
+    fn finish_home_open(&mut self, owner: u64, request: u64, result: Result<LocatedFile, (Option<i32>, String)>, cx: &mut Context<Self>) {
         let home = &mut self.workspace_policy.home;
         let Some(open) = home.open.as_ref().filter(|open| open.request == request) else { return; };
-        let available = home.capacities.drives.iter().any(|drive| drive.path == open.path);
+        let available = matches!(open.target, HomeTarget::FrequentFolder)
+            || home.capacities.drives.iter().any(|drive| drive.path == open.path);
         let path = open.path.clone();
         let target = open.target;
         home.open = None;
@@ -407,12 +420,18 @@ impl Browser {
         });
         if current && self.tabs.get(self.active).is_some_and(|tab| tab.session.id == owner)
             && available && self.session_closing.is_none() {
-            match result {
-                Ok(file) => {
+            match (target, result) {
+                (HomeTarget::FrequentFolder, Ok(file)) => self.route_verified_directory(self.active, file, None, cx),
+                (HomeTarget::FrequentFolder, Err((code, _))) => {
+                    self.workspace_policy.home.message = fm_settings::localization::tr(if code == Some(1460) {
+                        "目标响应超时，请重试"
+                    } else { "home.frequent.unavailable" }).into();
+                }
+                (HomeTarget::Drive(target), Ok(file)) => {
                     self.set_drive_link(&path, Ok(()), cx);
                     self.route_verified_directory(self.active, file, target, cx);
                 }
-                Err((code, error)) => {
+                (HomeTarget::Drive(_), Err((code, error))) => {
                     // A mapped drive owns its live, localized status in both views. A
                     // persistent operation error would outlive the next successful open.
                     if !self.set_drive_link(&path, Err(code), cx) && !matches!(code, Some(995 | 1223)) {
@@ -522,7 +541,7 @@ impl Browser {
         let context_path = drive.path.clone();
         let context_label = label.clone();
         let run: semantic::Command = std::rc::Rc::new(move |host, cx| {
-            host.request_drive_open(owner, drive.path.clone(), None, cx);
+            host.request_home_open(owner, drive.path.clone(), HomeTarget::Drive(None), cx);
         });
         let focus = self.semantic_focus(node, cx);
         let keyboard_focus = focus.clone();
@@ -538,7 +557,7 @@ impl Browser {
                     .child(crate::sidebar::presentation::capacity_bar(used, &theme))
             }));
         let accessible = format!("{label}\n{usage}");
-        let card = sections::drive_tile(("home-drive", node), icon.into_any_element(), lines, &theme)
+        let card = sections::tile(("home-drive", node), true, icon.into_any_element(), lines, None, &theme)
         .when(!self.approved_chrome.has_popup(), |card| {
             let hint = accessible.clone();
             let theme = theme.clone();
@@ -606,7 +625,7 @@ impl Browser {
                     } else {
                         OpenTarget::NewTab
                     };
-                    s.request_drive_open(owner, drive.path.clone(), Some(target), cx);
+                    s.request_home_open(owner, drive.path.clone(), HomeTarget::Drive(Some(target)), cx);
                     return;
                 }
                 if s.tabs[s.active].kind==TabKind::Directory {s.navigate(drive.path.clone(),cx);}
@@ -745,12 +764,12 @@ impl Browser {
             }
             let empty_drives = if self.workspace_policy.home.load.is_none() { "没有可用的驱动器" } else { "" };
             let header = self.render_home_header(owner, generation, frame, cx);
-            let lower = self.render_home_sections(available, owner, generation, frame, window, cx);
+            let (quick, lower) = self.render_home_sections(available, columns, owner, generation, frame, window, cx);
             let refresh = self.home_action(interactions::HOME_ACTION_BASE + 3, "刷新", ui_catalog::Glyph::Refresh.into(),
                 self.workspace_policy.home.load.is_none(), false, std::rc::Rc::new(move |s, cx| {
                     if s.home_current(owner, generation) { s.refresh_home(cx); }
                 }), frame, cx);
-            let body = div().w_full().min_w_0().flex_grow().flex_shrink_0().flex().flex_col().gap(px(theme.gap * 2.))
+            let body = div().w_full().min_w_0().flex_grow().flex_shrink_0().flex().flex_col().gap(px(theme.gap * 2.)).children(quick)
                 .when(show_drives, |d| d.child(sections::section(
                     "驱动器", columns, drives, empty_drives, Some(refresh), &theme)))
                 .children(lower);

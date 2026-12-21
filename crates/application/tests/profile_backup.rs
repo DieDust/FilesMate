@@ -63,6 +63,8 @@ fn portable_backup_restores_settings_views_tags_assets_and_history() {
     prefs.language = Some(Language::Ja);
     prefs.reduce_motion = true;
     prefs.workspace.advanced_tabs = true;
+    prefs.workspace.home.show_quick_access = true;
+    prefs.workspace.home.show_frequent_folders = false;
     prefs.navigation.tabs = vec![tab];
     prefs.navigation.bookmarks = Some(vec![Pin {
         id: 1,
@@ -175,6 +177,8 @@ fn portable_backup_restores_settings_views_tags_assets_and_history() {
     let prefs = &old.snapshot.preferences;
     assert_eq!(prefs.language, Some(Language::Ja));
     assert!(prefs.reduce_motion && prefs.workspace.advanced_tabs);
+    assert!(prefs.workspace.home.show_quick_access);
+    assert!(!prefs.workspace.home.show_frequent_folders);
     assert_eq!(prefs.transfer.pin, "112233");
     assert_eq!(
         prefs.extensions["fixture.future_setting"],

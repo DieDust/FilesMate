@@ -29,7 +29,7 @@ impl Browser {
         let key_focus = focus.clone();
         let run: semantic::Command = std::rc::Rc::new(move |s, cx| { if enabled { run(s, cx); } });
         let mouse = run.clone(); let key = run.clone();
-        let recent_segment = matches!(node, n if n == HOME_ACTION_BASE + 10 || n == HOME_ACTION_BASE + 11);
+        let recent_segment = sections::layout::RecentView::ALL.iter().any(|view| node == HOME_ACTION_BASE + view.offset());
         let surface = if recent_segment {ui_style::choice_segment_item(&t, ui_style::ChoiceCardState {selected, enabled})
             .when(selected, |d| d.bg(ui_style::surface(&t, t.selected)))} else {ui_style::choice_card(&t, ui_style::ChoiceCardState {selected, enabled})};
         let row = surface

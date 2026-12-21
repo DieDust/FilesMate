@@ -96,17 +96,32 @@ fn ensure_loaded(cx: &mut App) {
     store.loaded = true;
 }
 
+fn ranked_folders(entries: &[FrecencyEntry], now: u64) -> Vec<&FrecencyEntry> {
+    let mut ranked: Vec<_> = entries.iter().collect();
+    ranked.sort_by(|a, b| frecency_score(b, now).total_cmp(&frecency_score(a, now))
+        .then_with(|| b.last_ts.cmp(&a.last_ts)));
+    ranked
+}
+
 pub(crate) fn top_frecency_folders(limit: usize, cx: &mut App) -> Vec<PathBuf> {
     ensure_loaded(cx);
-    let now = now_secs();
-    let mut ranked: Vec<(f64, PathBuf)> = cx
-        .global::<FrecencyStore>()
-        .entries
-        .iter()
-        .map(|e| (frecency_score(e, now), e.path.clone()))
-        .collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    ranked.into_iter().take(limit).map(|(_, p)| p).collect()
+    ranked_folders(&cx.global::<FrecencyStore>().entries, now_secs())
+        .into_iter().take(limit).map(|e| e.path.clone()).collect()
+}
+
+fn home_folders(entries: &[FrecencyEntry], now: u64, mut seen: HashSet<String>, limit: usize) -> Vec<(PathBuf, u64)> {
+    // No filesystem probes here. A mapped drive may be offline. Revalidate a
+    // directory on the background executor only when the user opens it.
+    ranked_folders(entries, now).into_iter()
+        .filter(|e| e.visits > 0. && e.path.is_absolute() && seen.insert(fm_contracts::path_key(&e.path)))
+        .take(limit)
+        .map(|e| (e.path.clone(), e.last_ts.saturating_mul(1000)))
+        .collect()
+}
+
+pub(crate) fn frequent_home_folders(pinned: HashSet<String>, cx: &mut App) -> Vec<(PathBuf, u64)> {
+    ensure_loaded(cx);
+    home_folders(&cx.global::<FrecencyStore>().entries, now_secs(), pinned, 20)
 }
 
 /// Record a directory visit to power Quick Folder Jump (Ctrl+J).
@@ -834,13 +849,7 @@ impl Browser {
 
         // 2. Recorded frecency directories
         if let Some(store) = cx.try_global::<FrecencyStore>() {
-            let mut recent: Vec<&FrecencyEntry> = store.entries.iter().filter(|e| path_ready(&e.path)).collect();
-            recent.sort_by(|a, b| {
-                frecency_score(b, now)
-                    .partial_cmp(&frecency_score(a, now))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            for entry in recent {
+            for entry in ranked_folders(&store.entries, now).into_iter().filter(|e| path_ready(&e.path)) {
                 let key = entry.path.to_string_lossy().to_ascii_lowercase();
                 if seen.insert(key) {
                     let label = entry
@@ -1715,6 +1724,27 @@ mod tests {
             format_copy_variant(p, CopyVariant::QuotedPath),
             r#""C:\Users\6died\Demo Folder\report.pdf""#
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn home_excludes_pins_and_aliases_before_applying_the_limit() {
+        let now = 1_700_000_000;
+        let visit = |path: &str, visits, age| FrecencyEntry {
+            path: PathBuf::from(path), visits, last_ts: now - age,
+        };
+        let entries = [
+            visit(r"C:\Pinned", 100., 30), visit(r"C:\Older", 8., 86400 * 12),
+            visit(r"C:\Work", 3., 120), visit(r"C:\WORK\", 2., 40),
+            visit(r"D:\Work", 3., 90), visit("relative", 200., 10),
+        ];
+        let pins = HashSet::from([fm_contracts::path_key(Path::new(r"\\?\C:\PINNED\"))]);
+        assert_eq!(home_folders(&entries, now, pins.clone(), 3), vec![
+            (PathBuf::from(r"D:\Work"), (now - 90) * 1000),
+            (PathBuf::from(r"C:\Work"), (now - 120) * 1000),
+            (PathBuf::from(r"C:\Older"), (now - 86400 * 12) * 1000),
+        ]);
+        assert!(home_folders(&entries[..1], now, pins, 20).is_empty());
+        assert!(home_folders(&[], now, HashSet::new(), 20).is_empty());
     }
 
     #[::core::prelude::v1::test]

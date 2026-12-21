@@ -8710,6 +8710,15 @@ fn main() {
                 }
                 match shell_locations::resolve(name) {
                     Ok(shell_locations::Target::Home) => (None, true),
+                    Ok(shell_locations::Target::SystemAbout) => {
+                        if let Err(code) = shell_locations::open_system_about() {
+                            // Shell dispatch precedes profile loading, so use the Windows UI language.
+                            let detail = fm_settings::localization::format("shell.about.open_failed", &[("code", code.to_string())]);
+                            startup_error::report("FilesMate", &detail);
+                            std::process::exit(2);
+                        }
+                        return;
+                    }
                     Ok(shell_locations::Target::Directory(directory)) => (Some(directory), false),
                     Ok(shell_locations::Target::Explorer(location)) => {
                         if let Err(error) = location.open() {
