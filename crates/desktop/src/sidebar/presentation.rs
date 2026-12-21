@@ -127,6 +127,47 @@ pub(crate) fn item_body(
                 .into()
             })
 }
+const SIDE_INSET: f32 = 8.;
+
+/// Fit whole tiles in the expanded sidebar. Use the actual font scale, so
+/// larger text gets fewer columns rather than a smaller hit target.
+pub(crate) fn pin_grid_columns(width: f32, font_size: f32, count: usize) -> usize {
+    let gap = crate::navigation_drop::PIN_ROW_GAP;
+    let available = (width - SIDE_INSET * 2.).max(0.);
+    let min_tile = (font_size * 4.5).max(52.);
+    (((available + gap) / (min_tile + gap)).floor() as usize).clamp(1, count.max(1))
+}
+
+#[::core::prelude::v1::test]
+fn pin_grid_fits_width_font_and_sparse_rows() {
+    assert_eq!(pin_grid_columns(212., 12., 0), 1);
+    assert_eq!(pin_grid_columns(212., 12., 2), 2);
+    assert_eq!(pin_grid_columns(212., 12., 7), 3);
+    assert_eq!(pin_grid_columns(212., 17., 7), 2);
+    assert_eq!(pin_grid_columns(280., 12., 15), 4);
+    assert_eq!(pin_grid_columns(60., 12., 100), 1);
+}
+
+pub(crate) fn pin_tile_body(
+    id: impl Into<ElementId>,
+    label: String,
+    hint: String,
+    icon: AnyElement,
+    t: &ThemeSnapshot,
+) -> Stateful<Div> {
+    let theme = t.clone();
+    div().id(id).w_full().min_w_0().h(px(35. + (t.details_font_size * 1.6).ceil()))
+        .flex_none().flex().flex_col().items_center().justify_center()
+        .gap(px(3.)).px(px(4.)).cursor_pointer().font(ui_style::font(t))
+        .child(div().flex_none().size(px(21.)).flex().items_center().justify_center().child(icon))
+        .child(div().w_full().min_w_0().child(
+            ui_elided_label::label(label, t.details_font_size, ui_elided_label::Elide::Middle).align_center_ink(),
+        ))
+        .tooltip(move |_, cx| {
+            cx.new(|_| ui_style::Hint { text: hint.clone(), theme: theme.clone() }).into()
+        })
+}
+
 pub(crate) fn layout(
     groups: Vec<AnyElement>,
     density: Density,
@@ -146,7 +187,7 @@ pub(crate) fn layout(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .px(px(if density.sidebar_labels() { 8. } else { 4. }))
+        .px(px(if density.sidebar_labels() { SIDE_INSET } else { 4. }))
         .pt(px(10.))
         .pb(px(6.))
         // The shell paints the frame. The neighboring content panel owns the

@@ -13,8 +13,9 @@ pub(crate) mod receipts;
 #[path = "home_network.rs"]
 pub(crate) mod network;
 use crate::*;
+use std::path::Path;
 use fm_platform_windows::shell_commands::features::home as locations;
-use fm_settings::single_instance::activation_reply::Reply;
+use fm_settings::{single_instance::activation_reply::Reply, workspace_policy::OpenTarget};
 
 const HOME_NODE: u64 = 62000;
 const REFRESH_NODE: u64 = 62001;
@@ -27,6 +28,9 @@ pub(crate) struct State {
     generation: u64,
     load: Option<Task<()>>,
     network_load: Option<Task<()>>,
+    reconnect_timer: Option<Task<()>>,
+    reconnect_attempts: usize,
+    last_reconnect: Option<Instant>,
     ejecting: bool,
     open: Option<DriveOpen>,
     message: String,
@@ -39,6 +43,7 @@ struct DriveOpen {
     path: PathBuf,
     owner: u64,
     request: u64,
+    target: Option<OpenTarget>,
     _read: Task<()>,
     _deadline: Task<()>,
 }
@@ -134,6 +139,8 @@ impl Browser {
         match locations::logical_drives() {
             Ok(paths) => {
                 // Drive letters come from a bitmask. Publish them before touching media.
+                home.reconnect_timer = None;
+                home.reconnect_attempts = 0;
                 home.generation += 1;
                 home.capacities.begin(home.generation, paths);
                 home.message.clear();
@@ -164,6 +171,7 @@ impl Browser {
                     host.probe_home_network_names(cx);
                 } else if let Ok(mappings) = mappings {
                     home.capacities.apply_network_names(generation, mappings);
+                    host.schedule_drive_reconnect(cx);
                     cx.notify();
                 }
             });
@@ -175,6 +183,43 @@ impl Browser {
         if home.load.is_some() { return; }
         let generation = home.generation;
         let paths = home.capacities.drives.iter().map(|drive| drive.path.clone()).collect();
+        self.probe_drive_paths(generation, paths, cx);
+    }
+    fn schedule_drive_reconnect(&mut self, cx: &mut Context<Self>) {
+        let home = &mut self.workspace_policy.home;
+        // Bounded backoff, no permanent network polling. Focus, a successful
+        // directory read and explicit refresh remain independent retry signals.
+        let Some(&seconds) = [8u64, 25, 60].get(home.reconnect_attempts) else { return; };
+        if home.load.is_some() || home.reconnect_timer.is_some()
+            || home.capacities.reconnect_paths(None).is_empty() { return; }
+        let generation = home.generation;
+        home.reconnect_timer = Some(cx.spawn(async move |host, cx| {
+            gpui::Timer::after(Duration::from_secs(seconds)).await;
+            let _ = host.update(cx, |host, cx| {
+                let home = &mut host.workspace_policy.home;
+                if home.generation != generation { return; }
+                home.reconnect_timer = None;
+                home.reconnect_attempts += 1;
+                host.retry_disconnected_drives(false, cx);
+            });
+        }));
+    }
+    pub(crate) fn retry_disconnected_drives(&mut self, current_dir: bool, cx: &mut Context<Self>) {
+        let path = if current_dir { Some(self.tabs[self.active].session.directory.as_path()) } else { None };
+        let home = &mut self.workspace_policy.home;
+        if home.load.is_some() || !current_dir && home.last_reconnect.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) { return; }
+        let paths = home.capacities.reconnect_paths(path);
+        if paths.is_empty() { return; }
+        home.last_reconnect = Some(Instant::now());
+        home.reconnect_timer = None;
+        let generation = home.generation;
+        self.probe_drive_paths(generation, paths, cx);
+        self.probe_home_network_names(cx);
+    }
+    fn probe_drive_paths(&mut self, generation: u64, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let home = &mut self.workspace_policy.home;
+        let revisions: std::collections::HashMap<_, _> = paths.iter().filter_map(|path|
+            home.capacities.revision(path).map(|rev| (path.clone(), rev))).collect();
         let (sender, receiver) = async_channel::bounded(26);
         let probe = cx.background_executor().spawn(async move {
             locations::capacity::scan(paths, |path, result| {
@@ -186,8 +231,8 @@ impl Browser {
             while let Ok((path, result, eject)) = receiver.recv().await {
                 if host.update(cx, |host, cx| {
                     let home = &mut host.workspace_policy.home;
-                    if home.generation == generation {
-                        home.capacities.apply(generation, &path, result);
+                    if home.generation == generation && let Some(&revision) = revisions.get(&path) {
+                        home.capacities.apply_probe(generation, &path, revision, result);
                         if let Some(drive) = home.capacities.drives.iter_mut().find(|drive| drive.path == path) {
                             drive.eject = eject;
                         }
@@ -201,6 +246,7 @@ impl Browser {
                 home.load = None;
                 if home.generation == generation {
                     home.capacities.finish(generation);
+                    host.schedule_drive_reconnect(cx);
                 } else {
                     host.probe_home_capacity(cx);
                 }
@@ -262,50 +308,89 @@ impl Browser {
     fn home_current(&self, owner: u64, generation: u64) -> bool {
         self.home_owner_current(owner) && self.workspace_policy.home.generation == generation
     }
-    fn open_home_drive(
+    fn drive_display(&self, drive: &capacity::Drive, cx: &App) -> (String, (u64, u64)) {
+        let home = &self.workspace_policy.home;
+        if drive.mapped && home.open.as_ref().is_some_and(|open| {
+            open.path == drive.path && self.operations.read(cx).navigation_intents.current(open.owner, open.request)
+        }) {
+            return (fm_settings::localization::tr("正在连接").into(), (0, 0));
+        }
+        (drive.reading.compact_label(), drive.reading.bar())
+    }
+
+    fn set_drive_link(&mut self, path: &Path, result: Result<(), Option<i32>>, cx: &mut Context<Self>) -> bool {
+        let home = &mut self.workspace_policy.home;
+        let Some(link) = home.capacities.opened(path, result) else { return false };
+        record(serde_json::json!({"event":"mapped_drive_open","drive":crate::chrome_ui::drive_identity::root_letter(path),
+            "state":format!("{link:?}"), "code":result.err().flatten()}));
+        home.reconnect_timer = None;
+        home.reconnect_attempts = 0;
+        self.schedule_drive_reconnect(cx);
+        cx.notify();
+        true
+    }
+
+    // Metadata may be cached by the redirector even when enumeration of the root fails.
+    pub(crate) fn drive_directory_failed(&mut self, path: &Path, reason: &str, cx: &mut Context<Self>) {
+        if let Some(code) = crate::directory_read_status::native_code(reason) {
+            self.set_drive_link(path, Err(Some(code)), cx);
+        }
+    }
+
+    fn request_drive_open(
         &mut self,
         owner: u64,
         path: PathBuf,
+        target: Option<OpenTarget>,
         cx: &mut Context<Self>,
     ) {
         let home = &self.workspace_policy.home;
-        if self.session_closing.is_some() || !self.home_owner_current(owner)
+        let Some(drive) = home.capacities.drives.iter().find(|drive| drive.path == path) else { return };
+        if self.session_closing.is_some() || self.tabs[self.active].session.id != owner
+            || (target.is_none() && !self.home_owner_current(owner))
             || home.open.as_ref().is_some_and(|open| {
                 open.path == path && self.operations.read(cx).navigation_intents.current(owner, open.request)
             })
-            || !home.capacities.drives.iter().any(|drive| drive.path == path)
         {
             return;
         }
+        let timeout = if drive.mapped { 3 } else { 8 };
         let request = next();
         self.operations.update(cx, |hub, _| hub.navigation_intents.begin(owner, request));
         self.workspace_policy.home.message = fm_settings::localization::format("正在打开 {}", &[("0", format!("{}", path.display()))]);
         let read_path = path.clone();
         let probe = cx
             .background_executor()
-            .spawn(async move { locations::capture_directory(&read_path) });
+            .spawn(async move {
+                // Retain the Win32 error code until the drive state has been updated.
+                let entry = fm_platform_windows::inspect(&read_path)?;
+                if !entry.is_dir { return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory)); }
+                Ok(entry.file)
+            });
         let read = cx.spawn(async move |host, cx| {
             let result = probe.await;
             let _ = host.update(cx, |host, cx| {
-                host.finish_home_drive(owner, request, result.map_err(|error| error.to_string()), cx);
+                host.finish_home_drive(owner, request, result.map_err(|error| (error.raw_os_error(), error.to_string())), cx);
             });
         });
-        let timer = cx.background_executor().timer(Duration::from_secs(8));
+        let timer = cx.background_executor().timer(Duration::from_secs(timeout));
         let deadline = cx.spawn(async move |host, cx| {
             timer.await;
             let _ = host.update(cx, |host, cx| {
                 let error = fm_settings::localization::tr("home.drive_read_timeout");
-                host.finish_home_drive(owner, request, Err(error.to_owned()), cx);
+                host.finish_home_drive(owner, request, Err((Some(1460), error.to_owned())), cx);
             });
         });
-        self.workspace_policy.home.open = Some(DriveOpen { path, owner, request, _read: read, _deadline: deadline });
+        self.workspace_policy.home.open = Some(DriveOpen { path, owner, request, target, _read: read, _deadline: deadline });
         cx.notify();
     }
 
-    fn finish_home_drive(&mut self, owner: u64, request: u64, result: Result<LocatedFile, String>, cx: &mut Context<Self>) {
+    fn finish_home_drive(&mut self, owner: u64, request: u64, result: Result<LocatedFile, (Option<i32>, String)>, cx: &mut Context<Self>) {
         let home = &mut self.workspace_policy.home;
         let Some(open) = home.open.as_ref().filter(|open| open.request == request) else { return; };
         let available = home.capacities.drives.iter().any(|drive| drive.path == open.path);
+        let path = open.path.clone();
+        let target = open.target;
         home.open = None;
         home.message.clear();
         let current = self.operations.update(cx, |hub, _| {
@@ -313,11 +398,24 @@ impl Browser {
             hub.navigation_intents.submitted(owner, request);
             current
         });
-        if current && self.home_owner_current(owner) && available && self.session_closing.is_none() {
+        if current && self.tabs.get(self.active).is_some_and(|tab| tab.session.id == owner)
+            && available && self.session_closing.is_none() {
             match result {
-                Ok(file) => self.route_verified_directory(self.active, file, None, cx),
-                Err(error) => {
-                    self.workspace_policy.home.message = fm_settings::localization::format("无法打开驱动器：{error}", &[("error", error)]);
+                Ok(file) => {
+                    self.set_drive_link(&path, Ok(()), cx);
+                    self.route_verified_directory(self.active, file, target, cx);
+                }
+                Err((code, error)) => {
+                    // A mapped drive owns its live, localized status in both views. A
+                    // persistent operation error would outlive the next successful open.
+                    if !self.set_drive_link(&path, Err(code), cx) && !matches!(code, Some(995 | 1223)) {
+                        let message = fm_settings::localization::format("无法打开驱动器：{error}", &[("error", error)]);
+                        if self.home_owner_current(owner) {
+                            self.workspace_policy.home.message = message;
+                        } else {
+                            self.operation_error(message, cx);
+                        }
+                    }
                 }
             }
         }
@@ -413,12 +511,11 @@ impl Browser {
         let theme = self.theme.read(cx).clone();
         let letter = crate::chrome_ui::drive_identity::root_letter(&drive.path);
         let label = drive.label(letter);
-        let usage = drive.reading.compact_label();
-        let (used, total) = drive.reading.bar();
+        let (usage, (used, total)) = self.drive_display(&drive, cx);
         let context_path = drive.path.clone();
         let context_label = label.clone();
         let run: semantic::Command = std::rc::Rc::new(move |host, cx| {
-            host.open_home_drive(owner, drive.path.clone(), cx);
+            host.request_drive_open(owner, drive.path.clone(), None, cx);
         });
         let focus = self.semantic_focus(node, cx);
         let keyboard_focus = focus.clone();
@@ -496,13 +593,21 @@ impl Browser {
             let label = drive.label(letter);
             let selected=self.tabs[self.active].kind==TabKind::Directory && letter.is_some()
                 && crate::sidebar::drive_selection::directory_letter(&self.tabs[self.active].session.directory)==letter;
-            let usage=drive.reading.compact_label();
-            let (used,total)=drive.reading.bar();
+            let (usage, (used, total)) = self.drive_display(&drive, cx);
             let focus=self.semantic_focus(node,cx);let keyboard_focus=focus.clone();
             let owner=self.tabs[self.active].session.id;
             let context_path=drive.path.clone();
             let run:semantic::Command=std::rc::Rc::new(move|s,cx|{
                 if s.tabs[s.active].session.id!=owner{return;}
+                if drive.mapped {
+                    let target = if s.tabs[s.active].kind == TabKind::Directory {
+                        OpenTarget::CurrentTab
+                    } else {
+                        OpenTarget::NewTab
+                    };
+                    s.request_drive_open(owner, drive.path.clone(), Some(target), cx);
+                    return;
+                }
                 if s.tabs[s.active].kind==TabKind::Directory {s.navigate(drive.path.clone(),cx);}
                 else if s.tabs.len()<fm_settings::TAB_LIMIT {
                     match s.add_tab(drive.path.clone(),cx){Ok(i)=>{let target=s.tabs[i].session.id;s.activate_page_host(target,cx);},Err(e)=>s.operation_error(e,cx)}

@@ -242,7 +242,7 @@ impl Browser {
         }
         let flags = self.tabs[self.active].options.clone();
         self.search_panel.update(cx, |panel, _| {
-            if !self.advanced_search && !panel.is_active() {
+            if !self.advanced_search && (!panel.is_active() || panel.folder_preview_session().is_some()) {
                 panel.draft.query.flags = fm_query::syntax::Flags {
                     match_case: flags.query_case,
                     match_path: flags.query_path,
@@ -251,7 +251,7 @@ impl Browser {
                 };
             }
         });
-        // Enter/Search is the explicit boundary for every main-window scope.
+        // Enter/Search bypasses a pending preview and records the final keyword.
         self.search_panel.update(cx, |panel, cx| panel.submit(cx));
     }
     pub(super) fn submit_structured_search(&mut self, saved: SavedSearch, cx: &mut Context<Self>) {
@@ -430,7 +430,9 @@ impl Browser {
         if !matches!(self.tabs[self.active].session.state, LoadState::Failed(_)) {
             self.search_panel
                 .update(cx, |panel, cx| panel.accepted(saved.clone(), cx));
-            self.remember_search(&saved, remember, cx);
+            if remember || !self.is_primary {
+                self.remember_search(&saved, remember, cx);
+            }
         }
     }
 

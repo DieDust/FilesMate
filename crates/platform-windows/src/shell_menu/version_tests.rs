@@ -1,6 +1,20 @@
 use super::*;
 #[path="legacy_v1_protocol_fixture.rs"]
 mod legacy;
+#[test]
+fn dismissed_native_background_menu_cannot_pollute_the_next_popup() {
+    let mut request = valid();
+    request.mode = Mode::PopupOnly;
+    request.target = Target::DirectoryBackground;
+    assert!(!request.can_reuse_worker());
+    request.target = Target::Items;
+    assert!(request.can_reuse_worker());
+    request.mode = Mode::Interactive;
+    assert!(request.can_reuse_worker());
+    request.mode = Mode::Audit;
+    assert!(!request.can_reuse_worker());
+}
+
 fn valid() -> Request {
     let f=fm_contracts::LocatedFile {id:fm_contracts::FileId{volume:1,object:2},path:std::path::PathBuf::from(r"C:\owned\file.txt")};
     Request{version:VERSION,token:1,parent_pid:1,owner:0,mode:Mode::Audit,target:Target::Items,

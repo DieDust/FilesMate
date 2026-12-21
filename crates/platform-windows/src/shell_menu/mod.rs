@@ -6,7 +6,7 @@ mod capture;
 pub use capture::capture_roots_scoped;
 mod protocol;
 mod projection;
-pub use protocol::{Event, Item, MenuIcon, Mode, PackageBranch, Request, Snapshot, Target, VERSION};
+pub use protocol::{Event, HostAction, Item, MenuIcon, Mode, PackageBranch, Request, Snapshot, Target, VERSION};
 #[cfg(windows)]
 mod client;
 #[cfg(windows)]

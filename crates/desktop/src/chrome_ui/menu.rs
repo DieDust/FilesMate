@@ -95,6 +95,8 @@ pub struct MenuView {
     text_widths: RefCell<MenuTextWidths>,
     pub(crate) animate_entry: bool,
     root_layout: RootLayout,
+    /// Some radio menus are single-use pickers, not persistent filter editors.
+    pub(crate) dismiss_on_choice: bool,
     compact_view: bool,
     focus: FocusHandle,
     item_focus: RefCell<BTreeMap<u64, FocusHandle>>,
@@ -218,6 +220,7 @@ impl MenuView {
             text_widths: Default::default(),
             animate_entry: true,
             root_layout: RootLayout::Commands,
+            dismiss_on_choice: false,
             compact_view: false,
             focus: cx.focus_handle(),
             item_focus: Default::default(),

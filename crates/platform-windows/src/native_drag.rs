@@ -178,6 +178,12 @@ fn check_count(count: usize) -> Result<(), String> {
 /// Read-only admission, before handing work to the operation coordinator. The
 /// coordinator remains responsible for leases, conflicts, progress and undo.
 pub fn validate_transfer(sources: &[LocatedFile], target: &LocatedFile) -> Result<(), String> {
+    validate_transfer_for_drop(sources, target, false)
+}
+
+/// Only an explicit internal Ctrl+copy may create numbered siblings.
+pub fn validate_transfer_for_drop(sources: &[LocatedFile], target: &LocatedFile,
+                                  allow_same_parent_copy: bool) -> Result<(), String> {
     check_count(sources.len())?;
     let destination = inspect(&target.path).map_err(|e| e.to_string())?;
     if destination.file != *target || !destination.is_dir || destination.is_link {
@@ -195,7 +201,7 @@ pub fn validate_transfer(sources: &[LocatedFile], target: &LocatedFile) -> Resul
         if source.id == target.id || (entry.is_dir && contains_path(&path, &target_path)) {
             return Err("不能将目录投放到自身或子目录；未执行文件操作".into());
         }
-        if path.parent().is_some_and(|parent| fm_contracts::path_key(parent) == target_key) {
+        if !allow_same_parent_copy && path.parent().is_some_and(|parent| fm_contracts::path_key(parent) == target_key) {
             return Err("源和目标已在同一目录；未执行文件操作".into());
         }
         for (previous, previous_path, is_dir) in &entries {
@@ -1118,6 +1124,9 @@ mod tests {
         validate_transfer(&[source.clone()],&target).unwrap();
         assert!(validate_transfer(&[source.clone()],&source).is_err());
         assert!(validate_transfer(&[source.clone()],&child).is_err());
+        assert!(validate_transfer_for_drop(&[source.clone()],&child,true).is_err());
+        assert!(validate_transfer_for_drop(&[source.clone()],&source,true).is_err());
+        validate_transfer_for_drop(&[file.clone()], &source, true).unwrap();
         assert!(validate_transfer(&[source.clone(),child],&target).is_err());
         assert!(validate_transfer(&[file.clone(),file.clone()],&target).is_err());
         assert!(validate_transfer(&[file.clone()],&source).is_err());

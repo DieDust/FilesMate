@@ -82,6 +82,7 @@ pub struct FileFocus {
     pub file: LocatedFile,
     pub cancel: Cancel,
     pub viewport: Option<FocusViewport>,
+    query_generation: u64,
     expires: Instant,
 }
 
@@ -94,7 +95,18 @@ pub struct FocusViewport {
 
 impl FileFocus {
     pub fn new(file: LocatedFile, cancel: Cancel, viewport: Option<FocusViewport>) -> Self {
-        Self { file, cancel, viewport, expires: Instant::now() + Duration::from_secs(8) }
+        Self { file, cancel, viewport, query_generation: 0, expires: Instant::now() + Duration::from_secs(8) }
+    }
+
+    /// An options change advances the generation even on a plain directory.
+    /// Match the requesting view instead of assuming it was the initial one.
+    pub fn for_projection(mut self, query_generation: u64) -> Self {
+        self.query_generation = query_generation;
+        self
+    }
+
+    pub fn accepts_projection(&self, query_generation: u64) -> bool {
+        self.query_generation == query_generation && self.is_live()
     }
 
     pub fn is_live(&self) -> bool {
@@ -1018,6 +1030,7 @@ struct Panel {
     cache_epoch: u64,
     metadata: MetadataStatus,
     scan_epoch: u64,
+    empty_check: Option<crate::io_pool::NameCheck>,
     sort_waiting: bool,
     ticket: Ticket,
     root: RowId,
@@ -1090,6 +1103,16 @@ fn size_event_for(root:&std::path::Path,path:&std::path::Path)->bool {
     root==path || path.strip_prefix(&root).is_some_and(|r|r.starts_with("005c"))
         || root.strip_prefix(&path).is_some_and(|r|r.starts_with("005c"))
 }
+fn publication_head(catalog: &Catalog, p: &Panel) -> Result<Option<RowId>, String> {
+    let session = p.ticket.session;
+    let work = if p.options.query_subtree {
+        catalog.next_search_work(session, &[])?
+    } else {
+        catalog.next_work_at(session, p.index)?
+    };
+    Ok(work.map(|(row, _)| row))
+}
+
 fn recursive_watch(p: &Panel) -> bool { p.watch_recursive || p.options.query_subtree || p.options.search.is_some() }
 
 fn reconcile_file_operation(
@@ -1194,7 +1217,9 @@ fn snapshot_pages(c: &Catalog, p: &Panel, focus: Option<usize>, reads:&mut Reads
 // cache. Native file actions still resolve and verify the selected identity.
 fn apply_file_focus(catalog: &mut Catalog, panel: &mut Panel, anchor: usize) -> Option<(usize, usize)> {
     let focus = panel.file_focus.take()?;
-    if !focus.is_live() || panel.cancel.is_cancelled() || matches!(panel.state, LoadState::Failed(_) | LoadState::Cancelled) {
+    if !focus.accepts_projection(panel.query_generation) || panel.cancel.is_cancelled()
+        || panel.options.query.is_some() || panel.options.search.is_some()
+        || matches!(panel.state, LoadState::Failed(_) | LoadState::Cancelled) {
         return None;
     }
     let Some((row, index)) = catalog.memory_node(panel.root, &focus.file).ok().flatten()
@@ -1695,7 +1720,7 @@ fn run(
         for p in panels.values_mut() {
             if reads.pool.available(){break;}
             if p.cancel.is_cancelled(){continue;}
-            if let Ok(Some(head))=frontier.head(p.ticket.session, || catalog.next_work_at(p.ticket.session,p.index).map(|head|head.map(|(id,_)|id))) {
+            if let Ok(Some(head))=frontier.head(p.ticket.session, || publication_head(&catalog, p)) {
                 if !reads.pool.claimed_rows().contains(&head) {
                     if let Some(meta)=reads.pool.release_speculative(p.ticket) {p.inflight.remove(&meta.id);}
                 }
@@ -1712,7 +1737,7 @@ fn run(
             if depth==0 {return true;} // Refresh does not expand the view.
             // Completed look-ahead reads retain their reservation until the
             // current visible frontier has been published.
-            frontier.head(meta.ticket.session, || catalog.next_work_at(meta.ticket.session,p.index).map(|head|head.map(|(id,_)|id)))
+            frontier.head(meta.ticket.session, || publication_head(&catalog, p))
                 .map_or(true,|head|head.is_none_or(|id|id==row))
         })
         }; // Never carry cached heads across catalog mutations.
@@ -1793,7 +1818,12 @@ fn run(
                     let branch_scan = p.branch_projection.as_ref().is_some_and(|branch| {
                         branch.accepts_scan(id, depth, catalog.branch_stamp(&p.options))
                     });
+                    let mut checked = None;
                     let (scanned,frontier)=match ready.result {
+                        Ok(ReadResult::NoNameMatch(stage, check)) => {
+                            checked = Some(check);
+                            catalog.apply_scan_and_frontier(id,stage,&p.cancel,track_access,p.ticket.session,depth)
+                        }
                         Ok(ReadResult::Scan(stage))=>catalog.apply_scan_and_frontier(id,stage,&p.cancel,track_access,p.ticket.session,depth),
                         Ok(_)=>(Err("invalid read response".into()),crate::catalog::FrontierPublication::Separate),
                         Err(e)=>(Err(e),crate::catalog::FrontierPublication::Separate),
@@ -1869,6 +1899,23 @@ fn run(
                     p.publication_budget.scanned();
                     changed = match &scanned {Ok(crate::catalog::ScanPublication::Applied(changed))=>*changed,Ok(_)=>false,Err(_)=>true};
                     p.scan_epoch=p.scan_epoch.wrapping_add(1);
+                    if id == p.root && matches!(&scanned, Ok(crate::catalog::ScanPublication::Applied(_))) {
+                        // The opened root has arrived. Subsequent child completions
+                        // must not repeatedly interrupt this query's own projection.
+                        // Explicit navigation and edits still preempt it as usual.
+                        if p.options.query_subtree
+                            && foreground_open.is_some_and(|(s, _)| s == p.ticket.session)
+                        {
+                            foreground_session.store(0, Ordering::Release);
+                            foreground_open = None;
+                        }
+                        p.empty_check = checked;
+                        if p.empty_check.is_some() {
+                            p.dirty = true;
+                            p.projection_dirty = true;
+                            p.publish_urgent = true;
+                        }
+                    }
                     let descend = match scanned {
                         Ok(crate::catalog::ScanPublication::Cancelled|crate::catalog::ScanPublication::Superseded)=>{
                             // Cancellation drain below forces the terminal View. A
@@ -2212,6 +2259,7 @@ fn run(
             // Commands are handled before watch coalescing. An Expand received
             // after the event must not re-enable reuse while that event is pending.
             if refresh.pending(){
+                p.empty_check = None;
                 p.reuse_expansion=false;
                 if p.provisional_active{discard_provisional(p);}
             }
@@ -2313,7 +2361,12 @@ fn run(
                 if !p.coverage.admit(owner,registration,single) {continue;}
                 if !reads.pool.available() && !p.inflight.is_empty() {continue;}
                 let claimed=reads.pool.claimed_rows();
-                match catalog.next_unclaimed_work_at(session,&claimed,p.index) {
+                let work = if p.options.query_subtree {
+                    catalog.next_search_work(session, &claimed)
+                } else {
+                    catalog.next_unclaimed_work_at(session, &claimed, p.index)
+                };
+                match work {
                     Ok(Some((id, depth))) if reads.pool.scan_available() => {
                         // Give a revived root its initial retained projection
                         // before starting the refresh. Otherwise the worker's
@@ -2353,8 +2406,11 @@ fn run(
                                         snapshot,reads.lease.clone(),p.revision,p.query_generation,
                                         p.ticket.session,epoch,order)
                                 } else {
-                                    reads.pool.scan(p.ticket,id,depth,entry,file,p.cancel.clone(),
-                                        snapshot,reads.lease.clone(),p.revision,p.query_generation)
+                                    let check = if id == p.root && depth < 0 {
+                                        crate::io_pool::NameCheck::start(&p.options, p.query_generation, registration)
+                                    } else { None };
+                                    reads.pool.scan_for_query(p.ticket,id,depth,entry,file,p.cancel.clone(),
+                                        snapshot,reads.lease.clone(),p.revision,p.query_generation,check)
                                 };
                                 match scan {
                                     Ok(job) => {
@@ -2403,6 +2459,7 @@ fn run(
                             if covered && fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("watch_mode_gap_covered",&p.path,serde_json::json!({"ticket":p.ticket,"healthy_generation":healthy}));}
                         }
                         p.running=false;p.reuse_expansion=false;
+                        p.empty_check = None;
                         p.state=p.task_error.take().map(LoadState::Failed)
                             .unwrap_or_else(||catalog.state(p.root).unwrap_or(LoadState::Unknown));
                         p.dirty=true;
@@ -2536,7 +2593,20 @@ fn run(
                         let unhealthy=if unscoped_watch_loss.contains_key(&p.ticket.session){Some(true)}else{watcher.as_ref().map_or(Some(true),|w|w.registration_status(&p.path).map(|h|!h))};
                         panel_watch_health.insert(p.ticket.session,unhealthy);
                         let watch_pending=watch_refresh.get(&p.ticket.session).is_some_and(|r|r.pending()) || p.lease_coverage.pending() || watcher.as_ref().is_some_and(|w|w.lease_gap_pending(&p.path));
-                        let state = if p.running || (watch_pending && !p.cancel.is_cancelled()
+                        // A complete native name walk can answer this one query while the
+                        // catalog is still collecting metadata. Never transfer that answer to
+                        // another edit, a cancelled job or a changed watch generation.
+                        let verified_empty = p.running && !watch_pending && total == 0
+                            && p.issues == 0 && p.metadata.failed == 0 && p.task_error.is_none()
+                            && !p.cancel.is_cancelled() && unhealthy == Some(false)
+                            && matches!(p.state, LoadState::Loading)
+                            && p.empty_check.as_ref().is_some_and(|check| check.current(
+                                &p.options, p.query_generation, watcher.as_ref().and_then(|w| w.recursive_request(&p.path))
+                            ));
+                        let unknown = if verified_empty { 0 } else { unknown };
+                        let state = if verified_empty {
+                            LoadState::Complete
+                        } else if p.running || (watch_pending && !p.cancel.is_cancelled()
                             && !matches!(p.state,LoadState::Cancelled|LoadState::Failed(_))) {
                             LoadState::Loading
                         } else if matches!(p.state, LoadState::Cancelled | LoadState::Failed(_)) || (matches!(p.state,LoadState::Partial(_)) && panel_watch_health.get(&p.ticket.session).is_none_or(|health|health.is_none())) {
@@ -3392,8 +3462,8 @@ fn handle_queued(
     let result = (|| -> std::result::Result<(), String> {
         match command {
             Command::FocusFile { focus, .. } => {
-                if p.query_generation == 0 && p.options.query.is_none() && p.options.search.is_none()
-                    && focus.file.id.volume != 0 && focus.file.id.object != 0 && focus.is_live()
+                if focus.accepts_projection(p.query_generation) && p.options.query.is_none() && p.options.search.is_none()
+                    && focus.file.id.volume != 0 && focus.file.id.object != 0
                 {
                     p.file_focus = Some(focus);
                     p.dirty = true;
@@ -3602,6 +3672,7 @@ fn handle_queued(
                             p.state=LoadState::Loading;
                         } else {c.stop_work(ticket.session)?;if let Some(w)=watcher.as_ref(){w.expansion_interest(ticket,p.path.clone(),Expansion::Collapse);}p.exhaustive=false;p.running=false;p.state=c.state(p.root)?;}
                     }
+                    p.empty_check = None;
                     p.options = options;
                     p.query_generation = query_generation;
                     if access_only {output(p,DirectoryUpdate::OrderingPending{ticket:p.ticket,query_generation});}
@@ -3911,7 +3982,7 @@ fn install_panel(
                     published_branch_stamp: None,
                     branch_projection: None,
                     cache_epoch: cache_epoch(),
-                metadata:Default::default(),scan_epoch:0,sort_waiting:false,
+                metadata:Default::default(),scan_epoch:0,empty_check:None,sort_waiting:false,
                     ticket,
                     root,
                     path,

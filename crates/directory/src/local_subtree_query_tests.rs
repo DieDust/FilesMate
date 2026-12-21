@@ -16,6 +16,35 @@ fn options(subtree:bool)->ViewOptions{ViewOptions{query:Some("needle".into()),qu
 #[test]fn directory_subtree_directory_remain_separate_scopes(){let(_root,c,t,rx,_cancel)=fixture();for(q,subtree,wanted)in[(1,false,1),(2,true,2),(3,false,1)]{c.send(Command::Options{ticket:t,query_generation:q,options:options(subtree)}).unwrap();let v=terminal(&rx,t,q);assert_eq!(v.state,LoadState::Complete);assert_eq!(names(&c,&rx,&v).len(),wanted);}c.send(Command::Close(t.session)).unwrap();}
 #[test]fn cancelled_subtree_cannot_report_complete(){let(_root,c,t,rx,cancel)=fixture();cancel.cancel();c.send(Command::Options{ticket:t,query_generation:1,options:options(true)}).unwrap();let v=terminal(&rx,t,1);assert!(!matches!(v.state,LoadState::Complete|LoadState::Empty));c.send(Command::Close(t.session)).unwrap();}
 
+#[test]
+fn no_name_match_is_scoped_and_does_not_hide_the_next_deep_hit() {
+    let (_root, client, ticket, rx, _cancel) = fixture();
+    let mut opts = options(true);
+    opts.query = Some("不存在的文件".into());
+    client.send(Command::Options { ticket, query_generation: 1, options: opts.clone() }).unwrap();
+    let v = terminal(&rx, ticket, 1);
+    assert_eq!((v.total, v.issues, v.unknown), (0, 0, 0));
+    assert_eq!(v.state, LoadState::Complete);
+    opts.query = Some("NEEDLE-DEEP".into());
+    client.send(Command::Options { ticket, query_generation: 2, options: opts }).unwrap();
+    let v = terminal(&rx, ticket, 2);
+    assert_eq!(names(&client, &rx, &v), vec!["needle-deep.txt"]);
+    client.send(Command::Close(ticket.session)).unwrap();
+}
+
+#[test]
+fn failed_child_does_not_certify_an_empty_query() {
+    let (root, client, ticket, rx, _cancel) = fixture();
+    let fault = crate::io_pool::fail_test_scan(root.join("branch/deep"));
+    let mut opts = options(true);
+    opts.query = Some("not-present".into());
+    client.send(Command::Options { ticket, query_generation: 1, options: opts }).unwrap();
+    let v = terminal(&rx, ticket, 1);
+    fault.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!matches!(v.state, LoadState::Complete | LoadState::Empty));
+    client.send(Command::Close(ticket.session)).unwrap();
+}
+
 struct ScanRelease(Option<std::sync::Arc<(std::sync::Mutex<bool>,std::sync::Condvar)>>);
 impl Drop for ScanRelease{fn drop(&mut self){if let Some(g)=self.0.take(){*g.0.lock().unwrap_or_else(|p|p.into_inner())=true;g.1.notify_all();}}}
 fn mode(root:&std::path::Path,recursive:bool){let end=Instant::now()+Duration::from_secs(10);loop{if crate::watch::test_requested_mode(root)==Some((recursive,true)){return}assert!(Instant::now()<end,"native watch mode did not settle");thread::sleep(Duration::from_millis(20));}}

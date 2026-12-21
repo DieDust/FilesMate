@@ -1508,9 +1508,9 @@ fn measured_single_content(s: &Browser, content: AnyElement, w: &Window, cx: &mu
                 w.focus(&s.focus);
                 cx.stop_propagation();
             }))
-            .child(div().flex_shrink_0().opacity(if local_active { 1. } else { 0.7 }).child(
+            .when(s.preferences.read(cx).prefs.workspace.show_tab_icons, |d| d.child(div().flex_shrink_0().opacity(if local_active { 1. } else { 0.7 }).child(
                 icon.render(&t, 14., if local_active { t.accent } else { t.muted }),
-            ))
+            )))
             .child(
                 div()
                     .min_w_0()
@@ -1829,8 +1829,8 @@ fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>
     let has_advanced = advanced.is_some();
     let title_body = div().id("pane-title-handle").h_full().flex_1().min_w_0()
         .flex().items_center().gap(px(t.gap * 0.75))
-        .child(div().flex_shrink_0().opacity(if active { 1. } else { 0.68 })
-            .child(icon.render(&t, 14., if active { t.accent } else { t.muted })))
+        .when(s.preferences.read(cx).prefs.workspace.show_tab_icons, |d| d.child(div().flex_shrink_0().opacity(if active { 1. } else { 0.68 })
+            .child(icon.render(&t, 14., if active { t.accent } else { t.muted }))))
         .child(div().min_w_0().flex_1().overflow_hidden()
             .child(crate::ui_elided_label::label(label.clone(), t.font_size,
                 crate::ui_elided_label::Elide::Middle)));

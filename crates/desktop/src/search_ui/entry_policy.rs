@@ -1,7 +1,11 @@
-//! Every main-window scope is a draft until explicit submission. Dedicated surfaces
-//! keep live search. This policy neither opens a page nor rewrites TextBuffer.
+//! Ordinary folder fields can preview in place. Advanced drafts and global
+//! handoffs from a folder still require an explicit submission.
 use super::layout::Surface;
 use fm_query::suggestions::SavedSearch;
+pub(super) fn folder_preview(scope: &str) -> bool {
+    matches!(scope, "directory" | "subtree")
+}
+
 pub(super) fn automatic(surface: Surface, _scope: &str) -> bool {
     surface != Surface::Local
 }
@@ -43,6 +47,13 @@ mod tests {
         let staged=with_scope(&saved,"global",std::path::Path::new(r"E:\fixture"));
         assert_eq!(staged.query,saved.query);assert_eq!(staged.sort,saved.sort);
         assert_eq!(staged.scope_id,"global");assert_eq!(saved.scope_id,"directory");
+    }
+    #[test]
+    fn folder_preview_never_opens_a_global_tab_on_its_own() {
+        assert!(folder_preview("directory"));
+        assert!(folder_preview("subtree"));
+        assert!(!folder_preview("global"));
+        assert!(!folder_preview("unknown"));
     }
     #[test]
     fn old_debounce_cannot_submit_global_draft_and_dedicated_surfaces_stay_live() {

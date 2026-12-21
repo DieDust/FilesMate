@@ -1040,6 +1040,7 @@ fn scroll_folder_tabs(
 }
 
 struct TabTitle {
+    show_icon: bool,
     caption: String,
     display: String,
     width: f32,
@@ -1050,7 +1051,7 @@ fn caption(tab: &SavedPaneFolderTab) -> String {
         .unwrap_or_else(|| crate::known_folder_labels::caption(&tab.point.directory.path))
 }
 
-fn tab_title(tab: &SavedPaneFolderTab, maximum_width: f32, limit: Option<u8>,
+fn tab_title(tab: &SavedPaneFolderTab, maximum_width: f32, limit: Option<u8>, show_icons: bool,
     theme: &fm_contracts::ThemeSnapshot, window: &Window) -> TabTitle
 {
     let caption = caption(tab);
@@ -1058,11 +1059,13 @@ fn tab_title(tab: &SavedPaneFolderTab, maximum_width: f32, limit: Option<u8>,
     let width = crate::ui_elided_label::tab_title_width(
         &display, theme.details_font_size, ui_style::font(theme), rgb(theme.text).into(), window,
     );
-    let width = (width.ceil() + 31.).clamp(TAB_MIN_WIDTH, maximum_width);
-    TabTitle { caption, display, width }
+    // The pin is also the only status indicator for a pinned pane tab.
+    let show_icon = tab.pinned || show_icons;
+    let width = (width.ceil() + if show_icon { 31. } else { 14. }).clamp(TAB_MIN_WIDTH, maximum_width);
+    TabTitle { caption, display, width, show_icon }
 }
 
-fn tab_face(theme: &fm_contracts::ThemeSnapshot, pinned: bool, selected: bool, title: String) -> Div {
+fn tab_face(theme: &fm_contracts::ThemeSnapshot, pinned: bool, show_icon: bool, selected: bool, title: String) -> Div {
     let icon: chrome_ui::Icon = if pinned { Glyph::Pin.into() }
         else { chrome_ui::Icon::File { name: "", directory: true } };
     div().min_w_0().px(px(5.)).flex_none().flex().items_center().gap(px(3.))
@@ -1070,7 +1073,7 @@ fn tab_face(theme: &fm_contracts::ThemeSnapshot, pinned: bool, selected: bool, t
         .rounded(px(ui_style::CornerRadii::new(theme).control.max(5.)))
         .border_1().border_color(transparent_black())
         .when(selected, |d| d.bg(ui_style::surface(theme, theme.selected)))
-        .child(icon.render(theme, 14., if pinned || selected { theme.accent } else { theme.muted }).flex_none())
+        .when(show_icon, |d| d.child(icon.render(theme, 14., if pinned || selected { theme.accent } else { theme.muted }).flex_none()))
         .child(div().flex_1().min_w_0().child(crate::ui_elided_label::label(
             title, theme.details_font_size, crate::ui_elided_label::Elide::Tail,
         )))
@@ -1093,7 +1096,7 @@ fn row_tab(
     let theme = browser.theme.read(cx).clone();
     let id = tab.id;
     let node = row_node(target.slot, id);
-    let TabTitle { caption, display, width } = title;
+    let TabTitle { caption, display, width, show_icon } = title;
     let focus = browser.semantic_focus(node, cx);
     let row_focus = focus.clone();
     let pointer_focus = strip_focus.clone();
@@ -1106,8 +1109,8 @@ fn row_tab(
     };
     let lifted = strip.motion.borrow().source_lifted(2, id);
     let scroll = strip.scroll.clone();
-    let preview = drag::Preview { title: display.clone(), pinned: tab.pinned, width, theme: theme.clone() };
-    let visual = tab_face(&theme, tab.pinned, selected, display)
+    let preview = drag::Preview { title: display.clone(), pinned: tab.pinned, show_icon, width, theme: theme.clone() };
+    let visual = tab_face(&theme, tab.pinned, show_icon, selected, display)
         .id(("pane-folder-tab", id))
         .w(px(width))
         .h_full()
@@ -1368,8 +1371,8 @@ pub(super) fn controls(
         0.
     };
     let available = maximum_width - prefix_width - TAB_GAP * slot.tabs.len().saturating_sub(1) as f32;
-    let title_limit = browser.preferences.read(cx).prefs.workspace.pane_tab_title_limit;
-    let mut titles: Vec<_> = slot.tabs.iter().map(|tab| tab_title(tab, maximum_width, title_limit, &theme, w)).collect();
+    let workspace = &browser.preferences.read(cx).prefs.workspace;
+    let mut titles: Vec<_> = slot.tabs.iter().map(|tab| tab_title(tab, maximum_width, workspace.pane_tab_title_limit, workspace.show_tab_icons, &theme, w)).collect();
     let widths = chrome_ui::fit_tab_widths(titles.iter().map(|title| (title.width.min(104.), title.width)), available);
     for (title, width) in titles.iter_mut().zip(widths) {
         title.width = width;

@@ -171,6 +171,13 @@ impl Browser {
         );
         let launcher = self.settings_content_row(tr(LAUNCHER_LABEL), tr(LAUNCHER_DETAIL),
             inner, d.toggle_width, launcher, cx).id(LAUNCHER_SETTING);
+        let grid_label = tr("workspace.sidebar.pinned_grid");
+        let grid = self.settings_toggle(53421, grid_label, prefs.workspace.pinned_grid, |host, cx| {
+            let enabled = host.preferences.read(cx).prefs.workspace.pinned_grid;
+            host.settings_workspace_command(WorkspaceCommand::SetPinnedGrid(!enabled), cx);
+        }, cx);
+        let grid_row = self.general_row(grid_label, tr("workspace.sidebar.pinned_grid_hint"),
+            inner, d.toggle_width, grid, cx).id("settings-pinned-grid");
         let startup = div().w(px(inner)).min_w_0().flex_none().flex().flex_col()
             .gap(px(d.card_gap / 2.))
             .child(self.settings_search_reveal(STARTUP_OPENING_REVEAL, startup_opening, cx))
@@ -178,6 +185,8 @@ impl Browser {
             .child(self.settings_search_reveal(HOME_SWITCHES_REVEAL, home, cx))
             .child(self.general_line(cx))
             .child(self.startup_row(pin_title, title_column, pin_controls, cx))
+            .child(self.general_line(cx))
+            .child(self.settings_search_reveal("settings-pinned-grid", grid_row, cx))
             .child(self.general_line(cx))
             .child(self.settings_search_reveal(LAUNCHER_SETTING, launcher, cx));
         let (background, tray_visibility, tray_action) = self.general_runtime_controls(inner,page.clone(),window,cx);

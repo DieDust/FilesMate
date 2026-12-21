@@ -352,18 +352,21 @@ fn tab_bitmap(size: Size, scale: f32, preview: &TabDragPreview, owner: isize,
     } else {
         use crate::ui_catalog::Glyph;
         bitmap.pixels().fill(t.hover);
-        let (_, icon_size) = crate::navigation::tab_icon(preview.kind);
         let left = device(12., scale);
-        let icon_slot = device(chrome_ui::ChromeRoles::TAB_ICON_SLOT, scale);
-        if matches!(preview.kind, TabKind::Settings | TabKind::Home) {
-            let symbol = if preview.kind == TabKind::Settings { Glyph::Settings.text() } else { "\u{e80f}" };
-            bitmap.label(symbol, left, left + icon_slot, device(icon_size, scale), t.muted, "Segoe Fluent Icons");
-        } else {
-            bitmap.folder_icon(left + icon_slot / 2, device(icon_size, scale), cx);
+        if preview.show_icon {
+            let (_, icon_size) = crate::navigation::tab_icon(preview.kind);
+            let icon_slot = device(chrome_ui::ChromeRoles::TAB_ICON_SLOT, scale);
+            if matches!(preview.kind, TabKind::Settings | TabKind::Home) {
+                let symbol = if preview.kind == TabKind::Settings { Glyph::Settings.text() } else { "\u{e80f}" };
+                bitmap.label(symbol, left, left + icon_slot, device(icon_size, scale), t.muted, "Segoe Fluent Icons");
+            } else {
+                bitmap.folder_icon(left + icon_slot / 2, device(icon_size, scale), cx);
+            }
         }
+        let title_left = left + device(chrome_ui::tab_icon_advance(preview.show_icon), scale);
         let margin = device(8., scale);
         let close = device(chrome_ui::ChromeRoles::TAB_CLOSE_SLOT, scale);
-        bitmap.label(&preview.label, left + icon_slot + device(6., scale), size.width - margin - close,
+        bitmap.label(&preview.label, title_left, size.width - margin - close,
             device(chrome_ui::ChromeRoles::TAB - 1., scale), t.text, &t.font);
         bitmap.label(Glyph::Close.text(), size.width - margin - close / 2 - device(4., scale),
             size.width - margin, device(10., scale), t.muted, "Segoe Fluent Icons");

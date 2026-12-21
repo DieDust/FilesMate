@@ -13,6 +13,18 @@ pub(crate) fn feedback(message:&str,terminal:Option<&str>,active:bool,show_progr
     };
     Feedback {kind,label,details:(kind==Kind::Notice).then(||message.to_owned())}
 }
+// Localize only the exact system error for display. Keep raw diagnostics for
+// authorization checks, and preserve paths and context in other messages.
+pub(crate) fn display_file_errors(errors: &str) -> std::borrow::Cow<'_, str> {
+    if !cfg!(windows) || !errors.contains("(os error 5)") {
+        return std::borrow::Cow::Borrowed(errors);
+    }
+    let denied = std::io::Error::from_raw_os_error(5).to_string();
+    let translated = fm_settings::localization::tr("operation.windows_access_denied");
+    std::borrow::Cow::Owned(errors.split(" · ")
+        .map(|part| if part == denied { translated } else { part })
+        .collect::<Vec<_>>().join(" · "))
+}
 #[cfg(test)] mod tests {
     use super::*;
     #[test] fn completion_uses_one_recent_summary_and_keeps_statistics_in_existing_history() {
@@ -42,6 +54,17 @@ E:\目标\报告.txt";
         assert_eq!(result.kind,Kind::Idle);
         assert!(result.details.is_none());
         assert_eq!(result.label,"最近操作");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn access_denied_is_localized_without_rewriting_other_diagnostics() {
+        let raw = std::io::Error::from_raw_os_error(5).to_string();
+        let translated = fm_settings::localization::tr("operation.windows_access_denied");
+        assert_ne!(translated, "operation.windows_access_denied");
+        assert_eq!(display_file_errors(&raw), translated);
+        let context = format!("file.txt: {raw} · (os error 32)");
+        assert_eq!(display_file_errors(&format!("{raw} · {context}")), format!("{translated} · {context}"));
+        assert_eq!(display_file_errors(&context), context);
     }
     #[test] fn real_access_failure_remains_visible_after_navigation_diagnostics_are_removed() {
         let denied="打开 · Access is denied. (os error 5)";

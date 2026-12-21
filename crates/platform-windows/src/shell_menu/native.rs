@@ -303,6 +303,16 @@ struct SelectedCommandHint {
     is_new_folder: bool,
 }
 
+// Kept outside the range leased to IContextMenu. This is never an InvokeCommand offset.
+const HOST_PASTE_ID: u32 = 0x7ff0;
+pub(super) enum PopupChoice { Shell(u32), Host(super::HostAction) }
+
+fn is_properties_command(verb: Option<&str>, label: Option<&str>) -> bool {
+    if let Some(verb) = verb { return verb.eq_ignore_ascii_case("properties"); }
+    let label = strip_accelerator(label.unwrap_or_default().split('\t').next().unwrap_or_default());
+    matches!(label.to_ascii_lowercase().as_str(), "properties" | "属性" | "內容" | "內容與屬性" | "プロパティ")
+}
+
 pub(super) struct NativeMenu {
     pub request: Request,
     menu: Menu,
@@ -629,11 +639,56 @@ impl NativeMenu {
         }
         if current.submenu {
             let _projection=ProjectedPopup::enter(submenu,index)?;
-            self.popup_menu(submenu,x,y)
+            self.track_menu(submenu,x,y)?.map(|id| self.shell_offset(id)).transpose()
         }else{self.validate_id(current.id)?;Ok(Some(current.id-ID_FIRST))}
     }
-    pub fn popup(&self, x: i32, y: i32) -> Result<Option<u32>, String> {self.close_projection();self.popup_menu(self.menu.0,x,y)}
-    fn popup_menu(&self,menu:HMENU,x:i32,y:i32)->Result<Option<u32>,String>{
+    fn add_background_paste(&self, label: &str) -> Option<u32> {
+        if self.request.target != Target::DirectoryBackground || self.request.mode == Mode::Audit
+            || label.trim().is_empty() || label.len() > 96 || label.chars().any(char::is_control) {
+            return None;
+        }
+        let sequence = crate::file_clipboard::offered_file_sequence()?;
+        let menu = self.menu.0;
+        let count = u32::try_from(unsafe { GetMenuItemCount(Some(menu)) }).ok()?;
+        for index in 0..count {
+            let Ok((item, _)) = menu_item(menu, index) else { continue; };
+            if item.id == HOST_PASTE_ID { return None; }
+            if !item.separator && !item.submenu && (strip_accelerator(&item.label).eq_ignore_ascii_case(label)
+                || item.id.checked_sub(ID_FIRST).filter(|&offset| offset < self.allocated)
+                    .and_then(|offset| query_command_verb(&self.context, offset))
+                    .is_some_and(|verb| verb.eq_ignore_ascii_case("paste"))) {
+                return None;
+            }
+        }
+        // Append instead of shifting the original indices used by dynamic submenus.
+        let text: Vec<u16> = format!("{label}\tCtrl+V").encode_utf16().chain([0]).collect();
+        unsafe {
+            InsertMenuW(menu, count, MF_BYPOSITION | MF_STRING, HOST_PASTE_ID as usize, PCWSTR(text.as_ptr())).ok()?;
+            if count != 0 {
+                let _ = InsertMenuW(menu, count, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+            }
+        }
+        Some(sequence)
+    }
+    pub fn popup(&self, x: i32, y: i32, paste_label: Option<&str>) -> Result<Option<PopupChoice>, String> {
+        self.close_projection();
+        let paste = paste_label.and_then(|label| self.add_background_paste(label));
+        let Some(id) = self.track_menu(self.menu.0, x, y)? else { return Ok(None); };
+        if id == HOST_PASTE_ID && let Some(sequence) = paste {
+            return Ok(Some(PopupChoice::Host(super::HostAction::Paste { sequence })));
+        }
+        let offset = self.shell_offset(id)?;
+        // The transient context-menu process cannot own a long-lived property
+        // sheet. Let the owner re-check the captured target before handoff.
+        if self.request.files.len() == 1 && self.selected_hint.borrow().as_ref().is_some_and(|hint| {
+            hint.id == id && is_properties_command(hint.verb.as_deref(),
+                find_menu_leaf_info(self.menu.0, id).as_ref().map(|(label, _)| label.as_str()))
+        }) {
+            return Ok(Some(PopupChoice::Host(super::HostAction::Properties)));
+        }
+        Ok(Some(PopupChoice::Shell(offset)))
+    }
+    fn track_menu(&self,menu:HMENU,x:i32,y:i32)->Result<Option<u32>,String>{
         if self.request.mode == Mode::Audit {
             return Err("Audit cannot display or invoke menus".into());
         }
@@ -690,9 +745,9 @@ impl NativeMenu {
         if self.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let Some(selected) = selected? else {
-            return Ok(None);
-        };
+        selected
+    }
+    fn shell_offset(&self, selected: u32) -> Result<u32, String> {
         if selected >= ID_FIRST && selected < ID_FIRST + self.allocated {
             let offset = selected - ID_FIRST;
             let verb = query_command_verb(&self.context, offset);
@@ -715,7 +770,7 @@ impl NativeMenu {
             });
         }
         self.validate_id(selected)?;
-        Ok(Some(selected - ID_FIRST))
+        Ok(selected - ID_FIRST)
     }
     pub fn selected_is_new_folder(&self, offset: u32) -> bool {
         if self.request.target != Target::DirectoryBackground {
@@ -1512,6 +1567,17 @@ mod directory_background_new_folder_tests {
     use super::*;
     use crate::locate;
     use std::path::PathBuf;
+
+    #[test]
+    fn host_properties_only_recognizes_the_standard_command() {
+        assert!(is_properties_command(Some("Properties"), None));
+        for label in ["属性(&R)", "內容(&R)", "&Properties\tAlt+Enter", "プロパティ(&R)"] {
+            assert!(is_properties_command(None, Some(label)));
+        }
+        assert!(!is_properties_command(Some("other"), Some("Properties")));
+        assert!(!is_properties_command(None, Some("Extension Properties")));
+        assert!(HOST_PASTE_ID >= ID_FIRST + ID_LAST);
+    }
 
     #[test]
     fn new_folder_command_detection_matches_native_and_localized_entries() {

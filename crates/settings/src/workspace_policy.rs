@@ -52,7 +52,7 @@ impl Default for NavigationPolicy {
         }
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspacePreferences {
     /// None is migration compatibility: honor the existing Navigation.restore switch.
@@ -61,11 +61,28 @@ pub struct WorkspacePreferences {
     pub navigation: NavigationPolicy,
     pub advanced_tabs: bool,
     pub wheel_switches_tabs: bool,
+    pub show_tab_icons: bool,
+    pub pinned_grid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tab_title_limit: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pane_tab_title_limit: Option<u8>,
     pub home: home::HomePreferences,
+}
+impl Default for WorkspacePreferences {
+    fn default() -> Self {
+        Self {
+            startup: None,
+            navigation: NavigationPolicy::default(),
+            advanced_tabs: false,
+            wheel_switches_tabs: false,
+            show_tab_icons: true,
+            pinned_grid: false,
+            tab_title_limit: None,
+            pane_tab_title_limit: None,
+            home: home::HomePreferences::default(),
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub enum WorkspaceCommand {
@@ -74,6 +91,8 @@ pub enum WorkspaceCommand {
     SetAfterClose(AfterClose),
     SetRecentClosedLimit(usize),
     SetAdvancedTabs(bool),
+    SetShowTabIcons(bool),
+    SetPinnedGrid(bool),
     SetWheelSwitchesTabs(bool),
     SetTabTitleLimit(Option<u8>),
     SetPaneTabTitleLimit(Option<u8>),
@@ -108,6 +127,8 @@ impl WorkspacePreferences {
                 next.navigation.recent_closed_limit = value
             }
             WorkspaceCommand::SetAdvancedTabs(enabled) => next.advanced_tabs = enabled,
+            WorkspaceCommand::SetShowTabIcons(visible) => next.show_tab_icons = visible,
+            WorkspaceCommand::SetPinnedGrid(enabled) => next.pinned_grid = enabled,
             WorkspaceCommand::SetWheelSwitchesTabs(enabled) => next.wheel_switches_tabs = enabled,
             WorkspaceCommand::SetTabTitleLimit(limit) => next.tab_title_limit = limit,
             WorkspaceCommand::SetPaneTabTitleLimit(limit) => next.pane_tab_title_limit = limit,

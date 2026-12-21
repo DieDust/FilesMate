@@ -50,6 +50,26 @@ fn file_focus_is_in_the_first_open_view_and_tracks_a_create_outside_the_previous
     let index = view.primary_index.unwrap();
     assert!(view.cached_rows.iter().any(|(source, row)|
         *source == index && row.selected && row.entry.file == created));
+    // Sorting and hidden-file preferences advance the query generation without
+    // entering search. A late command from the previous view must not win.
+    let options = ViewOptions { descending: true, show_hidden: true, ..ViewOptions::default() };
+    client.send(Command::Options { ticket: next, query_generation: 7, options }).unwrap();
+    receive(&rx, |event| matches!(event, DirectoryUpdate::View(view)
+        if view.ticket == next && view.query_generation == 7 && view.state == LoadState::Complete));
+    let new_file = path.join("000.txt");
+    fs::write(&new_file, b"new").unwrap();
+    let file = fm_platform_windows::locate(&new_file).unwrap();
+    let focus = FileFocus::new(file.clone(), Cancel::default(), None).for_projection(7);
+    assert!(focus.accepts_projection(7));
+    assert!(!focus.accepts_projection(0));
+    assert!(!focus.accepts_projection(8));
+    client.send(Command::FocusFile { ticket: next, focus }).unwrap();
+    let DirectoryUpdate::View(view) = receive(&rx, |event| matches!(event, DirectoryUpdate::View(view)
+        if view.query_generation == 7 && view.primary.as_ref().is_some_and(|(_, entry)| entry.file == file)))
+        else { unreachable!() };
+    assert_eq!(view.selected, 1);
+    assert!(view.cached_rows.iter().any(|(index, row)|
+        Some(*index) == view.primary_index && row.selected && row.entry.file == file));
     client.send(Command::Close(next.session)).unwrap();
 }
 #[test]

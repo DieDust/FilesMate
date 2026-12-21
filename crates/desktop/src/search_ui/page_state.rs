@@ -127,6 +127,13 @@ impl<'a> PageStatus<'a> {
                 v.total == 0 && v.rows == 0 && matches!(v.state, LoadState::Empty | LoadState::Complete)
             })
     }
+    /// Partial coverage permits widening this exact query, never claiming a complete miss.
+    pub(crate) fn partial_empty(self, owner: u64) -> bool {
+        self.offset == 0 && matches!(self.state, LoadState::Partial(_))
+            && self.bound_view(owner).is_some_and(|v| {
+                v.total == 0 && v.rows == 0 && matches!(v.state, LoadState::Partial(_))
+            })
+    }
     pub fn has_rows(self, owner: u64) -> bool {
         self.range(owner).is_some_and(|r| !r.is_empty())
     }
@@ -439,6 +446,33 @@ mod tests {
         }
         let past = ViewSummary { total: 1, ..rows.clone() };
         assert!(!PageStatus { view: Some(&past), offset: 100, ..status }.no_matches(9));
+    }
+    #[test]
+    fn partial_empty_recovery_requires_the_live_empty_projection() {
+        let mut rows = view(9);
+        rows.rows = 0;
+        rows.total = 0;
+        rows.state = LoadState::Partial("read issues".into());
+        let status = PageStatus {
+            session: 9, query_generation: 2, ticket: Some(rows.ticket),
+            state: &rows.state, view: Some(&rows), offset: 0,
+        };
+        assert!(status.partial_empty(9));
+        assert!(!status.no_matches(9));
+        assert!(!status.partial_empty(10));
+        assert!(!PageStatus { query_generation: 3, ..status }.partial_empty(9));
+        assert!(!PageStatus { ticket: None, ..status }.partial_empty(9));
+        assert!(!PageStatus { offset: 100, ..status }.partial_empty(9));
+        for state in [LoadState::Loading, LoadState::Cancelled, LoadState::Complete,
+                      LoadState::Failed("read".into()), LoadState::Unknown] {
+            assert!(!PageStatus { state: &state, ..status }.partial_empty(9));
+            let changed = ViewSummary { state, ..rows.clone() };
+            assert!(!PageStatus { view: Some(&changed), ..status }.partial_empty(9));
+        }
+        for (total, count) in [(1, 1), (1, 0), (0, 1)] {
+            let changed = ViewSummary { total, rows: count, ..rows.clone() };
+            assert!(!PageStatus { view: Some(&changed), ..status }.partial_empty(9));
+        }
     }
     #[test]
     fn idle_surface_is_instruction_not_a_successful_empty_search() {

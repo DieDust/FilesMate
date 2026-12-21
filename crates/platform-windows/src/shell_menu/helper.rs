@@ -162,7 +162,7 @@ pub(super) fn run() -> i32 {
     let mut emit = |event: &Event| write_frame(event, &mut output, RESPONSE_LIMIT);
     while let Some(Incoming { request, control, commands }) = next.take() {
         let token = request.token;
-        let reusable = request.mode.can_reuse_worker();
+        let reusable = request.can_reuse_worker();
         let result = (|| {
             request.validate()?;
             apartment.as_ref().map_err(Clone::clone)?;
@@ -254,6 +254,7 @@ fn serve(
         emit(&Event::Ready(snapshot.clone()))?;
     }
     let mut chosen = None;
+    let mut host_selected = false;
     loop {
         if closed.load(Ordering::Acquire) {
             break;
@@ -268,6 +269,8 @@ fn serve(
                 break;
             }
             match command {
+                _ if host_selected && !matches!(command, Command::Close { .. }) =>
+                    return Err("Host selection cannot invoke another command".into()),
                 Command::Expand {node,..} => {
                     if request.mode!=Mode::Interactive || chosen.is_some(){return Err("Projected expansion is not admitted".into());}
                     menu.resume_projection()?;
@@ -281,7 +284,7 @@ fn serve(
                     menu.resume_projection()?;
                     let offset=menu.choose_projected(node)?;chosen=Some(offset);emit(&Event::Selected{token,offset,native_new_folder:false})?;
                 }
-                Command::Show { x, y, .. } => {
+                Command::Show { x, y, paste_label, .. } => {
                     if request.mode == Mode::Audit {
                         return Err("Audit mode rejects popup commands".into());
                     }
@@ -290,8 +293,12 @@ fn serve(
                     }
                     finish_packaged(&mut menu, &mut probe, &mut snapshot, emit)?;
                     menu.resume_projection()?;
-                    match menu.popup(x, y)? {
-                        Some(offset) => {
+                    match menu.popup(x, y, paste_label.as_deref())? {
+                        Some(super::native::PopupChoice::Host(action)) => {
+                            host_selected = true;
+                            emit(&Event::HostSelected { token, action })?;
+                        }
+                        Some(super::native::PopupChoice::Shell(offset)) => {
                             chosen = Some(offset);
                             let native_new_folder = menu.selected_is_new_folder(offset);
                             emit(&Event::Selected {

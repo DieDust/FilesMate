@@ -90,6 +90,12 @@ pub fn remote_copy_available(expected: u32) -> bool {
     format != 0 && sequence() == expected && unsafe { IsClipboardFormatAvailable(format) != 0 }
 }
 
+/// Only advertise file paste for a stable CF_HDROP offer. Reading paths and
+/// validating their preferred effect still happens at paste time.
+pub fn offered_file_sequence() -> Option<u32> {
+    let before = sequence();
+    (before != 0 && unsafe { IsClipboardFormatAvailable(15) != 0 } && sequence() == before).then_some(before)
+}
 pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }

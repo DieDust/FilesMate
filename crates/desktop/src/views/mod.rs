@@ -169,7 +169,7 @@ impl Browser {
           _=>{}
         }
     }
-    pub(super) fn prepare_view_geometry(&mut self, width: f32, cx: &mut Context<Self>) {
+    pub(super) fn prepare_view_geometry(&mut self, width: f32, focus_inline_name: bool, cx: &mut Context<Self>) {
         if self.tabs[self.active].navigation_frame.is_some() { return; }
         let view = self.active_folder_view(cx);
         let height = f32::from(
@@ -226,7 +226,8 @@ impl Browser {
         tab.discard_stale_restored_viewport();
         let saved=tab.restored_viewport.as_ref().map(|restore|(restore.index,restore.ratio));
         let place=tab.restored_viewport.as_ref().is_some_and(|restore|restore.needs_apply(geometry));
-        if tab.geometry != geometry || place {
+        let relayout = tab.geometry != geometry || place;
+        if relayout {
             let old = tab.geometry;
             let mut scroll = tab.scroll.0.borrow_mut();
             let offset = scroll.base_handle.offset();
@@ -260,7 +261,16 @@ impl Browser {
             tab.geometry = geometry;
             if let Some(restore)=&mut tab.restored_viewport {restore.applied(geometry);}
         }
-        self.reveal_focused_file();
+        // Starting an inline create hides the pinned alphabet rail. Restore the
+        // viewport first: that step clears deferred scrolls and can change the
+        // draft's band/column. Leave ordinary repaints under user control.
+        if self.inline_create_visible() {
+            if focus_inline_name || relayout {
+                self.reveal_view_source(self.count());
+            }
+        } else {
+            self.reveal_focused_file();
+        }
     }
     pub(super) fn view_columns(&self, cx: &App) -> columns::Layout {
         let p = &self.preferences.read(cx).prefs;
@@ -1425,9 +1435,9 @@ impl Browser {
         let current = t.navigation_frame.is_none();
         // Keep the empty state on the marquee surface so paste, context menu and drop
         // still work anywhere in an empty folder. Wait for the accepted generation.
-        let settled_empty = current && count == 0 && t.kind == crate::TabKind::Directory
-            && !self.inline_create_visible() && crate::host_search_page::status(t).no_matches(t.session.id);
-        let no_matches = settled_empty && (t.options.query.is_some() || !t.options.filter.is_empty());
+        let status = crate::host_search_page::status(t);
+        let blank = current && count == 0 && t.kind == crate::TabKind::Directory && !self.inline_create_visible();
+        let searching = t.options.query.is_some() || !t.options.filter.is_empty();
         let progress_marker=self.directory_progress_paint.clone();
         let interaction=if current&&crate::interaction_timing::enabled(){t.view.as_ref().map(|v|(v.ticket,v.revision,t.cache.contains_key(&t.top),t.cache.get(&t.top).is_some_and(|r|r.available&&r.entry.details.verification.verified())))}else{None};
         let projection=if current && fm_contracts::directory_timing::enabled(){t.view.as_ref().map(|v|(v.ticket,v.revision,t.total,t.session.directory.clone(),matches!(t.session.state,LoadState::Complete|LoadState::Empty),t.cache.contains_key(&t.top),t.cache.get(&t.top).is_some_and(|r|r.available&&r.entry.details.verification.verified()),t.session.state.clone(),std::time::Instant::now()))}else{None};
@@ -1466,16 +1476,16 @@ impl Browser {
                 });
             }).absolute().size_full())
             .child(list)
-            .when(settled_empty && !no_matches, |surface| {
+            .when(blank && !searching && status.no_matches(t.session.id), |surface| {
                 let theme = self.view_presentation_theme(cx);
                 let empty = t.view.as_ref().is_some_and(|v| matches!(v.state, fm_contracts::LoadState::Empty));
                 let hidden = !t.options.show_hidden && t.options.allowed_file_patterns.is_empty();
                 surface.child(crate::search_ui::empty_folder_message(&theme, empty, hidden, frame)
                     .absolute().size_full())
             })
-            .when(no_matches, |surface| {
+            .when(blank && searching, |surface| {
                 let theme = self.view_presentation_theme(cx);
-                surface.child(crate::search_ui::no_matches_message(&theme, frame, true, self.empty_filter_recovery(cx))
+                surface.child(crate::search_ui::folder_search_message(&theme, frame, status, self.empty_filter_recovery(cx))
                     .absolute().size_full())
             })
             .child(canvas({let owner=cx.weak_entity();move|bounds,window,cx|{

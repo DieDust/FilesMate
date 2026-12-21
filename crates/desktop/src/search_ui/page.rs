@@ -54,12 +54,41 @@ pub(crate) fn empty_folder_message(
     empty_message(theme, crate::ui_catalog::Glyph::Folder, title, hint, false, frame, true)
 }
 
-pub(crate) fn no_matches_message(
+pub(crate) fn folder_search_message(
+    theme: &ThemeSnapshot, frame: &semantic::Frame, status: PageStatus<'_>,
+    recovery: Option<(String, AnyElement)>,
+) -> Div {
+    use crate::ui_catalog::Glyph;
+    use fm_settings::localization::tr;
+    if status.no_matches(status.session) {
+        return no_matches_message(theme, frame, true, recovery);
+    }
+    if status.partial_empty(status.session) {
+        let hint = tr("搜索范围暂不完整");
+        let caption = recovery.as_ref().filter(|(summary, _)| !summary.is_empty())
+            .map_or_else(|| hint.to_owned(), |(summary, _)| format!("{hint} · {summary}"));
+        let message = empty_message(theme, Glyph::Info, tr("search.empty.partial"), &caption, false, frame, true);
+        return with_recovery(theme, message, recovery);
+    }
+    let (glyph, title, failure) = match status.state {
+        LoadState::Cancelled => (Glyph::Info, tr("搜索已停止"), false),
+        LoadState::Failed(_) => (Glyph::Info, tr("搜索暂不可用"), true),
+        LoadState::Partial(_) => (Glyph::Info, tr("搜索范围暂不完整"), false),
+        _ => (Glyph::Refresh, tr("正在搜索"), false),
+    };
+    empty_message(theme, glyph, title, "", failure, frame, true)
+}
+
+fn no_matches_message(
     theme: &ThemeSnapshot, frame: &semantic::Frame, local: bool, recovery: Option<(String, AnyElement)>,
 ) -> Div {
     use fm_settings::localization::tr;
-    let hint = recovery.as_ref().map_or_else(|| tr("试试其他关键词或减少筛选条件"), |(summary, _)| summary.as_str());
+    let hint = recovery.as_ref().filter(|(summary, _)| !summary.is_empty()).map_or_else(|| tr("试试其他关键词或减少筛选条件"), |(summary, _)| summary.as_str());
     let message = empty_message(theme, crate::ui_catalog::Glyph::Search, tr("没有匹配项"), hint, false, frame, local);
+    with_recovery(theme, message, recovery)
+}
+
+fn with_recovery(theme: &ThemeSnapshot, message: Div, recovery: Option<(String, AnyElement)>) -> Div {
     match recovery {
         Some((_, action)) => message.gap(px(ui_style::Metrics::new(theme).gap * 1.5))
             .child(div().max_w_full().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(action)),

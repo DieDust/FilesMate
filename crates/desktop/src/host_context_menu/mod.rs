@@ -813,6 +813,16 @@ impl Browser {
         cx.notify();
     }
 
+    fn native_properties(&mut self, session: u64, file: LocatedFile, cx: &mut Context<Self>) {
+        self.operations.update(cx, |hub, _| hub.shell.dismiss_feedback());
+        self.close_file_context(cx);
+        let request = SystemRequest {
+            schema: SYSTEM_COMMAND_SCHEMA, id: next(), session, origin: CommandOrigin::Menu,
+            command: SystemCommand::Properties, files: vec![file],
+        };
+        let owner = self.native_handle;
+        self.operations.update(cx, |hub, cx| hub.system(request, owner, cx));
+    }
     fn poll_location_shell(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(LocationMenu { target, screen, deadline }) = self.file_context.location_menu.clone() else { return false; };
         if !target.is_current(self, cx) {
@@ -851,6 +861,24 @@ impl Browser {
             self.close_file_context(cx);return true;
         }
         let phase=hub.shell.controller.phase().clone();
+        if let Some(action) = hub.shell.controller.selected_host_action() {
+            // Location and exact identity were re-checked above. Never reuse
+            // this selection as a shell offset or paste into a newer tab.
+            match action {
+                shell_menu::HostAction::Properties => self.native_properties(binding.ticket.session, target.file().clone(), cx),
+                shell_menu::HostAction::Paste { sequence } => {
+                    self.operations.update(cx, |hub, _| hub.shell.dismiss_feedback());
+                    self.close_file_context(cx);
+                    if let LocationMenuTarget::Background { ticket, directory } = target
+                        && self.ready_paste_target(cx) == Some((directory, ticket))
+                    {
+                        self.waiting_file_paste = None;
+                        self.paste_files_sequence(Some(sequence), 0, cx);
+                    }
+                }
+            }
+            return true;
+        }
         let selected_new_folder = hub.shell.controller.selected_is_new_folder();
         let reservation=hub.shell.reservation;
         if phase == Phase::AwaitingAuthorization
@@ -884,7 +912,9 @@ impl Browser {
         let result=match phase {
             Phase::Ready=>self.operations.update(cx,|hub,cx|{
                 if !hub.shell_available(){return Err(fm_settings::localization::tr("文件操作正在进行，未打开系统菜单。").into());}
-                hub.shell.controller.show(binding,screen.0,screen.1)?;
+                let label = matches!(target, LocationMenuTarget::Background { .. })
+                    .then(|| fm_settings::localization::tr("粘贴").to_owned());
+                hub.shell.controller.show_with_paste(binding, screen.0, screen.1, label)?;
                 hub.shell.requested();cx.notify();Ok(())
             }),
             Phase::AwaitingAuthorization=>match reservation {
@@ -1382,6 +1412,19 @@ impl Browser {
         let phase=self.operations.read(cx).shell.controller.phase().clone();
         let matches=self.operations.read(cx).shell.controller.binding()==self.file_context.binding;
         if matches && phase==Phase::AwaitingAuthorization {
+            if let Some(action) = self.operations.read(cx).shell.controller.selected_host_action() {
+                if action == shell_menu::HostAction::Properties && !current.selection_pending
+                    && !current.selected_unavailable && current.selected == 1
+                    && self.file_context_selection_matches(cx)
+                    && let [file] = self.file_context.files.as_slice()
+                    && self.operations.read(cx).shell.files.as_slice() == std::slice::from_ref(file)
+                {
+                    self.native_properties(current.binding.ticket.session, file.clone(), cx);
+                } else {
+                    self.close_file_context(cx);
+                }
+                return;
+            }
             let reservation=self.operations.read(cx).shell.reservation;
             match reservation {
                 None=>{

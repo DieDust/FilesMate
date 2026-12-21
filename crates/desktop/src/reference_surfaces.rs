@@ -103,6 +103,7 @@ impl Browser {
         cx: &mut Context<Self>) -> AnyElement {
         let t=self.theme.read(cx).clone();
         let horizontal = surface == Surface::Bar;
+        let grid = surface == Surface::Sidebar && self.preferences.read(cx).prefs.workspace.pinned_grid;
         let directory_item = !horizontal && item.is_some() && before.is_some();
         let prefs=self.preferences.clone();
         let owner=cx.entity().downgrade();
@@ -155,8 +156,12 @@ impl Browser {
         // Expanding flow space under the pointer repeatedly changed the hit target
         // and retargeted both reference surfaces while dragging.
         let measured=self.functionality.insertion.clone();
-        let (offset, moving) = self.functionality.insertion.borrow_mut().reorder_offset(code,
-            before.unwrap_or(0), Instant::now(), t.reduce_motion || t.animation_ms == 0);
+        // A vertical row offset would move a tile into another row. Keep the
+        // grid stationary and indicate the insertion point on the target.
+        let (offset, moving) = if grid { (0., false) } else {
+            self.functionality.insertion.borrow_mut().reorder_offset(code,
+                before.unwrap_or(0), Instant::now(), t.reduce_motion || t.animation_ms == 0)
+        };
         if moving { cx.notify(); }
         let lifted = before.is_some_and(|id| self.functionality.insertion.borrow().source_lifted(code, id));
         let painted=div().relative()
@@ -174,7 +179,7 @@ impl Browser {
         // direction glyphs and no wide panel covering the bookmark label.
         let metrics = crate::chrome_ui::metrics(&t);
         let target_radius = if horizontal { metrics.control_radius } else { metrics.row_radius };
-        let marker=feedback::marker(horizontal,metrics.control_height);
+        let marker=feedback::marker(horizontal || (grid && directory_item),metrics.control_height);
         let line=move|color|div().absolute().rounded(px(1.)).bg(rgb(color))
             .when(marker.vertical,|d|d.left_0().top(px(marker.inset)).bottom(px(marker.inset)).w(px(marker.thickness)))
             .when(!marker.vertical,|d|d.top_0().left(px(marker.inset)).right(px(marker.inset)).h(px(marker.thickness)));
@@ -207,6 +212,7 @@ impl Browser {
             .drag_over::<FileDrag>(move|s,d,_,cx|preview_style(s,file(d,cx),accent,muted))
             .drag_over::<ExternalPaths>(move|s,d,_,cx|preview_style(s,external(d,cx),accent,muted))
             .on_drag_move::<navigation::PinDrag>(move |event, window, cx| {
+                if grid { return; }
                 let drag = event.drag(cx);
                 let local = drag.source == source_window && drag.surface == surface;
                 let admitted = local && event.bounds.contains(&event.event.position)
@@ -353,9 +359,11 @@ impl Browser {
     }
 
     pub(crate) fn reference_icon(&self, pin: &fm_settings::Pin, cx: &mut Context<Self>) -> AnyElement {
+        self.reference_icon_sized(pin, crate::chrome_ui::ChromeRoles::SIDEBAR_ICON, cx)
+    }
+    pub(crate) fn reference_icon_sized(&self, pin: &fm_settings::Pin, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let directory = self.reference_directory_kind(pin, cx);
         let t = self.theme.read(cx);
-        let size = crate::chrome_ui::ChromeRoles::SIDEBAR_ICON;
         if let Some((file, directory)) = pin.location().zip(directory) {
             let name = file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy();
             crate::ui_icons::file_icon(&name, directory, size).into_any_element()

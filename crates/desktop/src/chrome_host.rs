@@ -157,7 +157,12 @@ impl Browser {
                 s.approved_chrome.current_breadcrumb = None;
                 s.approved_chrome.popup = None;
                 s.approved_chrome.commands = None;
-                if let Some(focus) = s.approved_chrome.return_focus.take().filter(|_|restore_focus) {
+                let return_focus = s.approved_chrome.return_focus.take();
+                if current_main == Some("search-scope-menu") && matches!(event, MenuEvent::Invoke(_))
+                    && s.tabs[s.active].kind == crate::TabKind::Directory {
+                    s.restore_list_focus = false;
+                    w.focus(&s.query_input.read(cx).focus);
+                } else if let Some(focus) = return_focus.filter(|_|restore_focus) {
                     w.focus(&focus);
                 }
                 if let MenuEvent::Invoke(id) = event {

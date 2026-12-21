@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub(super) struct OperationFocus {
     operation: u64,
     ticket: Ticket,
+    query_generation: u64,
     root: LocatedFile,
     path: PathBuf,
     selection: Cancel,
@@ -22,6 +23,7 @@ impl OperationFocus {
         Some(Self {
             operation: request.captured.id,
             ticket: tab.directory_ticket?,
+            query_generation: tab.query_generation,
             root: tab.root_file.clone()?,
             path: request.captured.target.path.join(name),
             selection: tab.source_intent.clone(),
@@ -35,8 +37,9 @@ impl OperationFocus {
 }
 
 pub(super) fn ordinary(tab: &Tab) -> bool {
-    tab.kind == TabKind::Directory && tab.query_generation == 0
-        && tab.options.query.is_none() && tab.options.search.is_none()
+    // Sorting, grouping and toggling hidden files also advance the query lane.
+    // The options identify a search. The generation only identifies its projection.
+    tab.kind == TabKind::Directory && tab.options.query.is_none() && tab.options.search.is_none()
 }
 
 impl Browser {
@@ -46,6 +49,7 @@ impl Browser {
         let pending = self.workspace_policy.pending_operation_focus.as_ref()?;
         let tab = &self.tabs[self.active];
         if pending.rename_from.as_ref() != Some(file) || tab.directory_ticket != Some(pending.ticket)
+            || tab.query_generation != pending.query_generation
             || pending.selection.is_cancelled() || !tab.directory_projection_current() {
             return None;
         }
@@ -62,6 +66,7 @@ impl Browser {
         let Some(mut pending) = self.workspace_policy.pending_operation_focus.take() else { return; };
         let tab = &self.tabs[self.active];
         if pending.selection.is_cancelled() || tab.directory_ticket != Some(pending.ticket)
+            || tab.query_generation != pending.query_generation
             || tab.root_file.as_ref() != Some(&pending.root) || !ordinary(tab) {
             return;
         }
@@ -94,7 +99,7 @@ impl Browser {
     pub(super) fn queue_file_focus(&mut self, ticket: Ticket, file: LocatedFile, selection: Cancel,
         cx: &mut Context<Self>) -> bool
     {
-        let focus = FileFocus::new(file, selection, None);
+        let focus = FileFocus::new(file, selection, None).for_projection(self.tabs[self.active].query_generation);
         if self.send_directory_command(DirectoryCommand::FocusFile { ticket, focus: focus.clone() }, cx).is_err() {
             return false;
         }
@@ -109,7 +114,7 @@ impl Browser {
     pub(super) fn reveal_focused_file(&mut self) {
         let tab = &mut self.tabs[self.active];
         let Some((ticket, focus)) = tab.pending_file_reveal.as_ref() else { return; };
-        if !focus.is_live() || tab.directory_ticket != Some(*ticket) || !ordinary(tab) {
+        if !focus.accepts_projection(tab.query_generation) || tab.directory_ticket != Some(*ticket) || !ordinary(tab) {
             tab.pending_file_reveal = None;
             return;
         }

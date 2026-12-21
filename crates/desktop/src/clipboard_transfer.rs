@@ -47,7 +47,15 @@ fn retry_delay(error: &std::io::Error, attempt: usize) -> Option<Duration> {
 fn clipboard_error(e: std::io::Error) -> String {
     if e.raw_os_error() == Some(5) {
         format!("{} ({e})", tr("operation.clipboard_busy"))
-    } else { e.to_string() }
+    } else {
+        let message = e.to_string();
+        match message.as_str() {
+            "剪贴板包含多种操作或不支持的链接；未粘贴。请重新选择复制或剪切后重试" => tr("operation.clipboard_effect_conflict").into(),
+            "剪贴板操作信息不完整，未执行粘贴，请重新复制或剪切。" |
+            "剪贴板操作信息暂时无法读取，未执行粘贴，请重新复制或剪切。" => tr("operation.clipboard_effect_missing").into(),
+            _ => message,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

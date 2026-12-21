@@ -343,6 +343,8 @@ pub(crate) fn arm_pane(drag: workspace_host::PaneTitleDrag, label: String, kind:
 {
     ensure_registry(cx);
     let owner = drag.owner().entity_id();
+    let show_icon = drag.owner().upgrade().is_some_and(|owner|
+        owner.read(cx).preferences.read(cx).prefs.workspace.show_tab_icons);
     let weak_overlay = Rc::downgrade(overlay);
     let registry = cx.global_mut::<Registry>();
     registry.armed = None;
@@ -350,6 +352,7 @@ pub(crate) fn arm_pane(drag: workspace_host::PaneTitleDrag, label: String, kind:
     let native_input = native_mouse_down();
     let native = host_search::native_window_handle(w);
     let preview = navigation::TabDragPreview {
+        show_icon,
         label, kind, drive_letter: None, active: true, width: 192., show_separator: false, theme,
         pick_x: f32::from(pick.x).clamp(12., 124.), pick_y: f32::from(pick.y), overlay: None,
     };
@@ -369,6 +372,8 @@ pub(crate) fn arm_folder_tab(
 ) {
     ensure_registry(cx);
     let owner = drag.owner().entity_id();
+    let show_icon = drag.owner().upgrade().is_some_and(|owner|
+        owner.read(cx).preferences.read(cx).prefs.workspace.show_tab_icons);
     let weak_overlay = Rc::downgrade(overlay);
     {
         let registry = cx.global_mut::<Registry>();
@@ -380,6 +385,7 @@ pub(crate) fn arm_folder_tab(
     let native_input = native_mouse_down();
     let native = host_search::native_window_handle(w);
     let preview = navigation::TabDragPreview {
+        show_icon,
         label,
         kind: TabKind::Directory,
         drive_letter: None,

@@ -28,7 +28,7 @@ fn fixture(s:&Sample)->(Catalog,HashMap<u64,Panel>,Reads,RowId,Entry) {
         browse_ready: None,
         first_content_notified: false,
         disclosure:None,
-        cache_epoch: 1,metadata:Default::default(),scan_epoch:1,sort_waiting:false,
+        cache_epoch: 1,metadata:Default::default(),empty_check:None,scan_epoch:1,sort_waiting:false,
         ticket:Ticket{session:1,lane:Lane::Directory,generation:1},root,path:s.base.join("root"),reply,cancel:Cancel::default(),options:ViewOptions::default(),revision:1,selection_revision:0,memory_revision:0,refresh_revision:0,recent_pages:Default::default(),query_generation:0,anchor:None,index:0,dirty:false,page_preempt_spent:Arc::new(AtomicBool::new(false)),projection_dirty:false,projected_total:1,unknown:0,running:true,state:LoadState::Loading,issues:0,preview_changed:false,last_publish:Instant::now(),publish_urgent:false,pending:None,primary:None,dead:false,exhaustive:false,restore:None,task_error:None,inflight:HashMap::new(),reuse_expansion:false,first_structure:false,watch_recursive:false,presentation_visible:true,foreground_view_sent:false,has_cached_content:false,coalescing:false,publication_budget:Default::default(),last_scan_progress:Instant::now(),coverage:Default::default(),lease_coverage:Default::default(),provisional:None,provisional_active:false,provisional_publish_pending:false,provisional_watch_generation:None};
     let reads=Reads {browse_ready:None,alphabet:Default::default(),resolution:Default::default(),pool:IoPool::new(),opens:HashMap::new(),provisional_opens:HashMap::new(),waiting:Default::default(),lease:Arc::new(CacheLease::open(&s.base.join("cache")).unwrap()),cache:s.base.join("cache"),next_stage:0};
     (c,HashMap::from([(1,p)]),reads,row.id,row.entry)

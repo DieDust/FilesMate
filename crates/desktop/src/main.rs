@@ -414,7 +414,7 @@ impl OperationHub {
         let errors=if matches!(report.command,FileCommand::Recycle) {
             operation_feedback_model::recycle_error_details(&report).join(" · ")
         } else { report.items.iter().filter_map(|r|match &r.state {ItemState::Failed(e)|ItemState::OutcomeUnknown(e)=>Some(e.as_str()),_=>None}).take(3).collect::<Vec<_>>().join(" · ") };
-        self.message=fm_settings::localization::format("完成 {complete} / {} · 跳过 {skipped} · 取消 {cancelled} · 可撤销 {}{}", &[("complete", format!("{}", complete)), ("0", format!("{}", report.items.len())), ("skipped", format!("{}", skipped)), ("cancelled", format!("{}", cancelled)), ("1", format!("{}", report.undo_depth)), ("2", format!("{}", if errors.is_empty(){String::new()}else{format!(" · {errors}")}))]);
+        self.message=fm_settings::localization::format("完成 {complete} / {} · 跳过 {skipped} · 取消 {cancelled} · 可撤销 {}{}", &[("complete", format!("{}", complete)), ("0", format!("{}", report.items.len())), ("skipped", format!("{}", skipped)), ("cancelled", format!("{}", cancelled)), ("1", format!("{}", report.undo_depth)), ("2", format!("{}", if errors.is_empty(){String::new()}else{format!(" · {}", operation_feedback_model::display_file_errors(&errors))}))]);
         let attention=self.operation_effects.as_ref().filter(|e|e.operation==report.operation).map(|e|e.attention.iter().filter(|notice|!errors.contains(notice.as_str())
             && !operation_feedback_model::recycle_attention_is_localized(&report,notice)).cloned().collect::<Vec<_>>().join(" · ")).unwrap_or_default();
         // Admission failures can have no new durable history row.
@@ -1622,6 +1622,22 @@ impl Browser {
                         let effective = crate::search_order_bridge::read_effective(p);
                         s.search_panel.update(cx, |panel,cx| panel.accept_app_query(saved, include, effective, cx));
                     }
+                    if s.is_primary && !remember {
+                        let tab = &s.tabs[s.active];
+                        let panel = s.search_panel.read(cx);
+                        if tab.kind != TabKind::Directory || tab.sleeping || tab.unavailable
+                            || s.session_closing.is_some() || s.advanced_search
+                            || panel.folder_preview_session() != Some(tab.session.id)
+                            || std::path::Path::new(&saved.directory) != tab.session.directory
+                            || panel.snapshot(cx) != *saved {
+                            return;
+                        }
+                        if saved.query.text.trim().is_empty() && !saved.query.has_conditions()
+                            && saved.category_id == "All" {
+                            if tab.options.query.is_some() { s.clear_search(cx); }
+                            return;
+                        }
+                    }
                     if s.is_primary && s.listing_filter_active(cx) {
                         s.request_instant_main_filter(saved.clone(),cx);
                     } else {
@@ -2387,6 +2403,9 @@ impl Browser {
         self.sync_preview_navigation(cx);
     }
     fn refresh_active(&mut self, cx: &mut Context<Self>) {
+        if self.tabs[self.active].kind == TabKind::Directory {
+            self.refresh_initialized_drives(cx);
+        }
         if self.tabs[self.active].kind==TabKind::Space { self.refresh_space(cx);return; }
         if self.tabs[self.active].kind == TabKind::Search {
             if let Some(body) = self.body_results(cx) {
@@ -2551,7 +2570,8 @@ impl Browser {
                     .map(|saved| fm_application::FocusViewport {
                         root: saved.root.clone(), anchor: saved.anchor.clone(), top: saved.top,
                     });
-                let focus = fm_application::FileFocus::new(child.clone(), t.source_intent.clone(), viewport);
+                let focus = fm_application::FileFocus::new(child.clone(), t.source_intent.clone(), viewport)
+                    .for_projection(t.query_generation);
                 t.pending_file_reveal = Some((ticket, focus.clone()));
                 t.sibling_restore = Some((ticket, child));
                 pending.focus = Some(focus);
@@ -4102,10 +4122,23 @@ impl Browser {
                         directory_marquee::feedback::fresh_window(t.top,DIRECTORY_PAGE,DIRECTORY_UI_PAGES),
                         incoming,|index|t.cache.contains_key(&index));
                     t.scan_progress.view(&v);
+                    let check_drive = active_session == Some(t.session.id) && t.kind == TabKind::Directory
+                        && matches!(v.state, LoadState::Complete | LoadState::Empty)
+                        && t.view.as_ref().is_none_or(|old| old.ticket != v.ticket || old.state != v.state);
+                    let drive_error = match &v.state {
+                        LoadState::Failed(reason) if active_session == Some(t.session.id) && t.kind == TabKind::Directory
+                            && t.options.query.is_none() && t.options.filter.is_empty() =>
+                            Some((t.session.directory.clone(), reason.clone())),
+                        _ => None,
+                    };
                     let prepare_menu = active_session == Some(t.session.id) && selection_epoch_changed;
                     t.view = Some(v);
                     let owner = t.session.id;
                     let cached_after=t.cache.len();
+                    if let Some((path, reason)) = drive_error {
+                        self.drive_directory_failed(&path, &reason, cx);
+                    }
+                    if check_drive { self.retry_disconnected_drives(true, cx); }
                     self.confirm_search_page_view(owner, cx);
                     if prepare_menu {
                         self.prepare_file_context_for_selection(cx);
@@ -4230,6 +4263,11 @@ impl Browser {
                     );
                     t.pending_pages.clear();
                     t.pending_pages_since = None;
+                    if active_session == Some(t.session.id) && t.kind == TabKind::Directory
+                        && t.options.query.is_none() && t.options.filter.is_empty() {
+                        let path = t.session.directory.clone();
+                        self.drive_directory_failed(&path, &message, cx);
+                    }
                     dirty = true;
                 }
                 _ => {}
@@ -4605,8 +4643,7 @@ impl Browser {
                 SearchScope::Subtree => fm_settings::SearchScope::Subtree,
                 SearchScope::Global => fm_settings::SearchScope::Global,
             };
-            // Scope is an editor draft. Keep the displayed directory/actor scope
-            // and the original input buffer until Search/Enter submits it.
+            // Local scopes preview in place. Opening a global tab remains explicit.
             self.search_panel.update(cx, |panel, cx| panel.context(preference_scope, &path, cx));
             self.stash_search_draft(cx);
             cx.notify();
@@ -6479,7 +6516,8 @@ impl Render for Browser {
                 }
             }
         }
-        if std::mem::take(&mut self.workspace_policy.focus_inline_rename) {
+        let focus_inline_name = std::mem::take(&mut self.workspace_policy.focus_inline_rename);
+        if focus_inline_name {
             w.focus(&self.name_input.read(cx).focus);
         }
 
@@ -6575,9 +6613,15 @@ impl Render for Browser {
         let page_search = self.tabs[self.active].kind == TabKind::Search;
         // The disclosure owns editor visibility; accepted queries and drafts survive folding it.
         let local_search = self.tabs[self.active].kind == TabKind::Directory && self.advanced_search;
-        let active_search = (!self.is_primary && self.quick_presentation.interactive()) || local_search || self.listing_filter_active(cx);
+        let tab = &self.tabs[self.active];
+        let folder_field = (self.is_primary && tab.kind == TabKind::Directory
+            && !self.advanced_search && !tab.sleeping && !tab.unavailable && self.session_closing.is_none())
+            .then_some(tab.session.id);
+        let active_search = (!self.is_primary && self.quick_presentation.interactive())
+            || local_search || folder_field.is_some() || self.listing_filter_active(cx);
         let query_busy = self.tabs[self.active].session.state == LoadState::Loading;
         self.search_panel.update(cx, |panel, cx| {
+            panel.bind_folder_field(folder_field, cx);
             panel.set_active(active_search, cx);
             panel.busy(query_busy, cx);
         });
@@ -6605,7 +6649,7 @@ impl Render for Browser {
         let content_width = (panel_width - content_sidebar - 12. - alphabet_lane_width
             - if workspace_host::panel_mode(self) { 0. } else { workspace_host::inspector_footprint(self,w,cx) }
             - if page_search { t.gap * 3. } else { 0. }).max(96.);
-        self.prepare_view_geometry(content_width, cx);
+        self.prepare_view_geometry(content_width, focus_inline_name, cx);
         let tab = &self.tabs[self.active];
         let count = self.count();
         let state = fm_settings::localization::format("{} 项 · 已选择 {}{}", &[("0", format!("{}", if tab.options.query.is_some() { tab.total } else { count })), ("1", format!("{}", tab.view.as_ref().map(|v| v.selected).unwrap_or(0))), ("2", format!("{}", match &tab.session.state {
@@ -6654,6 +6698,7 @@ impl Render for Browser {
         let tab_plan = chrome_ui::adaptive_tab_plan(viewport_width,
             if has_window_controls { 108. } else { 0. }, tab_metrics.control_height + tab_metrics.gap);
         let title_limit = self.preferences.read(cx).prefs.workspace.tab_title_limit;
+        let show_tab_icons = self.preferences.read(cx).prefs.workspace.show_tab_icons;
         let mut tab_font = chrome_ui::tab_caption_font(&t);
         // Size for the selected weight up front so switching never resizes a title.
         tab_font.weight = FontWeight::MEDIUM;
@@ -6678,14 +6723,14 @@ impl Render for Browser {
             let width = if let Some((_, position, _, field_width)) = editing.as_ref().filter(|(at, ..)| *at == index) {
                 let siblings = pane_titles.iter().enumerate().filter(|(pane, _)| pane != position)
                     .map(|(_, caption)| caption.width).sum::<f32>();
-                chrome_ui::tab_caption_width(*field_width) + 28. + siblings
+                chrome_ui::tab_caption_width(*field_width, show_tab_icons) + 28. + siblings
             } else if pane_titles.is_empty() {
-                chrome_ui::tab_caption_width(measure(&display))
+                chrome_ui::tab_caption_width(measure(&display), show_tab_icons)
             } else {
                 label = pane_labels.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" · ");
                 let segments = pane_titles.iter().map(|caption| caption.width).sum::<f32>();
                 let pin = if tab.top_pinned { chrome_ui::ChromeRoles::TAB_CLOSE_SLOT } else { 0. };
-                segments + 50. + pin + (pane_titles.len().saturating_sub(1) as f32 * 3.)
+                segments + 26. + chrome_ui::tab_icon_advance(show_tab_icons) + pin + (pane_titles.len().saturating_sub(1) as f32 * 3.)
             };
             (label, display, pane_labels, pane_titles, width)
         }).collect::<Vec<_>>();
@@ -6749,7 +6794,7 @@ impl Render for Browser {
                         let drag_preview = navigation::TabDragPreview {
                             label: if pane_titles.is_empty() { display.clone() } else {
                                 pane_titles.iter().map(|caption| caption.text.as_str()).collect::<Vec<_>>().join(" · ")
-                            }, kind: tab.kind, drive_letter, active, width: tab_width,
+                            }, kind: tab.kind, drive_letter, show_icon: show_tab_icons, active, width: tab_width,
                             show_separator: i + 1 != self.active, theme: t.clone(),pick_x:0.,
                             #[cfg(windows)]
                             pick_y: 0.,
@@ -6766,12 +6811,12 @@ impl Render for Browser {
                         } else {
                             tab_divider.clone().with_lift(self.approved_chrome.tab_turn.lift(tab_session, tab_motion_at))
                         };
-                        let icon = if pane_labels.is_empty() {
+                        let icon = show_tab_icons.then(|| if pane_labels.is_empty() {
                             navigation::tab_icon_slot(tab.kind, drive_letter, &t)
                         } else {
                             chrome_ui::Icon::PaneLayout(tab.panes.model.geometry.layout.diagram())
                                 .render(&t, 14., if active { t.accent } else { t.muted }).into_any_element()
-                        };
+                        });
                         let pinned = advanced_tabs && tab.top_pinned;
                         let close = if pinned {
                             div().size(px(chrome_ui::ChromeRoles::TAB_CLOSE_SLOT)).flex_shrink_0()
@@ -8293,6 +8338,11 @@ fn open_browser(
                     }).detach();
                 }
                 if search { s.observe_quick_activation(window, cx); }
+                else {
+                    cx.observe_window_activation(window, |browser, window, cx| {
+                        if window.is_window_active() { browser.retry_disconnected_drives(false, cx); }
+                    }).detach();
+                }
             });
             entity
         },

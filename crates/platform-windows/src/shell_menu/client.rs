@@ -279,6 +279,9 @@ impl Session {
         self.rx.try_recv()
     }
     pub fn show(&self, x: i32, y: i32) -> Result<(), String> {
+        self.show_with_paste(x, y, None)
+    }
+    pub fn show_with_paste(&self, x: i32, y: i32, paste_label: Option<String>) -> Result<(), String> {
         if self.mode == Mode::Audit {
             return Err("Audit cannot display native menus".into());
         }
@@ -289,7 +292,7 @@ impl Session {
         // Call from the foreground UI input handler, never a background auto-popup.
         if unsafe { AllowSetForegroundWindow(pid) }.is_err() { let _ = unsafe { AllowSetForegroundWindow(u32::MAX) }; }
         // Best-effort foreground grant: do not fail native menu popup if Windows denies transfer.
-        self.submit(Command::Show { token: self.token, x, y })
+        self.submit(Command::Show { token: self.token, x, y, paste_label })
     }
     /// A user chose one entry from this exact constructed menu snapshot.
     pub fn choose(&self,index:u32,x:i32,y:i32)->Result<(),String>{
@@ -636,6 +639,14 @@ impl Worker {
                         Event::Expanded {..} | Event::ExpansionFailed {..} => {
                             deadline = Instant::now() + Duration::from_secs(120);
                         }
+                        Event::HostSelected { .. } => {
+                            if !popup_requested || selected.is_some() {
+                                return Err("Unexpected native host action".into());
+                            }
+                            // This worker may only be dismissed, never authorized.
+                            ready = false;
+                            deadline = Instant::now() + Duration::from_secs(30);
+                        }
                         Event::Selected { offset, .. } => {
                             selected = Some(*offset);
                             deadline = Instant::now() + Duration::from_secs(30);
@@ -647,7 +658,7 @@ impl Worker {
                         }
                     }
                     let closed = matches!(event, Event::Closed { .. });
-                    if closed && request.mode.can_reuse_worker() {
+                    if closed && request.can_reuse_worker() {
                         // The receipt comes after the old menu and its identity leases are gone.
                         let _ = work.publish(event);
                         let normal_close = closing.is_some()

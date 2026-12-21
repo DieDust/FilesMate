@@ -90,6 +90,8 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("启动与主页", "启动 啟動 起動 主页 首页 startup launch home", Category::General, "settings-startup", None),
     ("指定文件夹", "启动目录 启动文件夹 啟動資料夾 startup directory specific folder", Category::General, STARTUP_OPENING_REVEAL, Some(53402)),
     ("ui.scale.title", "缩放 应用缩放 显示比例 scale display zoom", Category::Appearance, APPLICATION_SCALE, Some(58760)),
+    ("workspace.tabs.show_icons", "标签页图标 标签页logo 隐藏图标 文件夹图标 分頁圖示 タブのアイコン show tab icons hide tab icons tab logo", Category::General, "settings-tab-icons", Some(53422)),
+    ("workspace.sidebar.pinned_grid", "侧栏 已固定 横排 横向排列 网格 平铺 側欄 釘選 橫向排列 ピン留め グリッド 横に並べる pinned grid horizontal pins sidebar arc", Category::General, "settings-pinned-grid", Some(53421)),
     ("workspace.tabs.wheel_switch", "滚轮 捲動 切换 标签页 タブ ホイール scroll mouse wheel switch tabs", Category::General, "settings-tab-wheel", Some(53418)),
     ("opening.blank_parent", "空白 双击 上一级 上層 上の階層 余白 double click blank parent folder", Category::Files, "settings-blank-parent", Some(53438)),
     ("搜索结果排序", "类型 优先级 扩展名 副檔名 拡張子 sort type priority extension", Category::SearchIndex, SEARCH_RESULT_ORDER, Some(87628)),
@@ -508,6 +510,20 @@ mod tests {
             assert_eq!(results(query)[0].destination, Destination {
                 category: Category::Diagnostics, card: Some("diagnostics-backup"), control: Some(913_220),
             }, "{query}");
+        }
+    }
+
+    #[test]
+    fn tab_icon_and_pin_layout_queries_target_their_own_controls() {
+        for (queries, card, control) in [
+            (["标签页图标", "分頁圖示", "tab icons", "タブのアイコン"], "settings-tab-icons", 53422),
+            (["横排", "橫向排列", "pinned grid", "横に並べる"], "settings-pinned-grid", 53421),
+        ] {
+            for query in queries {
+                assert_eq!(results(query)[0].destination, Destination {
+                    category: Category::General, card: Some(card), control: Some(control),
+                }, "{query}");
+            }
         }
     }
 

@@ -43,6 +43,7 @@ impl FolderTabDrag {
 pub(super) struct Preview {
     pub title: String,
     pub pinned: bool,
+    pub show_icon: bool,
     pub width: f32,
     pub theme: ThemeSnapshot,
 }
@@ -55,7 +56,7 @@ struct LivePreview {
 
 impl Render for LivePreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tab_face(&self.preview.theme, self.preview.pinned, true, self.preview.title.clone())
+        tab_face(&self.preview.theme, self.preview.pinned, self.preview.show_icon, true, self.preview.title.clone())
             .w(px(self.preview.width))
             .h(px(crate::chrome_ui::metrics(&self.preview.theme).control_height - 6.))
             .bg(ui_style::surface(&self.preview.theme, self.preview.theme.panel))

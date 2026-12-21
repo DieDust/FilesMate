@@ -393,6 +393,9 @@ mod sorting {
         fn next(&mut self) -> io::Result<Option<Entry>> {
             self.line.clear();
             if self.reader.read_line(&mut self.line)? == 0 { return Ok(None); }
+            if !self.line.ends_with('\n') {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete search result record"));
+            }
             Ok(Some(serde_json::from_str(&self.line)?))
         }
     }
@@ -401,9 +404,17 @@ mod sorting {
         cursor: usize,
         entry: Entry,
         order: &'a NativeEntryOrder,
+        key: fm_index::NativeStorageKey,
+    }
+    impl<'a> Head<'a> {
+        fn new(cursor: usize, order: &'a NativeEntryOrder, entry: Entry) -> Self {
+            Self { cursor, order, key: order.storage_key(&entry), entry }
+        }
     }
     impl Ord for Head<'_> {
-        fn cmp(&self, other: &Self) -> Ordering { self.order.compare_for_storage(&other.entry, &self.entry) }
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.order.compare_storage_keys(&other.entry, &other.key, &self.entry, &self.key)
+        }
     }
     impl PartialOrd for Head<'_> {
         fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
@@ -433,7 +444,7 @@ mod sorting {
             check_active(cancel)?;
             let mut source = Cursor { reader: BufReader::new(std::fs::File::open(path)?), line: String::new() };
             if let Some(entry) = source.next()? {
-                heads.push(Head { cursor, order, entry });
+                heads.push(Head::new(cursor, order, entry));
             }
             cursors.push(source);
         }
@@ -441,26 +452,28 @@ mod sorting {
         let mut offsets = Vec::new();
         let mut len = 0;
         let mut position = 0;
-        let mut buffer = Vec::new();
         let mut digest = Sha256::new();
         let mut names = (checkpoints && order.name_direction().is_some()).then(name_order::Builder::default);
         let mut previous = None;
-        while let Some(head) = heads.pop() {
+        while let Some(mut head) = heads.peek_mut() {
             check_active(cancel)?;
             if checkpoints && len % CHECKPOINT == 0 { offsets.push(position); }
-            buffer.clear();
-            serde_json::to_writer(&mut buffer, &head.entry)?;
-            buffer.push(b'\n');
-            writer.write_all(&buffer)?;
-            if checkpoints { digest.update(&buffer); }
-            position += buffer.len() as u64;
+            // Each cursor holds exactly one decoded head and its original
+            // newline-terminated record. Forward those bytes before advancing.
+            let cursor = head.cursor;
+            let record = cursors[cursor].line.as_bytes();
+            writer.write_all(record)?;
+            if checkpoints { digest.update(record); }
+            position += record.len() as u64;
             len += 1;
+            // Replacing the minimum repairs the heap once instead of twice.
+            let emitted = match cursors[cursor].next()? {
+                Some(next) => std::mem::replace(&mut *head, Head::new(cursor, order, next)),
+                None => std::collections::binary_heap::PeekMut::pop(head),
+            };
             if let Some(names) = &mut names {
-                names.push(&head.entry, previous.as_ref(), order);
-                previous = Some(head.entry);
-            }
-            if let Some(entry) = cursors[head.cursor].next()? {
-                heads.push(Head { cursor: head.cursor, order, entry });
+                names.push(&emitted.entry, previous.as_ref(), order);
+                previous = Some(emitted.entry);
             }
         }
         writer.flush()?;
@@ -477,6 +490,37 @@ mod tests {
     use fm_contracts::{Cancel, EntryGrouping, FileId, SearchSnapshot, ViewOptions};
     use fm_directory::alphabet_jump::Scope;
     use fm_query::conditions::SearchQuery;
+
+    #[test]
+    fn cached_merge_keys_preserve_non_name_order_and_ties() {
+        let query = SearchQuery { text: "report".into(), ..Default::default() };
+        let mut search = SearchSnapshot::default();
+        search.sort = "size".into();
+        search.descending = true;
+        search.ranking.smart_enabled = true;
+        let options = ViewOptions { search: Some(search), grouping: EntryGrouping::Mixed, ..Default::default() };
+        let order = fm_index::native_entry_order(&options, &query).unwrap();
+        let mut sorter = Sorter::new(&order);
+        let mut entries = Vec::new();
+        for i in 0u64..8217 {
+            let name = ["Report2.md", "Report10.md", "資料.md"][(i % 3) as usize];
+            let entry = Entry {
+                file: LocatedFile { id: FileId { volume: 7, object: i },
+                    path: format!(r"C:\資料\{i}\{name}").into() },
+                name: name.into(), is_dir: false, is_link: false, size: i % 17,
+                modified_ms: 0, details: Default::default(),
+            };
+            sorter.push(entry.clone()).unwrap();
+            entries.push(entry);
+        }
+        entries.sort_by(|a, b| order.compare(a, b));
+        let rows = sorter.finish(&Cancel::default()).unwrap();
+        assert_eq!(rows.len(), entries.len());
+        for (page, expected) in entries.chunks(97).enumerate() {
+            let got = rows.page(page * 97, 97).unwrap();
+            assert!(got.iter().map(|row| &row.entry).eq(expected.iter()));
+        }
+    }
 
     #[test]
     fn cached_name_keys_match_the_merge_order_across_runs_and_ties() {

@@ -250,7 +250,7 @@ impl Surface {
         }
         let mut bitmap: Bitmap = unsafe { std::mem::zeroed() };
         if unsafe { GetObjectW(info.color, size_of::<Bitmap>() as i32, &mut bitmap) } == 0
-            || bitmap.bits != 32 || bitmap.width != bitmap.height
+            || bitmap.width != bitmap.height
             || !(i32::from(edge)..=i32::from(MAX_EDGE)).contains(&bitmap.width)
         {
             return None;
@@ -259,10 +259,35 @@ impl Surface {
         let mut data = vec![0; width * width * 4];
         let mut layout = BitmapInfo::bgra(width as u16);
         if unsafe { GetDIBits(self.dc, info.color, 0, width as u32, data.as_mut_ptr(), &mut layout, 0) }
-            != width as i32 || data.chunks_exact(4).all(|pixel| pixel[3] == 0)
+            != width as i32
         {
-            // Older masked HICONs have no authored alpha plane.
             return None;
+        }
+        if bitmap.bits != 32 || data.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+            // Indexed icons can have nonzero palette entries underneath their AND
+            // mask. Drawing onto two mattes interprets those pixels as XOR. Read
+            // the mask directly so the hidden colors never enter the resampler.
+            let mut mask: Bitmap = unsafe { std::mem::zeroed() };
+            if info.mask.is_null()
+                || unsafe { GetObjectW(info.mask, size_of::<Bitmap>() as i32, &mut mask) } == 0
+                || mask.bits != 1 || mask.width != bitmap.width || mask.height != bitmap.height
+            {
+                return None;
+            }
+            let mut coverage = vec![0; data.len()];
+            let mut layout = BitmapInfo::bgra(width as u16);
+            if unsafe { GetDIBits(self.dc, info.mask, 0, width as u32, coverage.as_mut_ptr(), &mut layout, 0) }
+                != width as i32
+            {
+                return None;
+            }
+            for (pixel, mask) in data.chunks_exact_mut(4).zip(coverage.chunks_exact(4)) {
+                if mask[0] == 0 {
+                    pixel[3] = 255;
+                } else {
+                    pixel.fill(0);
+                }
+            }
         }
         let (_, _, mut pixels) = resample_bgra(&data, width, width, edge as usize)?;
         for pixel in pixels.chunks_exact_mut(4).filter(|pixel| pixel[3] == 0) {
@@ -339,6 +364,40 @@ fn extract_frame(key: &IconKey) -> io::Result<(Pixels, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indexed_icon_uses_and_mask_even_with_color_under_transparent_pixels() {
+        // Synthetic 4-bit icon. A masked pixel with a nonzero palette index
+        // produces XOR on a GDI surface, but must not discard the whole icon.
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateIconFromResourceEx(data: *mut u8, len: u32, icon: i32, version: u32,
+                width: i32, height: i32, flags: u32) -> Handle;
+        }
+        let mut dib = vec![0u8; 40 + 16 * 4 + 16 * 8 + 16 * 4];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&16i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&32i32.to_le_bytes()); // color and mask
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&4u16.to_le_bytes());
+        dib[44..48].copy_from_slice(&[255, 255, 255, 0]);
+        dib[48..52].copy_from_slice(&[0, 0, 255, 0]);
+        for y in 0..16 {
+            let row = 104 + 8 * y;
+            dib[row..row + 4].fill(0x11);
+            dib[row + 4..row + 8].fill(0x22);
+            dib[232 + y * 4] = 0xff;
+        }
+        let raw = unsafe { CreateIconFromResourceEx(dib.as_mut_ptr(), dib.len() as u32, 1, 0x30000, 16, 16, 0) };
+        assert!(!raw.is_null());
+        let icon = Icon(raw);
+        let surface = Surface::new(16).unwrap();
+        let rgba = surface.color_bitmap(&icon, 16).expect("indexed icon with a mask");
+        for row in rgba.chunks_exact(16 * 4) {
+            assert!(row[..32].iter().all(|byte| *byte == 0));
+            assert!(row[32..].chunks_exact(4).all(|px| px == [0, 0, 255, 255]));
+        }
+    }
+
     #[test]
     fn native_large_folder_uses_real_jumbo_source_with_transparent_edges() {
         for edge in [64, 128, 192] {

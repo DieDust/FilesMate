@@ -197,11 +197,11 @@ mod hover_record_tests {
 
 pub fn tab(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
     active: bool, width: f32, t: &ThemeSnapshot) -> Stateful<Div> {
-    tab_body(id, label, icon, close, active, width, t, None, true, &[], None)
+    tab_body(id, label, Some(icon), close, active, width, t, None, true, &[], None)
 }
 pub fn tab_in_strip(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
     active: bool, width: f32, t: &ThemeSnapshot, divider: TabStripDivider) -> Stateful<Div> {
-    tab_body(id, label, icon, close, active, width, t, Some(divider), true, &[], None)
+    tab_body(id, label, Some(icon), close, active, width, t, Some(divider), true, &[], None)
 }
 type SegmentDecorator<'a> = &'a dyn Fn(usize, Stateful<Div>) -> Stateful<Div>;
 pub struct PaneTabCaption {
@@ -212,7 +212,7 @@ pub struct PaneTabCaption {
 fn tab_body(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    icon: AnyElement,
+    icon: Option<AnyElement>,
     close: AnyElement,
     active: bool,
     width: f32,
@@ -248,9 +248,13 @@ pub(crate) fn tab_caption_font(t: &ThemeSnapshot) -> Font {
     Font { weight: FontWeight::NORMAL, ..ui_style::font(t) }
 }
 
-pub(crate) fn tab_caption_width(title: f32) -> f32 {
-    title + TAB_LEFT_INSET + TAB_RIGHT_INSET + TAB_FACE_GAP * 2.
-        + super::ChromeRoles::TAB_ICON_SLOT + super::ChromeRoles::TAB_CLOSE_SLOT + 2.
+pub(crate) fn tab_icon_advance(visible: bool) -> f32 {
+    if visible { super::ChromeRoles::TAB_ICON_SLOT + TAB_FACE_GAP } else { 0. }
+}
+
+pub(crate) fn tab_caption_width(title: f32, show_icon: bool) -> f32 {
+    title + TAB_LEFT_INSET + TAB_RIGHT_INSET + TAB_FACE_GAP
+        + tab_icon_advance(show_icon) + super::ChromeRoles::TAB_CLOSE_SLOT + 2.
 }
 
 // Paint/layout only. Event, focus, cursor and element identity belong to tab_body.
@@ -261,7 +265,7 @@ struct TabFaceEditor {
 }
 
 fn tab_face(
-    label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
+    label: impl Into<SharedString>, icon: Option<AnyElement>, close: AnyElement,
     active: bool, width: f32, t: &ThemeSnapshot,
     divider: Option<TabStripDivider>, show_separator: bool, group: &[PaneTabCaption],
     decorate: Option<SegmentDecorator<'_>>, mut edit: Option<TabFaceEditor>,
@@ -320,7 +324,7 @@ fn tab_face(
         .when(!active && show_separator, |d| d.child(
             div().absolute().right(px(0.)).top(relative(0.31)).h(relative(0.38))
                 .w(px(1.3)).rounded_full().bg(rgb(t.border))))
-        .child(icon)
+        .children(icon)
         .child(title)
         .child(close)
         .when_some(divider, |d, divider| d.child(canvas(
@@ -331,7 +335,7 @@ fn tab_face(
         ).absolute().top(px(0.)).left(px(0.)).size_full()))
 }
 
-pub(crate) fn editing_tab_in_strip(id: impl Into<ElementId>, label: String, icon: AnyElement,
+pub(crate) fn editing_tab_in_strip(id: impl Into<ElementId>, label: String, icon: Option<AnyElement>,
     actions: AnyElement, active: bool, width: f32, theme: &ThemeSnapshot, divider: TabStripDivider,
     show_separator: bool, group: &[PaneTabCaption], editing: usize, field_width: f32, field: AnyElement) -> Stateful<Div> {
     tab_face(label, icon, actions, active, width, theme, Some(divider), show_separator,
@@ -389,7 +393,7 @@ pub fn tab_close_face(t: &ThemeSnapshot) -> Div {
 /// A floating version of the strip's hover face.
 /// GPUI already positions this root at mouse - source pick offset. Do not pad,
 /// recenter or DPI-scale it; doing so would move the held point on the tab.
-pub fn tab_drag_preview(label: impl Into<SharedString>, icon: AnyElement,
+pub fn tab_drag_preview(label: impl Into<SharedString>, icon: Option<AnyElement>,
     active: bool, width: f32, t: &ThemeSnapshot, _show_separator: bool) -> Div {
     let m = super::metrics(t);
     let width = tab_face_width(width, active);
@@ -862,10 +866,10 @@ pub fn tab_on_surface(id: impl Into<ElementId>, label: impl Into<SharedString>, 
 pub fn tab_on_surface_in_strip(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
     active: bool, width: f32, theme: &ThemeSnapshot, surface: u32, divider: TabStripDivider,
     show_separator: bool, group: &[PaneTabCaption]) -> Stateful<Div> {
-    tab_on_surface_with_segments(id, label, icon, close, active, width, theme, surface, divider, show_separator, group, None)
+    tab_on_surface_with_segments(id, label, Some(icon), close, active, width, theme, surface, divider, show_separator, group, None)
 }
 
-pub fn tab_on_surface_with_segments(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
+pub fn tab_on_surface_with_segments(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Option<AnyElement>, close: AnyElement,
     active: bool, width: f32, theme: &ThemeSnapshot, surface: u32, divider: TabStripDivider,
     show_separator: bool, group: &[PaneTabCaption], decorate: Option<SegmentDecorator<'_>>) -> Stateful<Div> {
     let mut presentation = theme.clone(); presentation.panel = surface;

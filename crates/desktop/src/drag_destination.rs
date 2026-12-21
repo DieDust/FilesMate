@@ -69,7 +69,7 @@ impl Hint {
 // identity is checked only on drop, so do not guess a volume or open it on hover.
 fn breadcrumb_operation(files: &[LocatedFile], count: usize, folder: &std::path::Path, m: Modifiers) -> &'static str {
     if !(1..=fm_contracts::DIRECTORY_OPERATION_LIMIT).contains(&count) || m.alt || (m.control && m.shift)
-        || files.iter().any(|f| folder.starts_with(&f.path) || f.path.parent() == Some(folder))
+        || files.iter().any(|f| folder.starts_with(&f.path) || (!m.control && f.path.parent() == Some(folder)))
     {
         INVALID
     } else if m.control {
@@ -134,10 +134,10 @@ fn operation(
         let ancestors: Vec<_> = folder.path.ancestors().skip(1).map(fm_contracts::path_key).collect();
         if files.iter().any(|file| {
             file.id == folder.id
-                || file
+                || (!modifiers.control && file
                     .path
                     .parent()
-                    .is_some_and(|parent| fm_contracts::path_key(parent) == target)
+                    .is_some_and(|parent| fm_contracts::path_key(parent) == target))
                 || ancestors.contains(&fm_contracts::path_key(&file.path))
         }) {
             return INVALID;
@@ -272,6 +272,9 @@ mod tests {
         assert_eq!(preview(r"D:\one", Modifiers {shift:true, ..Default::default()}), "drag.destination.move");
         assert_eq!(preview(r"D:\one", Modifiers {alt:true, ..Default::default()}), INVALID);
         assert_eq!(preview(r"D:\one\two", Modifiers::default()), INVALID);
+        let copy = Modifiers { control: true, ..Default::default() };
+        assert_eq!(preview(r"D:\one\two", copy), "drag.destination.copy");
+        assert_eq!(preview(r"D:\one\two\folder\child", copy), INVALID);
         assert_eq!(preview(r"D:\one\two\folder\child", Modifiers::default()), INVALID);
     }
 
@@ -279,6 +282,7 @@ mod tests {
     fn preview_matches_normal_volume_and_modifier_transfer_rules() {
         let files = [file(2, 7, r"D:\source\sample.txt")];
         let source = file(2, 2, r"D:\source");
+        assert_eq!(operation(&files, 1, &source, Modifiers { control: true, ..Default::default() }), "drag.destination.copy");
         let local = file(2, 3, r"D:\reports");
         let remote = file(3, 2, r"E:\reports");
         assert_eq!(

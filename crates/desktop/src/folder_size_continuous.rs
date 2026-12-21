@@ -383,7 +383,9 @@ mod native_cancel_tests {
             std::thread::sleep(Duration::from_millis(100).saturating_sub(self.sample.elapsed()));
             let end=Instant::now()+Duration::from_secs(5);
             while self.state.sizes.busy(self.binding) {
-                assert_eq!(self.step(false),Some((false,None)));
+                // Observe the terminal result before the next candidate step.
+                // The full step can consume Cancelled and resubmit in the same call.
+                self.state.sizes.poll(self.binding).expect("native result polling failed");
                 assert!(Instant::now()<end,"native cancellation did not reach Controller");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -421,6 +423,25 @@ mod native_cancel_tests {
         d.copy_through_real_policy_and_coordinator();
         d.publish_native_cancelled();
         assert!(matches!(d.step(false),Some((false,Some(_)))),"published internal native Cancelled must not make the actual automatic candidate gate skip its folder");
+        d.finish_normally_once();
+    }
+    #[test]
+    fn native_interrupt_consumed_by_candidate_step_retries_once() {
+        let mut d=Drive::new("same-step-copy");
+        d.start_and_wait_for_native_walk();
+        let first=d.request;
+        d.copy_through_real_policy_and_coordinator();
+        std::thread::sleep(Duration::from_millis(100).saturating_sub(d.sample.elapsed()));
+        let end=Instant::now()+Duration::from_secs(5);
+        loop {
+            match d.step(false) {
+                Some((false,Some(id))) => {assert_ne!(Some(id),first);break;}
+                Some((false,None)) => assert!(Instant::now()<end,"interrupted scan did not retry"),
+                other => panic!("unexpected step after an interrupted scan: {other:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(d.retries,1);
         d.finish_normally_once();
     }
     #[test]

@@ -3,6 +3,15 @@ use ::core::prelude::v1::test;
 use super::*;
 
 #[test]
+fn hidden_tab_icons_free_both_the_slot_and_its_gap() {
+    assert_eq!(tab_icon_advance(false), 0.);
+    for text_width in [0., 40., 168.] {
+        assert_eq!(tab_caption_width(text_width, true) - tab_caption_width(text_width, false),
+            crate::chrome_ui::ChromeRoles::TAB_ICON_SLOT + TAB_FACE_GAP);
+    }
+}
+
+#[test]
 fn active_and_inactive_preview_widths_match_the_existing_strip_policy() {
     for width in [76., 121., 134.5, 170.] {
         assert_eq!(tab_face_width(width, true), width);
@@ -15,7 +24,7 @@ fn preview_root_keeps_face_dimensions_without_padding_or_element_identity() {
     for skin in [fm_contracts::Skin::Light, fm_contracts::Skin::Dark, fm_contracts::Skin::Forest] {
         let theme = ThemeSnapshot::new(skin, 1);
         for active in [false, true] {
-            let mut preview = tab_drag_preview("Managed", div().into_any_element(), active, 170., &theme, true);
+            let mut preview = tab_drag_preview("Managed", Some(div().into_any_element()), active, 170., &theme, true);
             assert!(Element::id(&preview).is_none());
             assert_eq!(preview.style().size.width, Some(px(tab_face_width(170., active)).into()));
             assert_eq!(preview.style().size.height, Some(px(super::super::metrics(&theme).tab_height).into()));

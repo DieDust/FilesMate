@@ -655,6 +655,7 @@ impl Browser {
             None,std::rc::Rc::new(|s,cx|s.open_home_page(cx)),frame,cx);
         let home = div().w_full().flex().items_center().gap(px(3.))
             .child(div().flex_1().min_w_0().child(home)).child(toggle).into_any_element();
+        let expanded=self.main_sidebar_expanded_width(viewport_width,density,cx);
         let mut groups=vec![home];
         let transfer_enabled = self.preferences.read(cx).prefs.transfer.enabled;
         for group in self.sidebar_group_order(cx) {
@@ -663,7 +664,7 @@ impl Browser {
                 continue;
             }
             let body=match group {
-                Group::Pins=>div().mt(px(if compact {0.}else{12.})).flex_shrink_0().child(self.render_pins(compact,frame,cx)).into_any_element(),
+                Group::Pins=>div().mt(px(if compact {0.}else{12.})).flex_shrink_0().child(self.render_pins(compact,expanded,frame,cx)).into_any_element(),
                 Group::Drives=>self.render_main_drives(density,displayed,frame,cx),
                 Group::Tags=>self.render_tag_sidebar(density,frame,cx),
                 Group::Cloud=>self.render_cloud_sidebar(density,frame,cx),
@@ -699,7 +700,6 @@ impl Browser {
                 s.move_sidebar_group(drag,cx);cx.stop_propagation();
             }))
             .on_mouse_down(MouseButton::Right,cx.listener(|s,e:&MouseDownEvent,w,cx|{s.sidebar_context(e.position,w,cx);cx.stop_propagation();}));
-        let expanded=self.main_sidebar_expanded_width(viewport_width,density,cx);
         div().w(px(displayed)).h_full().min_h_0().flex_none().overflow_hidden().relative()
             .child(div().w(px(expanded)).h_full().flex().flex_col().child(body))
             .into_any_element()

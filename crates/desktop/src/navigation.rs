@@ -191,6 +191,7 @@ pub(crate) struct TabDragPreview {
     pub label: String,
     pub kind: TabKind,
     pub drive_letter: Option<char>,
+    pub show_icon: bool,
     pub active: bool,
     pub width: f32,
     pub show_separator: bool,
@@ -237,7 +238,8 @@ impl Render for TabDragPreview {
         if self.overlay.as_ref().is_some_and(|overlay| overlay.borrow().tab_visible()) {
             return div().size(px(0.)).into_any_element();
         }
-        crate::chrome_ui::tab_drag_preview(self.label.clone(), tab_icon_slot(self.kind, self.drive_letter, &self.theme),
+        crate::chrome_ui::tab_drag_preview(self.label.clone(),
+            self.show_icon.then(|| tab_icon_slot(self.kind, self.drive_letter, &self.theme)),
             self.active, self.width, &self.theme, self.show_separator).into_any_element()
     }
 }
@@ -1191,6 +1193,7 @@ impl Browser {
     pub(super) fn render_pins(
         &mut self,
         compact: bool,
+        sidebar_width: f32,
         frame: &semantic::Frame,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1222,7 +1225,11 @@ impl Browser {
         let pins: std::rc::Rc<[Pin]> = self.preferences.read(cx).prefs.navigation.pins.as_slice().into();
         let order=pins.iter().map(|pin|pin.id).collect::<Vec<_>>();
         let active_path = self.is_primary.then(|| fm_contracts::path_key(&self.tabs[self.active].session.directory));
-        for pin in pins.iter() {
+        let grid = !compact && self.preferences.read(cx).prefs.workspace.pinned_grid;
+        let columns = crate::sidebar::presentation::pin_grid_columns(sidebar_width, t.details_font_size, pins.len());
+        let make_row = || div().w_full().min_w_0().flex().flex_none().gap(px(crate::navigation_drop::PIN_ROW_GAP));
+        let mut grid_row = make_row();
+        for (index, pin) in pins.iter().enumerate() {
             let id = pin.id;
             let node = 6000 + id;
             let focus = self.semantic_focus(node, cx).tab_stop(true);
@@ -1244,10 +1251,19 @@ impl Browser {
                 directory: self.reference_directory_kind(pin, cx),
                 theme: self.theme.clone(),
             };
+            let body = if grid {
+                let target = pin.location().map(|file| file.path.to_string_lossy().into_owned())
+                    .or_else(|| pin.website().map(str::to_owned));
+                let hint = target.filter(|path| path != &label)
+                    .map_or_else(|| label.clone(), |path| format!("{label}\n{path}"));
+                crate::sidebar::presentation::pin_tile_body(("pinned", id), label.clone(), hint,
+                    self.reference_icon_sized(pin, 20., cx), &t)
+            } else {
+                crate::sidebar::presentation::item_body(("pinned", id), label.clone(),
+                    self.reference_icon(pin, cx), density, &t)
+            };
             let row = semantic::element(
-                crate::sidebar::presentation::item_body(("pinned",id),label.clone(),
-                    self.reference_icon(pin,cx),
-                    if compact {crate::chrome_ui::Density::Rail} else {crate::chrome_ui::Density::Full},&t)
+                body
                     // The outer complete row owns the only hover fill, including sibling actions.
                     .track_focus(&focus)
                     .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
@@ -1292,12 +1308,17 @@ impl Browser {
                     d.opacity(if self.functionality.insertion.borrow().source_lifted(1,id) { 0. } else { 0.35 })
                 })
                 .rounded(px(ui_style::CornerRadii::new(&t).row))
+                .when(grid, |tile| tile.bg(ui_style::surface(&t, t.panel)).border_1()
+                    .border_color(if selected { rgba((t.accent << 8) | 0xff) } else { rgba((t.border << 8) | 0x98) }))
                 .when(selected,|d|d.bg(ui_style::role_surface(&t,ui_style::SurfaceRole::FileSelected)))
                 .hover(|d|d.bg(ui_style::role_surface(&t,if selected {ui_style::SurfaceRole::FileSelectedHover}else{ui_style::SurfaceRole::FileHover})))
                 .child(div().flex_1().min_w(px(if compact {28.}else{0.})).child(row))
-                .when(self.is_primary && selected,|d|d.child(div().on_mouse_down(MouseButton::Left,cx.listener(move|s,_,_,_|s.selected_pin=Some(id))).child(self.render_pin_tools_button(compact,cx))));
+                .when(self.is_primary && selected, |d| d.child(div()
+                    .when(grid, |tools| tools.absolute().top_0().right(px(3.)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |s,_,_,_| s.selected_pin = Some(id)))
+                    .child(self.render_pin_tools_button(compact || grid, cx))));
             let item=if let Some((generation,before,_))=self.functionality.pin_drop_motion.as_ref()
-                .filter(|(_,before,expected)|crate::host_functionality::reference_feedback::sidebar_motion_matches(before,expected,&order)) {
+                .filter(|(_,before,expected)|!grid && crate::host_functionality::reference_feedback::sidebar_motion_matches(before,expected,&order)) {
                 let pitch=crate::navigation_drop::pin_row_pitch(&t);
                 let shift=crate::navigation_drop::pin_shift(before,&order,id);
                 let offset=crate::navigation_drop::pin_motion_offset(shift,pitch,0.);
@@ -1308,8 +1329,22 @@ impl Browser {
                 }else{item.into_any_element()}
             }else{item.into_any_element()};
             let surface = fm_settings::bookmarks::Surface::Sidebar;
-            list = list.child(self.reference_drop_slot(surface, Some(id), cx))
-                .child(self.reference_drop_item(surface, Some(id), item, cx));
+            let slot = self.reference_drop_slot(surface, Some(id), cx);
+            let item = self.reference_drop_item(surface, Some(id), item, cx);
+            if grid {
+                grid_row = grid_row.child(div().flex_1().min_w_0().flex().flex_col().child(slot).child(item));
+                let used = index % columns + 1;
+                if used == columns || index + 1 == pins.len() {
+                    // Keep the last row aligned with the previous rows.
+                    for _ in used..columns {
+                        grid_row = grid_row.child(div().flex_1().min_w_0());
+                    }
+                    list = list.child(grid_row);
+                    grid_row = make_row();
+                }
+            } else {
+                list = list.child(slot).child(item);
+            }
         }
 
         list=list.child(self.reference_drop_item(fm_settings::bookmarks::Surface::Sidebar,None,

@@ -72,6 +72,36 @@ impl Catalog {
     pub(crate) fn next_unclaimed_work(&self, panel: u64, claimed: &[RowId]) -> Result<Option<(RowId, i64)>> {
         self.next_unclaimed_work_at(panel,claimed,0)
     }
+    // A recursive name query projects a flat list. Its sort order is independent
+    // of the order in which sibling directories are scanned. Seek the first
+    // eligible work key instead of sorting every pending path for each read.
+    // Keep both directions of the ancestor fence for refreshes and other tabs.
+    pub(crate) fn next_search_work(&self, panel: u64, claimed: &[RowId]) -> Result<Option<(RowId, i64)>> {
+        if claimed.len() > CLAIM_LIMIT { return Err("directory claim budget exceeded".into()); }
+        let mut excluded = [-1i64; CLAIM_LIMIT];
+        for (slot, row) in excluded.iter_mut().zip(claimed) { *slot = row.0; }
+        self.db.prepare(
+            "WITH RECURSIVE busy(id) AS (
+                SELECT id FROM node WHERE id IN(?2,?3,?4,?5)
+                UNION SELECT n.parent FROM node n JOIN busy b ON n.id=b.id WHERE n.parent IS NOT NULL
+             )
+             SELECT w.node,w.depth FROM work w
+             WHERE w.panel=?1 AND w.node NOT IN(SELECT id FROM busy)
+             AND NOT EXISTS(
+                WITH RECURSIVE parents(id) AS (
+                    SELECT parent FROM node WHERE id=w.node AND parent IS NOT NULL
+                    UNION ALL SELECT n.parent FROM node n JOIN parents p ON n.id=p.id WHERE n.parent IS NOT NULL
+                )
+                SELECT 1 FROM parents p WHERE p.id IN(?2,?3,?4,?5)
+                   OR EXISTS(SELECT 1 FROM work a WHERE a.panel=?1 AND a.node=p.id)
+             )
+             ORDER BY w.node LIMIT 1"
+        ).map_err(err)?.query_row(
+            params![panel as i64, excluded[0], excluded[1], excluded[2], excluded[3]],
+            |r| Ok((RowId(r.get(0)?), r.get(1)?)),
+        ).optional().map_err(err)
+    }
+
     pub(crate) fn next_unclaimed_work_at(&self, panel:u64, claimed:&[RowId], start:usize)->Result<Option<(RowId,i64)>> {
         let start=i64::try_from(start).unwrap_or(i64::MAX).min(i64::MAX-DIRECTORY_PAGE as i64);
         // All claims are the existing four native IO reservations. No tree-sized vector.
@@ -210,13 +240,16 @@ mod tests {
         while let Some((row,depth))=c.next_work(1).unwrap(){c.scan(row,&Cancel::default()).unwrap();c.finish_work(1,row,depth,true).unwrap();}
         c.refresh_queue(1).unwrap();
         assert!(c.next_unclaimed_work(1,&[root]).unwrap().is_none());
+        assert!(c.next_search_work(1, &[root]).unwrap().is_none());
         c.finish_work(1,root,1,false).unwrap();let first=c.next_work(1).unwrap().unwrap();
         let other=c.next_unclaimed_work(1,&[first.0]).unwrap().unwrap();
         assert!(!c.contains(first.0,other.0).unwrap());
         c.db_enqueue_refresh(1,root).unwrap();
         assert!(c.next_unclaimed_work(1,&[first.0]).unwrap().is_none());
+        assert!(c.next_search_work(1, &[first.0]).unwrap().is_none());
         c.finish_work(1,root,0,false).unwrap();
         assert_eq!(c.next_unclaimed_work(1,&[first.0]).unwrap(),Some(other));
+        assert_eq!(c.next_search_work(1, &[first.0]).unwrap(), Some(other));
     }
 
     #[test]

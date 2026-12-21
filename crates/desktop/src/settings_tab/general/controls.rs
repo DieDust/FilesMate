@@ -105,6 +105,14 @@ impl Browser {
             tr("workspace.advanced_tabs_hint"),
             width, d.toggle_width, toggle, cx).id("settings-advanced-tabs");
         let advanced = self.settings_search_reveal("settings-advanced-tabs", advanced, cx);
+        let icons_label = tr("workspace.tabs.show_icons");
+        let icons = self.settings_toggle(53422, icons_label,
+            self.preferences.read(cx).prefs.workspace.show_tab_icons, |host, cx| {
+                let visible = host.preferences.read(cx).prefs.workspace.show_tab_icons;
+                host.settings_workspace_command(WorkspaceCommand::SetShowTabIcons(!visible), cx);
+            }, cx);
+        let icons_row = self.general_row(icons_label, tr("workspace.tabs.show_icons_hint"),
+            width, d.toggle_width, icons, cx).id("settings-tab-icons");
         let tab_title_limit = self.tab_title_limit_row(false, width, page.clone(), cx);
         let pane_title_limit = self.tab_title_limit_row(true, width, page, cx);
         let wheel_label = tr("workspace.tabs.wheel_switch");
@@ -121,6 +129,8 @@ impl Browser {
             .child(self.general_row(fm_settings::localization::tr("关闭标签页后"), "", width, action_width, after, cx))
             .child(self.general_line(cx))
             .child(self.general_row(fm_settings::localization::tr("最近关闭记录"), &fm_settings::localization::format("最多 {RECENT_CLOSED_MAX} 项；设为 0 清空最近关闭记录。", &[("RECENT_CLOSED_MAX", format!("{}", RECENT_CLOSED_MAX))]), width, action_width, limit, cx))
+            .child(self.general_line(cx))
+            .child(self.settings_search_reveal("settings-tab-icons", icons_row, cx))
             .child(self.general_line(cx))
             .child(tab_title_limit)
             .child(self.general_line(cx))

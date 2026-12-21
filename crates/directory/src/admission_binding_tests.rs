@@ -9,7 +9,7 @@ pub(super) fn panel() -> Panel {
         disclosure:None,
         cache_epoch: 1,
         metadata: Default::default(),
-        scan_epoch: 1,
+        empty_check:None,scan_epoch: 1,
         sort_waiting: false,
         ticket: Ticket {
             session: 1,

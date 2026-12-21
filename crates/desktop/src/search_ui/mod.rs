@@ -51,7 +51,7 @@ use ::core::prelude::v1::test;
 pub use layout::{Flyout, Surface};
 pub(crate) const QUICK_FILE_LIMIT: usize = 50;
 use layout::{Metrics, QueryGate, format_selected};
-pub(crate) use page::{empty_folder_message, no_matches_message};
+pub(crate) use page::{empty_folder_message, folder_search_message};
 pub use page::{SearchPage, SearchPageAction, SearchPageEvent};
 pub use page_state::{
     PageOpenPlan, PageOpenRequest, PageStatus, ResultIdentity, plan_page_open,
@@ -284,6 +284,7 @@ pub struct SearchPanel {
     gate: QueryGate,
     debounce: Option<Task<()>>,
     host: Option<WeakEntity<crate::Browser>>,
+    folder_field_session: Option<u64>,
     local_scope_owner: Option<(WeakEntity<crate::Browser>, u64)>,
     settings: Option<crate::semantic::Command>,
     close: Option<crate::semantic::Command>,
@@ -436,6 +437,7 @@ impl SearchPanel {
             gate,
             debounce: None,
             host: None,
+            folder_field_session: None,
             local_scope_owner: None,
             settings: None,
             close: None,
@@ -1716,7 +1718,11 @@ impl SearchPanel {
         // Invalidate even a pending local-query timer when the destination
         // becomes Global. Input text, selection and IME remain untouched.
         self.debounce = None;
-        self.gate.invalidate();
+        self.reset_edit_gate(cx);
+        if self.active && self.folder_preview_session().is_some()
+            && !self.composing(cx) && !self.query.read(cx).buffer.text.trim().is_empty() {
+            self.schedule_query(self.gate.revision(), cx);
+        }
         cx.notify();
     }
     pub fn snapshot(&self, cx: &App) -> SavedSearch {
@@ -1896,7 +1902,7 @@ impl SearchPanel {
                 self.notice.clear();
                 if close_popup && !self.filter_only { self.close_popup(false, cx); }
                 self.reset_edit_gate(cx);
-                if self.surface == Surface::Quick && !close_popup {
+                if !close_popup && (self.surface == Surface::Quick || self.folder_preview_session().is_some()) {
                     cx.emit(SearchEvent::Preview(saved));
                 } else {
                     cx.emit(SearchEvent::Submit(saved));
@@ -1918,8 +1924,22 @@ impl SearchPanel {
             self.pending_focus = Some("field-query".into());
         }
     }
+    // One editor is shared by folder tabs. A timer must never follow it to
+    // a different session, even when the two folders have the same path.
+    pub(crate) fn bind_folder_field(&mut self, owner: Option<u64>, cx: &App) {
+        if self.folder_field_session != owner {
+            self.folder_field_session = owner;
+            self.debounce = None;
+            self.reset_edit_gate(cx);
+        }
+    }
+    pub(crate) fn folder_preview_session(&self) -> Option<u64> {
+        self.folder_field_session.filter(|_| self.surface == Surface::Local
+            && !self.filter_only && entry_policy::folder_preview(&self.draft.scope_id))
+    }
     fn automatic(&self) -> bool {
-        self.filter_only || entry_policy::automatic(self.surface, &self.draft.scope_id)
+        self.filter_only || self.folder_preview_session().is_some()
+            || entry_policy::automatic(self.surface, &self.draft.scope_id)
     }
     fn reset_edit_gate(&mut self, cx: &App) {
         let signature=self.edit_signature(cx);
@@ -1930,6 +1950,10 @@ impl SearchPanel {
         if !self.active || !self.automatic() { return; }
         let delay = if self.surface == Surface::Quick && !self.filter_only && self.popup.is_none() {
             48
+        } else if self.folder_preview_session().is_some() {
+            if self.draft.scope_id == "directory" { 48 } else { 80 }
+        } else if self.surface == Surface::Page && self.popup.is_none() {
+            160
         } else {
             QueryGate::DELAY_MS
         };
@@ -1958,7 +1982,11 @@ impl SearchPanel {
             self.notice.clear();
         }
         if self.active && self.automatic() {
-            cx.emit(SearchEvent::Edited);
+            // A plain folder keeps its last valid listing while composing.
+            // The accepted replacement starts a fresh query generation.
+            if self.folder_preview_session().is_none() {
+                cx.emit(SearchEvent::Edited);
+            }
             if !marked && !address {
                 self.notice=self.candidate(cx).and_then(|saved|self.validate_search(&saved)).err().unwrap_or_default();
                 if self.notice.is_empty() {if let Some(ticket)=ticket {self.schedule_query(ticket,cx);}}

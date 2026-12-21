@@ -276,6 +276,7 @@ impl Browser {
                 let subtitle=match key{"filter-menu"=>Some(self.main_filter_scope_caption().into()),
                     "sort-menu"=>Some(self.directory_sort_label(self.tabs[self.active].options.sort).to_owned()),_=>None};
                 menu.heading=title.map(|title|(fm_settings::localization::tr(title).into(),subtitle));
+                menu.dismiss_on_choice = key == "search-scope-menu";
                 self.bind_main_menu_trigger(key, menu);
                 if key == "command-palette" {
                     menu.enable_named_filter(theme.clone(), "commands.search", "commands.empty", cx);

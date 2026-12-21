@@ -204,8 +204,35 @@ pub struct NativeEntryOrder {
     grouping: EntryGrouping,
 }
 
+/// Cached only for a bounded sort run or one head per merge stream.
+/// The original entry remains authoritative for secondary columns and ties.
+#[cfg(feature = "experimental-native-filename-index")]
+pub struct NativeStorageKey {
+    rank: [u8; 6],
+    name: Option<String>,
+}
+
 #[cfg(feature = "experimental-native-filename-index")]
 impl NativeEntryOrder {
+    pub fn storage_key(&self, entry: &Entry) -> NativeStorageKey {
+        NativeStorageKey {
+            rank: self.rank.as_ref().map_or([0; 6], |rank|
+                rank.sort_key(&entry.name, entry.is_dir, entry.file.id)),
+            name: self.name_direction().map(|_| entry.name.to_lowercase()),
+        }
+    }
+
+    pub fn compare_storage_keys(&self, a: &Entry, left: &NativeStorageKey,
+        b: &Entry, right: &NativeStorageKey) -> std::cmp::Ordering {
+        left.rank.cmp(&right.rank)
+            .then_with(|| self.group_order(a, b))
+            .then_with(|| match (&left.name, &right.name) {
+                (Some(x), Some(y)) => fm_directory::catalog::natural(x, y),
+                _ => self.column_order(a, b, self.primary),
+            })
+            .then_with(|| self.compare_ties(a, b))
+    }
+
     pub fn name_direction(&self) -> Option<bool> {
         (self.primary.column == SortColumn::Name).then_some(self.primary.descending)
     }
@@ -231,18 +258,10 @@ impl NativeEntryOrder {
             entries.sort_unstable_by(|a, b| self.compare_for_storage(a, b));
             return;
         }
-        let mut keys: Vec<_> = entries.iter().enumerate().map(|(i, entry)| {
-            let rank = self.rank.as_ref().map_or([0; 6], |rank|
-                rank.sort_key(&entry.name, entry.is_dir, entry.file.id));
-            (i, rank, entry.name.to_lowercase())
-        }).collect();
-        keys.sort_unstable_by(|(i, left, a), (j, right, b)| {
-            left.cmp(right)
-                .then_with(|| self.group_order(&entries[*i], &entries[*j]))
-                .then_with(|| fm_directory::catalog::natural(a, b))
-                // Preserve secondary columns, path and identity tie breakers.
-                .then_with(|| self.compare_for_storage(&entries[*i], &entries[*j]))
-        });
+        let mut keys: Vec<_> = entries.iter().enumerate()
+            .map(|(i, entry)| (i, self.storage_key(entry))).collect();
+        keys.sort_unstable_by(|(i, left), (j, right)|
+            self.compare_storage_keys(&entries[*i], left, &entries[*j], right));
         // Follow earlier swaps to the current location of the original entry.
         for i in 0..keys.len() {
             let mut from = keys[i].0;
@@ -276,7 +295,11 @@ impl NativeEntryOrder {
     fn compare_with_primary(&self, a: &Entry, b: &Entry, primary: SearchSort) -> std::cmp::Ordering {
         self.fixed_order(a, b)
             .then_with(|| self.column_order(a, b, primary))
-            .then_with(|| self.secondary.map_or(std::cmp::Ordering::Equal, |sort| self.column_order(a, b, sort)))
+            .then_with(|| self.compare_ties(a, b))
+    }
+
+    fn compare_ties(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+        self.secondary.map_or(std::cmp::Ordering::Equal, |sort| self.column_order(a, b, sort))
             .then_with(|| fm_directory::catalog::natural(&a.name.to_lowercase(), &b.name.to_lowercase()))
             .then_with(|| key(&a.file.path).cmp(&key(&b.file.path)))
             .then_with(|| a.file.id.volume.cmp(&b.file.id.volume))

@@ -226,18 +226,20 @@ impl Browser {
                     None
                 },
                 DropDestination::Directory { file, .. } => {
-                    if !external && !files.is_empty() && files.iter().all(|source| {
+                    if !external && !modifiers.control && !files.is_empty() && files.iter().all(|source| {
                         source.path.parent().is_some_and(|parent| {
                             fm_platform_windows::locate(parent).is_ok_and(|parent| parent.id == file.id)
                         })
                     }) {
                         return Ok(None);
                     }
-                    native::validate_transfer(&files,file)?;
-                    Some(if external { OperationKind::Copy } else {
+                    let kind = if external { OperationKind::Copy } else {
                         native::transfer_kind(native::DropModifiers { control:modifiers.control,
                             shift:modifiers.shift, alt:modifiers.alt }, &files, file)?
-                    })
+                    };
+                    let duplicate = !external && modifiers.control && kind == OperationKind::Copy;
+                    native::validate_transfer_for_drop(&files, file, duplicate)?;
+                    Some(kind)
                 },
                 DropDestination::Recycle { origin } => {
                     let request = fm_application::file_drop::capture_recycle(request, *origin, files)?;

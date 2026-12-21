@@ -10,6 +10,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[path = "subtree_miss.rs"]
+mod subtree_miss;
+pub(crate) use subtree_miss::NameCheck;
+
 pub const IO_SLOTS: usize = 4;
 pub const IO_DEADLINE: Duration = Duration::from_secs(8);
 const SCAN_HARD_DEADLINE: Duration = Duration::from_secs(60);
@@ -27,6 +31,7 @@ pub enum ReadResult {
     #[cfg(all(windows,feature="experimental-compact-index"))]
     PreparedRoot(fm_platform_windows::prepared_directory::PreparedDirectory),
     Scan(ScanStage),
+    NoNameMatch(ScanStage, NameCheck),
     ProvisionalOpen(Entry),
     Metadata(Vec<std::result::Result<Entry,String>>),
 }
@@ -302,6 +307,13 @@ impl IoPool {
         cancel:Cancel,allow_snapshot:bool,keep_cache:impl Send+'static,
         revision:u64,query_generation:u64,
     )->Result<u64,String> {
+        self.scan_for_query(ticket,row,depth,entry,file,cancel,allow_snapshot,keep_cache,revision,query_generation,None)
+    }
+    pub(crate) fn scan_for_query(
+        &mut self, ticket:Ticket,row:RowId,depth:i64,entry:Entry,file:PathBuf,
+        cancel:Cancel,allow_snapshot:bool,keep_cache:impl Send+'static,
+        revision:u64,query_generation:u64, check:Option<NameCheck>,
+    )->Result<u64,String> {
         let read=file_reads().enter(&entry.file.path,true,&cancel)
             .map_err(|e|read_failure::product("scan.read_admission",&entry.file.path,e))?;
         let token=read.cancel.clone();
@@ -311,7 +323,11 @@ impl IoPool {
             let _keep_cache=keep_cache;
             #[cfg(test)] {test_scan_gate(&entry.file.path);test_scan_fault(&entry.file.path)?;}
             if let Some(l)=&mut loan{l.bind(meta,&entry);}
-            crate::catalog::prepare_scan_pooled(entry,file,&token,allow_snapshot,loan).map(ReadResult::Scan)
+            let stage = crate::catalog::prepare_scan_pooled(entry,file,&token,allow_snapshot,loan)?;
+            Ok(match check {
+                Some(check) if check.absent(&stage.entry, &token) => ReadResult::NoNameMatch(stage, check),
+                _ => ReadResult::Scan(stage),
+            })
         })
     }
     /// Cold-root scan with one bounded provisional page. The full Catalog scan

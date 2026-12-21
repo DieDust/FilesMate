@@ -38,6 +38,14 @@ pub struct Request {
     pub extended: bool,
 }
 impl Request {
+    pub(crate) fn can_reuse_worker(&self) -> bool {
+        // Some shell extensions keep directory background verbs in process
+        // state even after the HMENU is destroyed. Reusing that process can
+        // duplicate commands on the next native background popup.
+        self.mode.can_reuse_worker()
+            && !(self.mode == Mode::PopupOnly && self.target == Target::DirectoryBackground)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.version != VERSION {
             return Err("Windows menu helper version mismatch; reinstall matching FilesMate and menu helper. No command was invoked.".into());
@@ -80,7 +88,7 @@ impl Request {
 pub(crate) enum Command {
     Expand { token:u64, node:u32 },
     ChooseNode { token:u64, node:u32 },
-    Show { token: u64, x: i32, y: i32 },
+    Show { token: u64, x: i32, y: i32, #[serde(default)] paste_label: Option<String> },
     Choose { token: u64, index: u32, x: i32, y: i32 },
     Invoke { token: u64, offset: u32 },
     Close { token: u64 },
@@ -205,8 +213,17 @@ pub struct PackageBranch {
     pub items: Vec<(u32, Item)>,
 }
 
+/// A foreground menu selection delegated to the original FilesMate window.
+/// No shell command offset is issued or authorized for this branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostAction {
+    Properties,
+    Paste { sequence: u32 },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Event {
+    HostSelected { token: u64, action: HostAction },
     /// Display-only first package rows. They cannot authorize invocation.
     PackagedReady(Snapshot, Vec<PackageBranch>),
     ClassicReady(Snapshot),
@@ -239,7 +256,7 @@ impl Event {
         match self {
             Self::PackagedReady(snapshot, _) | Self::ClassicReady(snapshot) | Self::Ready(snapshot) => snapshot.token,
             Self::Expanded {token,..} | Self::ExpansionFailed {token,..} | Self::Selected { token, .. }
-            | Self::InvokeStarted { token }
+            | Self::HostSelected { token, .. } | Self::InvokeStarted { token }
             | Self::Submitted { token }
             | Self::Closed { token }
             | Self::Failed { token, .. } => *token,

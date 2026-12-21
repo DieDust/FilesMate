@@ -333,7 +333,8 @@ impl Browser {
         let count = pending.op.item_count();
         let target_hint = pending.op.target_hint();
         let summary = fm_settings::localization::format("「{action_label}」操作（共 {count} 项）被系统权限拒绝访问。", &[("action_label", action_label.to_string()), ("count", count.to_string())]);
-        let reason_short: String = pending.reason.chars().take(160).collect();
+        let reason_short: String = crate::operation_feedback_model::display_file_errors(&pending.reason)
+            .chars().take(160).collect();
 
         let header = div()
             .flex()
@@ -371,7 +372,7 @@ impl Browser {
         let cancel_btn = button(
             self,
             CANCEL_ELEVATION,
-            "取消",
+            fm_settings::localization::tr("取消"),
             Tone::Neutral,
             true,
             move |host, cx| host.cancel_elevation_retry(id, cx),

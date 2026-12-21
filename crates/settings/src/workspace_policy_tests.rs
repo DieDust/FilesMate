@@ -215,6 +215,23 @@ fn advanced_tabs_default_off_and_round_trip_through_workspace_settings() {
 }
 
 #[test]
+fn tab_icons_and_pin_grid_preserve_old_defaults_and_round_trip_independently() {
+    let old: WorkspacePreferences = serde_json::from_str(r#"{"advanced_tabs":true}"#).unwrap();
+    assert!(old.show_tab_icons && !old.pinned_grid && old.advanced_tabs);
+    let mut prefs = Preferences::default();
+    assert!(prefs.workspace.show_tab_icons && !prefs.workspace.pinned_grid);
+    prefs.workspace_command(WorkspaceCommand::SetShowTabIcons(false)).unwrap();
+    assert!(!prefs.workspace.show_tab_icons && !prefs.workspace.pinned_grid);
+    prefs.workspace_command(WorkspaceCommand::SetPinnedGrid(true)).unwrap();
+    let mut restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+    assert!(!restored.workspace.show_tab_icons && restored.workspace.pinned_grid);
+    restored.workspace_command(WorkspaceCommand::SetAdvancedTabs(true)).unwrap();
+    assert!(!restored.workspace.show_tab_icons && restored.workspace.pinned_grid);
+    restored.workspace_command(WorkspaceCommand::Reset).unwrap();
+    assert!(restored.workspace.show_tab_icons && !restored.workspace.pinned_grid);
+}
+
+#[test]
 fn top_and_pane_tab_title_limits_are_independent_and_persistent() {
     let mut preferences = Preferences::default();
     assert_eq!(preferences.workspace.tab_title_limit, None);

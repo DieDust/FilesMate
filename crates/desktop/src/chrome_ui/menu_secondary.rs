@@ -125,6 +125,7 @@ impl MenuView {
         self.rows.borrow_mut().clear();
     }
     pub(crate) fn keeps_open(&self, id: u64) -> bool {
+        if self.dismiss_on_choice { return false; }
         matches!(&self.root_layout, super::RootLayout::SortSettings { choices, .. } if choices.contains(&id))
             || self.is_single_choice(id)
             || self.item_path(id).is_some_and(|mut path| {

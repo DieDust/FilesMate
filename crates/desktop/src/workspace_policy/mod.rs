@@ -471,7 +471,6 @@ impl Browser {
                 && tab.cache.values().all(|row|!row.selected) {
                 self.workspace_policy.inline_create_ready=true;
                 self.workspace_policy.focus_inline_rename=true;
-                self.reveal_view_source(self.count());
                 record(serde_json::json!({"event":"inline_create_selection_cleared","actual_count":self.count(),"selected":0}));
             }
         }

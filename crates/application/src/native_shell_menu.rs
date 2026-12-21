@@ -48,6 +48,7 @@ pub struct Controller {
     dynamic_expansion: bool,
     selected: Option<u32>,
     selected_new_folder: bool,
+    host_action: Option<shell_menu::HostAction>,
     effects: ExternalEffects,
 }
 impl Default for Controller {
@@ -64,6 +65,7 @@ impl Default for Controller {
             dynamic_expansion: false,
             selected: None,
             selected_new_folder: false,
+            host_action: None,
             effects: ExternalEffects::default(),
         }
     }
@@ -110,6 +112,9 @@ impl Controller {
                 outcome_unknown: outcome == InvocationOutcome::MayHaveRun,
             }
         })
+    }
+    pub fn selected_host_action(&self) -> Option<shell_menu::HostAction> {
+        if self.phase == Phase::AwaitingAuthorization { self.host_action } else { None }
     }
     pub fn selected_is_new_folder(&self) -> bool {
         self.selected_new_folder
@@ -200,10 +205,14 @@ impl Controller {
         self.dynamic_expansion = false;
         self.selected = None;
         self.selected_new_folder = false;
+        self.host_action = None;
         self.effects = ExternalEffects::default();
         Ok(())
     }
     pub fn show(&mut self, current: Binding, x: i32, y: i32) -> Result<(), String> {
+        self.show_with_paste(current, x, y, None)
+    }
+    pub fn show_with_paste(&mut self, current: Binding, x: i32, y: i32, paste_label: Option<String>) -> Result<(), String> {
         self.require_binding(current)?;
         if self.phase != Phase::Ready {
             return Err("Native menu construction is not ready".into());
@@ -211,7 +220,7 @@ impl Controller {
         self.session
             .as_ref()
             .ok_or("Missing native session")?
-            .show(x, y)?;
+            .show_with_paste(x, y, paste_label)?;
         self.phase = Phase::Showing;
         Ok(())
     }
@@ -274,6 +283,7 @@ impl Controller {
         self.dynamic_expansion = false;
         self.selected = None;
         self.selected_new_folder = false;
+        self.host_action = None;
         if !matches!(
             self.phase,
             Phase::Closed | Phase::Submitted | Phase::Failed(_)
@@ -292,6 +302,9 @@ impl Controller {
         if self.binding != Some(current) {
             self.close();
         }
+        // The supervisor publishes any cleanup failure before setting the outcome.
+        // Observe the outcome first, then drain all events covered by that receipt.
+        let stopped = self.session.as_ref().and_then(Session::outcome);
         let mut received = Vec::new();
         loop {
             let event = match self.session.as_ref().map(|session| session.try_event()) {
@@ -304,16 +317,28 @@ impl Controller {
             self.accept(&event);
             received.push(event);
         }
-        if let Some(outcome) = self.session.as_ref().and_then(Session::outcome) {
-            if outcome == InvocationOutcome::Submitted {
-                self.phase = Phase::Submitted;
-            } else if self.phase == Phase::Closing
-                || self.phase == Phase::Invoking && outcome == InvocationOutcome::NotSent
-            {
-                self.phase = Phase::Closed;
-            }
+        if let Some(outcome) = stopped {
+            self.finish_session(outcome);
         }
         received
+    }
+
+    fn finish_session(&mut self, outcome: InvocationOutcome) {
+        if outcome == InvocationOutcome::Submitted {
+            self.phase = Phase::Submitted;
+        } else if self.phase == Phase::Closing {
+            // A native Paste is a FilesMate operation. Do not offer it to the
+            // operation hub until the helper has relinquished its session.
+            self.phase = if outcome == InvocationOutcome::NotSent
+                && matches!(self.host_action, Some(shell_menu::HostAction::Paste { .. }))
+            {
+                Phase::AwaitingAuthorization
+            } else {
+                Phase::Closed
+            };
+        } else if self.phase == Phase::Invoking && outcome == InvocationOutcome::NotSent {
+            self.phase = Phase::Closed;
+        }
     }
     fn reject_inventory(&mut self) {
         self.close();
@@ -383,6 +408,19 @@ impl Controller {
             Event::ExpansionFailed {node,..} if self.phase==Phase::Ready && self.expanding.remove(node) => {
                 self.branches.insert(*node,ProjectedBranch{items:Vec::new(),truncated:false,error:true});
             }
+            Event::HostSelected { action, .. } if self.phase == Phase::Showing && !self.package_preview() => {
+                self.host_action = Some(*action);
+                if matches!(action, shell_menu::HostAction::Paste { .. }) {
+                    // Only the worker is closing. Controller::close cancels the
+                    // pending choice too, e.g. on navigation or dismissal.
+                    if let Some(session) = &self.session {
+                        session.close();
+                    }
+                    self.phase = Phase::Closing;
+                } else {
+                    self.phase = Phase::AwaitingAuthorization;
+                }
+            }
             Event::Selected {
                 offset,
                 native_new_folder,
@@ -406,6 +444,7 @@ impl Controller {
                 invocation_may_have_started,
                 ..
             } => {
+                self.host_action = None;
                 self.effects.files_may_have_changed |= *invocation_may_have_started;
                 self.effects.outcome_unknown |= *invocation_may_have_started;
                 self.phase = Phase::Failed(message.clone());
@@ -470,6 +509,65 @@ mod tests {
         row.canonical_verb = None;
         row.submenu = false;
         Event::PackagedReady(snapshot, vec![shell_menu::PackageBranch { root: 0, items: vec![(128, row)] }])
+    }
+
+    #[test]
+    fn foreground_host_selection_cannot_authorize_a_shell_offset_or_survive_dismissal() {
+        for action in [shell_menu::HostAction::Paste { sequence: 109 }, shell_menu::HostAction::Properties] {
+            let mut live = controller();
+            live.accept(&ready());
+            live.phase = Phase::Showing;
+            live.accept(&Event::HostSelected { token: 11, action });
+            if matches!(action, shell_menu::HostAction::Paste { .. }) {
+                assert_eq!(live.phase(), &Phase::Closing);
+                assert_eq!(live.selected_host_action(), None);
+                live.accept(&Event::Closed { token: 11 });
+                assert_eq!(live.selected_host_action(), None);
+                live.finish_session(InvocationOutcome::NotSent);
+            }
+            assert_eq!(live.selected_host_action(), Some(action));
+            assert!(!live.selected_is_new_folder());
+            assert!(live.selected.is_none());
+            assert!(live.authorize(binding(), true).is_err());
+            live.close();
+            assert_eq!(live.selected_host_action(), None);
+            assert!(live.host_action.is_none());
+        }
+    }
+
+    #[test]
+    fn closing_paste_cannot_escape_cancellation_failure_or_unknown_dispatch() {
+        let pending = || {
+            let mut c = controller();
+            c.accept(&ready());
+            c.phase = Phase::Showing;
+            c.accept(&Event::HostSelected {
+                token: 11, action: shell_menu::HostAction::Paste { sequence: 42 },
+            });
+            c
+        };
+        let mut cancelled = pending();
+        cancelled.close();
+        cancelled.finish_session(InvocationOutcome::NotSent);
+        assert_eq!(cancelled.selected_host_action(), None);
+        let mut failed = pending();
+        failed.accept(&Event::Failed {
+            token: 11, message: "cleanup failed".into(), invocation_may_have_started: false,
+        });
+        failed.accept(&Event::Closed { token: 11 });
+        failed.finish_session(InvocationOutcome::NotSent);
+        assert_eq!(failed.selected_host_action(), None);
+        for outcome in [InvocationOutcome::MayHaveRun, InvocationOutcome::Submitted] {
+            let mut uncertain = pending();
+            uncertain.finish_session(outcome);
+            assert_eq!(uncertain.selected_host_action(), None);
+        }
+        let mut normal = pending();
+        normal.finish_session(InvocationOutcome::NotSent);
+        assert_eq!(normal.selected_host_action(), Some(shell_menu::HostAction::Paste { sequence: 42 }));
+        normal.close();
+        normal.finish_session(InvocationOutcome::NotSent);
+        assert_eq!(normal.selected_host_action(), None);
     }
 
     #[test]
