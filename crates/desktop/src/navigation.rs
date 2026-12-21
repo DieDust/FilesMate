@@ -1197,6 +1197,7 @@ impl Browser {
         frame: &semantic::Frame,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        use crate::sidebar::presentation::{PIN_GRID_GAP, PIN_TILE_ICON, pin_grid_columns, pin_tile_body};
         let t = self.theme.read(cx).clone();
         let density=if compact {crate::chrome_ui::Density::Rail} else {crate::chrome_ui::Density::Full};
         let enabled = self.preferences.read(cx).sidebar_writable() && !self.functionality.pin_picker;
@@ -1226,8 +1227,8 @@ impl Browser {
         let order=pins.iter().map(|pin|pin.id).collect::<Vec<_>>();
         let active_path = self.is_primary.then(|| fm_contracts::path_key(&self.tabs[self.active].session.directory));
         let grid = !compact && self.preferences.read(cx).prefs.workspace.pinned_grid;
-        let columns = crate::sidebar::presentation::pin_grid_columns(sidebar_width, t.details_font_size, pins.len());
-        let make_row = || div().w_full().min_w_0().flex().flex_none().gap(px(crate::navigation_drop::PIN_ROW_GAP));
+        let columns = pin_grid_columns(sidebar_width, t.details_font_size);
+        let make_row = || div().w_full().min_w_0().flex().flex_none().gap(px(PIN_GRID_GAP));
         let mut grid_row = make_row();
         for (index, pin) in pins.iter().enumerate() {
             let id = pin.id;
@@ -1256,8 +1257,8 @@ impl Browser {
                     .or_else(|| pin.website().map(str::to_owned));
                 let hint = target.filter(|path| path != &label)
                     .map_or_else(|| label.clone(), |path| format!("{label}\n{path}"));
-                crate::sidebar::presentation::pin_tile_body(("pinned", id), label.clone(), hint,
-                    self.reference_icon_sized(pin, 20., cx), &t)
+                pin_tile_body(("pinned", id), label.clone(), hint,
+                    self.reference_icon_sized(pin, PIN_TILE_ICON, cx), selected, &t)
             } else {
                 crate::sidebar::presentation::item_body(("pinned", id), label.clone(),
                     self.reference_icon(pin, cx), density, &t)
@@ -1301,22 +1302,19 @@ impl Browser {
                 Some(focus),
                 frame,
             ).sidebar_row_focus();
-            // Selection belongs to the entire pin, including its sibling action.
-            // The compact action has its own slot, leaving the folder hit target intact.
+            // Grid tiles use the whole hit target for opening and the context menu.
+            // Only list rows have a separate action button.
             let item=div().id(("pinned-item",id)).relative().flex().items_center().w_full().min_w_0()
                 .when(pin_source_placeholder(cx.entity_id(),fm_settings::bookmarks::Surface::Sidebar,id,cx), |d| {
                     d.opacity(if self.functionality.insertion.borrow().source_lifted(1,id) { 0. } else { 0.35 })
                 })
                 .rounded(px(ui_style::CornerRadii::new(&t).row))
-                .when(grid, |tile| tile.bg(ui_style::surface(&t, t.panel)).border_1()
-                    .border_color(if selected { rgba((t.accent << 8) | 0xff) } else { rgba((t.border << 8) | 0x98) }))
                 .when(selected,|d|d.bg(ui_style::role_surface(&t,ui_style::SurfaceRole::FileSelected)))
                 .hover(|d|d.bg(ui_style::role_surface(&t,if selected {ui_style::SurfaceRole::FileSelectedHover}else{ui_style::SurfaceRole::FileHover})))
                 .child(div().flex_1().min_w(px(if compact {28.}else{0.})).child(row))
-                .when(self.is_primary && selected, |d| d.child(div()
-                    .when(grid, |tools| tools.absolute().top_0().right(px(3.)))
+                .when(!grid && self.is_primary && selected, |d| d.child(div()
                     .on_mouse_down(MouseButton::Left, cx.listener(move |s,_,_,_| s.selected_pin = Some(id)))
-                    .child(self.render_pin_tools_button(compact || grid, cx))));
+                    .child(self.render_pin_tools_button(compact, cx))));
             let item=if let Some((generation,before,_))=self.functionality.pin_drop_motion.as_ref()
                 .filter(|(_,before,expected)|!grid && crate::host_functionality::reference_feedback::sidebar_motion_matches(before,expected,&order)) {
                 let pitch=crate::navigation_drop::pin_row_pitch(&t);

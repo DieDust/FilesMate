@@ -1,4 +1,13 @@
 //! Approved Home geometry in logical pixels; hidden panels have no reserved slot.
+pub(crate) const TILE_ICON: f32 = 34.;
+
+pub(super) fn tile_height(font_size: f32, details_size: f32, gap: f32) -> f32 {
+    // Both cards reserve a name line and a second line for the path or capacity bar.
+    let line = (font_size.max(details_size) * 1.5).ceil();
+    let content = (line * 2. + gap * 0.5).max(TILE_ICON);
+    (content + gap * 2. + 2.).ceil().max((font_size.max(details_size) * 3.).ceil() + gap * 3.)
+}
+
 pub(crate) fn tile_columns(available: f32, font_size: f32, gap: f32) -> u16 {
     let available = sane(available, 900.).max(1.);
     let scale = (sane(font_size, 13.) / 13.).max(1.);
@@ -16,6 +25,15 @@ mod tile_tests {
             assert_eq!(tile_columns(width, 13., 16.), count);
         }
         assert_eq!(tile_columns(600., 19.5, 16.), 1);
+    }
+    #[test]
+    fn shared_tiles_fit_both_icons_and_two_lines_at_different_text_sizes() {
+        assert_eq!(tile_height(13., 12., 8.), 63.);
+        for (font, detail, gap) in [(10., 10., 4.), (13., 12., 8.), (14., 19., 6.), (20., 11., 10.)] {
+            let inside = tile_height(font, detail, gap) - 2. * gap - 2.;
+            assert!(inside >= TILE_ICON);
+            assert!(inside >= (font.max(detail) * 1.5).ceil() + gap * 0.5 + (detail * 1.5).ceil());
+        }
     }
 }
 

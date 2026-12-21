@@ -520,33 +520,27 @@ impl Browser {
         let focus = self.semantic_focus(node, cx);
         let keyboard_focus = focus.clone();
         let keyboard = run.clone();
-        let metrics = ui_style::Metrics::new(&theme);
         let context = run.clone();
-        let card = crate::sidebar::presentation::drive(
-            ("home-drive", node),
-            label.clone(),
-            usage.clone(),
-            used,
-            total,
-            crate::chrome_ui::Density::Full,
-            &theme,
-            letter,
-            false,
-            !self.approved_chrome.has_popup(),
-        )
+        let fraction = crate::chrome_ui::capacity_fraction(used, total);
+        let icon = crate::chrome_ui::Icon::Drive.render(&theme, sections::TILE_ICON, theme.text);
+        let lines = div()
+            .child(div().w_full().min_w_0().flex().items_center().font_weight(FontWeight::MEDIUM)
+                .child(crate::sidebar::presentation::drive_caption(label.clone().into(), letter, &usage, fraction, &theme)))
+            .children(fraction.map(|used| {
+                div().w_full().h(px((theme.details_font_size * 1.5).ceil())).flex().items_center()
+                    .child(crate::sidebar::presentation::capacity_bar(used, &theme))
+            }));
+        let accessible = format!("{label}\n{usage}");
+        let card = sections::tile(("home-drive", node), true, icon.into_any_element(), lines, None, &theme)
+        .when(!self.approved_chrome.has_popup(), |card| {
+            let hint = accessible.clone();
+            let theme = theme.clone();
+            card.tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: theme.clone()}).into())
+        })
         .on_mouse_down(MouseButton::Right, cx.listener(move |host, e: &MouseDownEvent, w, cx| {
             host.sidebar_drive_context(false, &context_label, context_path.clone(), context.clone(), e.position, w, cx);
             cx.stop_propagation();
         }))
-        .w_full()
-        .min_w_0()
-        .p(px(theme.gap * 1.5))
-        .min_h(px((theme.font_size.max(theme.details_font_size) * 2.).ceil() + theme.gap * 3.))
-        .bg(ui_style::surface(&theme, theme.panel))
-        .border_1()
-        .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.56)))
-        .rounded(px(metrics.card_radius.min(10.)))
-        .shadow(vec![ui_style::elevation::control(&theme)])
         .track_focus(&focus);
         let card = navigation::folder_navigation_button(card, run.clone(), None, cx)
         .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
@@ -563,7 +557,7 @@ impl Browser {
             node,
             1,
             fm_platform_windows::accessibility::Role::Button,
-            format!("{label}\n{usage}"),
+            accessible,
             Some(semantic::Route::Button {
                 key: "home-action",
                 run,
@@ -750,8 +744,8 @@ impl Browser {
                     if s.home_current(owner, generation) { s.refresh_home(cx); }
                 }), frame, cx);
             let body = div().w_full().min_w_0().flex_grow().flex_shrink_0().flex().flex_col().gap(px(theme.gap * 2.)).children(quick)
-                .when(show_drives, |d| d.child(sections::section("驱动器", crate::chrome_ui::Icon::SidebarDrive(None),
-                    columns, drives, empty_drives, Some(refresh), &theme)))
+                .when(show_drives, |d| d.child(sections::section(
+                    "驱动器", columns, drives, empty_drives, Some(refresh), &theme)))
                 .children(lower);
             let transition = self.approved_chrome.view_transition.observe(
                 owner, std::path::Path::new(""), std::time::Instant::now(),

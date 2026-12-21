@@ -2,34 +2,52 @@
 use super::*;
 #[path = "home_layout.rs"]
 pub(super) mod layout;
-pub(super) use layout::tile_columns;
+pub(super) use layout::{tile_columns, TILE_ICON};
 use layout::{LowerLayout, RecentView};
 use fm_settings::localization::tr;
 use interactions::HOME_ACTION_BASE;
 
 const LOCATION_NODE: u64 = (1 << 43) + 64000;
 
-pub(super) fn section(title: &str, icon: crate::chrome_ui::Icon, columns: u16, items: Vec<AnyElement>,
+pub(super) fn section_title(title: &str, t: &ThemeSnapshot) -> Div {
+    div().flex_none().whitespace_nowrap()
+        .text_size(px(t.font_size * 1.15)).font_weight(FontWeight::SEMIBOLD)
+        .child(fm_settings::localization::placeholder(title))
+}
+
+pub(super) fn section(title: &str, columns: u16, items: Vec<AnyElement>,
     empty: &str, tools: Option<AnyElement>, t: &ThemeSnapshot) -> Div {
     let is_empty = items.is_empty();
-    let columns = columns.min(items.len().clamp(1, 3) as u16);
+    // Keep the page's tracks even when this group has only one item.
     div().w_full().flex().flex_col().flex_shrink_0().gap(px(t.gap * 1.5))
         .border_t_1().border_color(rgb(ui_style::blend(t.border, t.canvas, 0.50))).pt(px(t.gap * 2.))
         .child(div().w_full().min_w_0().min_h(px(ui_style::Metrics::new(t).control_height)).flex_none()
             .flex().flex_wrap().items_center().justify_between().gap(px(t.gap))
-            .child(div().flex_none().flex().items_center().gap(px(t.gap))
-                .child(div().size(px(28.)).flex_none().rounded(px(7.))
-                    .border_1().border_color(rgb(ui_style::blend(t.accent, t.canvas, 0.16)))
-                    .bg(ui_style::surface(t, ui_style::blend(t.accent, t.canvas, 0.10)))
-                    .flex().items_center().justify_center()
-                    .child(icon.render(t, t.font_size.max(16.), t.accent)))
-                .child(div().flex_none().whitespace_nowrap().text_size(px(t.font_size * 1.15))
-                    .font_weight(FontWeight::SEMIBOLD).child(fm_settings::localization::placeholder(title).to_owned())))
+            .child(section_title(title, t))
             .children(tools.map(|tool|div().flex_none().flex().items_center().child(tool))))
-        .child(div().w_full().min_w_0().flex_none().grid().grid_cols(columns)
-            .gap(px(t.gap * 2.)).children(items))
+        .when(!is_empty, |d| d.child(div().w_full().min_w_0().flex_none().grid().grid_cols(columns)
+            .gap(px(t.gap * 2.)).children(items)))
         .when(is_empty && !empty.is_empty(), |d| d.child(div().text_color(rgb(t.muted))
             .child(fm_settings::localization::placeholder(empty).to_owned())))
+}
+
+fn location_content(icon: AnyElement, size: f32, t: &ThemeSnapshot) -> Div {
+    div().flex_1().min_w_0().flex().items_center().gap(px(t.gap * 1.5))
+        .child(div().size(px(size)).flex_none().flex().items_center().justify_center().child(icon))
+}
+
+pub(super) fn tile(id: impl Into<ElementId>, enabled: bool, icon: AnyElement, lines: Div,
+    trailing: Option<Div>, t: &ThemeSnapshot) -> Stateful<Div> {
+    let content = location_content(icon, TILE_ICON, t)
+        .child(lines.flex_1().min_w_0().flex().flex_col().gap(px(t.gap * 0.5)))
+        .children(trailing);
+    ui_style::choice_card(t, ui_style::ChoiceCardState {selected: false, enabled})
+        .id(id).w_full().min_w_0().h(px(layout::tile_height(t.font_size, t.details_font_size, t.gap)))
+        .overflow_hidden().flex_none().flex().items_center().px(px(t.gap * 2.)).py(px(t.gap))
+        .bg(ui_style::surface(t, t.panel))
+        .border_1().border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
+        .rounded(px(ui_style::Metrics::new(t).card_radius.min(10.)))
+        .shadow(vec![ui_style::elevation::control(t)]).child(content)
 }
 
 struct Location {
@@ -56,17 +74,19 @@ impl Browser {
         let accessible = format!("{}\n{}{}", item.name, item.detail,
             item.date.as_ref().map(|d| format!("\n{d}")).unwrap_or_default());
         let hint = accessible.clone(); let hint_theme = t.clone();
-        let icon_size = if item.card { 34. } else { 20. };
-        let mut content = div().w_full().min_w_0().flex().items_center().gap(px(t.gap * 1.5))
-            .child(div().size(px(icon_size)).flex_shrink_0().flex().items_center().justify_center()
-                .child(item.icon.unwrap_or_else(||ui_icons::file_icon(&item.name, item.directory, icon_size).into_any_element())));
-        if item.card {
-            content = content.child(div().flex_1().min_w_0().flex().flex_col().gap(px(t.gap * 0.5))
+        let icon_size = if item.card { TILE_ICON } else { 20. };
+        let icon = item.icon.unwrap_or_else(||ui_icons::file_icon(&item.name, item.directory, icon_size).into_any_element());
+        let id = ("home-location", item.node);
+        let row = if item.card {
+            let lines = div()
                 .child(div().font_weight(FontWeight::MEDIUM).child(ui_elided_label::label(item.name, t.font_size, ui_elided_label::Elide::Tail)))
-                .child(div().text_color(rgb(t.muted)).child(ui_elided_label::label(item.detail, t.details_font_size, ui_elided_label::Elide::Middle))))
-                .children(item.trailing.map(|icon| icon.render(&t, m.command_icon_size, t.muted)));
+                .child(div().text_color(rgb(t.muted)).child(ui_elided_label::label(item.detail, t.details_font_size, ui_elided_label::Elide::Middle)));
+            tile(id, enabled, icon, lines, item.trailing.map(|icon| icon.render(&t, m.command_icon_size, t.muted)), &t)
         } else {
-            let wide = layout::recent_wide(item.row_layout_width.unwrap_or(item.width), t.font_size.max(t.details_font_size));
+            let width = item.row_layout_width.unwrap_or(item.width);
+            let row_height = layout::recent_row_height(width, t.font_size, t.details_font_size, t.gap);
+            let mut content = location_content(icon, icon_size, &t);
+            let wide = layout::recent_wide(width, t.font_size.max(t.details_font_size));
             if wide {
                 content = content.child(div().w(relative(0.32)).min_w_0().child(ui_elided_label::label(item.name, t.font_size, ui_elided_label::Elide::Tail)))
                     .child(div().flex_1().min_w_0().text_color(rgb(t.muted)).child(ui_elided_label::label(item.detail, t.details_font_size, ui_elided_label::Elide::Middle)))
@@ -77,31 +97,20 @@ impl Browser {
                     .child(ui_elided_label::label(item.name, t.font_size, ui_elided_label::Elide::Tail))
                     .child(div().text_color(rgb(t.muted)).child(ui_elided_label::label(item.detail, t.details_font_size, ui_elided_label::Elide::Middle))));
             }
-        }
-        let row_height = if item.card {(t.font_size.max(t.details_font_size) * 3.).ceil() + t.gap * 3.}
-            else {layout::recent_row_height(item.row_layout_width.unwrap_or(item.width), t.font_size, t.details_font_size, t.gap)};
-        let row = ui_style::choice_card(&t, ui_style::ChoiceCardState {selected: false, enabled})
-            .id(("home-location", item.node)).map(|d| if item.card { d.w_full() } else { d.w(px(item.width)) })
-            .min_w_0().overflow_hidden().flex_shrink_0()
-            .min_h(px(row_height)).when(!item.card, |d| d.h(px(row_height)))
-            .px(px(if item.card {t.gap * 2.} else {t.gap})).py(px(if item.card {t.gap} else {layout::recent_row_padding(t.gap)}))
-            .bg(ui_style::surface(&t, t.panel))
-            .when(item.card, |d| d
-                .border_1()
-                .border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
-                .rounded(px(m.card_radius.min(10.)))
-                .shadow(vec![ui_style::elevation::control(&t)]))
-            .when(!item.card, |d| d
-                .rounded(px(m.control_radius))
-                .border_1()
-                .border_color(rgb(ui_style::blend(t.border, t.panel, 0.44))))
-            .track_focus(&focus).flex().items_center().child(content.flex_1().min_w_0())
-            .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: hint_theme.clone()}).into())
-            .when_some(item.recent, |row, recent| {
-                let first = (item.node - LOCATION_NODE) * 2 + 994_000;
-                let action_height = row_height - 2. * layout::recent_row_padding(t.gap) - 2.;
-                self.with_recent_file_actions(row, item.node, first, action_height, recent, window, frame, cx)
-            });
+            ui_style::choice_card(&t, ui_style::ChoiceCardState {selected: false, enabled})
+                .id(id).w(px(item.width)).min_w_0().overflow_hidden().flex_shrink_0()
+                .min_h(px(row_height)).h(px(row_height)).px(px(t.gap)).py(px(layout::recent_row_padding(t.gap)))
+                .bg(ui_style::surface(&t, t.panel)).rounded(px(m.control_radius))
+                .border_1().border_color(rgb(ui_style::blend(t.border, t.panel, 0.44)))
+                .flex().items_center().child(content)
+                .when_some(item.recent, |row, recent| {
+                    let first = (item.node - LOCATION_NODE) * 2 + 994_000;
+                    let action_height = row_height - 2. * layout::recent_row_padding(t.gap) - 2.;
+                    self.with_recent_file_actions(row, item.node, first, action_height, recent, window, frame, cx)
+                })
+        };
+        let row = row.track_focus(&focus)
+            .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: hint_theme.clone()}).into());
         let row = if enabled && item.folder_press {
             navigation::folder_navigation_button(row, mouse, Some(click_focus), cx)
         } else {
@@ -148,7 +157,7 @@ impl Browser {
                 });
                 items.push(self.home_location(item, run, frame, window, cx));
             }
-            Some(section("快速访问", ui_catalog::Glyph::Folder.into(), columns, items,
+            Some(section("快速访问", columns, items,
                 "尚未固定位置，可从已有侧栏添加。", None, &t).into_any_element())
         } else {None};
         let mut panels = Vec::new();

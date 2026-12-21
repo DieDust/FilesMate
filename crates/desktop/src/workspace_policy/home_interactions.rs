@@ -69,14 +69,8 @@ impl Browser {
                 if s.home_current(owner, generation) { s.workspace_policy.home.customize_pending = true; cx.notify(); }
             }), frame, cx);
         div().w_full().flex_none().flex().flex_wrap().items_center().justify_between().gap(px(t.gap * 1.25))
-            .child(div().flex_none().flex().items_center().gap(px(10.))
-                .child(div().size(px(36.)).flex_none().rounded(px(9.))
-                    .border_1().border_color(rgb(ui_style::blend(t.accent, t.canvas, 0.18)))
-                    .bg(ui_style::surface(&t, ui_style::blend(t.accent, t.canvas, 0.09)))
-                    .flex().items_center().justify_center()
-                    .child(crate::ui_icons::brand(24.)))
-                .child(div().flex_none().whitespace_nowrap().text_size(px((t.font_size * 1.85).max(26.)))
-                    .font_weight(FontWeight::SEMIBOLD).child(fm_settings::localization::tr("\u{4e3b}\u{9875}"))))
+            .child(div().flex_none().whitespace_nowrap().text_size(px((t.font_size * 1.85).max(26.)))
+                .font_weight(FontWeight::SEMIBOLD).child(fm_settings::localization::tr("主页")))
             .child(customize).into_any_element()
     }
 

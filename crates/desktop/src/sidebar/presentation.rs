@@ -129,23 +129,34 @@ pub(crate) fn item_body(
 }
 const SIDE_INSET: f32 = 8.;
 
-/// Fit whole tiles in the expanded sidebar. Use the actual font scale, so
-/// larger text gets fewer columns rather than a smaller hit target.
-pub(crate) fn pin_grid_columns(width: f32, font_size: f32, count: usize) -> usize {
-    let gap = crate::navigation_drop::PIN_ROW_GAP;
+pub(crate) const PIN_TILE_ICON: f32 = 21.;
+pub(crate) const PIN_GRID_GAP: f32 = 6.;
+
+/// Keep the same column tracks when pins are added or removed, even on the first row.
+pub(crate) fn pin_grid_columns(width: f32, font_size: f32) -> usize {
     let available = (width - SIDE_INSET * 2.).max(0.);
-    let min_tile = (font_size * 4.5).max(52.);
-    (((available + gap) / (min_tile + gap)).floor() as usize).clamp(1, count.max(1))
+    let min_tile = (font_size * 5.).max(60.);
+    (((available + PIN_GRID_GAP) / (min_tile + PIN_GRID_GAP)).floor() as usize).max(1)
+}
+
+fn pin_tile_height(font_size: f32) -> f32 {
+    (font_size * 3.9).ceil().max(57.)
 }
 
 #[::core::prelude::v1::test]
-fn pin_grid_fits_width_font_and_sparse_rows() {
-    assert_eq!(pin_grid_columns(212., 12., 0), 1);
-    assert_eq!(pin_grid_columns(212., 12., 2), 2);
-    assert_eq!(pin_grid_columns(212., 12., 7), 3);
-    assert_eq!(pin_grid_columns(212., 17., 7), 2);
-    assert_eq!(pin_grid_columns(280., 12., 15), 4);
-    assert_eq!(pin_grid_columns(60., 12., 100), 1);
+fn pin_grid_fits_sidebar_and_font_size() {
+    assert_eq!(pin_grid_columns(176., 12.), 2);
+    assert_eq!(pin_grid_columns(212., 12.), 3);
+    assert_eq!(pin_grid_columns(246., 12.), 3);
+    assert_eq!(pin_grid_columns(212., 17.), 2);
+    assert_eq!(pin_grid_columns(280., 12.), 4);
+    assert_eq!(pin_grid_columns(176., 20.), 1);
+    assert_eq!(pin_grid_columns(60., 12.), 1);
+    assert_eq!(pin_tile_height(12.), 57.);
+    for size in 10..=20 {
+        let size = size as f32;
+        assert!(pin_tile_height(size) >= PIN_TILE_ICON + 3. + (size * 1.3).ceil() + 12.);
+    }
 }
 
 pub(crate) fn pin_tile_body(
@@ -153,15 +164,25 @@ pub(crate) fn pin_tile_body(
     label: String,
     hint: String,
     icon: AnyElement,
+    selected: bool,
     t: &ThemeSnapshot,
 ) -> Stateful<Div> {
     let theme = t.clone();
-    div().id(id).w_full().min_w_0().h(px(35. + (t.details_font_size * 1.6).ceil()))
+    let size = t.details_font_size;
+    div().id(id).w_full().min_w_0().h(px(pin_tile_height(size)))
         .flex_none().flex().flex_col().items_center().justify_center()
-        .gap(px(3.)).px(px(4.)).cursor_pointer().font(ui_style::font(t))
-        .child(div().flex_none().size(px(21.)).flex().items_center().justify_center().child(icon))
+        .gap(px(3.)).px(px(2.)).pb(px(1.)).cursor_pointer().font(ui_style::font(t))
+        .line_height(px((size * 1.3).ceil()))
+        .when(selected, |tile| {
+            let fill = ui_style::ink(t, ui_style::SurfaceRole::FileSelected);
+            let ink = if ui_style::color_math::dark_surface(fill) { t.text } else { t.accent };
+            tile.text_color(rgb(ui_style::color_math::readable(ink, fill, 4.5)))
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .child(div().flex_none().size(px(PIN_TILE_ICON)).flex().items_center().justify_center().child(icon))
         .child(div().w_full().min_w_0().child(
-            ui_elided_label::label(label, t.details_font_size, ui_elided_label::Elide::Middle).align_center_ink(),
+            ui_elided_label::label(label, size, ui_elided_label::Elide::Middle)
+                .with_inherited_line_height().align_center_ink(),
         ))
         .tooltip(move |_, cx| {
             cx.new(|_| ui_style::Hint { text: hint.clone(), theme: theme.clone() }).into()
@@ -261,15 +282,17 @@ pub(crate) fn heading(
 }
 /// Use the final space after the icon, padding and any sidebar animation.
 /// Both fonts share one baseline, even when the two text sizes differ.
-fn drive_caption(
+pub(crate) fn drive_caption(
     label: SharedString,
     letter: Option<char>,
-    capacity: SharedString,
+    capacity: &str,
     fraction: Option<f32>,
-    muted: u32,
-    m: Metrics,
-) -> impl IntoElement {
+    t: &ThemeSnapshot,
+) -> impl IntoElement + use<> {
     use crate::operation_history::middle_ellipsis::fit_middle;
+    let m = metrics(t);
+    let muted = t.muted;
+    let capacity = super::capacity_text::compact(capacity, fm_settings::localization::tr(" · 已用"));
     canvas(move |bounds, window, _| {
         let style = window.text_style();
         let shape = |s: &str, size, color| {
@@ -317,6 +340,13 @@ fn drive_caption(
     }).flex_1().min_w_0().h(px((m.label.max(m.secondary) * 1.5).ceil()))
 }
 
+pub(crate) fn capacity_bar(fraction: f32, t: &ThemeSnapshot) -> Div {
+    let fill_color = if fraction >= 0.90 { t.danger } else { t.accent };
+    div().h(px(4.)).flex_none().w_full().rounded_full()
+        .bg(ui_style::surface(t, ui_style::blend(t.border, t.panel, 0.65)))
+        .child(div().h_full().w(relative(fraction)).rounded_full().bg(rgb(fill_color)))
+}
+
 pub(crate) fn drive(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -333,8 +363,6 @@ pub(crate) fn drive(
     let label = label.into();
     let capacity = capacity.into();
     let hint = format!("{label}\n{capacity}");
-    let capacity: SharedString =
-        super::capacity_text::compact(&capacity, fm_settings::localization::tr(" · 已用")).into();
     let theme = t.clone();
     let bar = chrome::capacity_fraction(used, total);
     let icon =
@@ -361,27 +389,12 @@ pub(crate) fn drive(
                 .gap(px(if letter.is_some() { m.gap * 0.5 } else { m.gap }))
                 .child(div().w(px(m.icon)).flex_none().flex().items_center().justify_center().child(icon))
                 .when(density.sidebar_labels(), |d| d.child(
-                    drive_caption(label, letter, capacity, bar, t.muted, m)
+                    drive_caption(label, letter, &capacity, bar, t)
                 ))
                 .when(!density.sidebar_labels(), |d| d.justify_center()),
         )
         .when(density.sidebar_labels(), |d| {
-            d.children(bar.map(|fraction| {
-                        let fill_color = if fraction >= 0.90 { t.danger } else { t.accent };
-                        div()
-                            .h(px(4.))
-                            .flex_none()
-                            .w_full()
-                            .rounded_full()
-                            .bg(ui_style::surface(t, ui_style::blend(t.border, t.panel, 0.65)))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(fraction))
-                                    .rounded_full()
-                                    .bg(rgb(fill_color)),
-                            )
-                    }))
+            d.children(bar.map(|fraction| capacity_bar(fraction, t)))
         })
         .when(show_hint, |row| row.tooltip(move |_, cx| {
             cx.new(|_| ui_style::Hint {
