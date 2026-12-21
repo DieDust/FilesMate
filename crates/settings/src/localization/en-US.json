@@ -4853,6 +4853,8 @@
   "setup.ai_body": "FilesMate has no built-in AI. Optionally connect an external AI client over MCP. In that client, try asking “Find files tagged Study.” You can skip this step.",
   "setup.git_title": "Review changes in a folder",
   "setup.git_body": "Git is off by default. Enable it in Settings → General, open a local repository, then select the branch next to the address bar to review, stage and commit changes.",
+  "setup.pins_list": "Vertical list",
+  "setup.pins_grid": "Horizontal grid",
   "setup.scope_hint": "Choose the drives or folders you want to search. Indexing runs in the background, so you can continue now.",
   "setup.index_options": "Index location, exclusions and network folders",
   "⚠ 搜索结果已失效": "⚠ Stale search results",

@@ -91,7 +91,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("指定文件夹", "启动目录 启动文件夹 啟動資料夾 startup directory specific folder", Category::General, STARTUP_OPENING_REVEAL, Some(53402)),
     ("ui.scale.title", "缩放 应用缩放 显示比例 scale display zoom", Category::Appearance, APPLICATION_SCALE, Some(58760)),
     ("workspace.tabs.show_icons", "标签页图标 标签页logo 隐藏图标 文件夹图标 分頁圖示 タブのアイコン show tab icons hide tab icons tab logo", Category::General, "settings-tab-icons", Some(53422)),
-    ("workspace.sidebar.pinned_grid", "侧栏 已固定 横排 横向排列 网格 平铺 側欄 釘選 橫向排列 ピン留め グリッド 横に並べる pinned grid horizontal pins sidebar arc", Category::General, "settings-pinned-grid", Some(53421)),
+    ("workspace.sidebar.pinned_grid", "侧栏 已固定 横排 横向排列 网格 平铺 纵向列表 横向网格 側欄 釘選 橫向排列 直向清單 橫向網格 ピン留め グリッド 横に並べる 縦リスト 横並びグリッド pinned grid vertical list horizontal grid pins sidebar arc", Category::General, "settings-pinned-grid", Some(53421)),
     ("workspace.tabs.wheel_switch", "滚轮 捲動 切换 标签页 タブ ホイール scroll mouse wheel switch tabs", Category::General, "settings-tab-wheel", Some(53418)),
     ("opening.blank_parent", "空白 双击 上一级 上層 上の階層 余白 double click blank parent folder", Category::Files, "settings-blank-parent", Some(53438)),
     ("搜索结果排序", "类型 优先级 扩展名 副檔名 拡張子 sort type priority extension", Category::SearchIndex, SEARCH_RESULT_ORDER, Some(87628)),
@@ -452,6 +452,19 @@ impl Browser {
 mod tests {
     use super::*;
     use std::prelude::v1::test;
+
+    #[test]
+    fn setup_layout_names_find_the_pinned_grid_setting_in_all_languages() {
+        use fm_settings::localization::{Language, text};
+        for language in Language::ALL {
+            for key in ["setup.pins_list", "setup.pins_grid"] {
+                let label = text(language, key);
+                assert_ne!(label, key);
+                assert!(results(&label.to_lowercase()).iter().any(|item|
+                    item.destination.control == Some(53421)), "{label}");
+            }
+        }
+    }
 
     #[test]
     fn system_aliases_include_the_visible_labels_in_all_languages() {

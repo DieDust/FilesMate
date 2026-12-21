@@ -6,6 +6,7 @@ use fm_contracts::Skin;
 use fm_settings::{
     localization::tr, skin::builtin_skins,
     bookmarks::{Command, Surface},
+    workspace_policy::WorkspaceCommand,
 };
 use gpui::{prelude::*, *};
 
@@ -273,6 +274,48 @@ impl Browser {
         div().flex().flex_col().gap(px(d.card_gap)).child(skins).child(modes).into_any_element()
     }
 
+    fn setup_pinned_layout(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        use super::appearance::SettingsActionState;
+        use fm_platform_windows::accessibility::Role;
+
+        let d = self.settings_design(cx);
+        let t = self.theme.read(cx).clone();
+        let state = self.preferences.read(cx);
+        let writable = state.sidebar_writable();
+        let current = state.prefs.workspace.pinned_grid;
+        let desired = 420. * d.text_scale;
+        let available = d.content_row(width, desired).action;
+        let options = div().w_full().min_w_0().grid().gap(px(d.card_gap))
+            .grid_cols(if available >= 390. * d.text_scale { 2 } else { 1 })
+            .children([(false, "setup.pins_list"), (true, "setup.pins_grid")].map(|(grid, key)| {
+                let selected = current == grid;
+                let label = tr(key);
+                // Illustrate the actual icon/name placement, even before the user has pinned anything.
+                let preview = div().flex_none().w(px(56.)).h(px(44.)).flex().items_center()
+                    .justify_center().gap(px(if grid { 4. } else { 2. }))
+                    .when(!grid, |p| p.flex_col())
+                    .children([30., 24., 30.].map(|line| {
+                        div().flex().items_center().gap(px(3.))
+                            .when(grid, |p| p.flex_col())
+                            .when(!grid, |p| p.w(px(46.)))
+                            .child(crate::ui_icons::bundled_file_icon("", true, if grid { 16. } else { 13. }))
+                            .child(div().w(px(if grid { 14. } else { line })).h(px(3.)).rounded_full()
+                                .bg(rgb(if selected && writable { t.accent } else { t.muted })))
+                    }));
+                let body = ui_style::choice_card(&t, ui_style::ChoiceCardState { selected, enabled: writable })
+                    .w_full().min_w_0().px(px(d.card_gap)).py(px(5.)).flex().items_center().justify_center()
+                    .gap(px(d.card_gap)).when(available >= 176., |card| card.child(preview))
+                    .child(div().min_w_0().text_size(px(d.field)).font_weight(FontWeight::MEDIUM).child(label));
+                self.settings_visual_action(CONTROL + 16 + u64::from(grid), label, Role::RadioButton,
+                    SettingsActionState::Checked(selected), writable, body, move |host, cx| {
+                        if host.preferences.read(cx).prefs.workspace.pinned_grid != grid {
+                            host.settings_workspace_command(WorkspaceCommand::SetPinnedGrid(grid), cx);
+                        }
+                    }, cx)
+            }));
+        self.settings_content_row(tr("侧栏固定文件夹"), "", width, desired, options.into_any_element(), cx)
+    }
+
     fn quick_setup_layout(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let d = self.settings_design(cx);
         let state = self.preferences.read(cx);
@@ -311,6 +354,7 @@ impl Browser {
                 },
             ));
         div().w_full().flex().flex_col().gap(px(gap))
+            .child(self.setup_pinned_layout(width, cx))
             .child(controls)
             .child(self.folder_view_scope_row(width, cx))
             .into_any_element()
