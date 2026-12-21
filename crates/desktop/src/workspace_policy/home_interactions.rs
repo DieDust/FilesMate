@@ -1,6 +1,6 @@
 //! Home controls use existing inputs, semantic routes and the search-page factory.
 use super::*;
-use fm_settings::workspace_policy::{WorkspaceCommand, home::Component};
+use fm_settings::workspace_policy::WorkspaceCommand;
 pub(super) const HOME_ACTION_BASE: u64 = (1 << 43) + 62500;
 
 impl Browser {
@@ -82,7 +82,7 @@ impl Browser {
         let prefs = self.preferences.read(cx).prefs.workspace.home.clone();
         let mut items = vec![Item::heading(fm_settings::localization::tr("显示主页组件"))];
         let mut commands = BTreeMap::<u64, semantic::Command>::new();
-        for (index, component) in Component::ALL.into_iter().enumerate() {
+        for (index, component) in home_components() {
             let id = HOME_ACTION_BASE + 50 + index as u64;
             let visible = prefs.visible(component);
             items.push(Item::command(id, fm_settings::localization::tr(component.label())).selected(visible).enabled(writable));

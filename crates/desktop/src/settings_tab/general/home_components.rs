@@ -1,7 +1,7 @@
 //! Settings toggles for Home sections and pinned sidebar folders.
 use super::SettingsUi;
 use crate::{Browser, semantic};
-use fm_settings::{DefaultPinnedFolder, Preferences, bookmarks, localization::tr, workspace_policy::home::Component};
+use fm_settings::{DefaultPinnedFolder, Preferences, bookmarks, localization::tr};
 use gpui::{prelude::*, *};
 
 impl Browser {
@@ -29,7 +29,7 @@ impl Browser {
     }
 
     pub(super) fn settings_home_switches(&self, prefs: &Preferences, cx: &mut Context<Self>) -> Div {
-        let switches = Component::ALL.into_iter().enumerate().map(|(index, component)| {
+        let switches = crate::workspace_policy::home::home_components().map(|(index, component)| {
             let run: semantic::Command = std::rc::Rc::new(move |host, cx| {
                 let visible = host.preferences.read(cx).prefs.workspace.home.visible(component);
                 host.set_home_component(component, !visible, cx);

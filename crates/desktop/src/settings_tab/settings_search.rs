@@ -159,7 +159,7 @@ fn results(query: &str) -> Vec<Item> {
         words,
         destination: Destination { category, card: Some(card), control },
     });
-    let home = fm_settings::workspace_policy::home::Component::ALL.into_iter().enumerate().map(|(i, component)| Item {
+    let home = crate::workspace_policy::home::home_components().map(|(i, component)| Item {
         id: 61170 + i as u64,
         title: format!("{} / {}", tr("主页"), tr(component.label())),
         words: match component {
@@ -475,6 +475,16 @@ mod tests {
                 assert!(ids.insert(item.id), "duplicate search action for {query}");
             }
         }
+    }
+
+    #[test]
+    fn home_search_skips_quick_access_and_preserves_the_other_switch_ids() {
+        let mut ids = results("home component").into_iter()
+            .filter(|hit| hit.destination.card == Some(HOME_SWITCHES_REVEAL))
+            .filter_map(|hit| hit.destination.control)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, (62701..=62704).map(|id| (1u64 << 43) + id).collect::<Vec<_>>());
     }
 
     #[test]

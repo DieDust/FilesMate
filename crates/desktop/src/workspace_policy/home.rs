@@ -16,6 +16,13 @@ use crate::*;
 use std::path::Path;
 use fm_platform_windows::shell_commands::features::home as locations;
 use fm_settings::{single_instance::activation_reply::Reply, workspace_policy::OpenTarget};
+use fm_settings::workspace_policy::home::Component;
+
+/// Pins live in the sidebar. Keep saved visibility and the other controls' IDs
+/// stable for profiles shared with builds that also display pins on Home.
+pub(crate) fn home_components() -> impl Iterator<Item = (usize, Component)> {
+    Component::ALL.into_iter().enumerate().filter(|(_, component)| *component != Component::QuickAccess)
+}
 
 const HOME_NODE: u64 = 62000;
 const REFRESH_NODE: u64 = 62001;
@@ -531,7 +538,7 @@ impl Browser {
                     .child(crate::sidebar::presentation::capacity_bar(used, &theme))
             }));
         let accessible = format!("{label}\n{usage}");
-        let card = sections::tile(("home-drive", node), true, icon.into_any_element(), lines, None, &theme)
+        let card = sections::drive_tile(("home-drive", node), icon.into_any_element(), lines, &theme)
         .when(!self.approved_chrome.has_popup(), |card| {
             let hint = accessible.clone();
             let theme = theme.clone();
@@ -738,12 +745,12 @@ impl Browser {
             }
             let empty_drives = if self.workspace_policy.home.load.is_none() { "没有可用的驱动器" } else { "" };
             let header = self.render_home_header(owner, generation, frame, cx);
-            let (quick, lower) = self.render_home_sections(available, columns, owner, generation, frame, window, cx);
+            let lower = self.render_home_sections(available, owner, generation, frame, window, cx);
             let refresh = self.home_action(interactions::HOME_ACTION_BASE + 3, "刷新", ui_catalog::Glyph::Refresh.into(),
                 self.workspace_policy.home.load.is_none(), false, std::rc::Rc::new(move |s, cx| {
                     if s.home_current(owner, generation) { s.refresh_home(cx); }
                 }), frame, cx);
-            let body = div().w_full().min_w_0().flex_grow().flex_shrink_0().flex().flex_col().gap(px(theme.gap * 2.)).children(quick)
+            let body = div().w_full().min_w_0().flex_grow().flex_shrink_0().flex().flex_col().gap(px(theme.gap * 2.))
                 .when(show_drives, |d| d.child(sections::section(
                     "驱动器", columns, drives, empty_drives, Some(refresh), &theme)))
                 .children(lower);
