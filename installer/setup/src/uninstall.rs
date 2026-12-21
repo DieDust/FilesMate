@@ -20,7 +20,67 @@ use crate::{
     platform::{Environment, Registration, Shortcut, TargetLock, require_stopped},
 };
 
-pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<()> {
+#[derive(Debug)]
+pub(crate) struct CleanupError;
+impl std::fmt::Display for CleanupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unable to safely remove the FilesMate profile")
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct AssociationError;
+impl std::fmt::Display for AssociationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not restore the folder or Recycle Bin handler")
+    }
+}
+
+// Read the user's per-user handlers independently of the restoration logic,
+// first before touching services and again before moving any files.
+pub(crate) fn verify_detached(image: &Path) -> Result<()> {
+    verify_handlers(&winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER), image)
+}
+
+fn verify_handlers(root: &winreg::RegKey, image: &Path) -> Result<()> {
+    use winreg::enums::KEY_READ;
+    let expected = image.to_str().context("Invalid process path")?.to_uppercase();
+    for verb in [
+        r"Directory\shell\open",
+        r"Directory\shell\FilesMate.DefaultFolder",
+        r"Directory\shell\FilesMate.OpenFolder",
+        r"Folder\shell\FilesMate.DefaultFolder",
+        r"Folder\shell\FilesMate.OpenFolder",
+        r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open",
+    ] {
+        for (suffix, name) in [("", "FilesMate.Owner"), (r"\command", "")] {
+            let key = format!(r"Software\Classes\{verb}{suffix}");
+            let result = root.open_subkey_with_flags(key, KEY_READ)
+                .and_then(|k| k.get_value::<String, _>(name));
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(s) => {
+                    let text = s.trim().to_uppercase();
+                    let exe = text.strip_prefix('"').and_then(|s| s.split_once('"')).map(|(s,_)|s);
+                    ensure!(
+                        exe != Some(expected.as_str()) && text != expected
+                            && !text.starts_with(&format!("{expected} ")),
+                        "A Shell handler still uses this installation"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn run(env: &Environment, channel: Channel, target: &Path) -> Result<()> {
+    run_selected(env, channel, target, false)
+}
+
+pub(crate) fn run_selected(env: &Environment, channel: Channel, target: &Path, purge: bool) -> Result<()> {
     let installation = Install::new(target, &channel.profile(&env.local))?;
     let target = &installation.target;
     env.require_target(target)?;
@@ -28,6 +88,7 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
         target.is_dir(),
         "The FilesMate installation folder is missing"
     );
+    let _profile_lock = TargetLock::acquire(&installation.profile)?;
     let _lock = TargetLock::acquire(target)?;
     let (owner, marker_bytes) = installation.read_owner(channel)?;
     let owned_paths = owner
@@ -64,6 +125,20 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
     // matching instance to quit. Recheck for a restart before moving any files.
     crate::process::request_owner_exit(target, &owner, true)?;
 
+    let profile = if purge {
+        crate::profile::Removal::prepare(&installation, channel).context(CleanupError)?
+    } else { None };
+
+    // Restore shell access before removing any program component. If recovery
+    // fails, keep the app and the profile in place, including on silent removal.
+    let main_exe = full_path(&owner.install_root)?.join(MAIN);
+    if env.fixture.is_none() {
+        if executables.iter().any(|image| same_path(image, &main_exe)) {
+            crate::system_integration::release(&main_exe).context(AssociationError)?;
+        }
+        verify_detached(&main_exe).context(AssociationError)?;
+    }
+
     let ntfs_service_exe = target.join("filesmate-ntfs-service.exe");
     if env.fixture.is_none() && executables.iter().any(|image| same_path(image, &ntfs_service_exe)) {
         // Only prompts UAC if the optional NTFS metadata service is actually installed.
@@ -71,18 +146,6 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
             .arg("--uninstall-if-installed")
             .creation_flags(CREATE_NO_WINDOW.0)
             .status();
-    }
-
-    let main_exe = target.join(MAIN);
-    if env.fixture.is_none() && executables.iter().any(|image| same_path(image, &main_exe)) {
-        let result = Command::new(main_exe)
-            .arg("--restore-default-folders")
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .status()?;
-        ensure!(
-            result.success(),
-            "Unable to restore the previous folder handler before uninstalling"
-        );
     }
 
     let quarantine = tempfile::Builder::new()
@@ -93,6 +156,9 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
     let mut directories = BTreeSet::new();
     let outcome = (|| -> Result<()> {
         require_stopped(&executables)?;
+        if env.fixture.is_none() {
+            verify_detached(&main_exe).context(AssociationError)?;
+        }
         for (entry, source) in owner.files.iter().zip(&owned_paths) {
             let destination = quarantine.path().join(relative_path(&entry.path)?);
             let parent = destination.parent().unwrap();
@@ -121,6 +187,9 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
         }
         registration.remove(&snapshot)?;
         registration_removed = true;
+        if let Some(ref removal) = profile {
+            removal.stage(&installation, channel).context(CleanupError)?;
+        }
         Ok(())
     })();
     if let Err(error) = outcome {
@@ -146,6 +215,9 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
             ));
         }
         return Err(error);
+    }
+    if let Some(removal) = profile {
+        removal.finish().context(CleanupError)?;
     }
     quarantine
         .close()
@@ -324,6 +396,37 @@ mod tests {
     }
 
     #[test]
+    fn independent_uninstall_check_catches_intact_or_partial_registrations() -> Result<()> {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let name = format!(r"Software\FilesMate-Setup-Verify-QA-{}-{nonce}", std::process::id());
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        let (keys, disposition) = user.create_subkey(&name)?;
+        assert_eq!(disposition, winreg::enums::REG_CREATED_NEW_KEY);
+        let image = Path::new(r"C:\QA runner\filesmate-rust.exe");
+        let check = (|| -> Result<()> {
+            verify_handlers(&keys, image)?;
+            for verb in [r"Folder\shell\FilesMate.OpenFolder", r"Directory\shell\open",
+                r"Directory\shell\FilesMate.DefaultFolder",
+                r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open"] {
+                let (key, _) = keys.create_subkey(format!(r"Software\Classes\{verb}"))?;
+                let (command, _) = key.create_subkey("command")?;
+                command.set_value("", &r#""C:\QA runner\FILESMATE-RUST.EXE" --installed --open "%1""#)?;
+                ensure!(verify_handlers(&keys, image).is_err());
+                command.set_value("", &r#""C:\other\filesmate-rust.exe" --installed --open "%1""#)?;
+                verify_handlers(&keys, image)?;
+                key.set_value("FilesMate.Owner", &image.to_str().unwrap())?;
+                ensure!(verify_handlers(&keys, image).is_err());
+                key.delete_value("FilesMate.Owner")?;
+            }
+            Ok(())
+        })();
+        drop(keys);
+        user.delete_subkey_all(&name)?;
+        check
+    }
+
+    #[test]
     fn locked_second_file_restores_the_first_move() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let (env, channel, target) = fixture(workspace.path())?;
@@ -363,6 +466,35 @@ mod tests {
         run(&env, channel, &target)?;
         assert_eq!(fs::read(&normal)?, original);
         assert!(!alternate.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn profile_cleanup_requires_exact_ownership_and_preserves_other_files() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (env, channel, target) = fixture(workspace.path())?;
+        let profile = channel.profile(&env.local);
+        let outside = env.local.join("personal.txt");
+        fs::write(&outside, b"personal")?;
+        assert!(run_selected(&env, channel, &target, true).is_err());
+        assert!(profile.join("preferences.txt").is_file());
+        assert!(target.join(MAIN).is_file());
+        let marker = profile.join(".filesmate-test-profile-owner.json");
+        let mut owner = serde_json::json!({
+            "schema":1, "product_id":channel.id, "version":"test",
+            "manifest_sha256":"1".repeat(64), "install_root":env.local.join("other"),
+        });
+        fs::write(&marker,serde_json::to_vec(&owner)?)?;
+        assert!(run_selected(&env,channel,&target,true).is_err());
+        assert!(target.join(MAIN).is_file());
+        owner["install_root"]=serde_json::json!(&target);
+        fs::write(&marker,serde_json::to_vec(&owner)?)?;
+        fs::create_dir_all(profile.join("data/index"))?;
+        fs::write(profile.join("data/index/示例"),b"index")?;
+        run_selected(&env,channel,&target,true)?;
+        assert!(!profile.exists());
+        assert_eq!(fs::read(&outside)?,b"personal");
+        assert_eq!(fs::read(target.join("keep.txt"))?,b"user file");
         Ok(())
     }
 

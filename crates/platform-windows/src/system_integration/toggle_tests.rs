@@ -25,6 +25,10 @@ impl Backend for Fixture {
 }
 fn plan(k:Toggle)->Plan{Plan::new(r"C:\Program Files\FilesMate\FilesMate.exe",k).unwrap()}
 
+#[cfg(windows)]
+#[path = "folder_repair_tests.rs"]
+mod folder_repair_tests;
+
 #[test]
 fn portable_registration_roundtrips_and_preserves_the_original_default() {
     let portable = Plan::portable_folders(r"E:\包\filesmate-rust.exe").unwrap();

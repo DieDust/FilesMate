@@ -104,7 +104,12 @@ fn toggle_plan(kind: toggle_policy::Toggle) -> Result<toggle_policy::Plan, Strin
  let _guard=SERIAL.lock().map_err(|_|"系统集成状态锁不可用")?;
  let _folder = (kind != toggle_policy::Toggle::Startup)
      .then(toggle_native::FolderRegistrationLock::acquire).transpose()?;
- let result=toggle_plan(kind)?.set(&mut toggle_native::CurrentUser,on);
+ let mut plan=toggle_plan(kind)?;
+ if on && plan.can_repair(&mut toggle_native::CurrentUser) {
+    plan.repair_unowned(&mut toggle_native::CurrentUser)?;
+    plan=toggle_plan(kind)?;
+ }
+ let result=plan.set(&mut toggle_native::CurrentUser,on);
  if kind!=toggle_policy::Toggle::Startup {toggle_native::notify_folder_associations();}
  result
 }
@@ -121,6 +126,8 @@ pub fn sync_recycle_bin(choice: Option<bool>) -> Result<(), String> {
         None => matches!(toggle_plan(Toggle::DefaultFolders)?.status(&mut registry)?, State::On | State::DefaultOnly),
     };
     let status = plan.status(&mut registry)?;
+    // Automatic follow/launch cannot replace missing ownership data. Wait for a click.
+    if status == State::MovedInstalled || plan.can_repair(&mut registry) { return Ok(()); }
     let result = if enabled {
         plan.set(&mut registry, true).map(|_| ())
     } else {
@@ -146,16 +153,32 @@ pub fn sync_recycle_bin(_: Option<bool>) -> Result<(), String> {
  }
  Ok(())
 }
+/// Called only after the install worker has verified and committed this image.
+#[cfg(windows)]
+pub fn repair_associations_after_install()->Result<(),String>{
+    use toggle_policy::{Plan,Toggle};
+    let _guard=SERIAL.lock().map_err(|_|"系统集成状态锁不可用")?;
+    let _lock=toggle_native::FolderRegistrationLock::acquire()?;
+    let exe=std::env::current_exe().map_err(|e|e.to_string())?;
+    let path=exe.to_str().ok_or("安装路径不可引用")?;
+    let mut user=toggle_native::CurrentUser;
+    let folders=Plan::new(path,Toggle::DefaultFolders)?.repair_after_install(&mut user);
+    let recycle=Plan::new(path,Toggle::RecycleBin)?.repair_after_install(&mut user);
+    let empty=toggle_native::prune_old_empty_verbs();
+    toggle_native::notify_folder_associations();
+    folders.and(recycle).and(empty)
+}
 #[cfg(windows)] pub fn restore_default_folders_for_uninstall()->Result<(),String>{
  let _guard=SERIAL.lock().map_err(|_|"系统集成状态锁不可用")?;
  let _folder = toggle_native::FolderRegistrationLock::acquire()?;
  let exe=std::env::current_exe().map_err(|e|e.to_string())?;
  let plan=toggle_policy::Plan::new(exe.to_str().ok_or("安装路径不可引用")?,toggle_policy::Toggle::DefaultFolders)?;
- let folders=plan.resolve_folder(&mut toggle_native::CurrentUser)?.restore_owned_folders(&mut toggle_native::CurrentUser);
+ let folders=plan.restore_for_removal(&mut toggle_native::CurrentUser);
  let recycle=toggle_policy::Plan::new(exe.to_str().ok_or("安装路径不可引用")?,toggle_policy::Toggle::RecycleBin)?
-     .restore_owned_folders(&mut toggle_native::CurrentUser);
+     .restore_for_removal(&mut toggle_native::CurrentUser);
+ let empty=toggle_native::prune_old_empty_verbs();
  toggle_native::notify_folder_associations();
- folders.and(recycle)
+ folders.and(recycle).and(empty)
 }
 #[cfg(not(windows))] pub fn toggle_snapshot()->ToggleSnapshot{ToggleSnapshot{startup:Err("仅 Windows 支持".into()),folder:Err("仅 Windows 支持".into()),recycle:Err("仅 Windows 支持".into())}}
 #[cfg(not(windows))] pub fn toggle_set(_:toggle_policy::Toggle,_:bool)->Result<toggle_policy::State,String>{Err("仅 Windows 支持".into())}

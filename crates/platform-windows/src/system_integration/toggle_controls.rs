@@ -9,7 +9,7 @@ impl Controls {
  pub fn refresh(&mut self)->bool{if self.busy{return false;}self.busy=true;true}
  pub fn request(&mut self,k:Toggle)->Option<bool>{
   if self.busy{return None;}
-  let on=match self.state(k)?{Ok(State::Off|State::MovedInstalled)=>true,Ok(State::Unowned)|Err(_)=>return None,Ok(_)=>false};
+  let on=match self.state(k)?{Ok(State::Off|State::MovedInstalled|State::Repairable)=>true,Ok(State::Unowned)|Err(_)=>return None,Ok(_)=>false};
   self.busy=true;self.failure=None;Some(on)
  }
  pub fn finish(&mut self,startup:Result<State,String>,folder:Result<State,String>,error:Option<String>){
@@ -66,6 +66,7 @@ pub fn presentation(kind:Toggle,state:Option<&Result<State,String>>,busy:bool,tr
   (Toggle::Startup,Some(Ok(State::Recovery)))=>"登记未完成；点击开关恢复原状态后可重新登记",
   (_,Some(Ok(State::WindowsUnknown)))=>"Windows 状态未知",
   (_,Some(Ok(State::Disabled)))=>"Windows 已禁用",
+  (_,Some(Ok(State::Repairable)))=>"integration.repairable",
   (_,Some(Ok(State::Unowned)))=>"integration.unowned",
   (_,Some(Ok(State::MovedInstalled)))=>"integration.relink",
   (_,Some(Ok(State::DefaultOnly)))=>"integration.default_only",
@@ -78,6 +79,7 @@ pub fn presentation(kind:Toggle,state:Option<&Result<State,String>>,busy:bool,tr
 }
 pub fn failure_detail(error:&str,tr:fn(&'static str)->&'static str)->String {
  let cause=match error {
+  "integration.repair_review"=>tr("integration.repair_review"),
   "登记不属于本安装路径"|"已有其他路径或未认领的登记，未覆盖"=>tr("integration.unowned"),
   "恢复记录属于另一安装路径"=>tr("integration.other_copy"),
   "原便携版仍可用，请在原位置关闭默认资源管理器"=>tr("integration.other_portable"),

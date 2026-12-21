@@ -11,6 +11,7 @@ const POLICY:&str=r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
  fn RegCreateKeyExW(key:H,path:*const u16,reserved:u32,class:*mut u16,options:u32,access:u32,security:*const c_void,out:*mut H,disposition:*mut u32)->i32;
  fn RegQueryValueExW(key:H,name:*const u16,reserved:*mut u32,kind:*mut u32,data:*mut u8,bytes:*mut u32)->i32;
  fn RegSetValueExW(key:H,name:*const u16,reserved:u32,kind:u32,data:*const u8,bytes:u32)->i32;
+ fn RegDeleteKeyW(key:H,path:*const u16)->i32;
  fn RegDeleteValueW(key:H,name:*const u16)->i32;
  fn RegCloseKey(key:H)->i32;
  fn RegEnumValueW(key:H,index:u32,name:*mut u16,len:*mut u32,reserved:*mut u32,kind:*mut u32,data:*mut u8,bytes:*mut u32)->i32;
@@ -78,6 +79,69 @@ fn contract_key(root:H,path:&str,values:&[&str],children:&[&str])->Result<bool,S
  }
  Ok(true)
 }
+fn fixed_local_target(exe:&std::path::Path)->Result<bool,String>{
+  // A disconnected share or removable volume is not an uninstalled copy.
+  let Some(std::path::Component::Prefix(prefix))=exe.components().next() else {return Ok(false)};
+  let std::path::Prefix::Disk(letter)=prefix.kind() else {return Ok(false)};
+  #[link(name="kernel32")] unsafe extern "system" {fn GetDriveTypeW(root:*const u16)->u32;}
+  let root=[letter as u16,58,92,0];
+  if unsafe{GetDriveTypeW(root.as_ptr())} != 3 {return Ok(false);}
+  for path in exe.ancestors().skip(1) {
+   use std::os::windows::fs::MetadataExt;
+   match std::fs::symlink_metadata(path) {
+    Ok(meta) if meta.file_attributes() & 0x400 != 0 => return Ok(false),
+    Err(e) if e.kind()!=std::io::ErrorKind::NotFound => return Ok(false),
+    _ => {}
+   }
+  }
+  Ok(true)
+ }
+
+// Only prune an emptied key on a verb we have just detached. Never delete
+// shell roots, delegates, a non-empty key, or any registry tree recursively.
+fn remove_empty_handler_key(path:&str) -> Result<(),String>{
+    if !contract_key(HKCU,path,&[],&[])? {return Ok(());}
+    match unsafe { RegDeleteKeyW(HKCU,wide(path).as_ptr()) } {
+        0|2=>Ok(()),
+        code=>Err(error(code)),
+    }
+}
+
+fn prune_detached_verb(key:&str) -> Result<(),String>{
+    // Called only after deleting an exact value on the finite write list.
+    if !matches!(key,DIRECTORY|FOLDER|RECYCLE_BIN|RUN|JOURNAL) {
+        remove_empty_handler_key(key)?;
+        if let Some(verb)=key.strip_suffix(r"\command"){
+            remove_empty_handler_key(verb)?;
+        }
+    }
+    Ok(())
+}
+
+// A previous uninstaller may have deleted only values. A completely empty
+// product-specific verb is evidence for retiring its empty literal-open stub.
+// No foreign verb, named value or non-empty command gets deleted here.
+pub(super) fn prune_old_empty_verbs() -> Result<(),String> {
+    let mut identified=false;
+    for base in [DIRECTORY,FOLDER] {
+        for name in [DEFAULT_VERB,SECONDARY_VERB] {
+            let verb=format!(r"{base}\{name}");
+            let mut key=ptr::null_mut();
+            if unsafe{RegOpenKeyExW(HKCU,wide(&verb).as_ptr(),0,9,&mut key)}!=0 {continue;}
+            drop(Key(key));
+            let command=format!(r"{verb}\command");
+            if contract_key(HKCU,&verb,&[],&["command"])? && contract_key(HKCU,&command,&[],&[])? {
+                identified=true;
+                prune_detached_verb(&command)?;
+            }
+        }
+    }
+    if identified && contract_key(HKCU,DIRECTORY_OPEN,&[],&["command"])? {
+        prune_detached_verb(DIRECTORY_OPEN_COMMAND)?;
+    }
+    Ok(())
+}
+
 impl Backend for CurrentUser {
  fn read(&mut self,key:&str,name:&str)->Result<Option<Raw>,String>{
   if !writable(key,name)&&!(key==POLICY&&name=="DisableCurrentUserRun"){return Err("拒绝非有限系统目标".into());}
@@ -104,24 +168,31 @@ impl Backend for CurrentUser {
   if self.read(key,name)?.as_ref()!=expected{return Err("写入前登记已变化".into());}
   let code=if let Some(v)=new{unsafe{RegSetValueExW(handle.0,label.as_ptr(),0,v.kind,v.bytes.as_ptr(),v.bytes.len() as u32)}}else{unsafe{RegDeleteValueW(handle.0,label.as_ptr())}};
   if code!=0&&!(code==2&&new.is_none()){return Err(error(code));}
-  if self.read(key,name)?.as_ref()!=new{return Err("登记写入后回读不一致".into());}Ok(())
+  if self.read(key,name)?.as_ref()!=new{return Err("登记写入后回读不一致".into());}
+  drop(handle);
+  if new.is_none() && expected.is_some(){prune_detached_verb(key)?;}
+  Ok(())
  }
  fn installed_target_missing(&mut self, exe:&std::path::Path)->Result<bool,String>{
-  // A disconnected share or removable volume is not an uninstalled copy.
-  let Some(std::path::Component::Prefix(prefix))=exe.components().next() else {return Ok(false)};
-  let std::path::Prefix::Disk(letter)=prefix.kind() else {return Ok(false)};
-  #[link(name="kernel32")] unsafe extern "system" {fn GetDriveTypeW(root:*const u16)->u32;}
-  let root=[letter as u16,58,92,0];
-  if unsafe{GetDriveTypeW(root.as_ptr())} != 3 {return Ok(false);}
-  for path in exe.ancestors().skip(1) {
-   use std::os::windows::fs::MetadataExt;
-   match std::fs::symlink_metadata(path) {
-    Ok(meta) if meta.file_attributes() & 0x400 != 0 => return Ok(false),
-    Err(e) if e.kind()!=std::io::ErrorKind::NotFound => return Ok(false),
-    _ => {}
-   }
-  }
-  self.portable_target_missing(exe)
+    if !fixed_local_target(exe)? { return Ok(false); }
+    self.portable_target_missing(exe)
+ }
+ fn verified_install(&mut self, exe:&std::path::Path)->Result<bool,String>{
+    use std::{fs, os::windows::fs::MetadataExt, io::Read};
+    if !fixed_local_target(exe)? { return Ok(false); }
+    let Some(parent) = exe.parent() else {return Ok(false)};
+    let marker = parent.join(".filesmate-test-beta-owner.json");
+    for file in [exe, marker.as_path()] {
+        let Ok(meta)=fs::symlink_metadata(file) else{return Ok(false)};
+        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {return Ok(false);}
+    }
+    let mut buf=Vec::new();
+    fs::File::open(&marker).and_then(|f|f.take(262145).read_to_end(&mut buf)).map_err(|e|e.to_string())?;
+    if buf.len()>262144{return Ok(false);}
+    let Ok(meta)=serde_json::from_slice::<serde_json::Value>(&buf) else{return Ok(false)};
+    Ok(meta["schema"]==2 && matches!(meta["product_id"].as_str(),Some("FilesMate.TestBeta.StartupP0"|"FilesMate.TestBeta.Latest"))
+        && meta["install_root"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(&parent.to_string_lossy()))
+        && meta["files"].as_array().is_some_and(|files|files.iter().any(|entry|entry["path"]=="filesmate-rust.exe")))
  }
  fn folder_contract(&mut self,verb_name:&str)->Result<bool,String>{
   for root in [DIRECTORY,FOLDER]{
@@ -174,7 +245,6 @@ mod tests {
 
     const HKLM: H = 0x80000002u32 as i32 as isize as H;
     const CHILD: &str = "FILESMATE_TEST_PORTABLE_REGISTRY_CHILD";
-    const TEST: &str = "system_integration::toggle_native::tests::portable_registration_in_isolated_native_registry";
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -228,17 +298,163 @@ mod tests {
         }
     }
 
-    #[test]
-    fn portable_registration_in_isolated_native_registry() {
+    fn run_in_child(test: &str) -> bool {
         if std::env::var_os(CHILD).is_none() {
             let child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .args(["--exact", test, "--test-threads=1", "--nocapture"])
                 .env(CHILD, "1").output().unwrap();
             let output = String::from_utf8_lossy(&child.stdout);
             assert!(child.status.success() && output.contains("1 passed"),
                 "{output}\n{}", String::from_utf8_lossy(&child.stderr));
-            return;
+            return true;
         }
+        false
+    }
+
+    #[test]
+    fn missing_installer_folder_repair_in_isolated_native_registry() {
+        use crate::system_integration::toggle_policy::folder_repair::{Failure, Repair};
+        if run_in_child("system_integration::toggle_native::tests::missing_installer_folder_repair_in_isolated_native_registry") { return; }
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let _keys = TemporaryRegistry::new(&format!(r"Software\FilesMate-Repair-QA-{}-{nonce}", std::process::id()));
+        let mut registry = CurrentUser;
+        let root = std::env::temp_dir().join(format!("fm-repair-{nonce}"));
+        std::fs::create_dir(&root).unwrap();
+        let exe = root.join("filesmate-rust.exe");
+        let plan = Plan::new(exe.to_str().unwrap(), Toggle::DefaultFolders).unwrap();
+        let defaults = [(DIRECTORY, "old-directory"), (FOLDER, "old-folder"),
+            (DIRECTORY_OPEN_COMMAND, "old-open"), (RECYCLE_BIN, "old-recycle")];
+        for (key, value) in defaults {
+            registry.checked_write(key, "", None, Some(&Raw::sz(value))).unwrap();
+        }
+        for keep_receipt in [true, false] {
+            std::fs::write(&exe, b"test fixture only").unwrap();
+            assert_eq!(plan.set(&mut registry, true), Ok(State::On));
+            let receipt = registry.read(JOURNAL, "DefaultFolders").unwrap().unwrap();
+            if !keep_receipt {
+                registry.checked_write(JOURNAL, "DefaultFolders", Some(&receipt), None).unwrap();
+            }
+            assert!(Repair::inspect().unwrap().is_none(), "live copy must not be touched");
+            std::fs::remove_file(&exe).unwrap();
+            let approved = Repair::inspect().unwrap().unwrap();
+            assert_eq!(approved.has_receipt(), keep_receipt);
+            assert!(matches!(approved.test_commit(&mut registry, &root.join("missing")), Err(Failure::Backup)));
+            assert_eq!(plan.status(&mut registry).unwrap(), if keep_receipt {State::On} else {State::Conflict});
+            std::fs::write(&exe, b"reinstall during confirmation").unwrap();
+            assert!(matches!(approved.test_commit(&mut registry, &root), Err(Failure::Review)));
+            std::fs::remove_file(&exe).unwrap();
+            let backup = approved.test_commit(&mut registry, &root).unwrap();
+            let data: serde_json::Value = serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
+            assert_eq!(data["root"], "HKCU");
+            assert_eq!(data["values"].as_array().unwrap().len(), 9 + usize::from(keep_receipt));
+            std::fs::remove_file(&backup).unwrap();
+            for (key, value) in defaults {
+                let expected = (keep_receipt || key == RECYCLE_BIN).then(|| Raw::sz(value));
+                assert_eq!(registry.read(key, "").unwrap(), expected);
+            }
+            assert_eq!(registry.read(JOURNAL, "DefaultFolders").unwrap(), None);
+            assert!(Repair::inspect().unwrap().is_none());
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn uninstall_must_not_leave_a_dead_open_command_when_receipt_was_cleaned() {
+        if run_in_child("system_integration::toggle_native::tests::uninstall_must_not_leave_a_dead_open_command_when_receipt_was_cleaned") { return; }
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let _keys = TemporaryRegistry::new(&format!(r"Software\FilesMate-Uninstall-QA-{}-{nonce}", std::process::id()));
+        let mut registry = CurrentUser;
+        let exe = std::env::current_exe().unwrap();
+        let plan = Plan::new(exe.to_str().unwrap(), Toggle::DefaultFolders).unwrap();
+        assert_eq!(plan.set(&mut registry, true), Ok(State::On));
+        let receipt = registry.read(JOURNAL, "DefaultFolders").unwrap().unwrap();
+        registry.checked_write(JOURNAL, "DefaultFolders", Some(&receipt), None).unwrap();
+        crate::system_integration::restore_default_folders_for_uninstall().unwrap();
+        {
+            assert!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap().is_none(), "reported success with stale Directory open");
+            assert!(registry.read(DIRECTORY, "").unwrap().is_none(), "reported success with stale Directory selector");
+            assert!(registry.read(FOLDER, "").unwrap().is_none(), "reported success with stale Folder selector");
+        }
+    }
+
+    #[test]
+    fn setup_repair_reclaim_and_uninstall_both_handlers_in_isolated_registry() {
+        if run_in_child("system_integration::toggle_native::tests::setup_repair_reclaim_and_uninstall_both_handlers_in_isolated_registry") { return; }
+        use crate::system_integration::{repair_associations_after_install,restore_default_folders_for_uninstall};
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let _keys = TemporaryRegistry::new(&format!(r"Software\FilesMate-Reclaim-QA-{}-{nonce}",std::process::id()));
+        let mut b = CurrentUser;
+        let exe = std::env::current_exe().unwrap();
+        let old = std::env::temp_dir().join(format!("fm-deleted-{nonce}")).join("filesmate-rust.exe");
+        let make = |owner:&std::path::Path| [Toggle::DefaultFolders, Toggle::RecycleBin]
+            .map(|t| Plan::new(owner.to_str().unwrap(),t).unwrap());
+        let current = make(&exe);
+        for (previous, remove_journal) in [(&exe,true),(&old,false),(&old,true)] {
+            for plan in make(previous) {
+                assert_eq!(plan.set(&mut b,true),Ok(State::On));
+                if remove_journal {
+                    let receipt=b.read(JOURNAL,plan.journal_name()).unwrap();
+                    b.checked_write(JOURNAL,plan.journal_name(),receipt.as_ref(),None).unwrap();
+                }
+            }
+            if remove_journal {
+                for plan in &current {
+                    let chosen = plan.clone().resolve_folder(&mut b).unwrap();
+                    assert_eq!(chosen.control_status(&mut b),Ok(State::Repairable));
+                }
+            }
+            repair_associations_after_install().unwrap();
+            repair_associations_after_install().unwrap();
+            assert_eq!(b.read(DIRECTORY,"").unwrap(),None);
+            assert_eq!(b.read(FOLDER,"").unwrap(),None);
+            for plan in &current {
+                assert_eq!(plan.control_status(&mut b),Ok(State::Off));
+                assert_eq!(plan.set(&mut b,true),Ok(State::On));
+            }
+            // Healthy upgrades must not turn a real user's choices off.
+            repair_associations_after_install().unwrap();
+            for plan in &current {assert_eq!(plan.control_status(&mut b),Ok(State::On));}
+            restore_default_folders_for_uninstall().unwrap();
+            for plan in &current {assert_eq!(plan.control_status(&mut b),Ok(State::Off));}
+            for path in [DIRECTORY_OPEN.to_owned(),format!(r"{RECYCLE_BIN}\open"),format!(r"{FOLDER}\{DEFAULT_VERB}")] {
+                let mut h=ptr::null_mut();
+                assert_eq!(unsafe{RegOpenKeyExW(HKCU,wide(&path).as_ptr(),0,1,&mut h)},2,"leftover key {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn uninstall_restores_installed_handlers_in_isolated_native_registry() {
+        if run_in_child("system_integration::toggle_native::tests::uninstall_restores_installed_handlers_in_isolated_native_registry") { return; }
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let _keys = TemporaryRegistry::new(&format!(r"Software\FilesMate-Uninstall-QA-{}-{nonce}", std::process::id()));
+        let mut registry = CurrentUser;
+        let exe = std::env::current_exe().unwrap();
+        let defaults = [(DIRECTORY, "old-directory"), (FOLDER, "old-folder"),
+            (DIRECTORY_OPEN_COMMAND, "old-open"), (RECYCLE_BIN, "old-recycle")];
+        for (key, value) in defaults {
+            registry.checked_write(key, "", None, Some(&Raw::sz(value))).unwrap();
+        }
+        for toggle in [Toggle::DefaultFolders, Toggle::RecycleBin] {
+            let plan = Plan::new(exe.to_str().unwrap(), toggle).unwrap();
+            assert_eq!(plan.set(&mut registry, true), Ok(State::On));
+            assert!(registry.read(JOURNAL, plan.journal_name()).unwrap().is_some());
+        }
+        for (key, value) in defaults {
+            assert_ne!(registry.read(key, "").unwrap(), Some(Raw::sz(value)));
+        }
+        crate::system_integration::restore_default_folders_for_uninstall().unwrap();
+        for (key, value) in defaults {
+            assert_eq!(registry.read(key, "").unwrap(), Some(Raw::sz(value)));
+        }
+        for name in ["DefaultFolders", "RecycleBin"] {
+            assert_eq!(registry.read(JOURNAL, name).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn portable_registration_in_isolated_native_registry() {
+        if run_in_child("system_integration::toggle_native::tests::portable_registration_in_isolated_native_registry") { return; }
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let _registry = TemporaryRegistry::new(&format!(r"Software\FilesMate-Portable-QA-{}-{nonce}", std::process::id()));
         let before = Raw::sz("test shell default");

@@ -4,7 +4,7 @@ use super::policy::LaunchMode;
 use std::{borrow::Cow, path::Path};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Toggle {Startup,DefaultFolders,RecycleBin}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum State {Off,On,WindowsUnknown,Disabled,Conflict,Recovery,MovedPortable,MovedInstalled,DefaultOnly,Unowned}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum State {Off,On,WindowsUnknown,Disabled,Conflict,Recovery,MovedPortable,MovedInstalled,DefaultOnly,Unowned,Repairable}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)] pub enum Gate {Enabled,Disabled,#[default] Unknown}
 #[derive(Clone,Debug,PartialEq,Eq)] pub struct Raw {pub kind:u32,pub bytes:Vec<u8>}
 impl Raw {pub fn sz(s:&str)->Self{Self{kind:1,bytes:s.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect()}}}
@@ -29,6 +29,7 @@ pub trait Backend {
  /// A Windows delegate may own the literal open verb without preventing a separate default verb.
  fn explicit_open_contract(&mut self)->Result<bool,String> { Ok(true) }
  fn recycle_contract(&mut self)->Result<bool,String> { Ok(true) }
+ fn verified_install(&mut self, _exe: &Path) -> Result<bool, String> { Ok(false) }
  fn installed_target_missing(&mut self, _exe: &Path) -> Result<bool, String> { Ok(false) }
  fn portable_target_missing(&mut self, exe: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(exe) {
@@ -112,7 +113,7 @@ impl Plan {
     let (owner, targets) = receipt_header(&raw)?;
     let registered = if owner == self.owner {
         Cow::Borrowed(self)
-    } else if self.launch == LaunchMode::Portable || self.toggle == Toggle::DefaultFolders {
+    } else if self.launch == LaunchMode::Portable || self.toggle != Toggle::Startup {
         Cow::Owned(Self::with_verb(owner, self.toggle, self.launch, self.verb)?)
     } else {
         return Err("恢复记录属于另一安装路径".into());
@@ -134,6 +135,8 @@ impl Plan {
  // Only an owned receipt gives the switch a meaningful restore action.
  pub(super) fn control_status(&self,b:&mut impl Backend)->Result<State,String>{
   let state=self.status(b)?;
+  #[cfg(windows)]
+  if matches!(state,State::Off|State::Conflict) && self.can_repair(b) {return Ok(State::Repairable);}
   if state==State::Conflict && self.journal(b)?.is_none(){return Ok(State::Unowned);}
   Ok(state)
  }
@@ -221,6 +224,22 @@ impl Plan {
   }
   Ok(true)
  }
+ #[cfg(windows)]
+ pub(super) fn restore_for_removal(mut self,b:&mut impl Backend)->Result<(),String>{
+    self.repair_unowned(b)?;
+    self=self.resolve_folder(b)?;
+    self.restore_owned_folders(b)?;
+    // A new registration can choose a secondary verb. Removal must check both,
+    // including Directory\\shell\\open, even if a cleanup utility erased the receipt.
+    for verb in [DEFAULT_VERB,SECONDARY_VERB] {
+        let shape=Self::with_verb(&self.owner,self.toggle,self.launch,verb)?;
+        for e in shape.entries.iter().filter(|e|e.key.ends_with(r"\command")){
+            if b.read(&e.key,&e.name)?.as_ref()==Some(&e.value){return Err("integration.repair_review".into());}
+        }
+        if self.toggle==Toggle::RecycleBin{break;}
+    }
+    Ok(())
+ }
  pub(super) fn restore_owned_folders(&self,b:&mut impl Backend)->Result<(),String>{
   debug_assert!(matches!(self.toggle, Toggle::DefaultFolders | Toggle::RecycleBin));
   let receipt=self.journal(b);
@@ -298,4 +317,5 @@ fn blob<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], String> {
     take(data, length)
 }
 
+#[cfg(windows)] #[path="folder_repair.rs"] pub mod folder_repair;
 #[cfg(test)] #[path="toggle_tests.rs"] mod tests;

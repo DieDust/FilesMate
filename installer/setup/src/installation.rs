@@ -21,6 +21,7 @@ use crate::{
         Environment, Registration, RegistrySnapshot, Shortcut, TargetLock, persist_bytes,
         require_stopped,
     },
+    profile,
 };
 
 pub(crate) struct Setup<'a> {
@@ -79,6 +80,8 @@ impl Setup<'_> {
 
     pub(crate) fn inspect(&self, path: &Path) -> Result<Destination> {
         let install = self.target(path)?;
+        // Check before asking a running application to exit.
+        profile::inspect(&install, self.package.channel)?;
         let discovered = self.discover()?;
         if let Some(existing) = discovered
             .into_iter()
@@ -101,7 +104,7 @@ impl Setup<'_> {
         );
         match fs::read_dir(&install.target) {
             Ok(mut entries) => ensure!(
-                entries.next().transpose()?.is_none(),
+                entries.next().transpose()?.is_none() || profile::retired_helper_only(&install, channel)?,
                 "Choose an empty installation folder or the verified original FilesMate folder"
             ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -134,6 +137,7 @@ impl Setup<'_> {
 
     pub(crate) fn install(&self, selected: &Destination) -> Result<()> {
         let target = &selected.install.target;
+        let _profile_lock = TargetLock::acquire(&selected.install.profile)?;
         let _lock = TargetLock::acquire(target)?;
         let verified = self.inspect(target)?;
         ensure!(
@@ -162,6 +166,7 @@ impl Setup<'_> {
                 .collect::<Vec<_>>(),
         )?;
 
+        let binding = profile::inspect(&verified.install, self.package.channel)?;
         let mut integration = Integration::take(self.env, self.package, &verified)?;
         let target_existed = target.is_dir();
         if !target_existed {
@@ -182,7 +187,10 @@ impl Setup<'_> {
                 work.path(),
                 &mut journal,
                 &mut integration,
-            )
+            )?;
+            // Last commit step. A failed rebind rolls back the installation,
+            // registration and shortcuts without changing the previous profile.
+            binding.commit(&verified.install, self.package.channel)
         })();
         if let Err(error) = result {
             let mut failures = Vec::new();
@@ -207,6 +215,21 @@ impl Setup<'_> {
         drop(journal);
         work.close()
             .context("The installation committed but Windows retained setup backup files")?;
+        if self.env.fixture.is_none() {
+            // Run before optional services and even when "launch after install" is off.
+            // Keep the new executable installed if a locked Shell entry needs attention.
+            let (owner, _) = verified.install.read_owner(self.package.channel)?;
+            let main = owner.files.iter().find(|f| f.path.eq_ignore_ascii_case(MAIN))
+                .context("Installed application is missing")?;
+            let image = verified.install.owned_path(main)?;
+            crate::system_integration::repair(&image).context(crate::uninstall::AssociationError)?;
+            // A fresh install can revive orphaned commands by recreating the
+            // very same path. Do not mistake this for an opted-in upgrade.
+            if verified.previous.is_none() {
+                crate::system_integration::release(&image).context(crate::uninstall::AssociationError)?;
+                crate::uninstall::verify_detached(&image).context(crate::uninstall::AssociationError)?;
+            }
+        }
         if self.package.uses_native_search() {
             if verified.previous.as_ref().is_some_and(|previous| {
                 previous.owner.files.iter().any(|file| {

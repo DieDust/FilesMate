@@ -15,6 +15,27 @@ mod platform;
 #[cfg(windows)]
 mod process;
 #[cfg(windows)]
+mod profile;
+#[cfg(windows)]
+mod system_integration;
+// Only the backup location is needed by the shared Shell repair code.
+#[cfg(all(windows, not(test)))]
+mod shell_commands {
+    pub(crate) mod features {
+        pub(crate) mod known_locations {
+            pub(crate) enum Folder {
+                LocalAppData,
+            }
+
+            impl Folder {
+                pub(crate) fn resolve(self) -> anyhow::Result<std::path::PathBuf> {
+                    Ok(crate::platform::Environment::load()?.local)
+                }
+            }
+        }
+    }
+}
+#[cfg(windows)]
 mod uninstall;
 #[cfg(windows)]
 mod update;
@@ -31,6 +52,16 @@ fn main() {
             let message = format!("{error:#}");
             let status = if let Some(busy) = error.downcast_ref::<process::BackgroundBusy>() {
                 platform::write_fields(&[("message", &message), ("busy_pid", &busy.0.to_string())])
+            } else if error.is::<uninstall::CleanupError>() {
+                platform::write_fields(&[("message", &message), ("cleanup_error", "1")])
+            } else if error.is::<uninstall::AssociationError>() {
+                platform::write_fields(&[("message", &message), ("association_error", "1")])
+            } else if let Some(problem) = error.downcast_ref::<profile::Problem>() {
+                platform::write_fields(&[
+                    ("message", &message),
+                    ("profile_error", "1"),
+                    ("profile_path", &problem.path()),
+                ])
             } else {
                 platform::write_status(&message)
             };
@@ -50,10 +81,10 @@ fn run(args: &[std::ffi::OsString]) -> anyhow::Result<u32> {
 
     let env = platform::Environment::load()?;
     if let [mode, target, product] = args
-        && mode == "uninstall"
+        && (mode == "uninstall" || mode == "uninstall-with-profile")
     {
         let channel = ownership::Channel::read(product.to_str().unwrap_or_default())?;
-        uninstall::run(&env, channel, Path::new(target))?;
+        uninstall::run_selected(&env, channel, Path::new(target), mode == "uninstall-with-profile")?;
         return Ok(0);
     }
     let current = std::env::current_exe()?;

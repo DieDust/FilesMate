@@ -7,6 +7,7 @@ ShowInstDetails nevershow
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "nsDialogs.nsh"
 
 Name "FilesMate"
 Caption "$(FM_Caption)"
@@ -41,7 +42,9 @@ Var Upgrade
 !define MUI_FINISHPAGE_TEXT "$(FM_Finished)"
 !insertmacro MUI_PAGE_FINISH
 !ifdef RUST_UNINSTALL_WORKER
-!insertmacro MUI_UNPAGE_CONFIRM
+Var PurgeCheck
+Var PurgeConfirmed
+UninstPage custom un.ConfirmRemoval un.CheckRemoval
 !insertmacro MUI_UNPAGE_INSTFILES
 !endif
 !insertmacro MUI_LANGUAGE "English"
@@ -186,6 +189,21 @@ Function LaunchInstalled
 FunctionEnd
 
 Function ReportFailure
+  ReadINIStr $1 "$Result" "result" "association_error"
+  ${If} $1 == "1"
+    StrCpy $0 "$(FM_RepairAttention)"
+    Goto display
+  ${EndIf}
+  ReadINIStr $1 "$Result" "result" "profile_error"
+  ${If} $1 == "1"
+    ReadINIStr $1 "$Result" "result" "profile_path"
+    ${If} $1 == ""
+      StrCpy $0 "$(FM_ProfileError)"
+    ${Else}
+      StrCpy $0 "$(FM_ProfileConflict)"
+    ${EndIf}
+    Goto display
+  ${EndIf}
   ReadINIStr $1 "$Result" "result" "busy_pid"
   StrCmp $1 "" +3
   StrCpy $0 "$(FM_BackgroundBusy)"
@@ -200,16 +218,66 @@ Function ReportFailure
 FunctionEnd
 
 !ifdef RUST_UNINSTALL_WORKER
+Function un.ConfirmRemoval
+  !insertmacro MUI_HEADER_TEXT "$(FM_RemoveTitle)" "$(FM_RemoveIntro)"
+  StrCpy $PurgeConfirmed 0
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 1u 100% 14u "$(FM_RemoveLocation)"
+  Pop $0
+  ${NSD_CreateText} 0 15u 100% 14u "$INSTDIR"
+  Pop $0
+  SendMessage $0 ${EM_SETREADONLY} 1 0
+  ${NSD_CreateLabel} 0 38u 100% 27u "$(FM_RemoveShell)"
+  Pop $0
+  ${NSD_CreateCheckbox} 0 72u 100% 16u "$(FM_RemoveProfile)"
+  Pop $PurgeCheck
+  ${NSD_Uncheck} $PurgeCheck
+  ${NSD_CreateLabel} 10u 93u 96% 40u "$(FM_RemoveExplain)"
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function un.CheckRemoval
+  StrCpy $PurgeConfirmed 0
+  ${NSD_GetState} $PurgeCheck $0
+  ${If} $0 == ${BST_CHECKED}
+    MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONEXCLAMATION "$(FM_RemoveWarning)" IDYES confirmed
+    ${NSD_Uncheck} $PurgeCheck
+    Abort
+    confirmed:
+    StrCpy $PurgeConfirmed 1
+  ${EndIf}
+FunctionEnd
+
 Section "Uninstall"
   SetShellVarContext current
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File /oname=FilesMate.Uninstall.Worker.exe "${RUST_UNINSTALL_WORKER}"
+  StrCpy $2 "uninstall"
+  IfSilent keep_profile
+  StrCmp $PurgeConfirmed "1" 0 keep_profile
+  StrCpy $2 "uninstall-with-profile"
+  keep_profile:
   ClearErrors
-  ExecWait '"$PLUGINSDIR\FilesMate.Uninstall.Worker.exe" uninstall "$INSTDIR\." "${PRODUCT_ID}"' $ExitCode
+  ExecWait '"$PLUGINSDIR\FilesMate.Uninstall.Worker.exe" $2 "$INSTDIR\." "${PRODUCT_ID}"' $ExitCode
   IfErrors failed
   StrCmp $ExitCode 0 done
   failed:
+    ReadINIStr $1 "$PLUGINSDIR\status.ini" "result" "association_error"
+    ${If} $1 == "1"
+      StrCpy $0 "$(FM_RestoreBlocked)"
+      Goto uninstall_display
+    ${EndIf}
+    ReadINIStr $1 "$PLUGINSDIR\status.ini" "result" "cleanup_error"
+    ${If} $1 == "1"
+      StrCpy $0 "$(FM_RemoveIncomplete)"
+      Goto uninstall_display
+    ${EndIf}
     ReadINIStr $1 "$PLUGINSDIR\status.ini" "result" "busy_pid"
     StrCmp $1 "" +3
     StrCpy $0 "$(FM_BackgroundBusy)"

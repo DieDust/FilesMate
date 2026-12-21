@@ -21,7 +21,7 @@ impl Browser {
   let choice=self.preferences.read(cx).prefs.desktop_recycle_bin();
   let task=cx.background_executor().spawn(async move{
    let error=match request {
-    Some((Toggle::RecycleBin,on))=>integration::sync_recycle_bin(Some(on)).err(),
+    Some((Toggle::RecycleBin,on))=>integration::toggle_set(Toggle::RecycleBin,on).err(),
     Some((Toggle::DefaultFolders,on))=>integration::toggle_set(Toggle::DefaultFolders,on)
         .and_then(|_|integration::sync_recycle_bin(choice)).err(),
     Some((kind,on))=>integration::toggle_set(kind,on).err(),

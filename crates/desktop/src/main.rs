@@ -8653,6 +8653,11 @@ fn main() {
     // commands, file paths or authorization decisions come from this flag.
     let review_only = args.len() == 2 && args[1] == "--mcp-review-only";
     #[cfg(windows)]
+    if args.len() == 2 && args[1] == "--repair-associations-after-install" {
+        let result = fm_platform_windows::system_integration::repair_associations_after_install();
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
+    #[cfg(windows)]
     if args.len() == 2 && args[1] == "--restore-default-folders" {
         let result = fm_platform_windows::system_integration::restore_default_folders_for_uninstall();
         std::process::exit(if result.is_ok() { 0 } else { 1 });
