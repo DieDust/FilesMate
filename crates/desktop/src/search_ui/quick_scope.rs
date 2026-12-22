@@ -22,13 +22,15 @@ pub(crate) fn idle(independent: bool, saved: &SavedSearch) -> bool {
         && !saved.query.has_conditions() && saved.category_id == "All"
 }
 
-/// After app admission, match strength sorts entries within a section.
-/// Only an explicit type order can put files ahead of the default app section.
+/// Called only for an admitted, current app section. The file sort column and
+/// direction order files within a type, never the position of the app section.
 pub(super) fn app_position<'a>(
     prefs: &fm_settings::Preferences,
+    saved: &SavedSearch,
     mut files: impl ExactSizeIterator<Item = (&'a str, bool)>,
 ) -> usize {
     use crate::search_order_bridge::{self, Availability, REGISTERED_APPS};
+    if saved.category_id == "Apps" { return 0; }
     let effective = search_order_bridge::read_effective(prefs);
     let count = files.len();
     match effective.availability() {
@@ -49,26 +51,31 @@ mod tests {
     #[test]
     fn ordinary_launcher_puts_apps_before_files_even_after_resetting_custom_order() {
         let mut prefs = fm_settings::Preferences::default();
+        let saved = normalize(true, SavedSearch::default());
         let files = [("Edge", true), ("Microsoft Edge.lnk", false), ("Edge.pdf", false)];
-        assert_eq!(app_position(&prefs, files.into_iter()), 0);
+        assert_eq!(app_position(&prefs, &saved, files.into_iter()), 0);
         prefs.extensions.insert(crate::compat_order::KEY.into(), serde_json::json!({
             "version": 1, "order": [], "saved_order": ["folder", "registered_apps"]
         }));
-        assert_eq!(app_position(&prefs, files.into_iter()), 0);
+        assert_eq!(app_position(&prefs, &saved, files.into_iter()), 0);
     }
 
     #[test]
     fn explicit_order_controls_the_whole_app_section_and_keeps_file_only_fallback() {
         let mut prefs = fm_settings::Preferences::default();
+        let mut saved = normalize(true, SavedSearch::default());
         let files = [("Microsoft Edge.lnk", false), ("Edge.pdf", false)];
         prefs.search.ranking.type_priority = vec![fm_contracts::SearchResultType::Shortcut];
         prefs.extensions.insert(crate::compat_order::KEY.into(), serde_json::json!({
             "version": 1, "order": ["shortcut", "registered_apps"]
         }));
-        assert_eq!(app_position(&prefs, files.into_iter()), 1);
-        assert_eq!(app_position(&prefs, files[..1].iter().copied()), 1);
+        assert_eq!(app_position(&prefs, &saved, files.into_iter()), 1);
+        assert_eq!(app_position(&prefs, &saved, files[..1].iter().copied()), 1);
+        saved.category_id = "Apps".into();
+        assert_eq!(app_position(&prefs, &saved, files.into_iter()), 0);
+        saved.category_id = "All".into();
         prefs.search.ranking.type_priority.clear();
-        assert_eq!(app_position(&prefs, files.into_iter()), files.len());
+        assert_eq!(app_position(&prefs, &saved, files.into_iter()), files.len());
     }
 
     #[test]

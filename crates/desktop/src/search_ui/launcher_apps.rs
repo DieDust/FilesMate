@@ -608,9 +608,45 @@ mod tests {
         assert!(section.open_token(0).is_some());
         let files = [("Microsoft Edge.lnk", false), ("Edge.exe", false)];
         assert_eq!(crate::search_ui::quick_scope::app_position(
-            &fm_settings::Preferences::default(), files.into_iter()), 0);
+            &fm_settings::Preferences::default(), &request("Edge"), files.into_iter()), 0);
         for name in ["Microsoft Edge.lnk", "EDGE.LNK", "msedge.exe", r"C:\Programs\Edge"] {
             assert!(worker.section(2, &request(name), true, false, &[]).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn store_app_respects_type_order_across_file_sorts_and_a_full_page() {
+        use crate::search_ui::quick_scope::app_position;
+        use fm_query::ordering::{SearchSort, SortColumn};
+
+        let mut worker = Worker::default();
+        worker.packages = PreparedCatalog::new(Report {
+            packaged: vec![packaged("Hills Lite", "Hills")],
+            ..Default::default()
+        }, &Cancel::default());
+        let files = (1..=crate::search_ui::QUICK_FILE_LIMIT)
+            .map(|i| format!("swamp_hills{i}.png")).collect::<Vec<_>>();
+        let mut prefs = fm_settings::Preferences::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut order = vec!["shortcut", "application", "document", "image", "media", "folder", "other"];
+        for (revision, position) in [0, 4, 3].into_iter().enumerate() {
+            order.insert(position, "registered_apps");
+            let rev = revision as u64 + 1;
+            crate::search_order_bridge::queue_order_edit(&tx, &prefs, true, rev, rev, &serde_json::json!(order))
+                .unwrap().unwrap();
+            prefs = rx.try_recv().unwrap().preferences;
+            order.remove(position);
+            for column in SortColumn::AVAILABLE {
+                for descending in [false, true] {
+                    let mut saved = request("hills");
+                    saved.sort = SearchSort { column, descending };
+                    let apps = worker.section(1, &saved, true, false, &[]).unwrap();
+                    assert!(matches!(&apps.rows[0].target, AppTarget::Packaged(app) if app.label == "Hills Lite"));
+                    let images = files.iter().map(|name| (name.as_str(), false));
+                    let expected = if position == 4 { files.len() } else { 0 };
+                    assert_eq!(app_position(&prefs, &saved, images), expected, "{:?}", saved.sort);
+                }
+            }
         }
     }
 

@@ -633,7 +633,9 @@ impl SearchPanel {
             let body_notice_height = body_notice.as_ref().map_or(0., |_| (roles.quick_details_size * 1.4).ceil() + m.gap / 2.);
             let summary_height = s.quick_summary_height(m, cx) + body_notice_height;
             let app_position = if has_app_matches {
-                s.registered_app_position(&rows, &draft, cx)
+                let preferences = crate::shared_preferences::entity(cx);
+                quick_scope::app_position(&preferences.read(cx).prefs, &draft,
+                    rows.iter().map(|row| (row.title.as_str(), row.is_dir)))
             } else { presented };
             let sections = result_layout::indexed_sections(rows[..app_position].iter().map(|row| row.is_dir))
                 .into_iter().flatten().chain(result_layout::indexed_sections(
@@ -1326,25 +1328,6 @@ impl SearchPanel {
         apps.rows.retain(|r| r.target.file().is_none_or(|c| !hidden.contains(&c.entry.file.id)
             && c.launch.as_ref().is_none_or(|l| !hidden.contains(&l.target))));
         Some(apps)
-    }
-    fn registered_app_group_scope(&self, cx: &App) -> bool {
-        self.active && self.surface == Surface::Quick && self.popup.is_none() && !self.composing(cx)
-            && self.app_saved.as_ref().is_some_and(|saved| {
-                saved.scope_id == "global" && saved.category_id == "All" && saved.directory.trim().is_empty()
-                    && saved.sort.column == fm_query::ordering::SortColumn::Name && !saved.sort.descending
-                    && !saved.query.has_conditions() && !saved.query.flags.match_path
-            })
-    }
-
-    fn registered_app_position(&self, files: &[QuickRow],
-        saved: &SavedSearch, cx: &App) -> usize {
-        if saved.category_id == "Apps" { return 0; }
-        if !self.registered_app_group_scope(cx) {
-            return files.len();
-        }
-        let preferences = crate::shared_preferences::entity(cx);
-        quick_scope::app_position(&preferences.read(cx).prefs,
-            files.iter().map(|file| (file.title.as_str(), file.is_dir)))
     }
 
     pub(crate) fn matches_app_launch(&self, request: u64) -> bool {
