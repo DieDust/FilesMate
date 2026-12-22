@@ -1,4 +1,4 @@
-//! Optional metadata-only Windows lookup for an already-cached folder video poster.
+//! Metadata-only Windows lookup for a folder video poster.
 use fm_contracts::FileId;
 use std::path::Path;
 
@@ -21,7 +21,7 @@ pub(super) fn version(path: &Path) -> Option<(FileId, u64, u128)> {
     static QUERY: OnceLock<Option<Query>> = OnceLock::new();
     let query = (*QUERY.get_or_init(|| {
         let kernel: Vec<u16> = "kernel32.dll".encode_utf16().chain(Some(0)).collect();
-        // Resolve only an already-loaded system DLL. Older Windows uses the ordinary video badge.
+        // Resolve only an already-loaded system DLL. The caller has a metadata fallback.
         let module = unsafe { GetModuleHandleW(kernel.as_ptr()) };
         if module.is_null() { return None; }
         let symbol = unsafe { GetProcAddress(module, c"GetFileInformationByName".as_ptr().cast()) };

@@ -3,6 +3,25 @@ use fm_contracts::*;
 pub use fm_operations::preferences::{
     CompletionNotice, DeleteApproval, DeletionPrompt, Effects, Preferences,
 };
+
+/// Only include known, pending pairs of the same kind. A file/folder mismatch
+/// always needs its own decision, even when both kinds occur in a transfer.
+pub fn remaining_conflicts(current: &FileConflict) -> impl Iterator<Item = &ConflictCandidate> {
+    let kind = current.comparison.as_ref().and_then(|proof| {
+        (proof.source.directory == proof.existing.directory).then_some(proof.source.directory)
+    });
+    current.roster.iter().filter(move |pair| {
+        pair.item > current.item
+            && kind == Some(pair.source_directory)
+            && pair.source_directory == pair.existing_directory
+    })
+}
+
+pub(super) struct ConflictReply {
+    pub choice: ConflictChoice,
+    pub apply_to_remaining: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingDelete {
     pub operation: u64,

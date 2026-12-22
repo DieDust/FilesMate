@@ -435,17 +435,26 @@ fn c_folder_icon(
                     cell.x += (plan.physical() * 2.5 / 64.).round() as u16;
                 }
                 let side=f32::from(cell.w.min(cell.h))*k;
-                let drop=edge*1.35/64.;
-                let height=(f32::from(cell.h)*k-drop).max(1.);
+                // Seat the narrow front card just below the rim, even on
+                // fractional DPI, so no sliver of the middle sheet shows below it.
+                let drop = edge * if count + i == 2 && !is_dir { 2.5 } else { 1.35 } / 64.;
                 let holder=place(cell).flex().justify_center().items_start().pt(px(drop));
                 if !is_dir && fm_preview::thumbnails::bundled_file_kind(suffix) == "video"
                     && let Some(poster) = &snapshot.folder_poster {
-                    body=body.child(holder.overflow_hidden().child(img(poster.raw.clone())
-                        .w(px(side)).h(px(height)).object_fit(ObjectFit::Contain)));
+                    let size = poster.raw.size(0);
+                    let texture = spec.texture_spec(size.width.0 as u32, size.height.0 as u32)
+                        .and_then(|s| poster.folder_cover_v4(s, window));
+                    body = if let Some(frame) = texture {
+                        body.child(place(cell).child(img(frame).size_full().object_fit(ObjectFit::Fill)))
+                    } else {
+                        body.child(holder.overflow_hidden().child(img(poster.raw.clone())
+                            .w(px(side)).h(px(side)).object_fit(ObjectFit::Contain)))
+                    };
                 } else if is_dir {
                     body=body.child(holder.child(child_folder(side)));
                 } else {
-                    body=body.child(holder.child(ui_icons::pocket_file_icon(suffix,side,height,spec.tilt())));
+                    // Keep one unbroken square of artwork behind the folder front.
+                    body=body.child(holder.child(ui_icons::folder_insert_icon(false,suffix,side,spec.tilt(),false)));
                 }
             }
         }

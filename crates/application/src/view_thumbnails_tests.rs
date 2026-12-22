@@ -940,6 +940,67 @@ fn cross_owner_admission_returns_evicted_owner_without_cancelling_its_view_lease
 }
 
 #[test]
+fn cold_folder_poster_follows_manifest_and_reuses_verified_frame() {
+    struct Cover(Arc<Fake>);
+    impl Backend for Cover {
+        fn current(&self, entry:&Entry) -> io::Result<bool> { Native.current(entry) }
+        fn discover(&self, entry:&Entry, cancel:&Cancel) -> io::Result<Vec<Entry>> { Native.discover(entry,cancel) }
+        fn begin_discovery(&self, entry:&Entry, cancel:&Cancel) -> io::Result<Box<dyn discovery::Scan>> {
+            Native.begin_discovery(entry, cancel)
+        }
+        fn stamp(&self, entry:&Entry) -> io::Result<u128> { Native.stamp(entry) }
+        fn decode(&self, entry:&Entry, edge:u32, cancel:&Cancel) -> io::Result<Pixels> {
+            assert!(thumbnails::is_video(&entry.file.path));
+            assert_eq!(thread::current().name(), Some("view-video-thumbnails"));
+            self.0.decode(entry, edge, cancel)
+        }
+    }
+    let root = std::env::temp_dir().join(format!("cold-cover-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let video = root.join("fixture.mp4");
+    std::fs::write(&video,b"one frame").unwrap();
+    let fake = Fake::new();
+    let service = Service::start(Arc::new(Cover(fake.clone()))).unwrap();
+    let rx = service.receiver(1).unwrap();
+    let make = |serial| {
+        let mut req = folder_request(400,serial);
+        req.entry = fm_platform_windows::inspect(&root).unwrap();
+        req
+    };
+    let mut disabled = make(1);
+    disabled.limits.videos = false;
+    let mut too_large = make(2);
+    too_large.limits.local_max_mib = 0;
+    for req in [disabled, too_large] {
+        assert!(service.submit(vec![req], &[]).is_empty());
+        assert!(matches!(receive(&rx), Event::Manifest {folder_poster:None,..}));
+        assert!(rx.recv_timeout(Duration::from_millis(30)).is_none());
+    }
+    assert_eq!(fake.decodes.load(Ordering::Acquire),0);
+    assert!(service.submit(vec![make(3)], &[]).is_empty());
+    assert!(matches!(receive(&rx), Event::Manifest {folder_poster:None,candidates,..} if candidates.is_empty()));
+    assert!(matches!(receive(&rx), Event::FolderPoster {pixels:Some(_),..}));
+    assert!(service.submit(vec![make(4)], &[]).is_empty());
+    assert!(matches!(receive(&rx), Event::Manifest {folder_poster:Some(_),..}));
+    assert_eq!(fake.decodes.load(Ordering::Acquire),1);
+    std::fs::write(&video,b"changed video file").unwrap();
+    fake.block.store(true, Ordering::Release);
+    let pending = make(5);
+    assert!(service.submit(vec![pending.clone()], &[]).is_empty());
+    assert!(matches!(receive(&rx), Event::Manifest {folder_poster:None,..}));
+    let deadline = Instant::now()+Duration::from_secs(2);
+    while fake.decodes.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    pending.cancel.cancel();
+    fake.block.store(false, Ordering::Release);
+    assert_eq!(fake.decodes.load(Ordering::Acquire),2);
+    assert!(rx.recv_timeout(Duration::from_millis(30)).is_none());
+    std::fs::remove_file(video).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn native_folder_occupancy_uses_one_early_fact_and_verified_final_manifest() {
     let root = std::env::temp_dir().join(format!("actor-occupancy-{}", std::process::id()));
     std::fs::create_dir_all(root.join("empty")).unwrap();

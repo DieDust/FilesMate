@@ -299,6 +299,9 @@ impl Surface {
 
 pub(super) fn extract(key: &IconKey) -> io::Result<Pixels> {
     key.validate()?;
+    if let Some(id) = &key.packaged {
+        return packaged_icon(id, key.pixels).ok_or_else(|| io::Error::other("AppsFolder icon unavailable"));
+    }
     if let Some(file)=&key.file {
         return if key.extension=="lnk" { shortcut_frame(file,key.pixels) }
             else {
@@ -307,6 +310,36 @@ pub(super) fn extract(key: &IconKey) -> io::Result<Pixels> {
             };
     }
     extract_frame(key).map(|(pixels, _)| pixels)
+}
+
+fn packaged_icon(id: &str, edge: u16) -> Option<Pixels> {
+    use windows::{
+        core::Interface,
+        Win32::{
+            Foundation::SIZE,
+            Graphics::Gdi::{DeleteObject, HGDIOBJ},
+            UI::Shell::{IShellItemImageFactory, SIIGBF_ICONONLY},
+        },
+    };
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    let flags = COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE;
+    if unsafe { CoInitializeEx(ptr::null_mut(), flags.0 as u32) } < 0 { return None; }
+    let _sta = Apartment;
+    let item = crate::program_catalog::packaged::item_for_id(id)?;
+    let factory: IShellItemImageFactory = item.cast().ok()?;
+    let side = i32::from(edge.min(48));
+    let bitmap = unsafe { factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF_ICONONLY) }.ok()?;
+    let copy = crate::shell_menu::read_bitmap(bitmap);
+    let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
+    let copy = copy?;
+    let n = usize::from(edge);
+    let (w, h, pixels) = resample_bgra(&copy.bgra, copy.width as usize, copy.height as usize, n)?;
+    let mut bgra = vec![0; n * n * 4];
+    for (y, row) in pixels.chunks_exact(w * 4).enumerate() {
+        let start = (((n - h) / 2 + y) * n + (n - w) / 2) * 4;
+        bgra[start..start + row.len()].copy_from_slice(row);
+    }
+    Some(Pixels { edge, bgra })
 }
 
 fn extract_frame(key: &IconKey) -> io::Result<(Pixels, u16)> {
@@ -430,7 +463,8 @@ unsafe extern "system" {
 
 fn open_regular_file(path: &std::path::Path) -> io::Result<(std::fs::File,std::fs::Metadata)> {
     use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
-    for path in path.ancestors() {
+    // Reject a redirect on the parent before touching a child supplied by a shortcut.
+    for path in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         if std::fs::symlink_metadata(path)?.file_attributes() & (0x400|0x1000|0x40000|0x400000)!=0 {
             return Err(io::Error::other("Icon source is not a regular local path"));
         }
@@ -468,25 +502,27 @@ fn fixed_path(path: &std::path::Path) -> bool {
 
 /// Decode only the image referenced by an installed classic verb.
 pub(crate) fn registered_menu_icon(location: &str) -> Option<Pixels> {
-    use windows::{Win32::UI::{Shell::ExtractIconExW, WindowsAndMessaging::HICON}, core::PCWSTR};
     let (path, index) = location.rsplit_once(',')
         .and_then(|(path, index)| Some((path.trim(), index.trim().parse::<i32>().ok()?)))
         .unwrap_or((location.trim(), 0));
     let path = path.trim_matches('"');
-    let file = std::path::Path::new(path);
+    resource_icon(std::path::Path::new(path), index, 32)
+}
+
+fn resource_icon(file: &std::path::Path, index: i32, edge: u16) -> Option<Pixels> {
+    use windows::{Win32::UI::{Shell::ExtractIconExW, WindowsAndMessaging::HICON}, core::PCWSTR};
     if !fixed_path(file) || !file.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
         matches!(ext.to_ascii_lowercase().as_str(), "exe" | "dll" | "ico" | "icl"))
     {
         return None;
     }
     let (_lease, _) = open_regular_file(file).ok()?;
-    let path: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let path: Vec<_> = file.to_str()?.encode_utf16().chain([0]).collect();
     let mut raw = HICON::default();
     let count = unsafe { ExtractIconExW(PCWSTR(path.as_ptr()), index, Some(&mut raw), None, 1) };
     if raw.0.is_null() { return None; }
     let icon = Icon(raw.0);
     if count != 1 { return None; }
-    let edge = 32;
     let mut surface = Surface::new(edge).ok()?;
     let black = surface.draw(&icon, edge, 0).ok()?;
     let white = surface.draw(&icon, edge, 255).ok()?;
@@ -494,22 +530,56 @@ pub(crate) fn registered_menu_icon(location: &str) -> Option<Pixels> {
     bgra.chunks_exact(4).any(|pixel| pixel[3] != 0).then_some(Pixels { edge, bgra })
 }
 
+fn shortcut_art(source: &std::path::Path, bytes: &[u8], edge: u16) -> Option<Pixels> {
+    let (location, index) = crate::program_catalog::icon_location(bytes)?;
+    let literal = location.trim_matches('"');
+    let file = if literal.starts_with('%') {
+        if !crate::program_catalog::application_shortcut_path(source) { return None; }
+        let (base, rest) = literal.split_once('\\')?;
+        let key = match base.to_ascii_lowercase().as_str() {
+            "%windir%" | "%systemroot%" => "SystemRoot",
+            "%programfiles%" => "ProgramFiles",
+            "%programfiles(x86)%" => "ProgramFiles(x86)",
+            _ => return None,
+        };
+        let rest = std::path::Path::new(rest);
+        if !rest.components().all(|c| matches!(c, std::path::Component::Normal(_))) { return None; }
+        std::path::PathBuf::from(std::env::var_os(key)?).join(rest)
+    } else { std::path::PathBuf::from(literal) };
+    if !fixed_path(&file) { return None; }
+    if index == 0 && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+        let (_lease, _) = open_regular_file(&file).ok()?;
+        return executable_frame(&file, edge).ok();
+    }
+    resource_icon(&file, index, edge)
+}
+
 fn shortcut_frame(shortcut: &super::model::IconFile,edge:u16) -> io::Result<Pixels> {
     use std::io::Read;
     use super::model::MAX_REQUEST;
-    if !fixed_path(&shortcut.path) || !crate::program_catalog::application_shortcut_path(&shortcut.path) {
-        return Err(io::Error::other("Shortcut is outside local application locations"));
+    if !fixed_path(&shortcut.path) {
+        return Err(io::Error::other("Shortcut is not on a fixed local drive"));
     }
     let link=open_identified_file(shortcut)?;
     let mut bytes=Vec::new();
     (&link).take(MAX_REQUEST as u64+1).read_to_end(&mut bytes)?;
-    let target=crate::program_catalog::icon_target(&bytes).filter(|path|fixed_path(path))
+    if let Some(pixels) = shortcut_art(&shortcut.path, &bytes, edge) { return Ok(pixels); }
+    let target=crate::program_catalog::icon_target(&bytes)
+        .or_else(|| crate::program_catalog::relative_icon_target(&shortcut.path, &bytes))
+        .filter(|path|fixed_path(path))
         .ok_or_else(||io::Error::other("Shortcut has no supported local executable target"))?;
     let (_lease,_metadata)=open_regular_file(&target)?;
     executable_frame(&target,edge)
 }
 
 fn executable_frame(path: &std::path::Path,edge:u16)->io::Result<Pixels> {
+    // Some PE icon groups can be read by the Windows file extractor even
+    // when LoadImageW cannot materialize a frame from the data-file mapping.
+    // Keep both reads in the icon worker and never execute or resolve a link.
+    embedded_frame(path, edge).or_else(|error| resource_icon(path, 0, edge).ok_or(error))
+}
+
+fn embedded_frame(path: &std::path::Path,edge:u16)->io::Result<Pixels> {
     use std::os::windows::ffi::OsStrExt;
     struct Module(*mut std::ffi::c_void);
     impl Drop for Module {

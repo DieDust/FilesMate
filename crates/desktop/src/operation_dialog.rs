@@ -42,6 +42,10 @@ pub(crate) const RETURN_CURRENT: Action = Action {
     key: "conflict-return-current",
     node: 69740,
 };
+pub(crate) const APPLY_REMAINING: Action = Action {
+    key: "conflict-apply-remaining",
+    node: 69741,
+};
 pub(crate) const CANCEL_RECYCLE: Action = Action {
     key: "operation-cancel-recycle",
     node: 53477,
@@ -84,6 +88,9 @@ impl Decision {
         match self {
             Self::Conflict(_, item) if !host.conflict_card.viewing_current(item) => {
                 &[CANCEL_CONFLICT, RETURN_CURRENT]
+            }
+            Self::Conflict(operation, item) if host.conflict_card.can_apply_remaining(operation, item) => {
+                &[CANCEL_CONFLICT, SKIP, KEEP, REPLACE, APPLY_REMAINING]
             }
             Self::Conflict(..) => &[CANCEL_CONFLICT, SKIP, KEEP, REPLACE],
             Self::Recycle(_) if host.operations.read(cx).settings_delete_available() => {
@@ -468,13 +475,52 @@ pub(crate) fn button(
     frame: &semantic::Frame,
     cx: &mut Context<Browser>,
 ) -> AnyElement {
+    let face = button_face(action.key, label, tone, enabled, host.theme.read(cx));
+    action_control(host, action, label, face, None, enabled, run, frame, cx)
+}
+
+pub(crate) fn checkbox(
+    host: &Browser,
+    action: Action,
+    label: String,
+    checked: bool,
+    run: impl Fn(&mut Browser, &mut Context<Browser>) + 'static,
+    frame: &semantic::Frame,
+    cx: &mut Context<Browser>,
+) -> AnyElement {
+    let theme = host.theme.read(cx);
+    let face = div()
+        .id(action.key)
+        .min_w_0()
+        .min_h(px(26.))
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .cursor_pointer()
+        .hover(|d| d.text_color(rgb(theme.accent)))
+        .child(ui_style::checkbox(checked, theme))
+        .child(label.clone());
+    action_control(host, action, label, face, Some(checked), true, run, frame, cx)
+}
+
+fn action_control(
+    host: &Browser,
+    action: Action,
+    label: impl Into<String>,
+    face: Stateful<Div>,
+    checked: Option<bool>,
+    enabled: bool,
+    run: impl Fn(&mut Browser, &mut Context<Browser>) + 'static,
+    frame: &semantic::Frame,
+    cx: &mut Context<Browser>,
+) -> AnyElement {
     let focus = host.semantic_focus(action.node, cx);
     let pointer_focus = focus.clone();
     let key_focus = focus.clone();
     let run: semantic::Command = std::rc::Rc::new(run);
     let pointer_run = run.clone();
     let key_run = run.clone();
-    let control = button_face(action.key, label, tone, enabled, host.theme.read(cx))
+    let control = face
         .track_focus(&focus)
         .tab_stop(enabled)
         .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
@@ -496,11 +542,11 @@ pub(crate) fn button(
                 cx.stop_propagation();
             }
         }));
-    semantic::element(
+    let element = semantic::element(
         control,
         action.node,
         1,
-        Role::Button,
+        if checked.is_some() { Role::CheckBox } else { Role::Button },
         label,
         Some(semantic::Route::Button {
             key: action.key,
@@ -509,8 +555,11 @@ pub(crate) fn button(
         Some(focus),
         frame,
     )
-    .disabled(!enabled)
-    .into_any_element()
+    .disabled(!enabled);
+    match checked {
+        Some(checked) => element.checked(checked),
+        None => element,
+    }.into_any_element()
 }
 
 pub(crate) fn actions() -> Div {

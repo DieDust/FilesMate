@@ -5,6 +5,8 @@ use std::{collections::BTreeSet, path::PathBuf,time::{Duration,Instant}};
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
+pub mod packaged;
+#[cfg(windows)]
 mod registry;
 mod target_policy;
 #[cfg(windows)]
@@ -12,7 +14,7 @@ mod shortcut;
 #[cfg(windows)]
 pub(crate) use native::application_shortcut_path;
 #[cfg(windows)]
-pub(crate) use shortcut::icon_target;
+pub(crate) use shortcut::{icon_location, icon_target, relative_icon_target};
 
 /// Measured full native generation: ~4.8 s / 317 paths on the validation machine.
 /// Cooperative background limit, not a hard bound on one synchronous OS call.
@@ -86,6 +88,9 @@ fn drive_spelling(path:&std::path::Path)->PathBuf {
 #[derive(Default, Debug)]
 pub struct Report {
     pub entries: Vec<Candidate>, pub issues: Vec<String>, pub notes:Vec<String>, pub incomplete: bool,
+    /// Launcher-only Shell registrations. These have no filesystem identity.
+    #[cfg(windows)]
+    pub packaged: Vec<packaged::App>,
     /// Some intended source/frontier was not visited. Distinct from a visited
     /// entry with an invalid value, missing target, or unavailable launch metadata.
     pub scan_incomplete: bool,

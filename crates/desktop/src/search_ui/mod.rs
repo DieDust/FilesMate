@@ -632,8 +632,9 @@ impl SearchPanel {
                 .then(||s.content_projection.notice.clone());
             let body_notice_height = body_notice.as_ref().map_or(0., |_| (roles.quick_details_size * 1.4).ceil() + m.gap / 2.);
             let summary_height = s.quick_summary_height(m, cx) + body_notice_height;
-            let app_position = app_rows.first().zip(apps.as_ref()).map_or(presented,
-                |(&(index, _), apps)| s.registered_app_position(&apps.rows[index], &rows, &draft, cx));
+            let app_position = if has_app_matches {
+                s.registered_app_position(&rows, &draft, cx)
+            } else { presented };
             let sections = result_layout::indexed_sections(rows[..app_position].iter().map(|row| row.is_dir))
                 .into_iter().flatten().chain(result_layout::indexed_sections(
                     rows[app_position..presented].iter().map(|row| row.is_dir))
@@ -652,7 +653,14 @@ impl SearchPanel {
                     });
                 }
                 let pending = show_results && !accepted;
-                let state = quick_feedback::file_feedback(status.index_progress, empty || pending, accepted, status.partial, status.total);
+                let mut state = quick_feedback::file_feedback(status.index_progress, empty || pending, accepted, status.partial, status.total);
+                if state == Some(quick_feedback::Feedback::Empty) {
+                    if has_app_matches { return None; }
+                    if s.app_worker.pending() && s.app_saved.as_ref().is_some_and(|query|
+                        launcher_apps::search_text(query, s.app_privacy.0).is_some()) {
+                        state = Some(quick_feedback::Feedback::Searching);
+                    }
+                }
                 if let Some(error) = error
                     && !matches!(status.index_progress, QuickIndexProgress::Building | QuickIndexProgress::Unavailable)
                 {
@@ -673,6 +681,12 @@ impl SearchPanel {
                         "文件 {} · 正文 {}", &[("0", files.clone()), ("1", body)]),
                     None => fm_settings::localization::format("正文 {}", &[("0", body)]),
                 }
+            }).or_else(|| {
+                // File totals do not include the separate launchable app rows.
+                if !has_app_matches || presented == 0 { return None; }
+                let files = file_count.clone()?;
+                Some(fm_settings::localization::format("文件 {} · 应用 {}",
+                    &[("0", files), ("1", app_count.to_string())]))
             });
             s.quick_result_summary = if let Some(feedback) = &feedback {
                 feedback.title.clone()
@@ -681,6 +695,8 @@ impl SearchPanel {
             } else if body_only {
                 body_notice.clone().unwrap_or_else(|| fm_settings::localization::format(
                     "{} 个结果", &[("0", extra_count.to_string())]))
+            } else if has_app_matches && empty {
+                fm_settings::localization::format("{} 个结果", &[("0", app_count.to_string())])
             } else if let Some(count) = &combined_count {
                 count.clone()
             } else {
@@ -887,11 +903,7 @@ impl SearchPanel {
                                 });
                             } else {
                                 let app = &apps.rows[*app_index];
-                                let row_key = format!(
-                                    "registered-app-{}-{}",
-                                    app.candidate.entry.file.id.volume,
-                                    app.candidate.entry.file.id.object
-                                );
+                                let row_key = app.row_key();
                                 let focus_key = format!("quick-app-label-{app_slot}");
                                 visual_candidates.push(quick_interaction::VisualCandidate {
                                     key: row_key,
@@ -1282,12 +1294,15 @@ impl SearchPanel {
         if !self.active || !include || self.composing(cx) { return; }
         self.app_saved = Some(saved.clone());
         self.app_worker.refresh_if_due(std::time::Instant::now(), saved, include);
+        self.watch_app_jobs(cx);
+    }
+    fn watch_app_jobs(&mut self, cx: &mut Context<Self>) {
         if !self.app_worker.pending() || self.app_poll.is_some() { cx.notify(); return; }
         self.app_poll = Some(cx.spawn(async move |panel,cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(48)).await;
                 let pending = panel.update(cx, |panel,cx| {
-                    if panel.app_worker.poll(std::time::Instant::now()) && panel.active { cx.notify(); }
+                    if panel.app_worker.poll() && panel.active { cx.notify(); }
                     panel.app_worker.pending()
                 });
                 if !matches!(pending, Ok(true)) { break; }
@@ -1308,8 +1323,8 @@ impl SearchPanel {
         let mut apps = self.app_worker.section(self.app_epoch, saved, *include, false, &usage)?;
         // Do not surface any identity excluded from this user's search, including
         // when a separate Start display name resolves to an excluded executable.
-        apps.rows.retain(|r| !hidden.contains(&r.candidate.entry.file.id)
-            && r.candidate.launch.as_ref().is_none_or(|l| !hidden.contains(&l.target)));
+        apps.rows.retain(|r| r.target.file().is_none_or(|c| !hidden.contains(&c.entry.file.id)
+            && c.launch.as_ref().is_none_or(|l| !hidden.contains(&l.target))));
         Some(apps)
     }
     fn registered_app_group_scope(&self, cx: &App) -> bool {
@@ -1321,34 +1336,15 @@ impl SearchPanel {
             })
     }
 
-    fn registered_app_position(&self, app: &launcher_apps::AppRow, files: &[QuickRow],
+    fn registered_app_position(&self, files: &[QuickRow],
         saved: &SavedSearch, cx: &App) -> usize {
         if saved.category_id == "Apps" { return 0; }
         if !self.registered_app_group_scope(cx) {
             return files.len();
         }
         let preferences = crate::shared_preferences::entity(cx);
-        let prefs = &preferences.read(cx).prefs;
-        if let Some(query) = quick_scope::default_relevance(saved, prefs) {
-            return files.iter().position(|file| app.precedes_file(
-                fm_query::ranking::literal_name_tier(&query, &file.title, file.is_dir)))
-                .unwrap_or(files.len());
-        }
-        use crate::search_order_bridge::{self, Effective};
-        let effective = search_order_bridge::read_effective(prefs);
-        let Effective::Valid(current) = &effective else { return files.len(); };
-        if current.mirror_conflict() {
-            return files.len();
-        }
-        if current.order.is_empty() {
-            return if current.lane == crate::compat_order::Lane::Legacy { 0 } else { files.len() };
-        }
-        let rank = crate::host_search_page::result_ranking(&prefs.search, true, true);
-        let order = search_order_bridge::displayed_order_for(&effective);
-        let app_rank = order.iter().position(|key| key == crate::search_order_bridge::REGISTERED_APPS)
-            .unwrap_or(rank.priority_count());
-        files.iter().position(|file| usize::from(fm_index::type_rank(&file.title, file.is_dir, &rank)) >= app_rank)
-            .unwrap_or(files.len())
+        quick_scope::app_position(&preferences.read(cx).prefs,
+            files.iter().map(|file| (file.title.as_str(), file.is_dir)))
     }
 
     pub(crate) fn matches_app_launch(&self, request: u64) -> bool {
@@ -1374,7 +1370,8 @@ impl SearchPanel {
         let cancel = fm_contracts::Cancel::default();
         self.app_launch = Some(AppLaunch { request, token: token.clone(), cancel: cancel.clone() });
         crate::record(serde_json::json!({
-            "event": "quick_app_launch_started", "request": request, "file": candidate.entry.file,
+            "event": "quick_app_launch_started", "request": request,
+            "file": candidate.file().map(|c| &c.entry.file), "packaged": candidate.file().is_none(),
         }));
         cx.notify();
         let expected_panel = cx.entity().entity_id();
@@ -1393,7 +1390,6 @@ impl SearchPanel {
                 Some((panel.app_privacy.1.clone(), panel.app_saved.as_ref()?.query.clone()))
             }).ok().flatten();
             let Some((hidden, query)) = current else { return; };
-            let file = candidate.entry.file.clone();
             let _ = host.update(cx, |host, cx| {
                 let preferences = &host.preferences.read(cx).prefs.search;
                 if host.is_primary || !host.quick_presentation.interactive()
@@ -1404,6 +1400,29 @@ impl SearchPanel {
                     return;
                 }
                 let session = host.tabs[host.active].session.id;
+                let candidate = match candidate {
+                    launcher_apps::AppTarget::File(candidate) => candidate,
+                    launcher_apps::AppTarget::Packaged(app) => {
+                        let result = launcher_apps::start_packaged(app, cancel);
+                        cx.spawn(async move |_, cx| {
+                            let outcome = result.recv().await;
+                            let _ = cx.update(|cx| {
+                                let status = launcher_apps::activation_result(outcome.ok(), request);
+                                if status.is_err() {
+                                    let _ = panel.update(cx, |s, cx| {
+                                        if s.matches_app_launch(request) {
+                                            s.app_worker.refresh_packages();
+                                            s.watch_app_jobs(cx);
+                                        }
+                                    });
+                                }
+                                crate::host_search::report_quick_open_result(session, request, status, cx);
+                            });
+                        }).detach();
+                        return;
+                    }
+                };
+                let file = candidate.entry.file.clone();
                 let usage = preferences.open_context(&query);
                 let command = fm_contracts::SystemRequest {
                     schema: fm_contracts::SYSTEM_COMMAND_SCHEMA, id: request, session,
@@ -1452,25 +1471,28 @@ impl SearchPanel {
         let t = self.theme.read(cx).clone();
         let roles = ui_style::Metrics::new(&t);
         let frame = self.frame.clone();
-        let icon = |candidate: &fm_platform_windows::program_catalog::Candidate| {
-            if let Some(launch) = candidate.launch.as_ref().filter(|l|
-                l.merge_policy == fm_platform_windows::program_catalog::MergePolicy::Verified) {
-                let same = candidate.entry.file.id == launch.target && candidate.entry.file.path == launch.target_path;
-                let file = fm_contracts::LocatedFile { id: launch.target, path: launch.target_path.clone() };
-                let icon = crate::ui_icons::system::executable(file, same.then_some((candidate.entry.size, candidate.entry.modified_ms)),
-                    roles.quick_icon_size, crate::ui_icons::bundled_icon_path("application.exe",false));
-                crate::ui_icons::system::visible_icon(icon, roles.quick_icon_size).into_any_element()
-            } else {
-                ui_style::glyph(ui_catalog::Glyph::Application, roles.quick_icon_size, t.accent).into_any_element()
-            }
-        };
         let row = &apps.rows[catalog_index];
         let label = row.label.clone();
-        let row_key = format!("registered-app-{}-{}", row.candidate.entry.file.id.volume, row.candidate.entry.file.id.object);
+        let row_key = row.row_key();
         let label_key = format!("quick-app-label-{i}");
         let active = self.quick_visual_selected(&row_key);
-        let path = row.candidate.entry.file.path.to_string_lossy().into_owned();
-        let parent = row.candidate.entry.file.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let (path, parent, item, artwork) = match &row.target {
+            launcher_apps::AppTarget::File(c) => (
+                c.entry.file.path.to_string_lossy().into_owned(),
+                c.entry.file.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                quick_interaction::Item::File(c.entry.clone()),
+                // The shortcut owns its artwork even when its launch arguments
+                // require a distinct app row. Use the same key as file results.
+                crate::ui_icons::launcher_entry_icon(&c.entry, true, roles.quick_icon_size),
+            ),
+            launcher_apps::AppTarget::Packaged(app) => {
+                let source = fm_settings::localization::tr("launcher.windows_app");
+                let art = crate::ui_icons::system::packaged_app(app.id.clone(), roles.quick_icon_size);
+                (format!("{source} · {}", app.package_name()), source.to_owned(),
+                    quick_interaction::Item::Packaged(app.clone()),
+                    crate::ui_icons::system::visible_icon(art, roles.quick_icon_size).into_any_element())
+            }
+        };
         let location = self.result_location(
             &format!("quick-app-location-{i}"), parent, active, m, cx);
         let name = div().min_w_0().truncate().line_height(px((roles.quick_name_size * 1.25).ceil()))
@@ -1490,7 +1512,7 @@ impl SearchPanel {
             let _=context_panel.update(cx,|panel,cx|panel.open_quick_app(token.clone(),cx));
         }) as crate::semantic::Command);
         let hint = self.register_quick_result(quick_interaction::ResultRow {
-            focus: label_key.clone(), key: row_key.clone(), entry: row.candidate.entry.clone(), slot,
+            focus: label_key.clone(), key: row_key.clone(), item, slot,
             open: context_open.clone(),
             reveal: reveal.clone(), copy: copy.clone(), open_with: None, properties: None, narrow: None,
             select: None, context: None, excerpt: None,
@@ -1507,7 +1529,7 @@ impl SearchPanel {
                 .child(quick_enter(("quick-app-opening", request), feedback, &t, 0.))
         } else { name };
         let columns = quick_modes::result_columns(
-            style, Some(icon(&row.candidate)), name, location, None, actions);
+            style, Some(artwork), name, location, None, actions);
         let focus = self.focus_handle(&label_key, false, w, cx);
         let can_open = apps.open_token(catalog_index).is_some();
         let opening_tint = launch.map(|request| {
@@ -3953,7 +3975,22 @@ impl SearchPanel {
         let t = self.theme.read(cx).clone();
         let size = ui_style::Metrics::new(&t).quick_details_size;
         let gap = (m.gap * 0.5).clamp(4., 7.);
-        let type_limit = (size * 3.65 + 10.).ceil();
+        let measure = |w: &Window, text: &str, font_size: f32, weight: FontWeight| {
+            let mut font = w.text_style().font();
+            font.weight = weight;
+            let run = TextRun { len: text.len(), font, color: rgb(t.text).into(),
+                background_color: None, underline: None, strikethrough: None };
+            f32::from(w.text_system().shape_line(text.to_owned().into(), px(font_size), &[run], None).width)
+                .ceil()
+        };
+        let badge_size = (size * 0.86).max(10.5);
+        let badge_pad = 5.;
+        // Keep the same column for files and apps, including longer labels such as 應用程式.
+        let app_kind = fm_settings::localization::tr("quick.result.app");
+        let kind_width = measure(w, "JSON", badge_size, FontWeight::SEMIBOLD)
+            .max(measure(w, app_kind, badge_size, FontWeight::SEMIBOLD));
+        let badge_col_width = (kind_width + 2. * badge_pad + 4.).max(44.);
+        let type_limit = (size * 3.65 + 10.).ceil().max(badge_col_width);
         let action_width = if list_width >= 451. + type_limit {
             2. * m.control + gap
         } else {
@@ -3986,21 +4023,7 @@ impl SearchPanel {
         }
         use crate::ui_elided_label::{Elide, label};
 
-        let measure = |text: &str, font_size: f32, weight: FontWeight| {
-            let mut font = w.text_style().font();
-            font.weight = weight;
-            let run = TextRun { len: text.len(), font, color: rgb(t.text).into(),
-                background_color: None, underline: None, strikethrough: None };
-            f32::from(w.text_system().shape_line(text.to_owned().into(), px(font_size), &[run], None).width)
-                .ceil()
-        };
         let height = (size * 1.45).ceil().max(19.);
-        let badge_size = (size * 0.86).max(10.5);
-        let badge_pad = 5.;
-        // Uniform column widths keep all right-hand format badges (PDF/PNG/TXT/ZIP/JSON)
-        // centered in a single razor-sharp vertical rail across every row (including row 1 `↵`).
-        let badge_col_width = (measure("JSON", badge_size, FontWeight::SEMIBOLD) + 2. * badge_pad + 4.)
-            .clamp(44., type_limit.max(46.));
         let (fill, ink) = ui_style::type_badge_palette(&t, filename, directory, selected);
         trailing = trailing.child(
             div()
@@ -4027,7 +4050,7 @@ impl SearchPanel {
         }
         let key_size = (size * 0.84).max(10.);
         let key_pad = 4.;
-        let key_col_width = (measure("Ctrl+9", key_size, FontWeight::MEDIUM) + 2. * key_pad + 4.).max(44.);
+        let key_col_width = (measure(w, "Ctrl+9", key_size, FontWeight::MEDIUM) + 2. * key_pad + 4.).max(44.);
         let mut key_slot = div()
             .w(px(key_col_width))
             .flex_none()
@@ -4039,7 +4062,7 @@ impl SearchPanel {
             let key_width = if is_return {
                 (height + 8.).min(key_col_width)
             } else {
-                (measure(hint, key_size, FontWeight::MEDIUM) + 2. * key_pad + 2.)
+                (measure(w, hint, key_size, FontWeight::MEDIUM) + 2. * key_pad + 2.)
                     .clamp(height, key_col_width)
             };
             let key = quick_keycap_shell(&t).w(px(key_width)).h(px(height));
@@ -4119,7 +4142,7 @@ impl SearchPanel {
         let row_height=style.row+quick_modes::excerpt_height(&t,excerpt.as_ref().map_or(0,|(_,n)|*n));
         let narrow = row.narrow.filter(|_| row.open.is_some() && self.host.is_some());
         let hint = self.register_quick_result(quick_interaction::ResultRow {
-            focus: format!("quick-result-{index}"), key: row.key.clone(), entry: row.entry.clone(), slot,
+            focus: format!("quick-result-{index}"), key: row.key.clone(), item: quick_interaction::Item::File(row.entry.clone()), slot,
             open: open.clone(), reveal: row.reveal.clone(), copy: row.copy_path.clone(),
             open_with: row.open_with, properties: row.properties, narrow: narrow.clone(),
             select: row.select, context: row.context, excerpt: None,

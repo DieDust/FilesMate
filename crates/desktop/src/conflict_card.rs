@@ -10,6 +10,8 @@ use std::sync::Arc;
 pub(crate) struct State {
     shown: Option<(u64, usize)>,
     selected: usize,
+    remaining: usize,
+    apply_to_remaining: bool,
     cancel: Cancel,
     roster_scroll: UniformListScrollHandle,
     comparison: Option<Arc<ConflictComparison>>,
@@ -20,6 +22,10 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn can_apply_remaining(&self, operation: u64, item: usize) -> bool {
+        self.shown == Some((operation, item)) && self.selected == item && self.remaining > 0
+    }
+
     pub(crate) fn viewing_current(&self, item: usize) -> bool {
         self.shown.is_none_or(|(_, current)| current != item) || self.selected == item
     }
@@ -83,10 +89,19 @@ impl Browser {
         let cached = (selected == conflict.item)
             .then(|| conflict.comparison.clone())
             .flatten();
-        let roster_scroll = if self.conflict_card.shown == Some(expected) {
-            self.conflict_card.roster_scroll.clone()
+        // Browsing the comparison list must not reset a choice or carry it to a new prompt.
+        let (roster_scroll, remaining, apply_to_remaining) = if self.conflict_card.shown == Some(expected) {
+            (
+                self.conflict_card.roster_scroll.clone(),
+                self.conflict_card.remaining,
+                self.conflict_card.apply_to_remaining,
+            )
         } else {
-            UniformListScrollHandle::new()
+            (
+                UniformListScrollHandle::new(),
+                fm_application::operation_policy::remaining_conflicts(conflict).count(),
+                false,
+            )
         };
         if let Some(index) = conflict
             .roster
@@ -99,6 +114,8 @@ impl Browser {
         self.conflict_card = State {
             shown: Some(expected),
             selected,
+            remaining,
+            apply_to_remaining,
             cancel: cancel.clone(),
             roster_scroll,
             comparison: cached.clone(),
@@ -219,13 +236,16 @@ impl Browser {
         if choice != ConflictChoice::Cancel && !self.conflict_card.viewing_current(item) {
             return;
         }
+        let apply_to_remaining = choice != ConflictChoice::Cancel
+            && self.conflict_card.can_apply_remaining(operation, item)
+            && self.conflict_card.apply_to_remaining;
         let completed = self.operations.update(cx, |hub, cx| {
             if hub
                 .conflict
                 .as_ref()
                 .is_some_and(|pending| (pending.operation, pending.item) == (operation, item))
             {
-                hub.decide(choice, cx);
+                hub.decide(choice, apply_to_remaining, cx);
                 hub.conflict.is_none()
             } else {
                 false
@@ -414,6 +434,9 @@ impl Browser {
             })
             .child(compare)
             .child(impact);
+        let (operation, item) = (conflict.operation, conflict.item);
+        let show_batch = self.conflict_card.can_apply_remaining(operation, item);
+        let batch = show_batch && self.conflict_card.apply_to_remaining;
         let controls = [
             (
                 dialog::CANCEL_CONFLICT,
@@ -423,26 +446,25 @@ impl Browser {
             ),
             (
                 dialog::SKIP,
-                tr("跳过"),
+                tr(if batch { "conflict.skip_all" } else { "跳过" }),
                 Tone::Neutral,
                 ConflictChoice::Skip,
             ),
             (
                 dialog::KEEP,
-                tr("保留两者"),
+                tr(if batch { "conflict.keep_all" } else { "保留两者" }),
                 Tone::Neutral,
                 ConflictChoice::KeepBoth,
             ),
             (
                 dialog::REPLACE,
-                tr("conflict.replace"),
+                tr(if batch { "conflict.replace_all" } else { "conflict.replace" }),
                 Tone::Danger,
                 ConflictChoice::Replace,
             ),
         ];
         let action_row = if viewing_current {
             dialog::actions().children(controls.into_iter().map(|(action, text, tone, choice)| {
-                let (operation, item) = (conflict.operation, conflict.item);
                 dialog::button(
                     self,
                     action,
@@ -480,10 +502,33 @@ impl Browser {
                     cx,
                 ))
         };
-        let footer = div()
+        let options = div()
             .flex()
-            .flex_col()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
             .gap(px(7.))
+            .when(show_batch, |row| {
+                let label = fm_settings::localization::format(
+                    if is_directory { "conflict.all_folders" } else { "conflict.all_files" },
+                    &[("count", (self.conflict_card.remaining + 1).to_string())],
+                );
+                row.child(dialog::checkbox(
+                    self,
+                    dialog::APPLY_REMAINING,
+                    label,
+                    batch,
+                    move |host, cx| {
+                        let card = &mut host.conflict_card;
+                        if card.can_apply_remaining(operation, item) {
+                            card.apply_to_remaining = !card.apply_to_remaining;
+                            cx.notify();
+                        }
+                    },
+                    frame,
+                    cx,
+                ))
+            })
             .child(dialog::subtitle(
                 tr(if !viewing_current {
                     "conflict.review_mode"
@@ -493,7 +538,12 @@ impl Browser {
                     "conflict.replace_file_hint"
                 }),
                 &theme,
-            ))
+            ));
+        let footer = div()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .child(options)
             .child(action_row);
         Some(dialog::panel(
             "same-name-conflict-card",

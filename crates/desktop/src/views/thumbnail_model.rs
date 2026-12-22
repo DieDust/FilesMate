@@ -350,7 +350,10 @@ impl<I> Model<I> {
     }
 
     pub fn accept_folder_poster(&mut self, token: Token, image:I, bytes:usize) {
-        if bytes == 0 || bytes > MAX_RETAINED_IMAGE_BYTES { return; }
+        // A poster occupies one of the three cover slots. Like a photo it
+        // retains the source and at most one derivative of no greater area.
+        if bytes == 0 || bytes > MAX_IMAGE_BYTES { return; }
+        let bytes = bytes * 2;
         let Some(cell)=self.cell_mut(token) else { return };
         if cell.folder_poster.is_some() || !cell.request.entry.is_dir || cell.manifest.is_none() ||
             !cell.file_types.entries().any(|(dir,s)| !dir && fm_preview::thumbnails::bundled_file_kind(s)=="video") { return; }

@@ -4,10 +4,32 @@ use crate::{preview_window::FileInformation, semantic};
 use std::time::Instant;
 
 #[derive(Clone)]
+pub(super) enum Item {
+    File(fm_contracts::Entry),
+    Packaged(fm_platform_windows::program_catalog::packaged::App),
+}
+
+impl Item {
+    fn file(&self) -> Option<&fm_contracts::Entry> {
+        match self {
+            Self::File(entry) => Some(entry),
+            Self::Packaged(_) => None,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::File(entry) => &entry.name,
+            Self::Packaged(app) => &app.label,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct ResultRow {
     pub focus: String,
     pub key: String,
-    pub entry: fm_contracts::Entry,
+    pub item: Item,
     pub slot: usize,
     pub open: Option<semantic::Command>,
     pub reveal: Option<semantic::Command>,
@@ -142,7 +164,7 @@ impl Interaction {
         let result = self.path_result?;
         let row = self.rows.iter().find(|row| row.key == key && row.narrow.is_some())?;
         Some(PathTarget { result, window: w.window_handle().window_id(), key: key.to_owned(),
-            file: row.entry.file.clone(), slot: row.slot })
+            file: row.item.file()?.file.clone(), slot: row.slot })
     }
 
     fn side_row(&self) -> Option<(&Side, &ResultRow)> {
@@ -165,12 +187,13 @@ enum ItemAction {
 }
 
 impl ItemAction {
-    fn label(self) -> &'static str {
+    fn label(self, item: &Item) -> &'static str {
         fm_settings::localization::tr(match self {
             Self::Open => "打开",
             Self::Preview => "预览",
             Self::Reveal => "打开所在位置",
             Self::CopyPath => "复制完整路径",
+            Self::CopyName if matches!(item, Item::Packaged(_)) => "launcher.copy_app_name",
             Self::CopyName => "launcher.copy_name",
             Self::OpenWith => "打开方式",
             Self::Properties => "属性",
@@ -335,8 +358,9 @@ impl SearchPanel {
 
     pub(crate) fn launcher_preview_file(&self, cx: &App) -> Option<fm_contracts::LocatedFile> {
         let (side, row) = self.quick_interaction.side_row()?;
+        let entry = row.item.file()?;
         (self.can_route_quick(cx) && side.mode == SideMode::Preview && row.select.is_some())
-            .then(|| row.entry.file.clone())
+            .then(|| entry.file.clone())
     }
 
     pub(super) fn register_quick_result(&mut self, row: ResultRow) -> Option<&'static str> {
@@ -443,7 +467,7 @@ impl SearchPanel {
             ItemAction::OpenWith => row.open_with,
             ItemAction::Properties => row.properties,
             ItemAction::CopyName => {
-                cx.write_to_clipboard(ClipboardItem::new_string(row.entry.name));
+                cx.write_to_clipboard(ClipboardItem::new_string(row.item.name().to_owned()));
                 self.close_quick_side(w, cx);
                 return;
             }
@@ -616,23 +640,34 @@ impl SearchPanel {
         let (side, row) = self.quick_interaction.side_row()?;
         let row = row.clone();
         let side = side.clone();
-        if side.mode == SideMode::Preview {
-            if let Some((file, element)) = inspector.filter(|(file, _)| *file == row.entry.file) {
-                debug_assert_eq!(file, row.entry.file);
-                return Some(element);
-            }
+        if side.mode == SideMode::Preview && let Some(entry) = row.item.file()
+            && let Some((_, element)) = inspector.filter(|(file, _)| *file == entry.file) {
+            return Some(element);
         }
         let t = self.theme.read(cx).clone();
-        let info = FileInformation::from_entry(&row.entry);
-        let pending = side.mode == SideMode::Preview && row.select.is_some() && !row.entry.is_dir;
-        let details = if let Some(excerpt) = row.excerpt.as_deref().filter(|_| side.mode == SideMode::Preview) {
-            div().w_full().min_w_0().whitespace_normal().line_height(relative(1.45))
-                .child(excerpt.to_owned()).into_any_element()
-        } else if pending {
-            crate::preview_window::preview_text(fm_settings::localization::tr("正在加载预览…"), false, &t).into_any_element()
-        } else {
-            crate::preview_window::launcher_information_view(&row.entry.file, Some(&info),
-                &fm_contracts::UiText::Verbatim(String::new()), None, &t).into_any_element()
+        let (icon, details) = match &row.item {
+            Item::Packaged(app) => {
+                let icon = crate::ui_icons::system::packaged_app(app.id.clone(), 24.);
+                let details = div().w_full().min_w_0().flex().flex_col().gap(px(t.gap * 0.5))
+                    .child(fm_settings::localization::tr("launcher.windows_app"))
+                    .child(crate::ui_elided_label::label(app.package_name().to_owned(), t.details_font_size,
+                        crate::ui_elided_label::Elide::Middle));
+                (icon.into_any_element(), details.into_any_element())
+            }
+            Item::File(entry) => {
+                let info = FileInformation::from_entry(entry);
+                let pending = side.mode == SideMode::Preview && row.select.is_some() && !entry.is_dir;
+                let details = if let Some(excerpt) = row.excerpt.as_deref().filter(|_| side.mode == SideMode::Preview) {
+                    div().w_full().min_w_0().whitespace_normal().line_height(relative(1.45))
+                        .child(excerpt.to_owned()).into_any_element()
+                } else if pending {
+                    crate::preview_window::preview_text(fm_settings::localization::tr("正在加载预览…"), false, &t).into_any_element()
+                } else {
+                    crate::preview_window::launcher_information_view(&entry.file, Some(&info),
+                        &fm_contracts::UiText::Verbatim(String::new()), None, &t).into_any_element()
+                };
+                (crate::ui_icons::launcher_entry_icon(entry, true, 24.).into_any_element(), details)
+            }
         };
         let content = div().id("quick-item-side").w(px(width)).h(px(height)).flex_shrink_0().min_h_0()
             .overflow_y_scroll().flex().flex_col().gap(px(t.gap * 0.65)).p(px(t.gap))
@@ -640,9 +675,9 @@ impl SearchPanel {
             .bg(ui_style::role_surface(&t, ui_style::SurfaceRole::Floating))
             .child(div().w_full().flex().items_center().gap(px(t.gap * 0.7)).min_w_0()
                 .pb(px(t.gap * 0.45)).border_b_1().border_color(quick_hairline(&t))
-                .child(crate::ui_icons::launcher_entry_icon(&row.entry, true, 24.))
+                .child(icon)
                 .child(div().min_w_0().flex_1().overflow_hidden().font_weight(FontWeight::SEMIBOLD)
-                    .child(crate::ui_elided_label::label(row.entry.name.clone(), t.details_font_size,
+                    .child(crate::ui_elided_label::label(row.item.name().to_owned(), t.details_font_size,
                         crate::ui_elided_label::Elide::Middle))))
             .child(details);
         if side.mode == SideMode::Preview { return (width >= 80.).then_some(content.into_any_element()); }
@@ -667,7 +702,7 @@ impl SearchPanel {
                 .focus(|d| d.bg(rgb(quick_selected_ink(&t))))
                 .hover(|d| d.bg(rgb(quick_hover_ink(&t))))
                 .child(ui_style::glyph(action.glyph(), 15., t.accent))
-                .child(div().flex_1().min_w_0().truncate().child(action.label()))
+                .child(div().flex_1().min_w_0().truncate().child(action.label(&row.item)))
                 .children(rank_hint(i).filter(|_| width >= 118.).map(|hint|
                     quick_keycap(hint, &t).text_size(px(t.details_font_size * 0.82))))
                 .on_click(cx.listener(move |panel, e: &ClickEvent, w, cx| {
@@ -676,7 +711,7 @@ impl SearchPanel {
                 }));
             let item = if let Some(frame) = self.frame.as_ref() {
                 semantic::element(item, 54970 + i as u64, 54100,
-                    fm_platform_windows::accessibility::Role::MenuItem, action.label(),
+                    fm_platform_windows::accessibility::Role::MenuItem, action.label(&row.item),
                     Some(semantic::Route::Button { key: "launcher-item-action", run: Rc::new(move |_, cx| {
                         let weak = weak.clone();
                         let native_key = native_key.clone();

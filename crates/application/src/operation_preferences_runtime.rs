@@ -109,6 +109,9 @@ impl Runtime {
             .name("fm-operation-policy".into())
             .spawn(move || {
                 let mut coordinator = coordinator.lock().unwrap();
+                // Keep decisions local to this transfer. The coordinator still verifies,
+                // backs up and journals each item through the normal conflict path.
+                let mut confirmed = std::collections::HashMap::new();
                 let outcome = coordinator.run_with_preferences_and_content(
                     &request,
                     &preferences,
@@ -121,8 +124,16 @@ impl Runtime {
                     },
                     |p| {observed.lock().unwrap_or_else(|e|e.into_inner()).observe(p);},
                     |conflict| {
+                        if cancel.is_cancelled() {
+                            return ConflictChoice::Cancel;
+                        }
+                        if let Some((expected, choice)) = confirmed.remove(&conflict.item)
+                            && conflict.candidate() == expected
+                        {
+                            return choice;
+                        }
                         conflicts.lock().unwrap_or_else(|e|e.into_inner()).conflict(&conflict);
-                        if tx.send(Event::Conflict(conflict)).is_err() {
+                        if tx.send(Event::Conflict(conflict.clone())).is_err() {
                             return ConflictChoice::Cancel;
                         }
                         loop {
@@ -130,7 +141,14 @@ impl Runtime {
                                 return ConflictChoice::Cancel;
                             }
                             match decision_rx.recv_timeout(std::time::Duration::from_millis(20)) {
-                                Ok(choice) => return choice,
+                                Ok(reply) => {
+                                    if reply.apply_to_remaining && reply.choice != ConflictChoice::Cancel {
+                                        for pair in operation_policy::remaining_conflicts(&conflict) {
+                                            confirmed.insert(pair.item, (pair.clone(), reply.choice));
+                                        }
+                                    }
+                                    return reply.choice;
+                                }
                                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                                     return ConflictChoice::Cancel;
                                 }

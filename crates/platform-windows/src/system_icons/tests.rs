@@ -42,3 +42,20 @@ fn fixture_protocol_rejects_wrong_size_extra_bytes_and_transparent_mattes() {
     assert!(decode(&frame, &key).is_err());
     assert!(decode(&frame[..10], &key).is_err());
 }
+#[test]
+fn packaged_icon_key_rejects_paths_and_associations() {
+    assert!(super::IconKey::for_packaged_app(r"C:\bad.exe", 24., 1.).is_none());
+    let mut key = super::IconKey::for_packaged_app("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", 24., 1.).unwrap();
+    assert!(key.is_resource());
+    key.extension = "lnk".into();
+    assert!(key.validate().is_err());
+}
+
+#[test]
+#[ignore = "requires Windows Calculator"]
+fn live_packaged_icon() {
+    let key = super::IconKey::for_packaged_app("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", 24., 1.).unwrap();
+    let pixels = super::native::extract(&key).unwrap();
+    assert_eq!(pixels.edge, 24);
+    assert!(pixels.bgra.chunks_exact(4).any(|p| p[3] > 100));
+}

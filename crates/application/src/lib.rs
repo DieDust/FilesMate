@@ -1046,7 +1046,7 @@ pub struct Runtime {
     rebind_workers: Arc<AtomicUsize>,
     coordinator: Option<Arc<std::sync::Mutex<fm_operations::coordinator::Coordinator>>>,
     operation_scope: Option<fm_operations::coordinator::ExecutionScope>,
-    conflict_reply: Option<SyncSender<ConflictChoice>>,
+    conflict_reply: Option<SyncSender<operation_policy::ConflictReply>>,
     history_probe: history_check_runtime::State,
 }
 impl Runtime {
@@ -1435,10 +1435,17 @@ impl Runtime {
         self.conflict_reply = None;
     }
     pub fn resolve_conflict(&self, choice: ConflictChoice) -> Result<(), String> {
+        self.resolve_conflict_with_scope(choice, false)
+    }
+    pub fn resolve_conflict_with_scope(
+        &self,
+        choice: ConflictChoice,
+        apply_to_remaining: bool,
+    ) -> Result<(), String> {
         self.conflict_reply
             .as_ref()
             .ok_or("no pending operation")?
-            .try_send(choice)
+            .try_send(operation_policy::ConflictReply { choice, apply_to_remaining })
             .map_err(|e| e.to_string())
     }
     pub fn begin_shutdown(&mut self) {self.shutting_down=true;self.cancel_operation();self.tx.wake_handle().notify();}

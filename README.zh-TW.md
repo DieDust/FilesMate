@@ -5,9 +5,9 @@
 <p align="center">以 Rust 開發的 Windows 11 x64 開放原始碼檔案管理員</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261221.polish426/FilesMate-Rust-Polish426-Upgrade-x64.exe">安裝版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261221.polish426/FilesMate-Polish426-Portable-x64.zip">可攜版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261221.polish426.md#繁體中文">更新紀錄</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261222.polish430/FilesMate-Rust-Polish430-Upgrade-x64.exe">安裝版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261222.polish430/FilesMate-Polish430-Portable-x64.zip">可攜版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261222.polish430.md#繁體中文">更新紀錄</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">所有版本</a> ·
   <a href="#下載與建置">建置指南</a>
 </p>
@@ -394,7 +394,7 @@ FilesMate 沒有內建 AI，也不會自動新增用戶端設定。需要時，�
 
 FilesMate 以 Rust 開發，透過 GPUI 提供 GPU 加速介面。
 
-[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261221.polish426.md#繁體中文)
+[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261222.polish430.md#繁體中文)
 
 ## 致謝
 

@@ -85,11 +85,6 @@ impl AssetSource for Assets {
         // All badge sources are static FilesMate assets. Rotate their actual
         // artwork, including logos, in the SVG coordinate space; no overlays.
         if let Some(tag)=path.strip_prefix("filesmate/folder-insert/") {
-            let (height,tag)=if let Some(rest)=tag.strip_prefix("pocket/"){
-                let Some((v,t))=rest.split_once('/') else{return Ok(None)};
-                let Some(height)=v.parse::<u16>().ok().filter(|n|(112..=256).contains(n) && n%4==0) else{return Ok(None)};
-                (Some(height),t)
-            }else{(None,tag)};
             let Some((tilt,kind))=tag.split_once('/') else{return Ok(None)};
             if !matches!(tilt,"left"|"right"|"center"|"single") || kind.contains('/') || !kind.ends_with(".svg") {return Ok(None);}
             let src=format!("filesmate/{kind}");
@@ -99,14 +94,6 @@ impl AssetSource for Assets {
             let (Some(start),Some(end))=(svg.find('>'),svg.rfind("</svg>")) else{return Ok(None)};
             let degrees=match tilt {"left"=>-6,"right"=>6,_=>0};
             let artwork=&svg[start+1..end];
-            if let Some(height)=height {
-                // Keep the top of the real art and its badge at their original
-                // aspect. The lower section of the same file extends into the
-                // sleeve. This also carries the artwork's own shadow beneath the front.
-                let lower=height-56;
-                let out=format!(r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="128" height="{height}" viewBox="0 0 128 {height}" fill="none"><defs><g id="fm-print">{artwork}</g></defs><g transform="rotate({degrees} 64 64)"><svg x="0" y="0" width="128" height="56" viewBox="0 0 128 56" overflow="hidden"><use xlink:href="#fm-print"/></svg><svg x="0" y="56" width="128" height="{lower}" viewBox="0 56 128 72" preserveAspectRatio="none" overflow="hidden"><use xlink:href="#fm-print"/></svg></g></svg>"##);
-                return Ok(Some(Cow::Owned(out.into_bytes())));
-            }
             let out=format!("{}<g transform=\"rotate({degrees} 64 64)\">{}</g></svg>",&svg[..=start],artwork);
             return Ok(Some(Cow::Owned(out.into_bytes())));
         }
@@ -201,15 +188,19 @@ pub(crate) fn folder_insert_icon(directory: bool, suffix: &str, side: f32, tilt:
     bundled::icon(SharedString::from(format!("filesmate/folder-insert/{pose}/{kind}")),side)
 }
 
-#[cfg(feature = "c-folder-cover-v4")]
-pub(crate) fn pocket_file_icon(suffix:&str,side:f32,height:f32,tilt:i8)->Img {
-    let normal=bundled_suffix_path(suffix,false);
-    let kind=normal.strip_prefix("filesmate/").expect("bundled file namespace");
-    let pose=match tilt.cmp(&0){std::cmp::Ordering::Less=>"left",std::cmp::Ordering::Greater=>"right",_=>"center"};
-    // Quantize the depth to keep the existing asset cache bounded during zoom.
-    let units=((height/side*32.).round().clamp(28.,64.) as u16)*4;
-    let path=SharedString::from(format!("filesmate/folder-insert/pocket/{units}/{pose}/{kind}"));
-    bundled::icon(path,height.max(side)).w(px(side)).h(px(height)).object_fit(ObjectFit::Fill)
+#[::core::prelude::v1::test]
+fn folder_art_rotates_one_intact_copy_of_each_file_icon() {
+    for kind in ["generic", "video", "pdf"] {
+        let original = Assets.load(&format!("filesmate/{kind}.svg")).unwrap().unwrap();
+        let original = std::str::from_utf8(&original).unwrap();
+        let art = &original[original.find('>').unwrap()+1..original.rfind("</svg>").unwrap()];
+        for pose in ["left", "center", "right"] {
+            let svg = Assets.load(&format!("filesmate/folder-insert/{pose}/{kind}.svg")).unwrap().unwrap();
+            let svg = std::str::from_utf8(&svg).unwrap();
+            assert_eq!(svg.matches(art).count(), 1);
+            assert_eq!(svg.matches("<svg ").count(), 1);
+        }
+    }
 }
 
 pub fn bundled_file_icon(name: &str, is_dir: bool, side: f32) -> Img {

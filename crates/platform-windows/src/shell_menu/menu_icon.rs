@@ -21,6 +21,11 @@ pub(super) fn bitmap(owner: HWND, menu: HMENU, position: u32) -> Option<MenuIcon
     }
     // Windows also reserves small values for built-in artwork.
     if handle.0 as isize <= 12 { return None; }
+    read_bitmap(handle).map(compact)
+}
+
+/// Copy a borrowed Shell bitmap without taking ownership of its handle.
+pub(crate) fn read_bitmap(handle: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<MenuIcon> {
     let mut dimensions = BITMAP::default();
     let written = unsafe { GetObjectW(HGDIOBJ(handle.0),
         std::mem::size_of::<BITMAP>() as i32, Some((&mut dimensions as *mut BITMAP).cast())) };
@@ -54,7 +59,7 @@ pub(super) fn bitmap(owner: HWND, menu: HMENU, position: u32) -> Option<MenuIcon
             }
         }
     }
-    Some(compact(MenuIcon { width: width as u32, height: height as u32, bgra }))
+    Some(MenuIcon { width: width as u32, height: height as u32, bgra })
 }
 
 fn dib_info(width: i32, height: i32) -> BITMAPINFO {

@@ -152,7 +152,7 @@ impl Browser {
         }
         let note = if !editable { tr("当前排序设置暂不可编辑。") }
             else if customized { tr("全局搜索和启动器按此顺序排列。匹配的扩展名优先于所属类型。") }
-            else if relevance { tr("默认按名称相关性排序。启动器优先显示名称完全匹配的已注册应用。") }
+            else if relevance { tr("启动器优先显示匹配的应用。文件按名称相关性排序。") }
             else { tr("全局搜索按当前排序列排列。") };
         div().w(px(width)).max_w_full().min_w_0().flex().flex_col().gap(px(design.card_gap * 0.5))
             .child(div().flex().items_start().child(mode))

@@ -814,9 +814,9 @@ impl OperationHub {
         }
         self.request_with_preferences(request, content, cx)
     }
-    fn decide(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
+    fn decide(&mut self, choice: ConflictChoice, apply_to_remaining: bool, cx: &mut Context<Self>) {
         if self.conflict.is_some() {
-            if let Err(error) = self.runtime.resolve_conflict(choice) {
+            if let Err(error) = self.runtime.resolve_conflict_with_scope(choice, apply_to_remaining) {
                 record(serde_json::json!({"event":"file_conflict_decision_expired","error":error}));
                 self.message = fm_settings::localization::tr("conflict.decision_expired").into();
             }

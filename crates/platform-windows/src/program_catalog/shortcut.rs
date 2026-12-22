@@ -1,6 +1,6 @@
 //! Load bounded bytes into an in-memory Shell link. Never Resolve, Save or execute.
 use super::*;
-use std::{fs::OpenOptions, io::Read, os::windows::{fs::OpenOptionsExt,io::AsRawHandle}};
+use std::{fs::OpenOptions, io::Read, os::windows::{fs::OpenOptionsExt,io::AsRawHandle}, path::Path};
 use windows::{core::Interface, Win32::{Foundation::HANDLE,
     Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle},
     System::Com::{CoCreateInstance,CLSCTX_INPROC_SERVER,IPersistStream},
@@ -23,6 +23,12 @@ fn volume_property(block:&[u8])->Option<[u8;16]> {
 }
 #[path = "shortcut_format.rs"]
 mod format;
+pub(crate) fn icon_location(bytes: &[u8]) -> Option<(String, i32)> {
+    format::icon_location(bytes)
+}
+pub(crate) fn relative_icon_target(source: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    format::relative_icon_target(source, bytes)
+}
 pub(crate) fn icon_target(bytes: &[u8]) -> Option<PathBuf> {
     format::icon_target(bytes)
 }
@@ -35,8 +41,14 @@ fn folder_snapshot(parsed:&format::Parsed<'_>,cancel:&Cancel)->Result<Option<(Fi
         SHGetKnownFolderPath,SHGetPathFromIDListEx,ILGetSize,FOLDERID_Documents,KF_FLAG_DONT_VERIFY,GPFIDL_FLAGS}};
     let Some((data,offset))=parsed.folder else {return Ok(None);};
     let Some(raw)=parsed.raw_path.as_ref() else {return Ok(None);};
-    let value=unsafe {SHGetKnownFolderPath(&FOLDERID_Documents,KF_FLAG_DONT_VERIFY,None)}
-        .map_err(|e|windows_error("SHGetKnownFolderPath(Documents)",e))?;
+    let folder_id = match parsed.folder_id {
+        5 => FOLDERID_Documents,
+        38 => windows::Win32::UI::Shell::FOLDERID_ProgramFiles,
+        42 => windows::Win32::UI::Shell::FOLDERID_ProgramFilesX86,
+        _ => return Ok(None),
+    };
+    let value=unsafe {SHGetKnownFolderPath(&folder_id,KF_FLAG_DONT_VERIFY,None)}
+        .map_err(|e|windows_error("SHGetKnownFolderPath(shortcut)",e))?;
     let root=unsafe {
         let mut len=0;while len<32768 && *value.0.add(len)!=0 {len+=1;}
         let result=if len<32768 {String::from_utf16(std::slice::from_raw_parts(value.0,len)).ok().map(PathBuf::from)} else {None};
@@ -45,8 +57,8 @@ fn folder_snapshot(parsed:&format::Parsed<'_>,cancel:&Cancel)->Result<Option<(Fi
     let Some(root)=root else {return Ok(None);};
     let Ok(root_entry)=native::verified(&root,cancel) else {return Ok(None);};
     if !root_entry.is_dir || !raw.starts_with(&root) {return Ok(None);}
-    let pidl=unsafe {SHGetKnownFolderIDList(&FOLDERID_Documents,0,None)}
-        .map_err(|e|windows_error("SHGetKnownFolderIDList(Documents)",e))?;
+    let pidl=unsafe {SHGetKnownFolderIDList(&folder_id,0,None)}
+        .map_err(|e|windows_error("SHGetKnownFolderIDList(shortcut)",e))?;
     let current=unsafe {
         let size=ILGetSize(Some(pidl)) as usize;
         let result=if (22..=MAX_BYTES).contains(&size) {Some(std::slice::from_raw_parts(pidl.cast::<u8>(),size).to_vec())} else {None};

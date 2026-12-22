@@ -261,7 +261,7 @@ impl SearchPanel {
             let context_key = key.clone();
             let clicked_key = key.clone();
             let hint = self.register_quick_result(quick_interaction::ResultRow {
-                focus: format!("quick-body-{i}"), key: key.clone(), entry: hit.entry.clone(), slot: start_slot + i,
+                focus: format!("quick-body-{i}"), key: key.clone(), item: quick_interaction::Item::File(hit.entry.clone()), slot: start_slot + i,
                 open: Some(open.clone()), reveal: Some(reveal.clone()), copy: Some(copy.clone()),
                 open_with: Some(open_with), properties: Some(properties), narrow,
                 select: None, context: None, excerpt: Some(hit.display_lines(8).map(|(text, _)| text)

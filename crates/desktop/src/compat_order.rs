@@ -195,10 +195,11 @@ pub fn plan_edit(snapshot: &Value, expected_schema: u64, base_revision: u64,
         ranking.insert("extension_priority".into(), serde_json::json!(ranking_rules));
     }
 
-    // No automatic schema migration for profiles using only legacy raw kinds.
+    // Raw-only edits stay legacy. An explicit switch-off needs the v1 envelope
+    // to remember the previous order without applying it to live searches.
     // Existing v1 extension fields are preserved, even fields this version
     // doesn't understand. Future versions never reach this branch.
-    if prior.lane == Lane::Canonical || !layout_rules.is_empty() || order.iter().any(|s| s == APP) {
+    if order.is_empty() || prior.lane == Lane::Canonical || !layout_rules.is_empty() || order.iter().any(|s| s == APP) {
         let ext = slot(prefs, KEY)?;
         ext.insert("version".into(), Value::from(VERSION));
         // Preserve the built-in order for versions that only know v1 categories.
@@ -208,8 +209,11 @@ pub fn plan_edit(snapshot: &Value, expected_schema: u64, base_revision: u64,
         } else {
             ext.insert("extensions".into(), serde_json::json!(layout_rules));
         }
-        if order.is_empty() && prior.order.iter().any(|kind| kind.starts_with('.')) {
-            ext.insert("saved_order".into(), array(&prior.order));
+        if order.is_empty() {
+            let mut saved = prior.order;
+            // Legacy file-only lists have an implicit leading app section.
+            if prior.lane == Lane::Legacy { saved.insert(0, APP.to_owned()); }
+            ext.insert("saved_order".into(), array(&saved));
         } else {
             ext.remove("saved_order");
         }
@@ -300,9 +304,28 @@ mod tests {
         let mut x = canonical(json!([APP]));
         x["preferences"][KEY]["unknown_peer"] = json!({"keep":7});
         let next = plan_edit(&x,16,43,&json!([])).unwrap().unwrap().snapshot;
-        assert_eq!(next["preferences"][KEY],json!({"version":1,"order":[],"unknown_peer":{"keep":7}}));
+        assert_eq!(next["preferences"][KEY],json!({"version":1,"order":[],"saved_order":[APP],"unknown_peer":{"keep":7}}));
         assert_eq!(next["preferences"]["search"]["ranking"]["type_priority"],json!([]));
         assert!(plan_edit(&next,16,44,&json!([])).unwrap().is_none());
+    }
+
+    #[test]
+    fn disabling_and_reenabling_restores_builtin_and_legacy_order() {
+        for (order, expected) in [
+            (json!(["shortcut", APP, "folder", "document"]), json!(["shortcut", APP, "folder", "document"])),
+            (json!(["document", "folder"]), json!([APP, "document", "folder"])),
+        ] {
+            let active = canonical(order);
+            let off = plan_edit(&active, 16, 43, &json!([])).unwrap().unwrap().snapshot;
+            let reopened: Value = serde_json::from_slice(&serde_json::to_vec(&off).unwrap()).unwrap();
+            let rank = read(&reopened["preferences"]).unwrap();
+            assert!(rank.order.is_empty() && rank.observed_legacy.is_empty() && !rank.mirror_conflict());
+            assert_eq!(json!(rank.saved_order), expected);
+            let on = plan_edit(&reopened, 16, 44, &json!(rank.saved_order)).unwrap().unwrap().snapshot;
+            let restored = read(&on["preferences"]).unwrap();
+            assert_eq!(json!(restored.order), expected);
+            assert!(restored.saved_order.is_empty() && !restored.mirror_conflict());
+        }
     }
 
     #[test]

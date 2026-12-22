@@ -135,6 +135,11 @@ pub(crate) fn type_icon(name: &str, directory: bool, side: f32, fallback: Shared
         move |w| Some(IconKey::for_name(&name, directory, side, w.scale_factor())))
 }
 
+pub(crate) fn packaged_app(id: String, side: f32) -> Img {
+    icon_source(side, super::bundled_icon_path("application.exe", false), None,
+        move |w| IconKey::for_packaged_app(&id, side, w.scale_factor()))
+}
+
 pub(crate) fn executable(file: fm_contracts::LocatedFile, stamp: Option<(u64, u64)>, side: f32,
     fallback: SharedString) -> Img {
     icon_source(side, fallback, None,

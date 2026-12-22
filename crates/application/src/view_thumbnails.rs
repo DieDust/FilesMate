@@ -188,9 +188,11 @@ struct Work {
     candidates: Vec<Entry>,
     manifest_sent: bool,
     nonempty_sent: bool,
-    folder_video: Option<(Key, bool)>,
+    folder_video: Option<(Key, PosterState)>,
     discovery_done: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PosterState { Pending, Requested, Shown }
 #[derive(Default)]
 struct State {
     closed: bool,
@@ -745,7 +747,17 @@ fn run(shared: Arc<Shared>, video: bool) {
             let queued = next.and_then(|index| state.queue.remove(index))
                 .and_then(|token| state.active.get(&token).cloned());
             let work = queued.or_else(|| {
-                if video { return None; }
+                if video {
+                    // Visible standalone videos win. Each live folder has at most
+                    // one remaining poster request, using the same decoder lane.
+                    let token = state.active.iter()
+                        .filter(|(_, w)| matches!(w.folder_video, Some((_, PosterState::Pending))))
+                        .max_by_key(|(t, _)| (state.visible.contains(t), t.sequence))
+                        .map(|(&t, _)| t)?;
+                    let work = state.active.get_mut(&token)?;
+                    work.folder_video.as_mut()?.1 = PosterState::Requested;
+                    return Some(work.clone());
+                }
                 state.active.values().filter(|work| {
                     work.request.entry.is_dir && !work.discovery_done
                         && !work.request.cancel.is_cancelled()
@@ -773,6 +785,12 @@ fn run(shared: Arc<Shared>, video: bool) {
             continue;
         };
         let token = work.request.token;
+        if video && work.request.entry.is_dir {
+            // A failed or unsupported video leaves the existing badge in place.
+            let _ = process_folder_poster(&shared, &work);
+            deadline = Instant::now() + shared.worker_idle;
+            continue;
+        }
         let result = process(&shared, shared.backend.as_ref(), &work, &mut folders);
         deadline = Instant::now() + shared.worker_idle;
         if !video { shared.state.lock().unwrap().discovery_stats = folders.stats(); }
@@ -818,7 +836,7 @@ fn continue_discovery(shared: &Shared, token: Token, complete: bool) {
     shared.changed.notify_all();
 }
 fn process(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     backend: &dyn Backend,
     work: &Work,
     folders: &mut discovery::Store,
@@ -838,9 +856,19 @@ fn process(
         result
     }
 }
-// Register the selected path/version even on a cold cache. Query metadata by name only.
-fn folder_registration(shared: &Shared, path: &Path, edge: u32) -> Option<(Key,Option<Arc<Pixels>>)> {
-    let (id,size,stamp) = poster_stat::version(path)?;
+// Only inspect the immediate child selected for a visible cover slot.
+fn folder_registration(shared: &Shared, request: &Request, path: &Path) -> Option<(Key,Option<Arc<Pixels>>)> {
+    if !request.entry.is_dir || !request.limits.folders || !request.limits.videos
+        || path.parent() != Some(&request.entry.file.path) || !thumbnails::is_video(path)
+        || request.cancel.is_cancelled() { return None; }
+    let edge = request.token.physical_edge;
+    let (id,size,stamp) = poster_stat::version(path).or_else(|| {
+        // Older Windows versions do not export GetFileInformationByName.
+        let entry = fm_platform_windows::inspect(path).ok()?;
+        if entry.is_dir || entry.is_link || !shared.backend.permits_read(&entry, request.limits) { return None; }
+        Some((entry.file.id, entry.size, shared.backend.stamp(&entry).ok()?))
+    })?;
+    if !request.limits.permits_size(size, false) { return None; }
     let wanted = Key { id,path:path.to_owned(),size,stamp,modified_ms:(stamp/1_000_000) as u64,edge };
     let pixels = shared.state.lock().unwrap().cached_folder_poster(&wanted);
     Some((wanted,pixels))
@@ -850,20 +878,46 @@ fn same_video_version(a:&Key,b:&Key) -> bool {
     a.path==b.path && a.id==b.id && a.size==b.size && a.stamp==b.stamp
 }
 
-// A direct video request already did the identity/version checks. Update only living
-// folder leases registered for this exact file; no new directory or decoder request.
+fn process_folder_poster(shared: &Shared, work: &Work) -> Option<()> {
+    let (key, _) = work.folder_video.as_ref()?;
+    let request = &work.request;
+    let guard = fm_contracts::file_reads().enter(&key.path, false, &request.cancel).ok()?;
+    let cancel = &guard.cancel;
+    let backend = shared.backend.as_ref();
+    if cancel.is_cancelled() || !shared.state.lock().unwrap().live(request.token)
+        || !backend.current(&request.entry).ok()? { return None; }
+    let child = fm_platform_windows::inspect(&key.path).ok()?;
+    if child.is_dir || child.is_link || child.file.id != key.id || child.size != key.size
+        || !backend.permits_read(&child, request.limits) || backend.stamp(&child).ok()? != key.stamp
+        || cancel.is_cancelled() { return None; }
+    let (pixels, save) = read_pixels(shared, backend, &child, key, cancel);
+    let pixels = pixels?;
+    if cancel.is_cancelled() || !backend.current(&child).ok()? || backend.stamp(&child).ok()? != key.stamp
+        || !backend.current(&request.entry).ok()? { return None; }
+    {
+        let mut state = shared.state.lock().unwrap();
+        if !state.live(request.token) || cancel.is_cancelled() { return None; }
+        if state.cached(key).is_none() { state.store(key.clone(), pixels.clone()); }
+    }
+    publish_folder_poster(shared, &key.path, Some(key), Some(&pixels));
+    if save { save_pixels(shared, key, &pixels, cancel); }
+    Some(())
+}
+
+// Update only living folder leases registered for this exact file version.
 fn publish_folder_poster(shared:&Shared,path:&Path,version:Option<&Key>,pixels:Option<&Arc<Pixels>>) {
     let mut updates=Vec::new();
     {
         let mut state=shared.state.lock().unwrap();
         for (&token,work) in &mut state.active {
             if work.request.cancel.is_cancelled() { continue; }
-            let Some((wanted,shown)) = &mut work.folder_video else { continue };
+            let Some((wanted,status)) = &mut work.folder_video else { continue };
             if wanted.path != path { continue; }
             let exact=version.is_some_and(|key| same_video_version(key,wanted));
-            let next = if exact && !*shown && pixels.is_some() { pixels.cloned() }
-                else if !exact && *shown { None } else { continue };
-            *shown=next.is_some();
+            let shown = *status == PosterState::Shown;
+            let next = if exact && !shown && pixels.is_some() { pixels.cloned() }
+                else if !exact && shown { None } else { continue };
+            *status = if next.is_some() { PosterState::Shown } else { PosterState::Requested };
             updates.push((token,work.request.cancel.clone(),next));
         }
     }
@@ -872,8 +926,32 @@ fn publish_folder_poster(shared:&Shared,path:&Path,version:Option<&Key>,pixels:O
     }
 }
 
+fn read_pixels(shared: &Shared, backend: &dyn Backend, candidate: &Entry, key: &Key, cancel: &Cancel)
+    -> (Option<Arc<Pixels>>, bool) {
+    let allow_disk = disk_cache::eligible(candidate) && PERSIST_THUMBNAILS.load(Ordering::Acquire);
+    let cached = shared.state.lock().unwrap().cached(key);
+    let cached = cached.or_else(|| {
+        if !allow_disk { return None; }
+        shared.disk.lock().unwrap().cache.as_ref().and_then(|cache| cache.get(key)).map(Arc::new)
+    });
+    let save = allow_disk && cached.is_none();
+    let pixels = cached.or_else(|| {
+        if cancel.is_cancelled() { return None; }
+        backend.decode(candidate, key.edge, cancel).ok()
+            .filter(|p| thumbnails::validate_pixels(p, key.edge).is_ok()).map(Arc::new)
+    });
+    (pixels, save)
+}
+
+fn save_pixels(shared: &Shared, key: &Key, pixels: &Pixels, cancel: &Cancel) {
+    if !cancel.is_cancelled() && PERSIST_THUMBNAILS.load(Ordering::Acquire)
+        && let Some(cache) = shared.disk.lock().unwrap().cache.as_mut() {
+        let _ = cache.put(key, pixels);
+    }
+}
+
 fn process_with_cancel(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     backend: &dyn Backend,
     work: &Work,
     folders: &mut discovery::Store,
@@ -953,7 +1031,10 @@ fn process_with_cancel(
     {
         return Err(io::Error::other("thumbnail discovery violated contract"));
     }
-    let registration=folder_video.as_deref().and_then(|p|folder_registration(shared,p,token.physical_edge));
+    let registration = folder_video.as_deref().filter(|_| {
+        file_types.entries().take(3 - candidates.len()).any(|(dir, suffix)|
+            !dir && thumbnails::bundled_file_kind(suffix) == "video")
+    }).and_then(|p| folder_registration(shared, request, p));
     let folder_poster=registration.as_ref().and_then(|(_,p)|p.clone());
     {
         let mut state = shared.state.lock().unwrap();
@@ -985,7 +1066,13 @@ fn process_with_cancel(
             let mut state = shared.state.lock().unwrap();
             if !state.live(token) { return Ok(()); }
             let late = if poster.is_none() { state.cached_folder_poster(&key) } else { None };
-            state.active.get_mut(&token).unwrap().folder_video = Some((key, poster.is_some() || late.is_some()));
+            let shown = poster.is_some() || late.is_some();
+            let status = if shown { PosterState::Shown } else { PosterState::Pending };
+            state.active.get_mut(&token).unwrap().folder_video = Some((key, status));
+            if !shown {
+                let _ = shared.start(&mut state, true);
+                shared.changed.notify_all();
+            }
             late
         };
         if let Some(pixels) = late_poster {
@@ -1014,7 +1101,7 @@ fn process_with_cancel(
         }
         // Defensive boundary for custom backends as well as native discovery.
         if request.entry.is_dir && thumbnails::is_video(&candidate.file.path) {
-            return Err(io::Error::other("video must be a cache-only folder insert"));
+            return Err(io::Error::other("folder video must use the video worker"));
         }
         match if verified_source { Ok(true) } else { backend.current(&candidate) } {
             Ok(true) => {}
@@ -1062,20 +1149,7 @@ fn process_with_cancel(
         };
         let standalone_video=!request.entry.is_dir && thumbnails::is_video(&candidate.file.path);
         if standalone_video { publish_folder_poster(shared,&key.path,Some(&key),None); }
-        let allow_disk = disk_cache::eligible(&candidate) && PERSIST_THUMBNAILS.load(Ordering::Acquire);
-        let cached = shared.state.lock().unwrap().cached(&key);
-        let cached = cached.or_else(|| {
-            if !allow_disk { return None; }
-            shared.disk.lock().unwrap().cache.as_ref().and_then(|cache| cache.get(&key)).map(Arc::new)
-        });
-        let save = allow_disk && cached.is_none();
-        let pixels = cached.or_else(|| {
-            backend
-                .decode(&candidate, token.physical_edge, cancel)
-                .ok()
-                .filter(|p| thumbnails::validate_pixels(p, token.physical_edge).is_ok())
-                .map(Arc::new)
-        });
+        let (pixels, save) = read_pixels(shared, backend, &candidate, &key, cancel);
         if cancel.is_cancelled() {
             return Ok(());
         }
@@ -1115,11 +1189,7 @@ fn process_with_cancel(
         ) {
             return Ok(());
         }
-        if save && !cancel.is_cancelled() && PERSIST_THUMBNAILS.load(Ordering::Acquire) {
-            if let (Some(cache), Some(pixels)) = (shared.disk.lock().unwrap().cache.as_mut(), pixels) {
-                let _ = cache.put(&key, &pixels);
-            }
-        }
+        if save && let Some(pixels) = pixels { save_pixels(shared, &key, &pixels, cancel); }
     }
     continue_discovery(shared, token, complete);
     Ok(())

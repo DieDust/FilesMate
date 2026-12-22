@@ -20,10 +20,12 @@ pub struct IconKey {
     pub extension: String,
     pub pixels: u16,
     pub(crate) file: Option<IconFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) packaged: Option<String>,
 }
 impl IconKey {
     pub fn is_resource(&self) -> bool {
-        self.file.is_some()
+        self.file.is_some() || self.packaged.is_some()
     }
     pub fn for_name(name: &str, directory: bool, logical_edge: f32, scale: f32) -> Self {
         let wanted = if logical_edge.is_finite() && scale.is_finite() && logical_edge > 0. && scale > 0. {
@@ -54,7 +56,13 @@ impl IconKey {
             extension,
             pixels,
             file:None,
+            packaged: None,
         }
+    }
+    pub fn for_packaged_app(id: &str, logical_edge: f32, scale: f32) -> Option<Self> {
+        let mut key = Self::for_name("", false, logical_edge, scale);
+        key.packaged = Some(id.to_owned());
+        key.validate().ok().map(|_| key)
     }
     pub fn for_executable(path:PathBuf, id:FileId, stamp:Option<(u64,u64)>,
         logical_edge:f32, scale:f32) -> Option<Self> {
@@ -79,6 +87,13 @@ impl IconKey {
             || (self.directory && !self.extension.is_empty())
         {
             return Err(io::Error::other("Invalid system icon key"));
+        }
+        if let Some(id) = &self.packaged {
+            if self.file.is_some() || self.directory || !self.extension.is_empty()
+                || !crate::program_catalog::packaged::valid_id(id)
+            {
+                return Err(io::Error::other("Invalid packaged application icon request"));
+            }
         }
         if let Some(file)=&self.file {
             let path=&file.path;

@@ -18,6 +18,8 @@ mod native;
 #[cfg(windows)]
 mod menu_icon;
 #[cfg(windows)]
+pub(crate) use menu_icon::read_bitmap;
+#[cfg(windows)]
 mod packaged;
 #[cfg(windows)]
 mod prepare;

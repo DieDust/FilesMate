@@ -22,27 +22,55 @@ pub(crate) fn idle(independent: bool, saved: &SavedSearch) -> bool {
         && !saved.query.has_conditions() && saved.category_id == "All"
 }
 
-/// The compact launcher's ordinary query should rank names before file types.
-pub(crate) fn default_relevance(
-    saved: &SavedSearch,
+/// After app admission, match strength sorts entries within a section.
+/// Only an explicit type order can put files ahead of the default app section.
+pub(super) fn app_position<'a>(
     prefs: &fm_settings::Preferences,
-) -> Option<fm_query::ranking::LiteralQuery> {
-    use crate::search_order_bridge::{Availability, read_effective};
-    if saved.scope_id != "global" || !saved.directory.trim().is_empty()
-        || saved.category_id != "All" || saved.query.has_conditions()
-        || saved.query.flags.match_path || saved.sort.descending
-        || saved.sort.column != fm_query::ordering::SortColumn::Name
-        || !prefs.search.ranking.smart_enabled
-        || read_effective(prefs).availability() != Availability::Neutral
-    {
-        return None;
+    mut files: impl ExactSizeIterator<Item = (&'a str, bool)>,
+) -> usize {
+    use crate::search_order_bridge::{self, Availability, REGISTERED_APPS};
+    let effective = search_order_bridge::read_effective(prefs);
+    let count = files.len();
+    match effective.availability() {
+        Availability::Neutral | Availability::ExplicitAppsFirst => return 0,
+        Availability::MirrorConflict | Availability::Unavailable => return count,
+        Availability::RequiresTypedFiles => {}
     }
-    fm_query::ranking::literal_query(&saved.query)
+    let rank = crate::host_search_page::result_ranking(&prefs.search, true, true);
+    let order = search_order_bridge::displayed_order_for(&effective);
+    let app_rank = order.iter().position(|key| key == REGISTERED_APPS).unwrap_or(rank.priority_count());
+    files.position(|(title, is_dir)| usize::from(fm_index::type_rank(title, is_dir, &rank)) >= app_rank)
+        .unwrap_or(count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordinary_launcher_puts_apps_before_files_even_after_resetting_custom_order() {
+        let mut prefs = fm_settings::Preferences::default();
+        let files = [("Edge", true), ("Microsoft Edge.lnk", false), ("Edge.pdf", false)];
+        assert_eq!(app_position(&prefs, files.into_iter()), 0);
+        prefs.extensions.insert(crate::compat_order::KEY.into(), serde_json::json!({
+            "version": 1, "order": [], "saved_order": ["folder", "registered_apps"]
+        }));
+        assert_eq!(app_position(&prefs, files.into_iter()), 0);
+    }
+
+    #[test]
+    fn explicit_order_controls_the_whole_app_section_and_keeps_file_only_fallback() {
+        let mut prefs = fm_settings::Preferences::default();
+        let files = [("Microsoft Edge.lnk", false), ("Edge.pdf", false)];
+        prefs.search.ranking.type_priority = vec![fm_contracts::SearchResultType::Shortcut];
+        prefs.extensions.insert(crate::compat_order::KEY.into(), serde_json::json!({
+            "version": 1, "order": ["shortcut", "registered_apps"]
+        }));
+        assert_eq!(app_position(&prefs, files.into_iter()), 1);
+        assert_eq!(app_position(&prefs, files[..1].iter().copied()), 1);
+        prefs.search.ranking.type_priority.clear();
+        assert_eq!(app_position(&prefs, files.into_iter()), files.len());
+    }
+
     #[test]
     fn empty_input_is_idle_but_filter_only_and_keyword_queries_still_search() {
         let mut saved = normalize(true, SavedSearch::default());

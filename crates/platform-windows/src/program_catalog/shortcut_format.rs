@@ -2,6 +2,9 @@
 //! Folder translations and an uninterpreted scalar property never establish
 //! launch equivalence. They may only expose current, verified fields EntryOnly.
 use super::*;
+const PROGRAM_FILES: [u8; 16] = [0xb6,0x63,0x5e,0x90,0xbf,0xc1,0x4e,0x49,0xb2,0x9c,0x65,0xb7,0x32,0xd3,0xd2,0x1a];
+const PROGRAM_FILES_X86: [u8; 16] = [0xef,0x40,0x5a,0x7c,0xfb,0xa0,0xfc,0x4b,0x87,0x4a,0xc0,0xf2,0xe0,0xb9,0xfa,0x8e];
+const HAS_EXP_ICON: u32 = 0x4000;
 const DOCUMENTS:[u8;16]=[0xd0,0x9a,0xd3,0xfd,0x8f,0x23,0xaf,0x46,0xad,0xb4,0x6c,0x85,0x48,0x03,0x69,0xc7];
 const VOLUME:[u8;16]=[0xb1,0x16,0x6d,0x44,0xad,0x8d,0x70,0x48,0xa7,0x48,0x40,0x2e,0xa4,0x3d,0x78,0x8c];
 const SCALAR:[u8;16]=[0xe2,0x8a,0x58,0x46,0xbc,0x4c,0x38,0x43,0xbb,0xfc,0x13,0x93,0x26,0x98,0x6d,0xce];
@@ -11,6 +14,7 @@ const USER_FILES_ITEM:[u8;18]=[0x1f,0x49,0x47,0x1a,0x03,0x59,0x72,0x3f,0xa7,0x44
 pub(super) struct Parsed<'a> {
     pub header:(i32,u16,Option<[u8;16]>),
     pub folder:Option<(&'a [u8],usize)>,
+    pub folder_id: u32,
     pub raw_path:Option<PathBuf>,
     pub user_files: bool,
     pub entry_only: bool,
@@ -23,6 +27,52 @@ fn items(b:&[u8])->Option<Vec<usize>> {
         if size==0 {return (at+2==b.len()).then_some(result);}
         if size<3 {return None;}
         b.get(at..at.checked_add(size)?)?;result.push(at);at+=size;
+    }
+}
+fn string_property(payload: &[u8], padded: bool, bstr: bool) -> Option<String> {
+    let mut count = u32_at(payload, 0)? as usize;
+    if bstr {
+        if count % 2 != 0 { return None; }
+        count /= 2;
+    }
+    if !(1..=1024).contains(&count) { return None; }
+    let end = 4 + count * 2;
+    let padding = payload.get(end..)?;
+    if !(padding.is_empty() || padded && count % 2 == 1 && padding == [0; 2]) { return None; }
+    let units: Vec<_> = payload[4..end].chunks_exact(2)
+        .map(|p| u16::from_le_bytes([p[0],p[1]])).collect();
+    if units.last() != Some(&0) || units[..count-1].contains(&0) { return None; }
+    String::from_utf16(&units[..count-1]).ok()
+}
+
+// AppUserModel metadata from installed browsers and Office. Never interpret
+// these values as a command or a launch identity. Require a unique AppID.
+fn app_model_properties(storage: &[u8]) -> Option<()> {
+    let mut at = 24;
+    let mut seen = 0u64;
+    loop {
+        let length = u32_at(storage, at)? as usize;
+        if length == 0 {
+            return (at + 4 == storage.len() && seen & (1 << 5) != 0).then_some(());
+        }
+        let item = storage.get(at..at.checked_add(length)?)?;
+        let id = u32_at(item, 4)?;
+        let mask = 1u64.checked_shl(id)?;
+        if seen & mask != 0 || item.get(8) != Some(&0) { return None; }
+        seen |= mask;
+        let value = item.get(13..)?;
+        match (id, u32_at(item, 9)?) {
+            (5 | 26 | 34, 31) | (5, 8) => {
+                let text = string_property(value, true, u32_at(item, 9)? == 8)?;
+                if id == 5 && (text.is_empty() || text.encode_utf16().count() > 128
+                    || text.chars().any(|c| c.is_whitespace() || c.is_control())) { return None; }
+            }
+            (26, 72) if value.len() == 16 => (),
+            (8 | 35 | 40, 11) if value == [0,0,0,0] || value == [255,255,0,0] => (),
+            (12 | 18, 19) if value.len() == 4 => (),
+            _ => return None,
+        }
+        at += length;
     }
 }
 fn property_store(b: &[u8], registered: bool) -> Option<(Option<[u8; 16]>, bool, bool)> {
@@ -40,28 +90,14 @@ fn property_store(b: &[u8], registered: bool) -> Option<(Option<[u8; 16]>, bool,
             let mut block=Vec::from(&[69,0,0,0,9,0,0,160][..]);
             block.extend_from_slice(s);block.extend_from_slice(&[0;4]);
             volume=Some(volume_property(&block)?);
-        } else if s.get(8..24)?==SCALAR && !scalar
-            || registered && s.get(8..24)?==APP_MODEL && !application_id {
-            // This GUID/id is not assigned semantics here. Accept only one
-            // bounded, well-formed VT_LPWSTR value, never an interface/stream.
-            let app_model = s.get(8..24)? == APP_MODEL;
-            let property_id = if app_model { 5 } else { 4 };
-            if u32_at(s,24)? as usize!=size-28 || u32_at(s,28)?!=property_id
+        } else if registered && s.get(8..24)? == APP_MODEL && !application_id {
+            app_model_properties(s)?;
+            application_id = true;
+        } else if s.get(8..24)?==SCALAR && !scalar {
+            if u32_at(s,24)? as usize!=size-28 || u32_at(s,28)?!=4
                 || s.get(32..37)?!=[0,31,0,0,0] || s.get(size-4..)?!=[0;4] {return None;}
-            let count=u32_at(s,37)? as usize;
-            if count==0 || count>1024 {return None;}
-            let end=41 + count*2;
-            let padding=s.get(end..size-4)?;
-            if !(padding.is_empty() || registered && count%2==1 && padding==[0;2]) {return None;}
-            let text:Vec<_>=s.get(41..end)?.chunks_exact(2).map(|p|u16::from_le_bytes([p[0],p[1]])).collect();
-            if text.last()!=Some(&0) || text[..text.len()-1].contains(&0) {return None;}
-            let value=String::from_utf16(&text[..text.len()-1]).ok()?;
-            if app_model {
-                if value.is_empty() || text.len() > 129 || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                    return None;
-                }
-                application_id=true;
-            } else { scalar=true; }
+            string_property(s.get(37..size-4)?, registered, false)?;
+            scalar = true;
         } else {return None;}
         at+=size;
     }
@@ -71,6 +107,20 @@ fn property(b: &[u8]) -> Option<([u8; 16], bool)> {
     let (volume, scalar, _) = property_store(b, false)?;
     Some((volume?, scalar))
 }
+fn ansi_string(bytes: &[u8]) -> Option<String> {
+    if bytes.is_ascii() { return String::from_utf8(bytes.to_vec()).ok(); }
+    // Shell Link ANSI fields use the current Windows code page (e.g. CP936).
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(cp: u32, flags: u32, src: *const u8, len: i32, dst: *mut u16, cap: i32) -> i32;
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let mut wide = vec![0u16; bytes.len()];
+    let n = unsafe { MultiByteToWideChar(0, 8, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
+    if n <= 0 { return None; }
+    String::from_utf16(&wide[..n as usize]).ok()
+}
+
 fn local_info(b:&[u8])->Option<PathBuf> {
     let header=u32_at(b,4)? as usize;
     if ![28,36].contains(&header) || u32_at(b,8)?!=1 || u32_at(b,20)?!=0 {return None;}
@@ -87,7 +137,7 @@ fn local_info(b:&[u8])->Option<PathBuf> {
     let ansi=|offset:usize|->Option<String> {
         if offset<path_floor {return None;}
         let data=b.get(offset..)?;let end=data.iter().position(|c|*c==0)?;
-        data[..end].is_ascii().then(||String::from_utf8(data[..end].to_vec()).ok()).flatten()
+        ansi_string(&data[..end])
     };
     let wide=|offset:usize|->Option<String> {
         if offset<path_floor {return None;}
@@ -108,6 +158,73 @@ fn local_info(b:&[u8])->Option<PathBuf> {
     (native::local_path(&path) && !path.as_os_str().is_empty()).then_some(path)
 }
 
+/// Only the IconLocation string. Never ask the shell to resolve the shortcut.
+pub(super) fn icon_location(bytes: &[u8]) -> Option<(String, i32)> {
+    let (path, _) = string_field(bytes, 64)?;
+    // Built-in shortcuts often specify -1. ExtractIconExW treats that as
+    // a count query. Request the default frame and preserve other resource IDs.
+    let index = u32_at(bytes, 56)? as i32;
+    Some((path, if index == -1 { 0 } else { index }))
+}
+
+// Some installers omit LinkInfo but include a relative path beside the PIDL.
+// This hint can supply artwork only, never a launch target.
+pub(super) fn relative_icon_target(source: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let (path, flags) = string_field(bytes, 8)?;
+    if flags & !0x2ff != 0 || path.contains(':') { return None; }
+    let path = Path::new(&path);
+    if !path.extension()?.eq_ignore_ascii_case("exe") { return None; }
+    let mut resolved = source.parent()?.to_owned();
+    for part in path.components() {
+        match part {
+            std::path::Component::Normal(name) => resolved.push(name),
+            std::path::Component::CurDir => (),
+            std::path::Component::ParentDir if resolved.pop() => (),
+            _ => return None,
+        }
+    }
+    match flags & 0x202 {
+        0 => Some(resolved),
+        // Environment-based targets must carry two matching local paths.
+        // Do not expand any target variables or inspect command arguments.
+        0x202 => {
+            let explicit = local_icon_path(bytes, flags)?;
+            resolved.as_os_str().eq_ignore_ascii_case(explicit.as_os_str()).then_some(explicit)
+        }
+        _ => None,
+    }
+}
+
+fn string_field(bytes: &[u8], field_flag: u32) -> Option<(String, u32)> {
+    if bytes.len() > MAX_BYTES || u32_at(bytes, 0)? != 76
+        || bytes.get(4..20)? != [1,20,2,0,0,0,0,0,192,0,0,0,0,0,0,70] { return None; }
+    let flags = u32_at(bytes, 20)?;
+    if flags & field_flag == 0 { return None; }
+    let mut at = if flags & 1 != 0 { 78 + usize::from(u16_at(bytes, 76)?) } else { 76 };
+    if flags & 2 != 0 {
+        let size = u32_at(bytes, at)? as usize;
+        if size < 28 { return None; }
+        at = at.checked_add(size)?;
+    }
+    let wide = flags & 128 != 0;
+    for bit in [4,8,16,32,64] {
+        if flags & bit == 0 { continue; }
+        let size = usize::from(u16_at(bytes, at)?) * if wide { 2 } else { 1 };
+        at += 2;
+        let field = bytes.get(at..at+size)?;
+        at += size;
+        if bit == field_flag {
+            let path = if wide {
+                let units: Vec<_> = field.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+                String::from_utf16(&units).ok()?
+            } else { ansi_string(field)? };
+            return (!path.is_empty() && !path.chars().any(char::is_control))
+                .then_some((path, flags));
+        }
+    }
+    None
+}
+
 /// Extract only the explicit local LinkInfo target for a data-only icon read.
 /// PIDLs, commands, shell properties and custom icon locations are never used.
 pub(super) fn icon_target(bytes: &[u8]) -> Option<PathBuf> {
@@ -120,6 +237,10 @@ pub(super) fn icon_target(bytes: &[u8]) -> Option<PathBuf> {
     if flags & 2 == 0 || flags & (0x100 | 0x200 | 0x1000 | 0x02000000) != 0 {
         return None; // No explicit LinkInfo target, environment indirection, or installer shortcut.
     }
+    local_icon_path(bytes, flags)
+}
+
+fn local_icon_path(bytes: &[u8], flags: u32) -> Option<PathBuf> {
     let offset = if flags & 1 != 0 { 78 + usize::from(u16_at(bytes, 76)?) } else { 76 };
     let length = u32_at(bytes, offset)? as usize;
     if length < 28 {
@@ -138,7 +259,12 @@ pub(super) fn parse(bytes: &[u8]) -> Option<Parsed<'_>> {
 pub(super) fn parse_shortcut(bytes:&[u8], registered: bool)->Option<Parsed<'_>> {
     if bytes.len()<76 || bytes.len()>MAX_BYTES || u32_at(bytes,0)?!=76
         || bytes.get(4..20)?!=[1,20,2,0,0,0,0,0,192,0,0,0,0,0,0,70] {return None;}
-    let flags=u32_at(bytes,20)?;if flags & !0xff!=0 {return None;}
+    let flags=u32_at(bytes,20)?;
+    let expanded_icon = flags & HAS_EXP_ICON != 0;
+    let no_known_tracking = flags & 0x00200000 != 0;
+    if flags & !(0xff | HAS_EXP_ICON | 0x00200000) != 0
+        || no_known_tracking && !expanded_icon
+        || expanded_icon && (!registered || flags & 0x42 != 0x42) {return None;}
     let mut at=76usize;let mut idlist=None;let mut boundaries=Vec::new();let mut info=None;
     if flags&1!=0 {
         let size=u16_at(bytes,at)? as usize;at+=2;
@@ -153,12 +279,15 @@ pub(super) fn parse_shortcut(bytes:&[u8], registered: bool)->Option<Parsed<'_>> 
     }
     let mut volume=None;let mut tracker=false;let mut scalar=false;let mut app_id=false;
     let mut properties_seen = false;
+    let mut icon_seen = false;
     let mut special=None;let mut known=None;
     loop {
         let size=u32_at(bytes,at)? as usize;
         if size==0 {if at+4!=bytes.len() {return None;}break;}
         let b=bytes.get(at..at.checked_add(size)?)?;
         match u32_at(b,4)? {
+            0xa0000007 if expanded_icon && !icon_seen && size == 788
+                && b[8..268].contains(&0) && b[268..].chunks_exact(2).any(|p| p == [0,0]) => icon_seen = true,
             0xa0000003 if size==96 && !tracker => tracker=true,
             0xa0000009 if !properties_seen => {
                 let (v, s, a) = property_store(b, registered)?;
@@ -169,29 +298,46 @@ pub(super) fn parse_shortcut(bytes:&[u8], registered: bool)->Option<Parsed<'_>> 
             },
             0xa0000005 if size==16 && special.is_none() => {
                 let id=u32_at(b,8)?;
-                if id!=5 && !(registered && id==u32::MAX) { return None; }
-                special=Some((u32_at(b,12)? as usize,id==u32::MAX));
+                if id!=5 && !(registered && matches!(id,38|42|u32::MAX)) { return None; }
+                special=Some((u32_at(b,12)? as usize,id));
             },
             0xa000000b if size==28 && known.is_none() => {
-                let id=b.get(8..24)?;
-                if id!=DOCUMENTS && !(registered && id==USER_FILES) { return None; }
-                known=Some((u32_at(b,24)? as usize,id==USER_FILES));
+                let id = match <[u8;16]>::try_from(b.get(8..24)?).ok()? {
+                    DOCUMENTS => 5,
+                    USER_FILES if registered => u32::MAX,
+                    PROGRAM_FILES if registered => 38,
+                    PROGRAM_FILES_X86 if registered => 42,
+                    _ => return None,
+                };
+                known=Some((u32_at(b,24)? as usize,id));
             },
             _=>return None,
         }
         at+=size;
     }
     if special.is_some() && known.is_some() && special!=known {return None;}
-    let user_files=known.is_some_and(|(_,user)|user);
-    if special.is_some_and(|(_,user)|user) && !user_files { return None; }
-    let folder=if let Some((offset,profile))=special.or(known) {
+    if expanded_icon != icon_seen { return None; }
+    if no_known_tracking && (special.is_some() || known.is_some()) { return None; }
+    let folder_id = special.or(known).map_or(0, |(_, id)| id);
+    let user_files = folder_id == u32::MAX;
+    if folder_id != 5 && special.is_some() && known.is_none() {return None;}
+    let folder=if let Some((offset,_))=special.or(known) {
         let data=idlist?;
         if offset==0 || !boundaries.contains(&offset) {return None;}
-        if profile {
-            if data.get(2..20)? != USER_FILES_ITEM || boundaries.get(1)!=Some(&offset)
+        if user_files {
+            if data.get(2) != Some(&USER_FILES_ITEM[0]) || !matches!(data.get(3), Some(0x46|0x49))
+                || data.get(4..20)? != &USER_FILES_ITEM[2..] || boundaries.get(1)!=Some(&offset)
                 || data.get(offset+2)!=Some(&0x74) || boundaries.iter().skip(2)
                 .any(|v| !matches!(data.get(v+2),Some(0x31|0x32))) { return None; }
             None
+        } else if matches!(folder_id, 38|42) {
+            // This PC, drive, Program Files, then ordinary filesystem items.
+            if data.get(2..4)? != [0x1f,0x50] || boundaries.get(1) != Some(&20)
+                || data.get(22) != Some(&0x2f) || boundaries.get(3) != Some(&offset)
+                || boundaries.iter().skip(2).any(|v| !matches!(data.get(v+2), Some(0x31|0x32))) {
+                return None;
+            }
+            Some((data, offset))
         } else {
         // Only the built-in root item followed by filesystem items. Shell APIs
         // must still validate all three path interpretations before Load.
@@ -202,9 +348,9 @@ pub(super) fn parse_shortcut(bytes:&[u8], registered: bool)->Option<Parsed<'_>> 
     } else {None};
     // Do not admit the uninterpreted scalar in arbitrary non-folder links.
     if scalar && folder.is_none() && !user_files {return None;}
-    let entry_only = folder.is_some() || user_files || app_id;
+    let entry_only = folder.is_some() || user_files || app_id || expanded_icon;
     let raw_path=if entry_only {Some(local_info(info?)?)} else {None};
-    Some(Parsed {header:(u32_at(bytes,60)? as i32,u16_at(bytes,64)?,volume),folder,raw_path,user_files,entry_only})
+    Some(Parsed {header:(u32_at(bytes,60)? as i32,u16_at(bytes,64)?,volume),folder,folder_id,raw_path,user_files,entry_only})
 }
 #[cfg(test)]
 mod tests {
@@ -300,6 +446,82 @@ mod tests {
         let mut duplicate=b.clone();duplicate.splice(special..special,b[special..special+16].iter().copied());assert!(parse(&duplicate).is_none());
         let mut unknown=b.clone();put(&mut unknown,known+4,0xa000000c);assert!(parse(&unknown).is_none());
         for end in 0..b.len() {assert!(parse(&b[..end]).is_none());}
+    }
+
+    #[test]
+    fn browser_app_id_with_metadata_is_bounded_and_never_used_for_general_links() {
+        let mut app = scalar();
+        app[8..24].copy_from_slice(&APP_MODEL);
+        put(&mut app, 28, 5);
+        let mut metadata = vec![0; 29];
+        put(&mut metadata, 0, 29);
+        put(&mut metadata, 4, 26);
+        metadata[9] = 72;
+        app.splice(24..24, metadata);
+        put(&mut app, 0, 80);
+        let valid = store(&[app.clone(), volume()]);
+        assert_eq!(property_store(&valid, true), Some((Some([0;16]), false, true)));
+        assert!(property_store(&valid, false).is_none());
+        for (offset, value) in [(24,0), (24,255), (28,5), (33,66), (33,31), (57,26)] {
+            let mut bad = app.clone();
+            bad[offset] = value;
+            assert!(property_store(&store(&[bad, volume()]), true).is_none());
+        }
+    }
+
+    #[test]
+    fn expanded_icon_is_registered_only_and_preserves_explicit_target() {
+        let mut bytes = link();
+        let end = 106 + u32_at(&bytes,106).unwrap() as usize;
+        let literal = r"C:\Programs\图标.ico";
+        let mut icon = vec![];
+        icon.extend((literal.encode_utf16().count() as u16).to_le_bytes());
+        for c in literal.encode_utf16() { icon.extend(c.to_le_bytes()); }
+        let mut expansion = vec![0;788];
+        put(&mut expansion,0,788);
+        put(&mut expansion,4,0xa0000007);
+        put(&mut bytes,20,0x40c3);
+        put(&mut bytes,56,(-12i32) as u32);
+        bytes.splice(end..end,icon.iter().copied());
+        assert!(parse_shortcut(&bytes, true).is_none());
+        bytes.splice(end+icon.len()..end+icon.len(),expansion);
+        assert_eq!(icon_location(&bytes),Some((literal.to_owned(),-12)));
+        put(&mut bytes,56,u32::MAX);
+        assert_eq!(icon_location(&bytes),Some((literal.to_owned(),0)));
+        assert!(parse(&bytes).is_none());
+        let parsed = parse_shortcut(&bytes, true).unwrap();
+        assert!(parsed.entry_only);
+        assert_eq!(parsed.raw_path,icon_target(&bytes));
+        for n in 0..end+icon.len() { assert!(icon_location(&bytes[..n]).is_none()); }
+        bytes[end+icon.len()+4] = 1;
+        assert!(parse_shortcut(&bytes, true).is_none());
+    }
+
+    #[test]
+    fn relative_art_hint_cannot_become_a_launch_target() {
+        for path in [r"..\app\test.exe", r"\\server\app.exe", r"D:\app.exe", "test.cmd", "foo.exe:stream.exe"] {
+            let mut bytes = link();
+            bytes.truncate(76);
+            put(&mut bytes,20,8);
+            bytes.extend((path.len() as u16).to_le_bytes());
+            bytes.extend(path.as_bytes());
+            assert_eq!(relative_icon_target(Path::new(r"C:\Menu\Item.lnk"),&bytes).is_some(),path.starts_with(".."));
+            assert!(icon_target(&bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn expandable_artwork_requires_agreeing_local_paths_without_expansion() {
+        let source = Path::new(r"C:\Menu\Item.lnk");
+        for path in [r"..\Programs\Tool.exe", r"..\Other\Tool.exe", r"..\..\Programs\Tool.exe", r"%ComSpec%"] {
+            let mut bytes = link();
+            put(&mut bytes,20,0x20b);
+            let at = 106 + u32_at(&bytes,106).unwrap() as usize;
+            bytes.splice(at..at,(path.len() as u16).to_le_bytes().into_iter().chain(path.bytes()));
+            assert_eq!(relative_icon_target(source,&bytes).is_some(), path == r"..\Programs\Tool.exe");
+            assert!(icon_target(&bytes).is_none());
+            assert!(parse_shortcut(&bytes,true).is_none());
+        }
     }
 
     #[test]

@@ -130,6 +130,10 @@ pub fn extract_isolated(key: &IconKey) -> io::Result<Pixels> {
 }
 pub fn extract_isolated_cancellable(key:&IconKey,cancel:&Cancel)->io::Result<Pixels> {
     key.validate()?;
+    if key.packaged.is_some() {
+        return extract_resource_batch(std::slice::from_ref(key), cancel)?
+            .pop().flatten().ok_or_else(|| io::Error::other("Packaged app icon unavailable"));
+    }
     let request = key.file.as_ref().map(serde_json::to_vec).transpose().map_err(io::Error::other)?;
     if request.as_ref().is_some_and(|bytes| bytes.len() > MAX_REQUEST) {
         return Err(io::Error::other("Icon request exceeded budget"));
@@ -339,6 +343,7 @@ pub fn run_helper_if_requested() -> Option<i32> {
             pixels: arguments[3].parse().map_err(io::Error::other)?,
             extension: arguments[4].clone(),
             file:None,
+            packaged:None,
         };
         if arguments[2]=="resource" {
             key.file = Some(read_request(&mut stdin, MAX_REQUEST)?);
