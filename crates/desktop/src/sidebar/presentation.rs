@@ -209,8 +209,8 @@ pub(crate) fn layout(
         .flex()
         .flex_col()
         .px(px(if density.sidebar_labels() { SIDE_INSET } else { 4. }))
-        .pt(px(10.))
-        .pb(px(6.))
+        .pt(px(8.))
+        .pb(px(4.))
         // The shell paints the frame. The neighboring content panel owns the
         // single separator and its curved corner; don't paint a T junction.
         .child(
@@ -236,9 +236,9 @@ pub(crate) fn group(
         .flex()
         .flex_col()
         .flex_none()
-        .gap(px(2.))
+        .gap(px(1.))
         .when(!first, |d| {
-            d.mt(px(t.gap)).child(
+            d.mt(px(t.gap.min(6.))).child(
                 div()
                     .mx(px(metrics(t).padding))
                     .h(px(1.))

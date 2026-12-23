@@ -257,12 +257,16 @@ impl Browser {
             crate::ui_style::inset_radius(crate::ui_style::Metrics::new(&t).card_radius, 1.)
         };
         let navigation_choices = crate::ui_style::ChoiceGroup::new("settings-navigation-choice", Some(navigation_category.navigation_id()), &t).navigation_surface();
+        // In a shorter window reclaim space around groups before requiring
+        // the navigation to scroll. Keep the same labels and hit targets.
+        let short_rail = f32::from(preview_viewport.height) < 780.;
+        let rail_inset = if short_rail { 8. } else { layout.padding };
         let brand_header = div()
             .w_full()
             .min_w_0()
             .flex_none()
-            .pb(px(12.))
-            .mb(px(8.))
+            .pb(px(if short_rail { 6. } else { 12. }))
+            .mb(px(if short_rail { 4. } else { 8. }))
             .px(px(if measured.compact { 0. } else { 8. }))
             .border_b_1()
             .border_color(rgb(crate::ui_style::blend(t.border, t.sidebar, 0.45)))
@@ -291,7 +295,7 @@ impl Browser {
             .border_r_1()
             .border_color(rgb(crate::ui_style::blend(t.border, t.panel, 0.57)))
             .px(px(if measured.compact { 3. } else { 8. }))
-            .pt(px(layout.padding))
+            .pt(px(rail_inset))
             .child(brand_header);
         navigation = navigation.child(self.settings_keyboard_choices(Category::NAVIGATION.into_iter().map(|c| c.navigation_id()).collect(), navigation_choices.finish(
             div()
@@ -301,8 +305,8 @@ impl Browser {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(px(design.card_gap / 3.))
-                .pb(px(layout.padding))
+                .gap(px(if short_rail { 1. } else { design.card_gap / 3. }))
+                .pb(px(rail_inset))
                 .children(
                     Category::NAVIGATION
                     .into_iter()
@@ -332,7 +336,7 @@ impl Browser {
                         div().w_full().flex_none()
                             .when(!measured.compact && matches!(destination,
                                 Category::Files | Category::Devices | Category::Shortcuts), |rail| {
-                                rail.child(div().mx(px(10.)).my(px(6.)).h(px(1.))
+                                rail.child(div().mx(px(10.)).my(px(if short_rail { 3. } else { 6. })).h(px(1.))
                                     .bg(rgb(crate::ui_style::blend(t.border, t.sidebar, 0.55))))
                             })
                             .child(choice)

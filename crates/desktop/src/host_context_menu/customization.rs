@@ -113,51 +113,42 @@ pub(super) fn apply_layout(model:Model,layout:&Layout,batch:bool,native_keys:&BT
  if let Some(rename) = batch_rename {
     result.items.insert(0,rename);
  }
- // Place "快速传送" and built-in ZIP extract / hash tools directly next to Compress!
- if let Some(transfer) = transfer_menu {
-    let at = result
-        .items
-        .iter()
-        .position(|i| i.id == super::COMPRESS_ID)
-        .map(|i| i + 1)
-        .or_else(|| result.items.iter().position(|i| matches!(i.kind, Kind::Separator)).map(|i| i + 1))
-        .unwrap_or_else(|| result.items.len().saturating_sub(2));
-    result.items.insert(at.min(result.items.len()), transfer);
+ // Keep transient tools in one block, anchored to the user's Compress
+ // command if present. With the default layout this block precedes Windows.
+ if let Some(transfer) = transfer_menu { extra_tools.push(transfer); }
+ if !rest.is_empty() {
+    extra_tools.push(Item::submenu(73402, fm_settings::localization::tr("递归视图"), rest));
  }
  if !extra_tools.is_empty() {
-    let mut at = result
-        .items
-        .iter()
-        .position(|i| i.id == super::COMPRESS_ID)
-        .map(|i| i + 1)
-        .or_else(|| result.items.iter().position(|i| i.id == super::SEND_TO_DEVICE_MENU_ID))
-        .or_else(|| result.items.iter().position(|i| !layout.custom && i.id == super::WINDOWS_EXTENSIONS_ID))
-        .or_else(|| result.items.iter().position(|i| matches!(i.kind, Kind::Separator)).map(|i| i + 1))
+    let at = result.items.iter().position(|row| row.id == super::COMPRESS_ID)
+        .map(|index| index + 1)
+        .or_else(|| result.items.iter().position(|row| !layout.custom && row.id == super::WINDOWS_EXTENSIONS_ID))
+        .or_else(|| result.items.iter().position(|row| row.kind == Kind::Separator).map(|index| index + 1))
         .unwrap_or_else(|| result.items.len().saturating_sub(2));
-    for tool in extra_tools {
-        let pos = at.min(result.items.len());
-        result.items.insert(pos, tool);
-        at += 1;
-    }
+    result.items.splice(at..at, extra_tools);
  }
  // Keep built-in file operations and Windows commands visually separate.
  // Never insert separators into a layout the user has arranged.
  if !layout.custom {
     let mut previous = false;
+    let mut in_tools = false;
     let mut grouped = Vec::with_capacity(result.items.len() + 3);
     for row in result.items {
+        let tool = matches!(row.id, super::COMPRESS_ID | super::SEND_TO_DEVICE_MENU_ID
+            | super::EXTRACT_SUBFOLDER_ID | super::EXTRACT_CURRENT_ID | super::FILE_HASH_ID
+            | super::SPACE_MAP_ID | 73402);
         let boundary = row.id == super::WINDOWS_EXTENSIONS_ID
-            || row.id == super::COMPRESS_ID
+            || (tool && !in_tools)
             || row.id.checked_sub(super::ID_BASE).and_then(|i| MENU_COMMANDS.get(i as usize))
                 .is_some_and(|spec| spec.command == fm_contracts::context_menu::MenuCommand::CopyPath);
         if previous && boundary { grouped.push(Item::separator()); }
+        in_tools = tool;
         previous = matches!(row.kind, Kind::Command | Kind::Submenu(_));
         grouped.push(row);
     }
     result.items = grouped;
  }
- // Recursive-view controls have their own captured IDs and remain available.
- if !rest.is_empty(){let at=result.items.len().saturating_sub(2);result.items.insert(at,Item::submenu(73402,fm_settings::localization::tr("递归视图"),rest));}
+
  result
 }
 
@@ -218,6 +209,27 @@ fn apply(model: Model, preferences: &ContextMenuPreferences, batch: bool,
  use super::*;
  fn command(k:&str)->Item{Item::command(super::super::ID_BASE+MENU_COMMANDS.iter().position(|s|s.key==k).unwrap() as u64,k)}
  fn source()->Model{let q=["clipboard-cut","clipboard-copy","clipboard-paste","recycle","rename"].map(command);let mut m=Model::plain(vec![command("system-open"),command("system-copy-path"),command("system-properties"),Item::command(super::super::REVEAL_ID,"Reveal"),Item::command(super::super::PREVIEW_ID,"Preview"),Item::command(7_970_000,"Vendor"),command("shell-more-options")]);m.quick=Some(q.into());m}
+ #[test]
+ fn default_tools_form_one_block_and_full_windows_menu_stays_last() {
+    use super::super::{COMPRESS_ID, FILE_HASH_ID, WINDOWS_EXTENSIONS_ID, SEND_TO_DEVICE_MENU_ID};
+    for compress in [true, false] {
+        let mut model = source();
+        if compress { model.items.push(Item::command(COMPRESS_ID, "Compress").enabled(false)); }
+        model.items.push(Item::command(FILE_HASH_ID, "Hash"));
+        model.items.push(Item::submenu(SEND_TO_DEVICE_MENU_ID, "Send", vec![Item::command(1, "Peer")]));
+        model.items.push(Item::submenu(WINDOWS_EXTENSIONS_ID, "Extensions", vec![Item::heading("Loading")]));
+        let layout = apply(model, &Default::default(), false, &Default::default(), None);
+        let items = &layout.items;
+        let index = items.iter().position(|row| row.id == FILE_HASH_ID).unwrap();
+        assert_eq!(items[index - 1 - usize::from(compress)].kind, Kind::Separator);
+        if compress { assert_eq!(items[index - 1].id, COMPRESS_ID); }
+        assert_eq!(items[index + 1].id, SEND_TO_DEVICE_MENU_ID);
+        assert_eq!(items[index + 2].kind, Kind::Separator);
+        assert_eq!(items[index + 3].id, WINDOWS_EXTENSIONS_ID);
+        assert_eq!(items.last().unwrap().id, command("shell-more-options").id);
+        assert!(items.windows(2).all(|pair| pair.iter().any(|row| row.kind != Kind::Separator)));
+    }
+ }
  #[test]fn topbar_zero_reorder_and_identity(){let mut p=ContextMenuPreferences::default();p.quick_commands=Some(vec![]);assert!(apply(source(),&p,false,&Default::default(),None).quick.is_none());p.quick_commands=Some(vec!["rename".into(),"clipboard-cut".into()]);let m=apply(source(),&p,false,&Default::default(),None);assert_eq!(m.quick.unwrap().iter().map(|i|i.id).collect::<Vec<_>>(),vec![command("rename").id,command("clipboard-cut").id]);}
  #[test]fn directory_restores_quick_strip_and_properties(){let m=apply(source(),&ContextMenuPreferences::default(),false,&Default::default(),None);assert_eq!(m.quick.unwrap().len(),5);assert_eq!(m.items[0].label,"system-open");assert!(m.items.iter().any(|i|i.label=="system-properties"));assert!(!m.items.iter().any(|i|i.label=="clipboard-copy"));}
  #[test]

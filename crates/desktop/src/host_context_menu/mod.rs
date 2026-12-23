@@ -204,6 +204,12 @@ struct MenuSelectionShape {
 }
 
 impl MenuSelectionShape {
+    // Reserve a row before anchoring the menu, without probing the filesystem
+    // or granting access to the file before the selection receipt.
+    fn shows_compression(self, path: &std::path::Path) -> bool {
+        self.count == 1 && self.directories == 0 && crate::file_compression::supported(path)
+    }
+
     fn while_confirming(self, mut context: MenuContext) -> MenuContext {
         // This shape belongs to the clicked row (or the already selected group).
         // The action model still sees SelectionPending until the actor replies.
@@ -1596,8 +1602,12 @@ impl Browser {
         }
         let recursive = self.recursive_context_folder(cx);
         let compression_ready = self.context_compression_ready(current, cx);
-        let compression = (compression_ready || self.file_context.compression_slot)
-            .then_some((compression_ready, self.file_context.compression_probe.is_some()));
+        let confirming = current.selection_pending && !selection_failed;
+        let reserve_compression = confirming && self.file_context.displayed_selection
+            .zip(self.file_context.displayed_target.as_ref())
+            .is_some_and(|(shape, target)| shape.shows_compression(&target.path));
+        let compression = (compression_ready || reserve_compression || self.file_context.compression_slot)
+            .then_some((compression_ready, reserve_compression || self.file_context.compression_probe.is_some()));
         let mut stamp = PresentationStamp {
             context: current,
             shell_block,
@@ -1832,7 +1842,6 @@ impl Browser {
         }
         // Reserve the same visible rows while the actor confirms the click.
         // The painted row only determines layout. Invocation needs the capture.
-        let confirming = current.selection_pending && !selection_failed;
         let target_command = |id, label: &'static str| Item::command(id, label)
             .enabled(target_ready)
             .disabled_reason((!target_ready).then(|| fm_settings::localization::tr("context.reason.pending").into()));
@@ -2357,6 +2366,16 @@ mod context_selection_tests {
         select_target(&mut view, &target, RowId(8));
         assert_eq!(view.revision, pending.revision);
         assert_eq!(pending.next(&view, &target, false), ContextSelection::Reselect);
+    }
+
+    #[test]
+    fn the_first_menu_reserves_compression_only_for_supported_single_files() {
+        let shape = MenuSelectionShape { count: 1, directories: 0 };
+        let path = std::path::Path::new("Dawn.PNG");
+        assert!(shape.shows_compression(path));
+        assert!(!shape.shows_compression(std::path::Path::new("Dawn.txt")));
+        assert!(!MenuSelectionShape { directories: 1, ..shape }.shows_compression(path));
+        assert!(!MenuSelectionShape { count: 2, ..shape }.shows_compression(path));
     }
 
     #[test]

@@ -124,6 +124,24 @@ mod tests {
     use fm_settings::context_menu::{MenuLevel, Placement};
 
     #[test]
+    fn a_disabled_pin_has_artwork_without_a_route_and_never_reuses_a_stale_icon() {
+        let mut state = Pinned::from_labels(Rc::new(BTreeMap::from([(FIRST, "shell:Vendor".into())])));
+        let mut keys = BTreeMap::from([(7_970_002, "shell:Vendor".into()), (7_970_007, "shell:Vendor".into())]);
+        let disabled = Item::command(7_970_002, "Vendor").enabled(false);
+        state.project(&mut vec![disabled.clone()], &mut keys, None);
+        assert_eq!(state.artwork.get(&FIRST), Some(&disabled.id));
+        assert!(state.routes.is_empty());
+        let mut rows = vec![disabled, Item::command(7_970_007, "Vendor")];
+        state.project(&mut rows, &mut keys, None);
+        assert!(matches!(&rows[0].kind, Kind::Submenu(children) if children.len() == 2));
+        assert!(state.routes.is_empty() && state.artwork.is_empty());
+        state.project(&mut vec![Item::command(7_970_007, "Vendor")], &mut keys, None);
+        assert_eq!(state.artwork.get(&FIRST), Some(&7_970_007));
+        state.project(&mut Vec::new(), &mut keys, None);
+        assert!(state.artwork.is_empty() && state.routes.is_empty());
+    }
+
+    #[test]
     fn a_saved_default_position_does_not_invent_an_applicable_command() {
         let mut state = Pinned::from_labels(Rc::new(BTreeMap::from([(FIRST, "shell:Example".into())])));
         let mut rows = vec![Item::command(7_970_001, "Another command")];

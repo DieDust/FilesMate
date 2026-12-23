@@ -660,7 +660,7 @@ impl Browser {
         for group in self.sidebar_group_order(cx) {
             use fm_settings::sidebar::Group;
             let body=match group {
-                Group::Pins=>div().mt(px(if compact {0.}else{12.})).flex_shrink_0().child(self.render_pins(compact,expanded,frame,cx)).into_any_element(),
+                Group::Pins=>div().mt(px(if compact {0.}else{6.})).flex_shrink_0().child(self.render_pins(compact,expanded,frame,cx)).into_any_element(),
                 Group::Drives=>self.render_main_drives(density,frame,cx),
                 Group::Tags=>self.render_tag_sidebar(density,frame,cx),
                 Group::Cloud=>self.render_cloud_sidebar(density,frame,cx),

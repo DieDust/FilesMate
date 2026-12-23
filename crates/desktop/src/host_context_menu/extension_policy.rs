@@ -264,6 +264,36 @@ mod canonical_command_tests {
     }
 
     #[test]
+    fn only_the_current_node_owns_its_artwork_even_with_identical_captions() {
+        use fm_application::native_shell_menu::ProjectedBranch;
+        use fm_platform_windows::shell_menu::{MenuIcon, Snapshot};
+        use std::collections::BTreeMap;
+        let mut illustrated = command(12, None);
+        illustrated.icon = Some(MenuIcon { width: 1, height: 1, bgra: vec![0, 48, 128, 255] });
+        let mut snapshot = Snapshot {
+            token: 1, items: vec![command(7, None), illustrated.clone()],
+            application_names: Default::default(), registered_verbs: Default::default(),
+            total_top_level: 2, truncated: false, allocated_commands: 2,
+            context_menu2: false, context_menu3: false, native_required: true,
+        };
+        let branches = BTreeMap::from([(0, ProjectedBranch {
+            items: vec![(305, illustrated), (306, command(13, None))], truncated: false, error: false,
+        })]);
+        let mut pins = super::super::pinned::Pinned::default();
+        let pin = 8_080_009;
+        pins.artwork.insert(pin, PROJECTED_FIRST + 1);
+        let cache = Default::default();
+        let image = shell_row_icons(Some(&snapshot), &branches, &pins, &cache).unwrap();
+        assert!(image(PROJECTED_FIRST, 17.).is_none());
+        assert!(image(PROJECTED_FIRST + 1, 17.).is_some());
+        assert!(image(pin, 17.).is_some());
+        assert!(image(PROJECTED_FIRST + 305, 17.).is_some());
+        assert!(image(PROJECTED_FIRST + 306, 17.).is_none());
+        snapshot.items[1].icon = None;
+        assert!(shell_row_icons(Some(&snapshot), &BTreeMap::new(), &pins, &cache).is_none());
+    }
+
+    #[test]
     fn classic_and_packaged_projections_keep_the_first_row_for_the_same_guid() {
         let mut seen = CanonicalCommands::default();
         let classic = command(3, Some("{1FA0E654-C9F2-4A1F-9800-B9A75D744B01}"));
