@@ -3,6 +3,7 @@ use crate::{Browser, chrome_context::Menu, settings_tab::category::Category, ui_
 use fm_transfer::RemoteSource;
 use gpui::{ClipboardItem, Context, Pixels, Point, Window};
 
+#[derive(Clone)]
 pub(super) enum DevicesMenu {
     Section,
     QuickSend,
@@ -45,7 +46,7 @@ impl Browser {
                         "Open Quick Send",
                         "クイック送信を開く",
                     ),
-                    Glyph::Share.into(),
+                    Glyph::QuickSend.into(),
                     true,
                     Self::open_quick_send_for_selection,
                 );
@@ -87,7 +88,7 @@ impl Browser {
                             "Open Remote Drawer",
                             "リモートドロワーを開く",
                         ),
-                        Glyph::OpenPane.into(),
+                        Glyph::RemoteDrawer.into(),
                         true,
                         Self::open_remote_drawer_launcher,
                     );
@@ -231,7 +232,7 @@ impl Browser {
                     "Browse remote files",
                     "リモートファイルを表示",
                 ),
-                Glyph::OpenPane.into(),
+                Glyph::RemoteDrawer.into(),
                 true,
                 move |host, cx| match &target {
                     RemoteSource::FmLink { peer_id } => host.open_remote_peer(peer_id.clone(), cx),
@@ -254,7 +255,7 @@ impl Browser {
                 "Send files…",
                 "ファイルを送信…",
             ),
-            Glyph::Share.into(),
+            Glyph::QuickSend.into(),
             true,
             move |host, cx| {
                 let endpoint = endpoint.clone();
@@ -325,7 +326,7 @@ impl Browser {
                         "Edit server…",
                         "サーバーを編集…",
                     ),
-                    Glyph::Settings.into(),
+                    Glyph::Rename.into(),
                     true,
                     move |host, cx| {
                         host.open_transfer_hub_window(Vec::new(), HubTab::Servers, cx);

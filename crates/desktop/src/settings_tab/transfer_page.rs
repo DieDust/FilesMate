@@ -574,7 +574,7 @@ impl Browser {
                         &text,
                         "",
                         Glyph::Folder,
-                        0x10b981,
+                        t.accent,
                         vec![self.settings_button(
                             ID_RULE_REMOVE_BASE + idx as u64,
                             l10n("移除", "移除", "Remove", "削除"),
@@ -698,7 +698,7 @@ impl Browser {
                     &peer.alias,
                     &detail,
                     Glyph::DesktopPc,
-                    0x10b981,
+                    t.accent,
                     vec![
                         self.settings_button(
                             ID_TRUSTED_PERM_BASE + idx as u64,
@@ -765,8 +765,8 @@ impl Browser {
             server_rows.push(self.transfer_native_item_row(
                 &srv.label,
                 &format!("WebDAV · {}", srv.url),
-                Glyph::Files,
-                0x3b82f6,
+                Glyph::WebDav,
+                t.accent,
                 vec![
                     self.settings_button(
                         ID_WEBDAV_OPEN_BASE + idx as u64,
@@ -797,8 +797,8 @@ impl Browser {
             server_rows.push(self.transfer_native_item_row(
                 &srv.label,
                 &format!("SFTP · {}@{}:{}", srv.username, srv.host, srv.port),
-                Glyph::Files,
-                0x8b5cf6,
+                Glyph::Sftp,
+                t.accent,
                 vec![
                     self.settings_button(
                         ID_SFTP_OPEN_BASE + idx as u64,
@@ -846,7 +846,7 @@ impl Browser {
             .child(self.settings_card_with_icon(
                 "transfer-service",
                 l10n("跨设备传输与接收", "跨裝置傳輸與接收", "Device Transfer & Inbox", "デバイス転送と受信"),
-                Some(Glyph::Share),
+                Some(Glyph::QuickSend),
                 width,
                 service_body,
                 cx,

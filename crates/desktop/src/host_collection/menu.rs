@@ -186,9 +186,9 @@ impl Browser{
    }
    icons.insert(57202,ui_catalog::Glyph::Copy.into());icons.insert(57203,ui_catalog::Glyph::Move.into());
    icons.insert(57108,ui_catalog::Glyph::Open.into());icons.insert(57109,ui_catalog::Glyph::Info.into());
-   icons.insert(57101,Icon::Shared(ui_catalog::Glyph::Folder));icons.insert(57102,ui_catalog::Glyph::Copy.into());icons.insert(57103,ui_catalog::Glyph::Close.into());
-   icons.insert(57104,ui_catalog::Glyph::Preview.into());icons.insert(57105,ui_catalog::Glyph::Share.into());
-   icons.insert(57106,ui_catalog::Glyph::Info.into());icons.insert(57107,ui_catalog::Glyph::Files.into());
+   icons.insert(57101,Icon::Shared(ui_catalog::Glyph::Locate));icons.insert(57102,ui_catalog::Glyph::CopyPath.into());icons.insert(57103,ui_catalog::Glyph::Close.into());
+   icons.insert(57104,ui_catalog::Glyph::Preview.into());icons.insert(57105,ui_catalog::Glyph::QuickSend.into());
+   icons.insert(57106,ui_catalog::Glyph::Checksum.into());icons.insert(57107,ui_catalog::Glyph::ExtractFolder.into());
   }
   self.open_chrome_menu(Model::plain(items),icons,commands,anchor,w,cx);
   let popup=self.current_chrome_menu();self.collection.menu_popup=popup.as_ref().map(|p|p.entity_id());

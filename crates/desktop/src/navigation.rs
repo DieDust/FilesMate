@@ -212,7 +212,7 @@ pub(crate) fn tab_icon(kind: TabKind) -> (crate::chrome_ui::Icon, f32) {
     let icon = match kind {
         TabKind::Settings => Icon::Shared(crate::ui_catalog::Glyph::Settings),
         TabKind::Home => Icon::Home,
-        TabKind::Space => Icon::Shared(crate::ui_catalog::Glyph::View),
+        TabKind::Space => Icon::Shared(crate::ui_catalog::Glyph::SpaceMap),
         _ => Icon::File { name: "", directory: true },
     };
     (icon, crate::chrome_ui::ChromeRoles::TAB_ICON)

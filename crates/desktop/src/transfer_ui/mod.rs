@@ -166,14 +166,32 @@ pub(crate) fn config_from_settings(
 
 pub(crate) fn device_glyph(kind: DeviceKind, protocol: ProtocolKind) -> Glyph {
     match protocol {
-        ProtocolKind::WebDav | ProtocolKind::Sftp => Glyph::Files,
+        ProtocolKind::WebDav => Glyph::WebDav,
+        ProtocolKind::Sftp => Glyph::Sftp,
         ProtocolKind::WebDrop => Glyph::QrCode,
         _ => match kind {
             DeviceKind::Mobile | DeviceKind::Tablet => Glyph::Phone,
-            DeviceKind::Server => Glyph::Files,
+            DeviceKind::Server => Glyph::Server,
             DeviceKind::Web => Glyph::QrCode,
             DeviceKind::Desktop | DeviceKind::Laptop => Glyph::DesktopPc,
         },
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn transfer_icons_distinguish_targets_and_actions() {
+    let mut artwork = std::collections::BTreeSet::new();
+    for glyph in [
+        device_glyph(DeviceKind::Server, ProtocolKind::WebDav),
+        device_glyph(DeviceKind::Server, ProtocolKind::Sftp),
+        device_glyph(DeviceKind::Desktop, ProtocolKind::FilesMateLan),
+        device_glyph(DeviceKind::Server, ProtocolKind::FilesMateLan),
+        device_glyph(DeviceKind::Mobile, ProtocolKind::FilesMateLan),
+        device_glyph(DeviceKind::Web, ProtocolKind::WebDrop),
+        Glyph::QuickSend, Glyph::RemoteDrawer, Glyph::Devices,
+    ] {
+        assert!(artwork.insert(Glyph::asset(glyph.path()).unwrap()), "{glyph:?}");
     }
 }
 

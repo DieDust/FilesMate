@@ -454,7 +454,7 @@ impl Browser {
                 keywords: "extract unzip zip 解压 压缩包 同名文件夹",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Folder,
+                glyph: Glyph::ExtractFolder,
                 search_only: false,
             });
             cmds.push(PaletteCommand {
@@ -465,7 +465,7 @@ impl Browser {
                 keywords: "extract unzip zip 解压 压缩包 当前目录",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Folder,
+                glyph: Glyph::ExtractHere,
                 search_only: false,
             });
         }
@@ -478,7 +478,7 @@ impl Browser {
                 keywords: "disk space analyzer treemap storage usage 大文件 磁碟空間分析 ディスク使用量",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::View,
+                glyph: Glyph::SpaceMap,
                 search_only: false,
             });
         }
@@ -491,7 +491,7 @@ impl Browser {
                 keywords: "hash checksum md5 sha1 sha256 sha512 校验 哈希 验证",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Check,
+                glyph: Glyph::Checksum,
                 search_only: false,
             });
         }
@@ -504,7 +504,7 @@ impl Browser {
                 keywords: "terminal powershell wt cmd shell 终端 命令行",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Application,
+                glyph: Glyph::Terminal,
                 search_only: false,
             },
             PaletteCommand {
@@ -515,7 +515,7 @@ impl Browser {
                 keywords: "copy full path 复制 完整 路径",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Copy,
+                glyph: Glyph::CopyPath,
                 search_only: false,
             },
             PaletteCommand {
@@ -526,7 +526,7 @@ impl Browser {
                 keywords: "copy filename name 复制 文件名 名称",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Copy,
+                glyph: Glyph::Document,
                 search_only: false,
             },
             PaletteCommand {
@@ -549,7 +549,7 @@ impl Browser {
                 keywords: "copy stem basename 复制 主文件名 无扩展名",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Copy,
+                glyph: Glyph::Text,
                 search_only: true,
             },
             PaletteCommand {
@@ -560,7 +560,7 @@ impl Browser {
                 keywords: "copy parent folder dir 复制 父目录 所在文件夹",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Copy,
+                glyph: Glyph::FolderText,
                 search_only: true,
             },
             PaletteCommand {
@@ -571,7 +571,7 @@ impl Browser {
                 keywords: "copy unix slash forward path 复制 正斜杠 代码",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Copy,
+                glyph: Glyph::Link,
                 search_only: true,
             },
             PaletteCommand {
@@ -582,7 +582,7 @@ impl Browser {
                 keywords: "copy quoted path 复制 引号 路径",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Copy,
+                glyph: Glyph::Quotes,
                 search_only: true,
             },
             // View & Layout
@@ -605,7 +605,7 @@ impl Browser {
                 keywords: "split dual pane 分栏 双栏 分窗",
                 shortcut: "Ctrl+Alt+2",
                 state_pill: None,
-                glyph: Glyph::View,
+                glyph: Glyph::SplitVertical,
                 search_only: false,
             },
             PaletteCommand {
@@ -616,7 +616,7 @@ impl Browser {
                 keywords: "hidden files toggle 隐藏 文件 显示",
                 shortcut: "",
                 state_pill: Some((if show_hidden { "已显示" } else { "已隐藏" }, show_hidden)),
-                glyph: Glyph::View,
+                glyph: Glyph::Hidden,
                 search_only: false,
             },
             PaletteCommand {
@@ -683,7 +683,7 @@ impl Browser {
                 keywords: "transfer send share lan localsend qr webdav sftp 快传 传输 发送 手机 扫码",
                 shortcut: "",
                 state_pill: self.preferences.read(cx).prefs.transfer.enabled.then_some(("已启用", true)),
-                glyph: Glyph::Share,
+                glyph: Glyph::QuickSend,
                 search_only: false,
             },
             PaletteCommand {
@@ -694,7 +694,7 @@ impl Browser {
                 keywords: "collection shelf stash basket 收纳 暂存 收藏",
                 shortcut: "",
                 state_pill: self.collection.open.then_some(("已展开", true)),
-                glyph: Glyph::Files,
+                glyph: Glyph::Collection,
                 search_only: false,
             },
             PaletteCommand {
@@ -705,7 +705,7 @@ impl Browser {
                 keywords: "remote sftp webdav fmlink nas 远端 远程 设备 服务器 双栏",
                 shortcut: "",
                 state_pill: self.transfer_ui.remote_drawer.open.then_some(("已展开", true)),
-                glyph: Glyph::DesktopPc,
+                glyph: Glyph::RemoteDrawer,
                 search_only: false,
             },
             PaletteCommand {
@@ -780,7 +780,7 @@ impl Browser {
                 keywords: "debug diagnostics log console 诊断 调试 日志 报错 反馈 排查",
                 shortcut: "",
                 state_pill: debug.then_some(("记录中", true)),
-                glyph: Glyph::History,
+                glyph: Glyph::Diagnostics,
                 search_only: false,
             },
             PaletteCommand {
@@ -809,7 +809,7 @@ impl Browser {
                 keywords: "export diagnostics report log debug 导出 诊断 调试 报告 日志 反馈",
                 shortcut: "",
                 state_pill: None,
-                glyph: Glyph::Copy,
+                glyph: Glyph::Download,
                 search_only: true,
             },
         ]);

@@ -73,11 +73,11 @@ impl TransferMenu {
         for (i, server) in prefs.webdav_servers.iter().take(SEND_TARGET_MAX as usize).enumerate() {
             let endpoint = Endpoint::dav(server);
             add(SEND_WEBDAV_BASE_ID + i as u64 * SEND_TARGET_SLOTS, SEND_WEBDAV_SUB_BASE_ID + i as u64,
-                endpoint, format!("{} (WebDAV)", server.label), Glyph::Files.into());
+                endpoint, format!("{} (WebDAV)", server.label), Glyph::WebDav.into());
         }
         for (i, server) in prefs.sftp_servers.iter().take(SEND_TARGET_MAX as usize).enumerate() {
             add(SEND_SFTP_BASE_ID + i as u64 * SEND_TARGET_SLOTS, SEND_SFTP_SUB_BASE_ID + i as u64,
-                Endpoint::Sftp(server.clone()), format!("{} (SFTP)", server.label), Glyph::Files.into());
+                Endpoint::Sftp(server.clone()), format!("{} (SFTP)", server.label), Glyph::Sftp.into());
         }
         if !children.is_empty() { children.push(Item::separator()); }
         children.push(Item::command(SEND_QR_WEB_ID, l10n("手机扫码收发…", "手機掃碼收發…", "QR Phone Drop…", "スマホ QR 送受信…")));

@@ -997,7 +997,7 @@ impl Analyzer {
             menu.cmd(
                 74110,
                 crate::transfer_ui::l10n("快速传送…", "快速傳送…", "Quick Transfer…", "クイック転送…"),
-                Glyph::Share.into(),
+                Glyph::QuickSend.into(),
                 move |s, cx| s.invoke_file_action(node, FileAction::QuickSend, cx),
             );
         }
@@ -1010,7 +1010,7 @@ impl Analyzer {
                     "Extract to Subfolder",
                     "同名フォルダーへ展開",
                 ),
-                Glyph::Files.into(),
+                Glyph::ExtractFolder.into(),
                 move |s, cx| s.invoke_file_action(node, FileAction::ExtractZip, cx),
             );
         }
@@ -1018,7 +1018,7 @@ impl Analyzer {
             menu.cmd(
                 74112,
                 crate::transfer_ui::l10n("计算校验值…", "計算校驗值…", "Verify Checksum…", "チェックサムを計算…"),
-                Glyph::Info.into(),
+                Glyph::Checksum.into(),
                 move |s, cx| s.invoke_file_action(node, FileAction::Checksum, cx),
             );
         } else {
@@ -1026,7 +1026,7 @@ impl Analyzer {
                 s.invoke_file_action(node, FileAction::Terminal, cx);
             });
         }
-        menu.cmd(74114, tr("谁在占用"), Glyph::Info.into(), move |s, cx| {
+        menu.cmd(74114, tr("谁在占用"), Glyph::LockOwners.into(), move |s, cx| {
             s.invoke_file_action(node, FileAction::LockOwners, cx);
         });
         menu.cmd(74115, tr("属性"), Glyph::Info.into(), move |s, cx| {

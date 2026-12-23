@@ -1911,7 +1911,7 @@ impl Browser {
             (FILE_HASH_ID, Glyph::Checksum.into()),
             (SEND_TO_DEVICE_MENU_ID, Glyph::Devices.into()),
             (SEND_QR_WEB_ID, Glyph::QrCode.into()),
-            (SEND_QUICK_PANEL_ID, Glyph::Share.into()),
+            (SEND_QUICK_PANEL_ID, Glyph::QuickSend.into()),
             (WINDOWS_EXTENSIONS_ID, Glyph::Extensions.into()),
             (RETRY_EXTENSIONS_ID, Glyph::Refresh.into()),
             (REVEAL_ID, Glyph::Locate.into()),

@@ -161,17 +161,17 @@ impl Browser {
             move |host, cx| host.collect_located_files(collect_files.clone(), cx));
         if transfer_enabled && !files.is_empty() {
             let send_paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
-            menu.add(56678, crate::transfer_ui::l10n("快速传送…", "快速傳送…", "Quick Transfer…", "クイック転送…"), Glyph::Share.into(), true,
+            menu.add(56678, crate::transfer_ui::l10n("快速传送…", "快速傳送…", "Quick Transfer…", "クイック転送…"), Glyph::QuickSend.into(), true,
                 move |host, cx| host.open_quick_send(send_paths.clone(), cx));
         }
         if is_single_zip {
             let zip_path = file.path.clone();
-            menu.add(56680, crate::transfer_ui::l10n("解压到同名文件夹", "解壓到同名資料夾", "Extract to Subfolder", "同名フォルダーへ展開"), Glyph::Files.into(), true,
+            menu.add(56680, crate::transfer_ui::l10n("解压到同名文件夹", "解壓到同名資料夾", "Extract to Subfolder", "同名フォルダーへ展開"), Glyph::ExtractFolder.into(), true,
                 move |host, cx| host.run_zip_extract(zip_path.clone(), crate::archive_extract::ExtractMode::IntoSubfolder, cx));
         }
         if is_single_file {
             let hash_path = file.path.clone();
-            menu.add(56681, crate::transfer_ui::l10n("计算校验值…", "計算校驗值…", "Verify Checksum…", "チェックサムを計算…"), Glyph::Info.into(), true,
+            menu.add(56681, crate::transfer_ui::l10n("计算校验值…", "計算校驗值…", "Verify Checksum…", "チェックサムを計算…"), Glyph::Checksum.into(), true,
                 move |host, cx| {
                     let path = hash_path.clone();
                     let theme = host.theme.clone();

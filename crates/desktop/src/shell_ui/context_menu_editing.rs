@@ -276,7 +276,7 @@ impl Browser {
                 if let (Target::Slot(_), Kind::Command(key)) = (target, &node.kind) {
                     let key = key.clone();
                     let remove = ui.clone();
-                    body = body.child(button(self, 75087, "移到主菜单", Glyph::View, true, Box::new(move |s,cx| {
+                    body = body.child(button(self, 75087, "移到主菜单", Glyph::ContextMenu, true, Box::new(move |s,cx| {
                         s.change_menu_quick(&remove, key.clone(), None, true, cx);
                         remove.update(cx, |u,cx| {u.menu_popup = None; cx.notify();});
                     }), cx));
@@ -284,7 +284,7 @@ impl Browser {
                     let key = key.clone();
                     if fm_settings::context_menu::quick::leaf(&key) && quick_count < 5 && !node.hidden {
                         let add = ui.clone();
-                        body = body.child(button(self, 75088, "移到快捷顶栏", Glyph::View, true, Box::new(move |s,cx| {
+                        body = body.child(button(self, 75088, "移到快捷顶栏", Glyph::Toolbar, true, Box::new(move |s,cx| {
                             s.change_menu_quick(&add, key.clone(), None, false, cx);
                             add.update(cx, |u,cx| {u.menu_popup = None;cx.notify();});
                         }), cx));

@@ -2745,10 +2745,10 @@ impl PreviewWindow {
         }) } else { crate::chrome_ui::model::Model::plain(Vec::new()) };
         if pdf_ready {
             icons.extend([
-                (320021, Icon::Shared(Glyph::RestoreWindow)),
-                (320022, Icon::Shared(Glyph::View)),
+                (320021, Icon::Shared(Glyph::ImageContain)),
+                (320022, Icon::Shared(Glyph::FitWidth)),
                 (320023, Icon::Shared(Glyph::Rotate)),
-                (320040, Icon::Shared(Glyph::View)),
+                (320040, Icon::Shared(Glyph::Document)),
                 (320027, Icon::RightPane),
                 (320024, Icon::Shared(Glyph::PageJump)),
                 (320020, Icon::Shared(Glyph::Add)),
@@ -2776,8 +2776,8 @@ impl PreviewWindow {
         }
         if image_ready {
             icons.extend([
-                (320051, Icon::Shared(Glyph::RestoreWindow)),
-                (320052, Icon::Shared(Glyph::View)),
+                (320051, Icon::Shared(Glyph::ImageContain)),
+                (320052, Icon::Shared(Glyph::IconScale)),
                 (320054, Icon::Shared(Glyph::Add)),
                 (320053, Icon::Shared(Glyph::Minimize)),
                 (320033, Icon::Compress),

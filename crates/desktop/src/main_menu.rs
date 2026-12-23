@@ -15,6 +15,30 @@ use std::{collections::BTreeMap,rc::Rc};
 pub(crate) fn bookmark_empty_folder_node(folder: u64) -> u64 { (1u64 << 44) + 71_000_000 + folder }
 fn bookmark_folder_context_node(folder: u64) -> u64 { (1u64 << 44) + 72_000_000 + folder }
 
+// Keep a menu's command artwork independent from its selection checkmark.
+// The toolbar and the folder context menu both consume these same choices.
+const THUMBNAIL_PARENT: Glyph = Glyph::Picture;
+const THUMBNAIL_OPTIONS: [(u64, ThumbnailFit, &str, Glyph); 2] = [
+    (52271, ThumbnailFit::Contain, "thumbnail.fit.contain", Glyph::ImageContain),
+    (52272, ThumbnailFit::Cover, "thumbnail.fit.cover", Glyph::ImageCover),
+];
+const LIST_SCALES: [(u16, Glyph); 5] = [
+    (80, Glyph::List80), (100, Glyph::List100), (120, Glyph::List120),
+    (140, Glyph::List140), (160, Glyph::List160),
+];
+
+fn tile_size_glyph(size: IconSize) -> Glyph {
+    match size {
+        IconSize::Small => Glyph::TileSmall,
+        IconSize::Medium => Glyph::TileMedium,
+        IconSize::Large => Glyph::TileLarge,
+        IconSize::ExtraLarge => Glyph::TileExtraLarge,
+        IconSize::Huge => Glyph::TileHuge,
+        IconSize::Jumbo => Glyph::TileJumbo,
+        IconSize::Maximum => Glyph::TileMaximum,
+    }
+}
+
 fn sort_item_icon(sort: SortKey) -> Icon {
     match sort {
         SortKey::Name => Glyph::Text.into(),
@@ -27,8 +51,10 @@ fn sort_item_icon(sort: SortKey) -> Icon {
         SortKey::ArchiveFlag => Glyph::Flag.into(),
         SortKey::Encrypted => Glyph::LockOwners.into(),
         SortKey::Extension => Glyph::Document.into(),
-        SortKey::NameLength | SortKey::PathLength => Glyph::Ruler.into(),
-        SortKey::Location | SortKey::FolderName => Glyph::Folder.into(),
+        SortKey::NameLength => Glyph::TextLength.into(),
+        SortKey::PathLength => Glyph::Ruler.into(),
+        SortKey::Location => Glyph::Locate.into(),
+        SortKey::FolderName => Glyph::FolderText.into(),
         SortKey::FullPath => Glyph::Link.into(),
         SortKey::Tags => Icon::Tag,
         SortKey::Size => Icon::FolderSize,
@@ -505,14 +531,13 @@ impl Browser {
         let view=self.active_folder_view(cx);
         let mut rows=Vec::new();
         let presentation_ready=self.tabs[self.active].kind!=TabKind::Directory || self.tabs[self.active].memory_loaded;
-        let fits=[(52271,ThumbnailFit::Contain,"thumbnail.fit.contain"),
-            (52272,ThumbnailFit::Cover,"thumbnail.fit.cover")].into_iter().map(|(id,fit,key)| {
-            b.item(id,fm_settings::localization::tr(key),Glyph::View.into(),presentation_ready,
+        let fits=THUMBNAIL_OPTIONS.into_iter().map(|(id,fit,key,glyph)| {
+            b.item(id,tr(key),glyph.into(),presentation_ready,
                 Some(view.thumbnail_fit==fit),move|s,cx| {
                     s.preferences.update(cx,|state,cx|state.change(|p|p.view.thumbnail_fit=fit,cx));
                 }).radio(52271)
         }).collect();
-        b.icons.insert(52270,Glyph::View.into());
+        b.icons.insert(52270,THUMBNAIL_PARENT.into());
         let thumbnail_fit=Item::submenu(52270,fm_settings::localization::tr("thumbnail.fit.label"),fits);
         for (i,mode,icon) in [(2,ViewMode::Details,Icon::Details),(0,ViewMode::List,Icon::List),
             (1,ViewMode::Icons,Glyph::View.into())] {
@@ -536,7 +561,7 @@ impl Browser {
             s.change_folder_view(|view| view.mode=ViewMode::Details,cx);
         }).radio(52020));
         if !context {
-            rows.push(b.item(52023,fm_settings::localization::tr("类型卡片"),Glyph::View.into(),presentation_ready,
+            rows.push(b.item(52023,fm_settings::localization::tr("类型卡片"),Glyph::TypeCards.into(),presentation_ready,
                 Some(view.mode==ViewMode::TypeCards && !self.recursive_view()),|s,cx| {
                     let enabled=s.active_folder_view(cx).mode==ViewMode::TypeCards && !s.recursive_view();
                     if !s.ordinary_view(cx) { return; }
@@ -548,17 +573,17 @@ impl Browser {
             return rows;
         }
         rows.push(Item::separator());
-        b.icons.insert(52030,Glyph::View.into());
-        b.icons.insert(52031,Icon::List);
+        b.icons.insert(52030,Glyph::IconScale.into());
+        b.icons.insert(52031,Glyph::ListScale.into());
         let icons=IconSize::ALL.into_iter().enumerate().map(|(i,size)| {
-            b.item(52040+i as u64,fm_settings::localization::tr(size.label()),Glyph::View.into(),presentation_ready,Some(view.mode==ViewMode::Icons && !self.recursive_view() && view.icon_size==size),move|s,cx|{
+            b.item(52040+i as u64,fm_settings::localization::tr(size.label()),tile_size_glyph(size).into(),presentation_ready,Some(view.mode==ViewMode::Icons && !self.recursive_view() && view.icon_size==size),move|s,cx|{
                 if !s.ordinary_view(cx) { return; }
                 s.change_folder_view(|view| { view.icon_size=size; view.mode=ViewMode::Icons; },cx);
             })
         }).collect();
         rows.push(Item::submenu(52030,fm_settings::localization::tr("图标大小"),icons));
-        let zoom=[80,100,120,140,160].into_iter().enumerate().map(|(i,zoom)| {
-            b.item(52050+i as u64,format!("{zoom}%"),Icon::List,presentation_ready,Some(view.mode==ViewMode::List && !self.recursive_view() && view.list_zoom==zoom),move|s,cx|{
+        let zoom=LIST_SCALES.into_iter().enumerate().map(|(i,(zoom,glyph))| {
+            b.item(52050+i as u64,format!("{zoom}%"),glyph.into(),presentation_ready,Some(view.mode==ViewMode::List && !self.recursive_view() && view.list_zoom==zoom),move|s,cx|{
                 if !s.ordinary_view(cx) { return; }
                 s.change_folder_view(|view| { view.list_zoom=zoom; view.mode=ViewMode::List; },cx);
             })
@@ -624,11 +649,11 @@ impl Browser {
                 |host, cx| host.bookmark_current(cx)),
             b.item(68915, fm_settings::localization::tr("添加书签…"), Glyph::Add.into(), writable, None,
                 |host, cx| host.open_bookmark_editor(None, cx)),
-            b.item(68913, fm_settings::localization::tr("新建书签文件夹"), Glyph::Add.into(), writable, None,
+            b.item(68913, fm_settings::localization::tr("新建书签文件夹"), Glyph::NewFolder.into(), writable, None,
                   |host, cx| host.begin_bookmark_folder_editor(crate::settings_tab::bookmarks::FolderAction::Create(None), cx)),
             b.item(68911, "管理书签", Icon::Bookmark, true, None,
                 |host, cx| host.open_bookmark_management(cx)),
-            b.item(68912, tr("隐藏书签栏"), Glyph::Close.into(), writable, None, |host, cx| {
+            b.item(68912, tr("隐藏书签栏"), Glyph::Hidden.into(), writable, None, |host, cx| {
                 host.preferences.update(cx, |state, cx| state.change(|prefs| prefs.bookmark_bar_visible = false, cx));
             }),
         ]);
@@ -912,4 +937,25 @@ fn main_sort_node(column:fm_query::ordering::SortColumn)->u64{
     use fm_query::ordering::SortColumn::*;
     match column{Name=>68500,Size=>68501,Modified=>68502,Type=>68503,Created=>68504,Tags=>68505,
         Extension=>68506,Attributes=>68507,Accessed=>68508,Location=>68509,FullPath=>68512,Priority=>68513}
+}
+
+#[cfg(test)]
+mod view_art_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn view_choices_have_distinct_art_even_before_selection() {
+        let mut seen = std::collections::BTreeSet::new();
+        let views = [
+            Glyph::View, Glyph::List, Glyph::Details, Glyph::Tree, Glyph::TypeCards,
+            THUMBNAIL_PARENT, Glyph::IconScale, Glyph::ListScale,
+        ];
+        for glyph in views.into_iter()
+            .chain(THUMBNAIL_OPTIONS.map(|(_, _, _, glyph)| glyph))
+            .chain(IconSize::ALL.map(tile_size_glyph))
+            .chain(LIST_SCALES.map(|(_, glyph)| glyph))
+        {
+            assert!(seen.insert(Glyph::asset(glyph.path()).unwrap()), "{glyph:?}");
+        }
+    }
 }

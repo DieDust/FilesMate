@@ -412,7 +412,7 @@ impl Analyzer {
                 self.scope.mode == view::Mode::Largest,
                 true,
             ),
-            Sizes(true) => ("space-disk", "磁盘占用", "", Glyph::View, self.scope.disk, true),
+            Sizes(true) => ("space-disk", "磁盘占用", "", Glyph::SpaceMap, self.scope.disk, true),
             Sizes(false) => ("space-logical", "文件大小", "", Glyph::Document, !self.scope.disk, true),
             Summary => ("space-summary", "复制统计", "", Glyph::Copy, false, ready),
             Locate => ("space-find", "在文件夹中定位", " (Enter)", Glyph::Folder, false, actionable),
@@ -903,7 +903,7 @@ impl Analyzer {
         let pill_h = (t.font_size + 10.).clamp(24., 34.);
         let icon_side = (t.details_font_size + 2.).clamp(13., 17.);
         let items = [
-            (false, 1u64, "仅图表", chrome_ui::Icon::Shared(Glyph::View)),
+            (false, 1u64, "仅图表", chrome_ui::Icon::Shared(Glyph::SpaceMap)),
             (true, 2u64, "仅列表", chrome_ui::Icon::List),
         ]
         .into_iter()
@@ -1049,7 +1049,7 @@ impl Analyzer {
                 (Stack, "上下分栏", chrome_ui::Icon::PaneLayout(2), 1usize),
             ],
             [
-                (Map, "仅图表", chrome_ui::Icon::Shared(Glyph::View), 2usize),
+                (Map, "仅图表", chrome_ui::Icon::Shared(Glyph::SpaceMap), 2usize),
                 (List, "仅列表", chrome_ui::Icon::List, 3usize),
             ],
         ] {
@@ -1444,7 +1444,7 @@ impl Analyzer {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(ui_style::glyph(Glyph::View, 20., accent_ink)),
+                    .child(ui_style::glyph(Glyph::SpaceMap, 20., accent_ink)),
             )
             .child(
                 div()
@@ -3368,7 +3368,7 @@ impl Analyzer {
                     .text_center()
                     .gap(px(10.))
                     .child(ui_style::glyph(
-                        if cancelled { Glyph::View } else { Glyph::Info },
+                        if cancelled { Glyph::SpaceMap } else { Glyph::Info },
                         30.,
                         t.muted,
                     ))
@@ -3462,7 +3462,7 @@ impl Analyzer {
             let heading = strip()
                 .w_full()
                 .gap(px(8.))
-                .when(!narrow, |d| d.child(ui_style::glyph(Glyph::View, 19., t.accent)))
+                .when(!narrow, |d| d.child(ui_style::glyph(Glyph::SpaceMap, 19., t.accent)))
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(tr(p.heading())))
                 .child(div().flex_none().text_color(rgb(t.muted)).child(format!("{:.1} s", started.elapsed().as_secs_f64())));
             return area.child(
@@ -3506,7 +3506,7 @@ impl Analyzer {
                 .flex_col()
                 .gap(px(8.))
                 .text_color(rgb(t.muted))
-                .child(ui_style::glyph(Glyph::View, 26., t.accent))
+                .child(ui_style::glyph(Glyph::SpaceMap, 26., t.accent))
                 .child(tr("分析中…"));
         };
 

@@ -1471,7 +1471,7 @@ fn measured_single_content(s: &Browser, content: AnyElement, w: &Window, cx: &mu
         let tab = &s.tabs[s.active];
         let icon = match tab.kind {
             TabKind::Recycle => chrome_ui::Icon::RecycleBin,
-            TabKind::Space => ui_catalog::Glyph::View.into(),
+            TabKind::Space => ui_catalog::Glyph::SpaceMap.into(),
             TabKind::Search => ui_catalog::Glyph::Search.into(),
             _ => chrome_ui::Icon::File { name: "", directory: true },
         };
@@ -1821,7 +1821,7 @@ fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>
     let icon = if tag_view { chrome_ui::Icon::Tag }
         else { match tab.kind {
             TabKind::Recycle => chrome_ui::Icon::RecycleBin,
-            TabKind::Space => ui_catalog::Glyph::View.into(),
+            TabKind::Space => ui_catalog::Glyph::SpaceMap.into(),
             TabKind::Search => ui_catalog::Glyph::Search.into(),
             _ => chrome_ui::Icon::File { name: "", directory: true },
         }};

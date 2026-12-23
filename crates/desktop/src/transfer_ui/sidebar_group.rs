@@ -1,13 +1,232 @@
-//! Left Sidebar "附近与远程" (Group::Devices) section with full batch drag-and-drop fast transfer
-//! (FileDrag + ExternalPaths) on LAN peers, WebDAV/SFTP servers, Quick Send, QR Drop, and group header.
-
-use super::{ServerModalKind, device_glyph, l10n, sidebar_menu::DevicesMenu};
-use crate::{Browser, FileDrag, chrome_ui as chrome, drag_destination, semantic, ui_catalog::Glyph, ui_style};
-use fm_settings::sidebar::Group;
+//! Nearby and remote entries use the same columns, selection and keyboard
+//! behaviour as the other sidebar links. Only the drop actions vary by target.
+use super::{Endpoint, ServerModalKind, device_glyph, sidebar_menu::DevicesMenu};
+use crate::{
+    Browser, FileDrag, chrome_ui as chrome, drag_destination, semantic, sidebar::presentation,
+    ui_catalog::Glyph, ui_style,
+};
+use fm_contracts::ThemeSnapshot;
+use fm_settings::{
+    localization::{format as localize, tr},
+    sidebar::Group,
+};
 use fm_transfer::{ProtocolKind, RemoteSource};
 use gpui::{prelude::*, *};
+use std::rc::Rc;
+
+struct Link {
+    node: u64,
+    key: &'static str,
+    label: SharedString,
+    glyph: Glyph,
+    selected: bool,
+    menu: DevicesMenu,
+    run: semantic::Command,
+}
+
+impl Link {
+    fn render(
+        self,
+        host: &Browser,
+        density: chrome::Density,
+        theme: &ThemeSnapshot,
+        frame: &semantic::Frame,
+        cx: &mut Context<Browser>,
+        decorate: impl FnOnce(Stateful<Div>, &Context<Browser>) -> Stateful<Div>,
+    ) -> AnyElement {
+        let Self {
+            node,
+            key,
+            label,
+            glyph,
+            selected,
+            menu,
+            run,
+        } = self;
+        let focus = host.semantic_focus(node, cx);
+        let keyboard_focus = focus.clone();
+        let mouse = run.clone();
+        let keyboard = run.clone();
+        let icon = ui_style::glyph_inherited(glyph, presentation::metrics(theme).icon);
+        let row = chrome::sidebar_item(
+            (key, node),
+            label.clone(),
+            icon.into_any_element(),
+            selected,
+            density,
+            theme,
+        )
+        .track_focus(&focus)
+        .tab_stop(true)
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |s, event: &MouseDownEvent, window, cx| {
+                s.open_devices_context(menu.clone(), event.position, window, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
+            if !event.is_keyboard() {
+                mouse(s, cx);
+            }
+            cx.stop_propagation();
+        }))
+        .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+            if keyboard_focus.is_focused(window)
+                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+            {
+                if !event.is_held {
+                    keyboard(s, cx);
+                }
+                cx.stop_propagation();
+            }
+        }));
+        semantic::element(
+            decorate(row, cx),
+            node,
+            1,
+            fm_platform_windows::accessibility::Role::Button,
+            label.to_string(),
+            Some(semantic::Route::Button { key, run }),
+            Some(focus),
+            frame,
+        )
+        .sidebar_row_focus()
+        .into_any_element()
+    }
+}
+
+fn drop_feedback(row: Stateful<Div>, accent: u32, hint: String, priority: u8) -> Stateful<Div> {
+    let highlight = rgba((accent << 8) | 0x2e);
+    row.drag_over::<FileDrag>(move |s, _, _, _| s.bg(highlight))
+        .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(highlight))
+        .on_drag_move(move |ev: &DragMoveEvent<FileDrag>, w, cx| {
+            drag_destination::offer_transfer(ev, w, cx, hint.clone(), priority, ev.bounds);
+        })
+}
+
+fn quick_drop(row: Stateful<Div>, accent: u32, priority: u8, cx: &Context<Browser>) -> Stateful<Div> {
+    drop_feedback(row, accent, tr("快速传送到默认设备").into(), priority)
+        .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
+            s.quick_drop_selection(drag, cx);
+            cx.stop_propagation();
+        }))
+        .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
+            s.quick_drop_paths_to_default_or_hub(crate::external_drag::transfer_drop_paths(paths, cx), cx);
+            cx.stop_propagation();
+        }))
+}
+
+fn protocol_badge(protocol: &'static str, online: bool, t: &ThemeSnapshot) -> Div {
+    let size = (t.font_size * 0.76).clamp(10., 14.);
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .h(px((size * 1.65).ceil()))
+        .px(px(5.))
+        .rounded(px(chrome::metrics(t).badge_radius))
+        .bg(rgba((t.accent << 8) | 0x18))
+        .text_color(rgb(t.accent))
+        .text_size(px(size))
+        .line_height(px(size * 1.4))
+        .font_weight(FontWeight::SEMIBOLD)
+        .when(online, |d| {
+            d.child(div().size(px(4.)).rounded_full().bg(rgb(t.accent)))
+        })
+        .child(protocol)
+}
 
 impl Browser {
+    fn render_transfer_target(
+        &self,
+        target: Endpoint,
+        index: usize,
+        density: chrome::Density,
+        t: &ThemeSnapshot,
+        frame: &semantic::Frame,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (key, base, name, source, glyph, protocol) = match &target {
+            Endpoint::Peer(peer) => (
+                "sidebar-peer",
+                62490,
+                &peer.alias,
+                RemoteSource::FmLink {
+                    peer_id: peer.id.clone(),
+                },
+                device_glyph(peer.device_kind, peer.protocol),
+                if peer.protocol == ProtocolKind::FilesMateLan {
+                    "FM"
+                } else {
+                    "LS"
+                },
+            ),
+            Endpoint::WebDav { id, label, .. } => (
+                "sidebar-webdav",
+                (1u64 << 43) + 8_000_000,
+                label,
+                RemoteSource::WebDav {
+                    server_id: id.clone(),
+                },
+                Glyph::WebDav,
+                "DAV",
+            ),
+            Endpoint::Sftp(server) => (
+                "sidebar-sftp",
+                (1u64 << 43) + 9_000_000,
+                &server.label,
+                RemoteSource::Sftp {
+                    server_id: server.id.clone(),
+                },
+                Glyph::Sftp,
+                "SFTP",
+            ),
+        };
+        let drawer = &self.transfer_ui.remote_drawer;
+        let online = matches!(&target, Endpoint::Peer(peer) if peer.online);
+        let hint = match &target {
+            Endpoint::Peer(_) => localize("发送到 {name}", &[("name", name.clone())]),
+            _ => localize(
+                "上传到 {name} ({protocol})",
+                &[
+                    ("name", name.clone()),
+                    (
+                        "protocol",
+                        if protocol == "DAV" { "WebDAV" } else { protocol }.into(),
+                    ),
+                ],
+            ),
+        };
+        let link = Link {
+            key,
+            node: base + index as u64,
+            label: name.clone().into(),
+            glyph,
+            selected: drawer.open && drawer.source.as_ref() == Some(&source),
+            menu: DevicesMenu::Target(source.clone()),
+            run: Rc::new(move |s, cx| s.toggle_remote_sidebar_source(source.clone(), cx)),
+        };
+        // Both drop routes refer to exactly the endpoint the user saw.
+        let target = Rc::new(target);
+        let external = target.clone();
+        link.render(self, density, t, frame, cx, |row, cx| {
+            drop_feedback(row, t.accent, hint, 5)
+                .when(density.sidebar_labels(), |d| {
+                    d.child(protocol_badge(protocol, online, t))
+                })
+                .on_drop(cx.listener(move |s, drag: &FileDrag, _, cx| {
+                    s.drop_files_to_endpoint(drag, (*target).clone(), cx);
+                    cx.stop_propagation();
+                }))
+                .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
+                    let files = crate::external_drag::transfer_drop_paths(paths, cx);
+                    s.drop_to_endpoint((*external).clone(), files, cx);
+                    cx.stop_propagation();
+                }))
+        })
+    }
     pub(crate) fn render_devices_sidebar(
         &mut self,
         density: chrome::Density,
@@ -15,636 +234,151 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme.read(cx).clone();
-        let compact = !density.sidebar_labels();
-        let target_name = |name: &str, ink: u32| {
-            div().flex_1().min_w_0().overflow_hidden().text_color(rgb(ink))
-                .child(crate::ui_elided_label::label(name.to_owned(), t.font_size - 0.5,
-                    crate::ui_elided_label::Elide::Middle).with_clipped_tooltip(Some(&t)))
-        };
-        let collapsed = self.sidebar_collapsed(Group::Devices, cx);
-        let scanning = self.transfer_ui.snapshot.scanning;
-        let accent = t.accent;
-
-        let add_btn = (!compact).then(|| {
-            let add_tip = l10n(
-                "添加固定 IP / WebDAV / SFTP",
-                "新增固定 IP / WebDAV / SFTP",
-                "Add IP / WebDAV / SFTP",
-                "IP / WebDAV / SFTP を追加",
-            );
-            let t_add = t.clone();
-            div()
-                .id("sidebar-devices-add-server")
-                .size(px(chrome::metrics(&t).control_height))
-                .rounded(px(ui_style::CornerRadii::new(&t).control))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|d| d.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover)))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| ui_style::Hint {
-                        text: add_tip.into(),
-                        theme: t_add.clone(),
-                    })
-                    .into()
-                })
-                .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
+        let add = density.sidebar_labels().then(|| {
+            chrome::sidebar_heading_action(
+                "sidebar-devices-add-server",
+                Glyph::Add,
+                tr("添加固定 IP / WebDAV / SFTP"),
+                &t,
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|s, event: &MouseDownEvent, window, cx| {
                     s.open_devices_context(DevicesMenu::Section, event.position, window, cx);
                     cx.stop_propagation();
-                }))
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.open_add_server_modal(ServerModalKind::WebDav, cx);
-                    cx.stop_propagation();
-                }))
-                .child(ui_style::glyph(Glyph::Add, 12., t.muted))
-                .into_any_element()
+                }),
+            )
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.open_add_server_modal(ServerModalKind::WebDav, cx);
+                cx.stop_propagation();
+            }))
+            .into_any_element()
         });
-
-        // Allow dropping selected files straight onto the "附近与远程" heading for instant default transfer!
-        let heading_inner = self.sidebar_group_heading(
+        let inner = self.sidebar_group_heading(
             Group::Devices,
-            fm_settings::localization::tr("附近与远程"),
+            tr("附近与远程"),
             chrome::Icon::Shared(Glyph::Devices),
-            add_btn,
+            add,
             density,
             frame,
             cx,
         );
-        let heading_row = div()
+        let heading = div()
             .id("sidebar-devices-heading-drop")
-            .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
-                s.open_devices_context(DevicesMenu::Section, event.position, window, cx);
-                cx.stop_propagation();
-            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                    s.open_devices_context(DevicesMenu::Section, event.position, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .w_full()
-            .rounded(px(ui_style::CornerRadii::new(&t).control))
-            .drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x1a)))
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x1a)))
-            .on_drag_move(move |ev: &DragMoveEvent<FileDrag>, w, cx| {
-                drag_destination::offer_transfer(
-                    ev,
-                    w,
-                    cx,
-                    l10n("快速传送到默认设备", "快速傳送到預設裝置", "Quick send to default device", "既定デバイスへクイック送信").into(),
-                    4,
-                    ev.bounds,
-                );
-            })
-            .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
-                    s.quick_drop_selection(drag, cx);
-                cx.stop_propagation();
-            }))
-            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                s.quick_drop_paths_to_default_or_hub(crate::external_drag::transfer_drop_paths(paths, cx), cx);
-                cx.stop_propagation();
-            }))
-            .child(heading_inner)
-            .into_any_element();
+            .rounded(px(presentation::metrics(&t).radius))
+            .child(inner);
+        let heading = quick_drop(heading, t.accent, 4, cx).into_any_element();
+        let mut rows = Vec::new();
+        if self.sidebar_collapsed(Group::Devices, cx) {
+            return chrome::sidebar_group(heading, rows, false, &t).into_any_element();
+        }
 
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if !collapsed {
-            let snapshot = &self.transfer_ui.snapshot;
-            let active_remote_source = self.transfer_ui.remote_drawer.source.clone();
-            let drawer_open = self.transfer_ui.remote_drawer.open;
-
-            for (idx, peer) in snapshot.nearby_peers().enumerate() {
-                let peer_id = peer.id.clone();
-                let source = RemoteSource::FmLink { peer_id: peer.id.clone() };
-                let drop_target = super::Endpoint::device(peer);
-                let external_target = drop_target.clone();
-                let drag_hint = format!(
-                    "{}{}",
-                    l10n("发送到 ", "傳送到 ", "Send to ", "送信先: "),
-                    peer.alias
-                );
-                let selected = drawer_open
-                    && active_remote_source
-                        == Some(fm_transfer::RemoteSource::FmLink {
-                            peer_id: peer.id.clone(),
-                        });
-                let dot_color = if peer.protocol == ProtocolKind::FilesMateLan {
-                    accent
-                } else {
-                    0xf59e0b
-                };
-                let badge = if peer.protocol == ProtocolKind::FilesMateLan {
-                    "FM"
-                } else {
-                    "LS"
-                };
-                let icon = div()
-                    .relative()
-                    .size(px(16.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(ui_style::glyph(
-                        device_glyph(peer.device_kind, peer.protocol),
-                        13.,
-                        if selected { t.accent } else { t.text },
-                    ))
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(-1.))
-                            .bottom(px(-1.))
-                            .size(px(6.))
-                            .rounded(px(999.))
-                            .bg(rgb(dot_color)),
-                    );
-
-                let peer_id_sem = peer.id.clone();
-                let peer_label = peer.alias.clone();
-                let row_el = div()
-                    .id(("sidebar-peer", idx))
-                    .w_full()
-                    .h(px(chrome::sidebar_tool_height(&t)))
-                    .px(px(if compact { 4. } else { 8. }))
-                    .rounded(px(ui_style::CornerRadii::new(&t).control))
-                    .border_1()
-                    .border_color(rgba(0x00000000))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(ui_style::surface(&t, t.selected)))
-                    .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                    .drag_over::<FileDrag>(move |s, _, _, _| {
-                        s.bg(rgba((accent << 8) | 0x22))
-                            .border_color(rgba((accent << 8) | 0x88))
-                    })
-                    .drag_over::<ExternalPaths>(move |s, _, _, _| {
-                        s.bg(rgba((accent << 8) | 0x22))
-                            .border_color(rgba((accent << 8) | 0x88))
-                    })
-                    .on_drag_move(move |ev: &DragMoveEvent<FileDrag>, w, cx| {
-                        drag_destination::offer_transfer(ev, w, cx, drag_hint.clone(), 5, ev.bounds);
-                    })
-                    .child(icon)
-                    .when(!compact, |d| {
-                        d.child(
-                            target_name(&peer.alias, if peer.online { t.text } else { t.muted }),
-                        )
-                        .child(
-                            div()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(rgba(((if peer.protocol == ProtocolKind::FilesMateLan {
-                                    accent
-                                } else {
-                                    0xf59e0b
-                                }) << 8)
-                                    | 0x22))
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(dot_color))
-                                .child(badge),
-                        )
-                    })
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |s, event: &MouseDownEvent, window, cx| {
-                        s.open_devices_context(DevicesMenu::Target(source.clone()), event.position, window, cx);
-                        cx.stop_propagation();
-                    }))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.toggle_remote_sidebar_source(RemoteSource::FmLink { peer_id: peer_id.clone() }, cx);
-                        cx.stop_propagation();
-                    }))
-                    .on_drop(cx.listener(move |s, drag: &FileDrag, _, cx| {
-                            s.drop_files_to_endpoint(drag, drop_target.clone(), cx);
-                        cx.stop_propagation();
-                    }))
-                    .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                            let files = crate::external_drag::transfer_drop_paths(paths, cx);
-                            s.drop_to_endpoint(external_target.clone(), files, cx);
-                        cx.stop_propagation();
-                    }));
-                rows.push(
-                    semantic::element(
-                        row_el,
-                        62490 + idx as u64,
-                        1,
-                        fm_platform_windows::accessibility::Role::Button,
-                        peer_label,
-                        Some(semantic::Route::Button {
-                            key: "sidebar-peer",
-                            run: std::rc::Rc::new(move |s, cx| {
-                                s.toggle_remote_sidebar_source(RemoteSource::FmLink { peer_id: peer_id_sem.clone() }, cx);
-                            }),
-                        }),
-                        None,
-                        frame,
-                    )
+        let snapshot = &self.transfer_ui.snapshot;
+        for (index, peer) in snapshot.nearby_peers().enumerate() {
+            rows.push(self.render_transfer_target(Endpoint::device(peer), index, density, &t, frame, cx));
+        }
+        let prefs = self.preferences.read(cx);
+        let transfer = &prefs.prefs.transfer;
+        let servers: Vec<_> = transfer
+            .webdav_servers
+            .iter()
+            .map(Endpoint::dav)
+            .enumerate()
+            .chain(
+                transfer
+                    .sftp_servers
+                    .iter()
+                    .cloned()
+                    .map(Endpoint::Sftp)
+                    .enumerate(),
+            )
+            .collect();
+        for (index, server) in servers {
+            rows.push(self.render_transfer_target(server, index, density, &t, frame, cx));
+        }
+        if rows.is_empty() && density.sidebar_labels() {
+            let metrics = presentation::metrics(&t);
+            let message = if snapshot.scanning {
+                tr("正在搜索局域网设备…")
+            } else {
+                tr("暂无附近设备")
+            };
+            rows.push(
+                div()
+                    .px(px(metrics.padding))
+                    .py(px(2.))
+                    .truncate()
+                    .text_size(px(metrics.secondary))
+                    .text_color(rgb(t.muted))
+                    .child(message)
                     .into_any_element(),
-                );
-            }
-
-            // Saved WebDAV servers (click to browse in right drawer, drop batch of files to upload immediately!)
-            let webdavs = self.preferences.read(cx).prefs.transfer.webdav_servers.clone();
-            for (idx, srv) in webdavs.iter().enumerate() {
-                let sid = srv.id.clone();
-                let drop_target = super::Endpoint::dav(srv);
-                let external_target = drop_target.clone();
-                let drag_hint = format!(
-                    "{}{} (WebDAV)",
-                    l10n("上传到 ", "上傳到 ", "Upload to ", "アップロード先: "),
-                    srv.label
-                );
-                let selected = drawer_open
-                    && active_remote_source
-                        == Some(fm_transfer::RemoteSource::WebDav {
-                            server_id: srv.id.clone(),
-                        });
-                rows.push(
-                    div()
-                        .id(("sidebar-webdav", idx))
-                        .w_full()
-                        .on_mouse_down(MouseButton::Right, cx.listener({
-                            let source = RemoteSource::WebDav { server_id: srv.id.clone() };
-                            move |s, event: &MouseDownEvent, window, cx| {
-                                s.open_devices_context(DevicesMenu::Target(source.clone()), event.position, window, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .h(px(chrome::sidebar_tool_height(&t)))
-                        .px(px(if compact { 4. } else { 8. }))
-                        .rounded(px(ui_style::CornerRadii::new(&t).control))
-                        .border_1()
-                        .border_color(rgba(0x00000000))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .when(selected, |d| d.bg(ui_style::surface(&t, t.selected)))
-                        .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                        .drag_over::<FileDrag>(move |s, _, _, _| {
-                            s.bg(rgba((accent << 8) | 0x22))
-                                .border_color(rgba((accent << 8) | 0x88))
-                        })
-                        .drag_over::<ExternalPaths>(move |s, _, _, _| {
-                            s.bg(rgba((accent << 8) | 0x22))
-                                .border_color(rgba((accent << 8) | 0x88))
-                        })
-                        .on_drag_move(move |ev: &DragMoveEvent<FileDrag>, w, cx| {
-                            drag_destination::offer_transfer(ev, w, cx, drag_hint.clone(), 5, ev.bounds);
-                        })
-                        .child(ui_style::glyph(
-                            Glyph::Files,
-                            13.,
-                            accent,
-                        ))
-                        .when(!compact, |d| {
-                            d.child(
-                                target_name(&srv.label, t.text),
-                            )
-                            .child(
-                                div()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(rgba((accent << 8) | 0x20))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(accent))
-                                    .child("DAV"),
-                            )
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.toggle_remote_sidebar_source(RemoteSource::WebDav { server_id: sid.clone() }, cx);
-                            cx.stop_propagation();
-                        }))
-                        .on_drop(cx.listener(move |s, drag: &FileDrag, _, cx| {
-                            s.drop_files_to_endpoint(drag, drop_target.clone(), cx);
-                            cx.stop_propagation();
-                        }))
-                        .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                            let files = crate::external_drag::transfer_drop_paths(paths, cx);
-                            s.drop_to_endpoint(external_target.clone(), files, cx);
-                            cx.stop_propagation();
-                        }))
-                        .into_any_element(),
-                );
-            }
-
-            // Saved SFTP servers (click to browse in right drawer, drop batch of files to upload immediately!)
-            let sftps = self.preferences.read(cx).prefs.transfer.sftp_servers.clone();
-            for (idx, srv) in sftps.iter().enumerate() {
-                let sid = srv.id.clone();
-                let drop_target = super::Endpoint::Sftp(srv.clone());
-                let external_target = drop_target.clone();
-                let drag_hint = format!(
-                    "{}{} (SFTP)",
-                    l10n("上传到 ", "上傳到 ", "Upload to ", "アップロード先: "),
-                    srv.label
-                );
-                let selected = drawer_open
-                    && active_remote_source
-                        == Some(fm_transfer::RemoteSource::Sftp {
-                            server_id: srv.id.clone(),
-                        });
-                rows.push(
-                    div()
-                        .id(("sidebar-sftp", idx))
-                        .w_full()
-                        .on_mouse_down(MouseButton::Right, cx.listener({
-                            let source = RemoteSource::Sftp { server_id: srv.id.clone() };
-                            move |s, event: &MouseDownEvent, window, cx| {
-                                s.open_devices_context(DevicesMenu::Target(source.clone()), event.position, window, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .h(px(chrome::sidebar_tool_height(&t)))
-                        .px(px(if compact { 4. } else { 8. }))
-                        .rounded(px(ui_style::CornerRadii::new(&t).control))
-                        .border_1()
-                        .border_color(rgba(0x00000000))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .when(selected, |d| d.bg(ui_style::surface(&t, t.selected)))
-                        .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                        .drag_over::<FileDrag>(move |s, _, _, _| {
-                            s.bg(rgba((accent << 8) | 0x22))
-                                .border_color(rgba((accent << 8) | 0x88))
-                        })
-                        .drag_over::<ExternalPaths>(move |s, _, _, _| {
-                            s.bg(rgba((accent << 8) | 0x22))
-                                .border_color(rgba((accent << 8) | 0x88))
-                        })
-                        .on_drag_move(move |ev: &DragMoveEvent<FileDrag>, w, cx| {
-                            drag_destination::offer_transfer(ev, w, cx, drag_hint.clone(), 5, ev.bounds);
-                        })
-                        .child(ui_style::glyph(
-                            Glyph::Files,
-                            13.,
-                            accent,
-                        ))
-                        .when(!compact, |d| {
-                            d.child(
-                                target_name(&srv.label, t.text),
-                            )
-                            .child(
-                                div()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(rgba((accent << 8) | 0x20))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(accent))
-                                    .child("SFTP"),
-                            )
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.toggle_remote_sidebar_source(RemoteSource::Sftp { server_id: sid.clone() }, cx);
-                            cx.stop_propagation();
-                        }))
-                        .on_drop(cx.listener(move |s, drag: &FileDrag, _, cx| {
-                            s.drop_files_to_endpoint(drag, drop_target.clone(), cx);
-                            cx.stop_propagation();
-                        }))
-                        .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                            let files = crate::external_drag::transfer_drop_paths(paths, cx);
-                            s.drop_to_endpoint(external_target.clone(), files, cx);
-                            cx.stop_propagation();
-                        }))
-                        .into_any_element(),
-                );
-            }
-
-            if !compact && snapshot.nearby_peers().next().is_none() && webdavs.is_empty() && sftps.is_empty() {
-                rows.push(
-                    div()
-                        .px(px(10.))
-                        .py(px(2.))
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(rgb(t.muted))
-                        .child(if scanning {
-                            l10n("正在搜索局域网设备...", "正在搜尋區域網路裝置...", "Scanning LAN...", "LAN を検索中...")
-                        } else {
-                            l10n("暂无附近设备", "暫無附近裝置", "No nearby devices", "周辺デバイスなし")
-                        })
-                        .into_any_element(),
-                );
-            }
-
-            // "快传" entry — click opens floating Transfer Hub; drag-and-drop immediately sends to default target or opens Hub!
-            let qs_label = fm_settings::localization::tr("快传");
-            let qs_btn = div()
-                .id("sidebar-devices-quick-send")
-                .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
-                    s.open_devices_context(DevicesMenu::QuickSend, event.position, window, cx);
-                    cx.stop_propagation();
-                }))
-                .w_full()
-                .h(px(chrome::sidebar_tool_height(&t)))
-                .px(px(if compact { 4. } else { 8. }))
-                .rounded(px(ui_style::CornerRadii::new(&t).control))
-                .border_1()
-                .border_color(rgba(0x00000000))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                .drag_over::<FileDrag>(move |s, _, _, _| {
-                    s.bg(rgba((accent << 8) | 0x22))
-                        .border_color(rgba((accent << 8) | 0x88))
-                })
-                .drag_over::<ExternalPaths>(move |s, _, _, _| {
-                    s.bg(rgba((accent << 8) | 0x22))
-                        .border_color(rgba((accent << 8) | 0x88))
-                })
-                .on_drag_move(move |ev: &DragMoveEvent<FileDrag>, w, cx| {
-                    drag_destination::offer_transfer(
-                        ev,
-                        w,
-                        cx,
-                        l10n("快速传送到默认设备", "快速傳送到預設裝置", "Quick send to default", "既定デバイスへ送信").into(),
-                        5,
-                        ev.bounds,
-                    );
-                })
-                .child(ui_style::glyph(Glyph::Share, 12.5, t.accent))
-                .when(!compact, |d| {
-                    d.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(t.font_size - 0.5))
-                            .text_color(rgb(t.text))
-                            .child(qs_label),
-                    )
-                })
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.open_quick_send_for_selection(cx);
-                    cx.stop_propagation();
-                }))
-                .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
-                    s.quick_drop_selection(drag, cx);
-                    cx.stop_propagation();
-                }))
-                .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                    s.quick_drop_paths_to_default_or_hub(crate::external_drag::transfer_drop_paths(paths, cx), cx);
-                    cx.stop_propagation();
-                }));
-            rows.push(
-                semantic::element(
-                    qs_btn,
-                    62480,
-                    1,
-                    fm_platform_windows::accessibility::Role::Button,
-                    qs_label,
-                    Some(semantic::Route::Button {
-                        key: "sidebar-quick-send",
-                        run: std::rc::Rc::new(|s, cx| s.open_quick_send_for_selection(cx)),
-                    }),
-                    None,
-                    frame,
-                )
-                .into_any_element(),
-            );
-
-            let drawer_label = l10n("远端文件抽屉", "遠端檔案抽屜", "Remote Drawer", "リモートドロワー");
-            let drawer_btn = div()
-                .id("sidebar-devices-remote-drawer")
-                .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
-                    s.open_devices_context(DevicesMenu::RemoteDrawer, event.position, window, cx);
-                    cx.stop_propagation();
-                }))
-                .w_full()
-                .h(px(chrome::sidebar_tool_height(&t)))
-                .px(px(if compact { 4. } else { 8. }))
-                .rounded(px(ui_style::CornerRadii::new(&t).control))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .when(drawer_open, |d| d.bg(ui_style::surface(&t, t.selected)))
-                .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                .child(ui_style::glyph(
-                    Glyph::OpenPane,
-                    12.5,
-                    if drawer_open { t.accent } else { t.muted },
-                ))
-                .when(!compact, |d| {
-                    d.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(t.font_size - 0.5))
-                            .text_color(rgb(t.text))
-                            .child(drawer_label),
-                    )
-                })
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.toggle_remote_drawer_launcher(cx);
-                    cx.stop_propagation();
-                }));
-            rows.push(
-                semantic::element(
-                    drawer_btn,
-                    62482,
-                    1,
-                    fm_platform_windows::accessibility::Role::Button,
-                    drawer_label,
-                    Some(semantic::Route::Button {
-                        key: "sidebar-remote-drawer",
-                        run: std::rc::Rc::new(|s, cx| s.toggle_remote_drawer_launcher(cx)),
-                    }),
-                    None,
-                    frame,
-                )
-                .into_any_element(),
-            );
-
-            // "扫码网页收发" entry — drag-and-drop directly starts/updates live QR Web Drop for phone download!
-            let qr_label = fm_settings::localization::tr("扫码网页收发");
-            let qr_btn = div()
-                .id("sidebar-devices-web-drop")
-                .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
-                    s.open_devices_context(DevicesMenu::QrDrop, event.position, window, cx);
-                    cx.stop_propagation();
-                }))
-                .w_full()
-                .h(px(chrome::sidebar_tool_height(&t)))
-                .px(px(if compact { 4. } else { 8. }))
-                .rounded(px(ui_style::CornerRadii::new(&t).control))
-                .border_1()
-                .border_color(rgba(0x00000000))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                .drag_over::<FileDrag>(move |s, _, _, _| {
-                    s.bg(rgba((accent << 8) | 0x22))
-                        .border_color(rgba((accent << 8) | 0x88))
-                })
-                .drag_over::<ExternalPaths>(move |s, _, _, _| {
-                    s.bg(rgba((accent << 8) | 0x22))
-                        .border_color(rgba((accent << 8) | 0x88))
-                })
-                .on_drag_move(move |ev: &DragMoveEvent<FileDrag>, w, cx| {
-                    drag_destination::offer_transfer(
-                        ev,
-                        w,
-                        cx,
-                        l10n("生成二维码发给手机", "產生 QR Code 傳給手機", "Share via QR Drop", "QR でスマホへ共有").into(),
-                        5,
-                        ev.bounds,
-                    );
-                })
-                .child(ui_style::glyph(Glyph::QrCode, 12.5, t.muted))
-                .when(!compact, |d| {
-                    d.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(t.font_size - 0.5))
-                            .text_color(rgb(t.text))
-                            .child(qr_label),
-                    )
-                })
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.start_web_drop_for_selection(cx);
-                    cx.stop_propagation();
-                }))
-                .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
-                    s.prepare_transfer(
-                        Ok(Some(super::TransferSource::drag(drag))), cx, Self::start_web_drop_with_paths,
-                    );
-                    cx.stop_propagation();
-                }))
-                .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                    s.start_web_drop_with_paths(crate::external_drag::transfer_drop_paths(paths, cx), cx);
-                    cx.stop_propagation();
-                }));
-            rows.push(
-                semantic::element(
-                    qr_btn,
-                    62481,
-                    1,
-                    fm_platform_windows::accessibility::Role::Button,
-                    qr_label,
-                    Some(semantic::Route::Button {
-                        key: "sidebar-web-drop",
-                        run: std::rc::Rc::new(|s, cx| s.start_web_drop_for_selection(cx)),
-                    }),
-                    None,
-                    frame,
-                )
-                .into_any_element(),
             );
         }
 
-        chrome::sidebar_group(heading_row, rows, false, &t).into_any_element()
+        rows.push(
+            Link {
+                node: 62480,
+                key: "sidebar-quick-send",
+                label: tr("快传").into(),
+                glyph: Glyph::QuickSend,
+                selected: false,
+                menu: DevicesMenu::QuickSend,
+                run: Rc::new(|s, cx| s.open_quick_send_for_selection(cx)),
+            }
+            .render(self, density, &t, frame, cx, |row, cx| {
+                quick_drop(row, t.accent, 5, cx)
+            }),
+        );
+        rows.push(
+            Link {
+                node: 62482,
+                key: "sidebar-remote-drawer",
+                label: tr("远端文件抽屉").into(),
+                glyph: Glyph::RemoteDrawer,
+                selected: self.transfer_ui.remote_drawer.open,
+                menu: DevicesMenu::RemoteDrawer,
+                run: Rc::new(|s, cx| s.toggle_remote_drawer_launcher(cx)),
+            }
+            .render(self, density, &t, frame, cx, |row, _| row),
+        );
+        rows.push(
+            Link {
+                node: 62481,
+                key: "sidebar-web-drop",
+                label: tr("扫码网页收发").into(),
+                glyph: Glyph::QrCode,
+                selected: false,
+                menu: DevicesMenu::QrDrop,
+                run: Rc::new(|s, cx| s.start_web_drop_for_selection(cx)),
+            }
+            .render(self, density, &t, frame, cx, |row, cx| {
+                drop_feedback(row, t.accent, tr("生成二维码发给手机").into(), 5)
+                    .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
+                        s.prepare_transfer(
+                            Ok(Some(super::TransferSource::drag(drag))),
+                            cx,
+                            Self::start_web_drop_with_paths,
+                        );
+                        cx.stop_propagation();
+                    }))
+                    .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
+                        s.start_web_drop_with_paths(
+                            crate::external_drag::transfer_drop_paths(paths, cx),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }))
+            }),
+        );
+
+        chrome::sidebar_group(heading, rows, false, &t).into_any_element()
     }
 }

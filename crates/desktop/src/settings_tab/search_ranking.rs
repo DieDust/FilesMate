@@ -13,9 +13,9 @@ const ROW_ACTIONS: u64 = 876_310;
 
 fn face(kind: &str) -> (SharedString, Glyph) {
     let (label, glyph) = match kind {
-        REGISTERED_APPS => (tr("已注册应用"), Glyph::View),
-        "application" => (tr("应用文件（exe/com）"), Glyph::View),
-        "shortcut" => (tr("快捷方式"), Glyph::Link),
+        REGISTERED_APPS => (tr("已注册应用"), Glyph::Applications),
+        "application" => (tr("应用文件（exe/com）"), Glyph::Application),
+        "shortcut" => (tr("快捷方式"), Glyph::Shortcut),
         "document" => (tr("文档"), Glyph::Document),
         "folder" => (tr("文件夹"), Glyph::Folder),
         "image" => (tr("图片"), Glyph::Picture),

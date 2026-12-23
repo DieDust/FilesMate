@@ -2046,7 +2046,7 @@ impl TransferHubView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(ui_style::glyph(Glyph::Share, 20., t.accent)),
+                        .child(ui_style::glyph(Glyph::QuickSend, 20., t.accent)),
                 )
                 .child(
                     div()
@@ -2875,11 +2875,7 @@ impl TransferHubView {
             let is_checked = self.selected_targets.iter().any(|t| t.key() == key);
             let is_default = default_key.as_deref() == Some(key.as_str());
             let is_fm = peer.protocol == ProtocolKind::FilesMateLan;
-            let tint = if is_fm {
-                0x10b981
-            } else {
-                0xf59e0b
-            };
+            let tint = t.accent;
             let key_toggle = Endpoint::device(peer);
             let key_def = key.clone();
             let pid_browse = peer.id.clone();
@@ -2941,7 +2937,7 @@ impl TransferHubView {
                                 v.open_peer_in_main_drawer(pid_browse.clone(), cx);
                                 cx.stop_propagation();
                             }))
-                            .child(ui_style::glyph(Glyph::OpenPane, 13., t.accent))
+                            .child(ui_style::glyph(Glyph::RemoteDrawer, 13., t.accent))
                             .into_any_element()
                     }),
                     None,
@@ -2968,8 +2964,8 @@ impl TransferHubView {
                     is_checked,
                     is_default,
                     true,
-                    Glyph::Files,
-                    0x3b82f6,
+                    Glyph::WebDav,
+                    t.accent,
                     srv.label.clone(),
                     "WebDAV",
                     srv.url.clone(),
@@ -3046,7 +3042,7 @@ impl TransferHubView {
                                         v.open_webdav_in_main_drawer(sid_browse.clone(), cx);
                                         cx.stop_propagation();
                                     }))
-                                    .child(ui_style::glyph(Glyph::OpenPane, 12.5, 0x3b82f6)),
+                                    .child(ui_style::glyph(Glyph::RemoteDrawer, 12.5, t.accent)),
                             )
                             .into_any_element(),
                     ),
@@ -3098,8 +3094,8 @@ impl TransferHubView {
                     is_checked,
                     is_default,
                     true,
-                    Glyph::Files,
-                    0x8b5cf6,
+                    Glyph::Sftp,
+                    t.accent,
                     srv.label.clone(),
                     "SFTP",
                     format!("{}@{}:{}", srv.username, srv.host, srv.port),
@@ -3176,7 +3172,7 @@ impl TransferHubView {
                                         v.open_sftp_in_main_drawer(sid_browse.clone(), cx);
                                         cx.stop_propagation();
                                     }))
-                                    .child(ui_style::glyph(Glyph::OpenPane, 12.5, 0x8b5cf6)),
+                                    .child(ui_style::glyph(Glyph::RemoteDrawer, 12.5, t.accent)),
                             )
                             .into_any_element(),
                     ),

@@ -38,7 +38,7 @@ fn toggle_more(cx: &mut App) {
 
 fn scene_glyph(scene: VisualScene) -> Glyph {
     match scene {
-        VisualScene::SpaceMap => Glyph::View,
+        VisualScene::SpaceMap => Glyph::SpaceMap,
         VisualScene::AiMcp => Glyph::Share,
         VisualScene::Git => Glyph::Files,
         VisualScene::Updates => Glyph::Refresh,
@@ -330,7 +330,7 @@ pub(crate) fn render_visual_scene(scene: VisualScene, t: &ThemeSnapshot) -> Div 
                                 .flex()
                                 .gap(px(5.))
                                 .children([
-                                    (Glyph::View, tr("whats_new.art.mcp_cap_space")),
+                                    (Glyph::SpaceMap, tr("whats_new.art.mcp_cap_space")),
                                     (Glyph::Search, tr("whats_new.art.mcp_cap_dup")),
                                     (Glyph::Files, tr("whats_new.art.mcp_cap_org")),
                                     (Glyph::Info, tr("只读")),

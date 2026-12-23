@@ -386,6 +386,15 @@ impl Browser {
         let folder_name_click = open_preferences.mode(true) == fm_contracts::item_interaction::ItemOpeningMode::NameClick;
         let file_name_click = open_preferences.mode(false) == fm_contracts::item_interaction::ItemOpeningMode::NameClick;
         let has_source = rd.source.is_some();
+        let source_icon = match rd.source.as_ref() {
+            Some(fm_transfer::RemoteSource::WebDav { .. }) => Glyph::WebDav,
+            Some(fm_transfer::RemoteSource::Sftp { .. }) => Glyph::Sftp,
+            Some(fm_transfer::RemoteSource::FmLink { peer_id }) => self.transfer_ui.snapshot.peers.iter()
+                .find(|peer| &peer.id == peer_id)
+                .map(|peer| super::device_glyph(peer.device_kind, peer.protocol))
+                .unwrap_or(Glyph::DesktopPc),
+            None => Glyph::RemoteDrawer,
+        };
         let active_root_label = roots
             .iter()
             .find(|r| r.id == current_root_id)
@@ -590,7 +599,7 @@ impl Browser {
                                     .into()
                                 })
                                 .child(ui_style::glyph(
-                                    Glyph::DesktopPc,
+                                    source_icon,
                                     13.,
                                     if remote_active { t.accent } else { t.muted },
                                 ).w(px(13.)))
@@ -1304,8 +1313,9 @@ impl Browser {
                             let icon = match root.kind {
                                 RemoteRootKind::Inbox => Glyph::Download,
                                 RemoteRootKind::ActiveFolder => Glyph::Open,
-                                RemoteRootKind::Drive => Glyph::DesktopPc,
-                                RemoteRootKind::WebDav | RemoteRootKind::Sftp => Glyph::Files,
+                                RemoteRootKind::Drive => Glyph::Drive,
+                                RemoteRootKind::WebDav => Glyph::WebDav,
+                                RemoteRootKind::Sftp => Glyph::Sftp,
                                 RemoteRootKind::Folder => Glyph::Folder,
                             };
                             div()
@@ -1664,7 +1674,7 @@ impl Browser {
                         s.open_remote_peer(pid.clone(), cx);
                         cx.stop_propagation();
                     }))
-                    .child(ui_style::glyph(Glyph::DesktopPc, 14., t.accent))
+                    .child(ui_style::glyph(super::device_glyph(peer.device_kind, peer.protocol), 16., t.text))
                     .child(
                         div()
                             .flex_1()
@@ -1705,7 +1715,7 @@ impl Browser {
                         s.open_remote_webdav(sid.clone(), cx);
                         cx.stop_propagation();
                     }))
-                    .child(ui_style::glyph(Glyph::Files, 14., t.accent))
+                    .child(ui_style::glyph(Glyph::WebDav, 16., t.text))
                     .child(
                         div()
                             .flex_1()
@@ -1740,7 +1750,7 @@ impl Browser {
                         s.open_remote_sftp(sid.clone(), cx);
                         cx.stop_propagation();
                     }))
-                    .child(ui_style::glyph(Glyph::Files, 14., t.accent))
+                    .child(ui_style::glyph(Glyph::Sftp, 16., t.text))
                     .child(
                         div()
                             .flex_1()
@@ -1772,7 +1782,7 @@ impl Browser {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(ui_style::glyph(Glyph::OpenPane, 19., t.accent)),
+                    .child(ui_style::glyph(Glyph::RemoteDrawer, 19., t.accent)),
             )
             .child(
                 div()
@@ -1799,7 +1809,7 @@ impl Browser {
                         chrome::action_with_emphasis(
                             "drawer-launch-hub",
                             fm_settings::localization::tr("打开快传添加设备"),
-                            Glyph::Share.into(),
+                            Glyph::QuickSend.into(),
                             true,
                             true,
                             false,
@@ -1815,7 +1825,7 @@ impl Browser {
                         chrome::action(
                             "drawer-launch-srv",
                             fm_settings::localization::tr("连接 WebDAV / SFTP"),
-                            Glyph::Files.into(),
+                            Glyph::Server.into(),
                             true,
                             true,
                             false,

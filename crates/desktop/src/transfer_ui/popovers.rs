@@ -330,7 +330,7 @@ impl Browser {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .child(ui_style::glyph(Glyph::Share, 15., t.accent))
+                                    .child(ui_style::glyph(Glyph::QuickSend, 15., t.accent))
                                     .child(
                                         div()
                                             .text_size(px(14.))
@@ -545,7 +545,7 @@ impl Browser {
                                                 s.open_add_server_modal(ServerModalKind::WebDav, cx);
                                                 cx.stop_propagation();
                                             }))
-                                            .child(ui_style::glyph(Glyph::Files, 13., 0x3b82f6))
+                                            .child(ui_style::glyph(Glyph::Server, 13., t.accent))
                                             .child(l10n("WebDAV / SFTP", "WebDAV / SFTP", "WebDAV / SFTP", "WebDAV / SFTP")),
                                     ),
                             ),
