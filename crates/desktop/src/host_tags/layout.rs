@@ -1,5 +1,10 @@
 use super::metadata::{Scope, Snapshot, Tag};
 
+pub(super) const COLOR_SIZE: f32 = 26.;
+pub(super) const COLOR_GAP: f32 = 6.;
+pub(super) const COLOR_ROW_WIDTH: f32 =
+    COLORS.len() as f32 * COLOR_SIZE + COLORS.len().saturating_sub(1) as f32 * COLOR_GAP;
+
 pub(super) const COLORS: [(u32, &str); 5] = [
     (0xe95750, "红色"), (0x50ae91, "绿色"), (0x4b89d5, "蓝色"),
     (0xa575d5, "紫色"), (0xd99932, "橙色"),

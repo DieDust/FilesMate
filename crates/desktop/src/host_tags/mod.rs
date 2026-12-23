@@ -443,7 +443,9 @@ impl Browser {
             }
             if !c.busy() {
                 if let Some(action) = self.tags.mutation.take() {
-                    self.tags.notice = fm_settings::localization::tr("标签已保存").into();
+                    self.tags.notice = fm_settings::localization::tr(
+                        if action == "type" { "已保存" } else { "标签已保存" }
+                    ).into();
                     definition_saved = action == "definition";
                     type_saved = action == "type";
                     if action == "reorder" { self.tags.preview_order = None; }
@@ -599,6 +601,7 @@ impl Browser {
     fn edit_tag_definition(&mut self, id: i64, cx: &mut Context<Self>) {
         if !self.tags.ready() || !self.tag_capture_current(cx) || matches!(self.tags.mode, Mode::Closed | Mode::Results(_)) { return; }
         let Some(tag) = self.tags.catalog.as_ref().and_then(|c|c.tags.iter().find(|t|t.id==id)).cloned() else { return; };
+        self.tags.notice.clear();
         self.tags.type_editor = None;
         self.tags.show_definition = true;
         self.tags.definition_type = self.tags.catalog.as_ref().and_then(|c| c.tag_type(id));
@@ -619,6 +622,7 @@ impl Browser {
         // The Settings form can open during a catalog refresh. Saving still
         // waits for the controller's accepted catalog and current context.
         if !self.tags.ready() && !(id.is_none() && self.can_start_settings_tag_form()) { return; }
+        self.tags.notice.clear();
         self.tags.type_editor = None;
         self.tags.batch = None;
         self.tags.definition_type = id;
@@ -684,6 +688,7 @@ impl Browser {
                 cx.notify();
             }
         }).detach();
+        self.tags.notice.clear();
         self.tags.show_definition = false;
         self.tags.type_editor = Some(TypeEditor { id, icon, page: 0, query });
         self.replace_tag_input(definition_buffer(title), cx);
@@ -708,6 +713,9 @@ impl Browser {
         self.queue_tag_catalog_edit(command, "type", cx);
     }
     fn close_catalog_form(&mut self, cx: &mut Context<Self>) {
+        if self.tags.mutation.is_none() {
+            self.tags.notice.clear();
+        }
         self.tags.type_editor = None;
         self.tags.show_definition = false;
         self.tags.editing = None;

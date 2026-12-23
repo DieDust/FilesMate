@@ -260,7 +260,7 @@ impl Browser {
         let cancel = tr("取消");
         let fields = self.settings_management_flow(available, [
             (180., self.tag_input(frame, cx)),
-            (5. * 24. + 4. * 6., self.render_tag_colors(frame, cx).w_full().min_w_0().into_any_element()),
+            (layout::COLOR_ROW_WIDTH, self.render_tag_colors(frame, cx).w_full().min_w_0().into_any_element()),
             (self.settings_management_button_width(save, Action::Primary, window, cx),
                 self.settings_management_button(70202, save, Action::Primary, self.tags.ready(),
                     |host, cx| host.save_tag_definition(cx), cx)),

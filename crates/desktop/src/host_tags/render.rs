@@ -34,12 +34,12 @@ impl Browser {
         let theme = self.theme.read(cx).clone();
         let ready = self.tags.ready();
         let colors = layout::COLORS;
-        div().flex().flex_wrap().items_center().gap(px(6.)).children(colors.into_iter().enumerate().map(|(i,(color,label))| {
+        div().flex().flex_wrap().items_center().gap(px(layout::COLOR_GAP)).children(colors.into_iter().enumerate().map(|(i,(color,label))| {
             let node = 70210+i as u64;
             let focus = self.semantic_focus(node,cx);
             let key_focus = focus.clone();
             let active = self.tags.color == color;
-            let hit = div().id(("tag-color",node)).size(px(26.)).flex().items_center().justify_center()
+            let hit = div().id(("tag-color",node)).size(px(layout::COLOR_SIZE)).flex().items_center().justify_center()
                 .rounded_full().border_1()
                 .border_color(if active { rgb(theme.focus) } else { rgba((theme.border << 8) | 0x70) })
                 .bg(if active { rgba((color << 8) | 0x20) } else { rgba(0) })
