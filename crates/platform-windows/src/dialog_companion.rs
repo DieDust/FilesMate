@@ -2,6 +2,9 @@
 //! Uses SetWinEventHook (WINEVENT_OUTOFCONTEXT) and a top-level `#32770` fallback scan
 //! so modern Windows 11 asynchronous COM dialogs (Chrome, Edge, Office, Notepad, WinForms, Electron)
 //! are detected reliably, and uses standard Win32 control messages (WM_SETTEXT + IDOK) to jump or hand off paths.
+#[path = "dialog_companion/browse_tree.rs"]
+mod browse_tree;
+
 use std::{
     collections::{HashMap, HashSet},
     ffi::{OsString, c_void},
@@ -451,19 +454,20 @@ fn token_integrity_rid(process_handle: *mut c_void) -> Option<u32> {
     if unsafe { OpenProcessToken(process_handle, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
         return None;
     }
-    let mut buf = [0u8; 256];
+    // TOKEN_MANDATORY_LABEL begins with a pointer and its SID contains DWORDs.
+    let mut buf = [0usize; 256 / size_of::<usize>()];
     let mut ret_len = 0u32;
     let ok = unsafe {
         GetTokenInformation(
             token,
             TOKEN_INTEGRITY_LEVEL,
             buf.as_mut_ptr() as *mut c_void,
-            buf.len() as u32,
+            size_of_val(&buf) as u32,
             &mut ret_len,
         )
     };
     unsafe { CloseHandle(token) };
-    if ok == 0 {
+    if ok == 0 || (ret_len as usize) < size_of::<TokenMandatoryLabel>() {
         return None;
     }
     let label = unsafe { &*(buf.as_ptr() as *const TokenMandatoryLabel) };
@@ -712,7 +716,6 @@ fn dialog_kind(title: &str, ok: &str, browse_tree: bool, label: &str, plain_edit
 struct ChildProbe {
     has_dui: bool,
     has_shell_view: bool,
-    has_browse_tree: bool,
     has_filename_input: bool,
     has_ok_button: bool,
     ok_button_text: String,
@@ -725,7 +728,6 @@ unsafe extern "system" fn probe_children(child: HWND, lparam: LPARAM) -> BOOL {
     match class.as_str() {
         "DUIViewWndClassName" | "DirectUIHWND" => probe.has_dui = true,
         "SHELLDLL_DefView" => probe.has_shell_view = true,
-        "SHBrowseForFolder ShellNameSpace Control" => probe.has_browse_tree = true,
         "ComboBoxEx32" | "Edit" => {
             if unsafe { IsWindowVisible(child) }.as_bool() {
                 probe.has_filename_input = true;
@@ -801,7 +803,7 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
     let is_file_dialog = (probe.has_dui || probe.has_shell_view)
         && probe.has_filename_input
         && probe.has_ok_button;
-    let is_browse_dialog = probe.has_browse_tree && probe.has_ok_button;
+    let is_browse_dialog = probe.has_ok_button && browse_tree::tree(hwnd).is_some();
     if !is_file_dialog && !is_browse_dialog {
         return None;
     }
@@ -824,7 +826,7 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
     let plain_edit = probe.has_dui && child(IDC_EDIT_FILENAME, "Edit").is_some();
     let filename_combo = child(IDC_COMBO_FILENAME, "ComboBoxEx32").is_some()
         || child(IDC_COMBO_FILENAME, "ComboBox").is_some();
-    let kind = dialog_kind(&title, &probe.ok_button_text, probe.has_browse_tree, &label, plain_edit, filename_combo);
+    let kind = dialog_kind(&title, &probe.ok_button_text, is_browse_dialog, &label, plain_edit, filename_combo);
     let initial_filename = find_filename_edit(hwnd)
         .and_then(control_text_timeout)
         .map(|s| s.trim().to_owned())
@@ -1503,6 +1505,9 @@ pub fn navigate_dialog(raw_hwnd: isize, folder: &Path, preserve_filename: bool) 
     if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
         return Err("目标系统对话框已关闭".into());
     }
+    if let Some(tree) = browse_tree::tree(dialog) {
+        return browse_tree::select(dialog, tree, folder, false);
+    }
     let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
     let previous = if preserve_filename {
         control_text_timeout(edit).filter(|s| !s.trim().is_empty())
@@ -1606,6 +1611,11 @@ pub fn submit_path_to_dialog(raw_hwnd: isize, path: &Path) -> Result<(), String>
     let dialog = HWND(raw_hwnd as *mut _);
     if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
         return Err("目标系统对话框已关闭".into());
+    }
+    if let Some(tree) = browse_tree::tree(dialog) {
+        browse_tree::select(dialog, tree, path, true)?;
+        schedule_uncloak_if_still_open(raw_hwnd);
+        return Ok(());
     }
     let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
     // Sending the current folder as text makes the shell navigate to itself.

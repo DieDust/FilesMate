@@ -660,14 +660,17 @@ struct CompanionBarView {
 impl CompanionBarView {
     fn jump_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         let hwnd = self.dialog.hwnd;
+        let pid = self.dialog.pid;
         let preserve_name = self.dialog.kind == ExternalDialogKind::Save;
         let task = cx.background_executor().spawn(async move {
+            if !win_companion::is_dialog_from_process(hwnd, pid) { return Ok(()); }
             win_companion::navigate_dialog(hwnd, &folder, preserve_name)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.feedback = result.err();
+                if this.dialog.hwnd != hwnd || this.dialog.pid != pid { return; }
+                this.feedback = result.err().map(|message| fm_settings::localization::placeholder(&message));
                 cx.notify();
             });
         })

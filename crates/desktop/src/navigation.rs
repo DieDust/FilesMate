@@ -1228,6 +1228,7 @@ impl Browser {
         let active_path = self.is_primary.then(|| fm_contracts::path_key(&self.tabs[self.active].session.directory));
         let grid = !compact && self.preferences.read(cx).prefs.workspace.pinned_grid;
         let columns = pin_grid_columns(sidebar_width, t.details_font_size);
+        let surface = fm_settings::bookmarks::Surface::Sidebar;
         let make_row = || div().w_full().min_w_0().flex().flex_none().gap(px(PIN_GRID_GAP));
         let mut grid_row = make_row();
         for (index, pin) in pins.iter().enumerate() {
@@ -1326,7 +1327,6 @@ impl Browser {
                         move|d,p|d.top(px(crate::navigation_drop::pin_motion_offset(shift,pitch,p)))).into_any_element()
                 }else{item.into_any_element()}
             }else{item.into_any_element()};
-            let surface = fm_settings::bookmarks::Surface::Sidebar;
             let slot = self.reference_drop_slot(surface, Some(id), cx);
             let item = self.reference_drop_item(surface, Some(id), item, cx);
             if grid {
@@ -1337,6 +1337,14 @@ impl Browser {
                     for _ in used..columns {
                         grid_row = grid_row.child(div().flex_1().min_w_0());
                     }
+                    // Use the tiles' bottom padding for the final insertion line.
+                    // It must not move the next group or intercept ordinary clicks.
+                    if index + 1 == pins.len() && cx.has_active_drag() {
+                        grid_row = grid_row.relative().child(
+                            div().absolute().left_0().right_0().bottom_0()
+                                .child(self.reference_drop_slot(surface, None, cx)),
+                        );
+                    }
                     list = list.child(grid_row);
                     grid_row = make_row();
                 }
@@ -1345,9 +1353,13 @@ impl Browser {
             }
         }
 
-        list=list.child(self.reference_drop_item(fm_settings::bookmarks::Surface::Sidebar,None,
-            div().w_full().min_h(px(t.font_size*1.8)).text_color(rgb(t.muted)).text_size(px(t.details_font_size))
-                .into_any_element(),cx));
+        if pins.is_empty() {
+            // Keep a usable target for dropping the first folder.
+            let empty = div().w_full().min_h(px(t.font_size * 1.8)).into_any_element();
+            list = list.child(self.reference_drop_item(surface, None, empty, cx));
+        } else if !grid {
+            list = list.child(self.reference_drop_slot(surface, None, cx));
+        }
         if self.selected_pin.is_some() && !self.is_primary {
             list = list.child(
                 div()
