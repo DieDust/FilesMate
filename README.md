@@ -12,6 +12,11 @@
   <a href="#download-and-build">Build</a>
 </p>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en-US/advanced-tabs-dark.png">
+  <img src="docs/screenshots/en-US/advanced-tabs.png" width="100%" alt="Projects and Library pinned in separate panes, with WebDAV and SFTP servers in the sidebar">
+</picture>
+
 <table align="center">
   <tr>
     <td width="340" align="center" valign="top"><strong><a href="#folder-tabs-and-split-panes">Tabs &amp; panes</a></strong><br>Keep tabs in up to three panes</td>
@@ -25,7 +30,7 @@
   </tr>
   <tr>
     <td width="340" align="center" valign="top"><strong><a href="#menus-bookmarks-and-tags">Menus &amp; tags</a></strong><br>Arrange tools and tag files</td>
-    <td width="340" align="center" valign="top"><strong><a href="#skins">Built-in skins</a></strong><br>Four skins in light and dark</td>
+    <td width="340" align="center" valign="top"><strong><a href="#skins">Built-in skins</a></strong><br>Six skins in light and dark</td>
     <td width="340" align="center" valign="top"><strong><a href="#settings-and-migration">Settings &amp; backup</a></strong><br>Move your setup to a new PC</td>
   </tr>
   <tr>
@@ -34,11 +39,6 @@
     <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git tools</a></strong><br>Review diffs and stage files</td>
   </tr>
 </table>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en-US/advanced-tabs-dark.png">
-  <img src="docs/screenshots/en-US/advanced-tabs.png" width="100%" alt="Projects and Library side by side, each with its own pinned folder tab">
-</picture>
 
 ## Folder tabs and split panes
 
@@ -265,6 +265,10 @@ Paste a remote file path into the remote address bar and press Enter to download
 - **Remote paths.** Right-click the address bar to copy or edit a path, or choose **Paste and go**. Narrow panes shorten the middle of long paths on screen. Copy still gives you the full path.
 
 ## Menus, bookmarks, and tags
+
+Windows extensions show their own icons in the context menu. If an extension has no icon, FilesMate uses its default menu icon.
+
+<a href="docs/screenshots/en-US/menu-details.png"><img src="docs/screenshots/en-US/menu-details.png" alt="Sidebar shortcuts, file context menu, thumbnail options and system tray menu" width="100%"></a>
 
 <table>
 <tr>

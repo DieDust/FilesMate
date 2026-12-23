@@ -12,6 +12,11 @@
   <a href="#下载与构建">构建指南</a>
 </p>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/zh-CN/advanced-tabs-dark.png">
+  <img src="docs/screenshots/zh-CN/advanced-tabs.png" width="100%" alt="左右两栏分别固定了项目和资料库，侧边栏列出 WebDAV 和 SFTP 服务器">
+</picture>
+
 <table align="center">
   <tr>
     <td width="340" align="center" valign="top"><strong><a href="#分栏与文件夹标签页">分栏标签页</a></strong><br>双栏、三栏各有独立标签页</td>
@@ -25,7 +30,7 @@
   </tr>
   <tr>
     <td width="340" align="center" valign="top"><strong><a href="#菜单书签与标签">菜单与书签</a></strong><br>调整工具栏，用标签整理文件</td>
-    <td width="340" align="center" valign="top"><strong><a href="#内置皮肤">内置皮肤</a></strong><br>四款皮肤，深浅色随时切换</td>
+    <td width="340" align="center" valign="top"><strong><a href="#内置皮肤">内置皮肤</a></strong><br>六款皮肤，支持深浅色</td>
     <td width="340" align="center" valign="top"><strong><a href="#设置与配置迁移">配置迁移</a></strong><br>换电脑时带上书签和标签页</td>
   </tr>
   <tr>
@@ -34,11 +39,6 @@
     <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git 工作台</a></strong><br>查看差异、暂存、提交与切换分支</td>
   </tr>
 </table>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/zh-CN/advanced-tabs-dark.png">
-  <img src="docs/screenshots/zh-CN/advanced-tabs.png" width="100%" alt="项目与资料库并排显示，每栏都有独立的文件夹标签页">
-</picture>
 
 ## 分栏与文件夹标签页
 
@@ -265,6 +265,10 @@
 - **远程路径**　右键点击远程地址栏可复制、编辑路径，或选择「粘贴并转向」。长路径在窄栏中省略中间部分，复制时仍得到完整路径。
 
 ## 菜单、书签与标签
+
+右键菜单优先显示 Windows 扩展自带的图标。扩展未提供图标时，使用 FilesMate 的默认菜单图标。
+
+<a href="docs/screenshots/zh-CN/menu-details.png"><img src="docs/screenshots/zh-CN/menu-details.png" alt="侧边栏快捷入口、文件右键菜单、缩略图显示选项和系统托盘菜单" width="100%"></a>
 
 <table>
 <tr>

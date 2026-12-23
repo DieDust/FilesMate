@@ -12,6 +12,11 @@
   <a href="#ダウンロードとビルド">ビルド手順</a>
 </p>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/ja-JP/advanced-tabs-dark.png">
+  <img src="docs/screenshots/ja-JP/advanced-tabs.png" width="100%" alt="左右のペインに「企画」と「資料室」を固定し、サイドバーに WebDAV と SFTP のサーバーを表示した画面">
+</picture>
+
 <table align="center">
   <tr>
     <td width="340" align="center" valign="top"><strong><a href="#分割ペインとフォルダータブ">分割とタブ</a></strong><br>最大 3 ペインでタブを管理</td>
@@ -25,7 +30,7 @@
   </tr>
   <tr>
     <td width="340" align="center" valign="top"><strong><a href="#メニューとブックマークとタグ">メニューとタグ</a></strong><br>ツールバーの編集と色分け</td>
-    <td width="340" align="center" valign="top"><strong><a href="#テーマ">テーマ</a></strong><br>4 種類のテーマとダークモード</td>
+    <td width="340" align="center" valign="top"><strong><a href="#テーマ">テーマ</a></strong><br>6 種類のテーマとライト・ダーク表示</td>
     <td width="340" align="center" valign="top"><strong><a href="#設定と移行">設定の移行</a></strong><br>設定とタブを新しい PC に移行</td>
   </tr>
   <tr>
@@ -34,11 +39,6 @@
     <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git ワークスペース</a></strong><br>差分の確認、ステージング、ブランチの切り替え</td>
   </tr>
 </table>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/ja-JP/advanced-tabs-dark.png">
-  <img src="docs/screenshots/ja-JP/advanced-tabs.png" width="100%" alt="企画と資料室を左右に並べ、各ペインにフォルダータブを固定した画面">
-</picture>
 
 ## 分割ペインとフォルダータブ
 
@@ -158,11 +158,11 @@ FilesMate または LocalSend のデバイスを 1 台以上選び、ファイ�
 <table>
 <tr>
   <th width="50%">ミストブルー</th>
-  <th width="50%">ウォームペーパー</th>
+  <th width="50%">生成り</th>
 </tr>
 <tr>
   <td align="center"><a href="docs/screenshots/ja-JP/skin-mist-blue-light.png"><img src="docs/screenshots/ja-JP/skin-mist-blue-light.png" alt="FilesMate · ミストブルー · ライト" width="340"></a></td>
-  <td align="center"><a href="docs/screenshots/ja-JP/skin-warm-paper-light.png"><img src="docs/screenshots/ja-JP/skin-warm-paper-light.png" alt="FilesMate · ウォームペーパー · ライト" width="340"></a></td>
+  <td align="center"><a href="docs/screenshots/ja-JP/skin-warm-paper-light.png"><img src="docs/screenshots/ja-JP/skin-warm-paper-light.png" alt="FilesMate · 生成り · ライト" width="340"></a></td>
 </tr>
 <tr>
   <th>木立</th>
@@ -265,6 +265,10 @@ FilesMate または LocalSend のデバイスを 1 台以上選び、ファイ�
 - **リモートパス**　アドレスバーを右クリックすると、パスのコピーや編集、「貼り付けて移動」ができます。長いパスの途中が省略されていても、コピーすると全体を取得できます。
 
 ## メニューとブックマークとタグ
+
+右クリックメニューには、Windows の拡張機能が提供するアイコンが表示されます。アイコンがない場合は FilesMate の標準アイコンが使われます。
+
+<a href="docs/screenshots/ja-JP/menu-details.png"><img src="docs/screenshots/ja-JP/menu-details.png" alt="サイドバーのショートカット、ファイルの右クリックメニュー、サムネイルの表示設定、通知領域のメニュー" width="100%"></a>
 
 <table>
 <tr>

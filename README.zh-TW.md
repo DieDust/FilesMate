@@ -12,6 +12,11 @@
   <a href="#下載與建置">建置指南</a>
 </p>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/zh-TW/advanced-tabs-dark.png">
+  <img src="docs/screenshots/zh-TW/advanced-tabs.png" width="100%" alt="左右窗格分別釘選專案與資料庫，側邊欄列出 WebDAV 和 SFTP 伺服器">
+</picture>
+
 <table align="center">
   <tr>
     <td width="340" align="center" valign="top"><strong><a href="#分割窗格與資料夾分頁">分割窗格</a></strong><br>雙欄、三欄各有獨立分頁</td>
@@ -25,7 +30,7 @@
   </tr>
   <tr>
     <td width="340" align="center" valign="top"><strong><a href="#選單書籤與標籤">選單與書籤</a></strong><br>自訂工具列和檔案標籤</td>
-    <td width="340" align="center" valign="top"><strong><a href="#內建佈景主題">佈景主題</a></strong><br>四款主題，隨時切換深淺色</td>
+    <td width="340" align="center" valign="top"><strong><a href="#內建佈景主題">佈景主題</a></strong><br>六款主題，支援深淺色</td>
     <td width="340" align="center" valign="top"><strong><a href="#設定與移轉">設定移轉</a></strong><br>換電腦時還原書籤和工作階段</td>
   </tr>
   <tr>
@@ -34,11 +39,6 @@
     <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git 工作台</a></strong><br>檢視差異、暫存、提交與切換分支</td>
   </tr>
 </table>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/zh-TW/advanced-tabs-dark.png">
-  <img src="docs/screenshots/zh-TW/advanced-tabs.png" width="100%" alt="專案和資料庫並排顯示，各欄都有獨立的資料夾分頁">
-</picture>
 
 ## 分割窗格與資料夾分頁
 
@@ -265,6 +265,10 @@
 - **遠端路徑**　在遠端位址列按右鍵，可複製、編輯路徑，或選擇「貼上並前往」。窄欄會省略長路徑的中段，複製時仍會取得完整路徑。
 
 ## 選單、書籤與標籤
+
+右鍵選單會優先顯示 Windows 擴充功能提供的圖示。若擴充功能未提供圖示，則使用 FilesMate 的預設選單圖示。
+
+<a href="docs/screenshots/zh-TW/menu-details.png"><img src="docs/screenshots/zh-TW/menu-details.png" alt="側邊欄捷徑、檔案右鍵選單、縮圖顯示選項與系統匣選單" width="100%"></a>
 
 <table>
 <tr>
