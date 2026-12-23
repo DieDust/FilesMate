@@ -19,12 +19,12 @@ fm-platform-windows.workspace = true
 fm-query.workspace = true
 fm-guarded-sql.workspace = true
 fm-directory.workspace = true
-memchr = "=2.8.3"
-flate2 = "=1.1.10"
+memchr = "=2.8.4"
+flate2 = "=1.1.11"
 rusqlite.workspace = true
 serde_json.workspace = true
 notify.workspace = true
-regex = "=1.13.1"
+regex = "=1.13.2"
 
 [[bin]]
 name = "filesmate-native-index"
