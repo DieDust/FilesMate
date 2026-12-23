@@ -172,8 +172,7 @@ fn directory(controller: &Controller, scroll: &ReadingScroll, theme: &ThemeSnaps
     let badge_ink = super::colors::readable(theme.muted, badge_fill, 4.5);
     let header_hint = if open { fm_settings::localization::tr("收起文档目录").to_owned() } else { fm_settings::localization::tr("展开文档目录").to_owned() };
     let header_hint_theme = theme.clone();
-    // Segoe Fluent: OpenPane (\u{e8a0}) arrow points LEFT (collapse left drawer);
-    // ClosePane (\u{e89f}) arrow points RIGHT (expand left drawer).
+    // Left collapses the drawer and right expands it.
     let pane_glyph = if open { crate::ui_catalog::Glyph::OpenPane } else { crate::ui_catalog::Glyph::ClosePane };
     let header = button("markdown-directory-toggle".into(), header_focus.clone(), header_run.clone(), theme, corners.control)
         .w_full().h(px(30.)).flex_shrink_0()
@@ -236,9 +235,14 @@ fn directory(controller: &Controller, scroll: &ReadingScroll, theme: &ThemeSnaps
             let kind = a11y::Kind::Fold(block); let focus = controller.focus(block, true, cx); let run = controller.action(kind, scroll, focus.clone(), None);
             let visual = button(("markdown-directory-fold", block).into(), focus.clone(), run.clone(), theme, corners.row)
                 .size(px(18.)).flex_shrink_0().flex().items_center().justify_center()
-                .font_family("Segoe Fluent Icons").text_size(px(10.5))
-                .text_color(rgb(if active { active_ink } else { theme.muted }))
-                .child(if state.model.is_collapsed(block) { "\u{e974}" } else { "\u{e972}" });
+                .child(crate::ui_style::glyph(
+                    if state.model.is_collapsed(block) {
+                        crate::ui_catalog::Glyph::ChevronRight
+                    } else {
+                        crate::ui_catalog::Glyph::ChevronDown
+                    },
+                    10.5, if active { active_ink } else { theme.muted },
+                ));
             row = row.child(decorate(visual.into_any_element(), controller.row_control(kind, title.clone(), parent, tree_id), Some(run), Some(focus)));
         } else { row = row.child(div().w(px(14.)).flex_shrink_0()); }
         let kind = a11y::Kind::Heading(block); let focus = controller.focus(block, false, cx); let run = controller.action(kind, scroll, focus.clone(), None);

@@ -673,7 +673,7 @@ impl Browser {
                         self.main_sidebar_link(55004,fm_settings::localization::tr("全局搜索"),ui_catalog::Glyph::Search.into(),self.tags.mode == crate::host_tags::Mode::Closed && self.tabs[self.active].kind==TabKind::Search,compact,Some(Group::Tools),
                             Some(workspace_host::SidebarDestination::GlobalSearch),
                             std::rc::Rc::new(|s,cx|s.open_global_search_page(cx)),frame,cx),
-                        self.main_sidebar_link(55005,fm_settings::localization::tr("磁盘空间分析"),ui_catalog::Glyph::View.into(),self.tabs[self.active].kind==TabKind::Space,compact,Some(Group::Tools),
+                        self.main_sidebar_link(55005,fm_settings::localization::tr("磁盘空间分析"),ui_catalog::Glyph::SpaceMap.into(),self.tabs[self.active].kind==TabKind::Space,compact,Some(Group::Tools),
                             None,
                             std::rc::Rc::new(|s,cx|s.open_space_picker(cx)),frame,cx),
                         div().w_full().flex().items_center().gap(px(3.))

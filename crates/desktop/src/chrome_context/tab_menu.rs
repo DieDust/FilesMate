@@ -8,7 +8,7 @@ impl Browser {
             menu.add(
                 56685,
                 fm_settings::localization::tr("关闭所有非活动标签页"),
-                Glyph::Close.into(),
+                Glyph::CloseOtherTabs.into(),
                 idle && self.tab_scope_can_close(None, CloseScope::Inactive, cx),
                 |s, cx| s.close_tab_scope(None, CloseScope::Inactive, cx),
             );
@@ -63,7 +63,7 @@ impl Browser {
                 menu.add(
                     56684,
                     fm_settings::localization::tr(if pinned { "取消固定标签页" } else { "固定标签页" }),
-                    Glyph::Pin.into(),
+                    if pinned { Glyph::Unpin } else { Glyph::Pin }.into(),
                     idle && self.tabs[index].pending_tab_admission.is_none(),
                     move |s, cx| s.set_top_tab_pinned(session, !pinned, cx),
                 );
@@ -80,14 +80,14 @@ impl Browser {
                 menu.shortcut(&keys);
             }
             for (id, label, icon, scope) in [
-                (56680, "关闭左侧标签页", Glyph::Back, CloseScope::Left),
+                (56680, "关闭左侧标签页", Glyph::CloseTabsLeft, CloseScope::Left),
                 (
                     56616,
                     "关闭右侧标签页",
-                    Glyph::ChevronRight,
+                    Glyph::CloseTabsRight,
                     CloseScope::Right,
                 ),
-                (56615, "关闭其他标签页", Glyph::Close, CloseScope::Others),
+                (56615, "关闭其他标签页", Glyph::CloseOtherTabs, CloseScope::Others),
             ] {
                 let captured = self.tab_close_plan(Some(session), scope, cx);
                 menu.add(
@@ -102,7 +102,7 @@ impl Browser {
             menu.add(
                 56681,
                 fm_settings::localization::tr("关闭全部标签页"),
-                Glyph::Close.into(),
+                Glyph::CloseAllTabs.into(),
                 idle && !captured.targets.is_empty(),
                 move |s, cx| s.close_captured_tabs(None, captured.clone(), cx),
             );
@@ -155,7 +155,7 @@ impl Browser {
             menu.add(
                 56681,
                 fm_settings::localization::tr("关闭全部标签页"),
-                Glyph::Close.into(),
+                Glyph::CloseAllTabs.into(),
                 idle && !captured.targets.is_empty(),
                 move |s, cx| s.close_captured_tabs(None, captured.clone(), cx),
             );

@@ -47,6 +47,45 @@ const EXTENSION_WAIT: Duration = Duration::from_secs(6);
 const FULL_MENU_WAIT: Duration = Duration::from_secs(10);
 const NATIVE_ITEM_LIMIT: usize = 64;
 
+/// Fill user groups and commands discovered after shell enumeration. The
+/// renderer always prefers a real extension icon over this fallback.
+fn fill_dynamic_icons(model: &Model, icons: &mut BTreeMap<u64, chrome_ui::Icon>) {
+    use chrome_ui::model::Kind;
+    fn visit(items: &[Item], icons: &mut BTreeMap<u64, chrome_ui::Icon>) {
+        for item in items {
+            let glyph = match &item.kind {
+                Kind::Separator | Kind::Heading => continue,
+                Kind::Submenu(children) => {
+                    visit(children, icons);
+                    Glyph::MoreActions
+                }
+                Kind::Command => Glyph::Application,
+            };
+            icons.entry(item.id).or_insert_with(|| glyph.into());
+        }
+    }
+    visit(&model.items, icons);
+    if let Some(quick) = &model.quick {
+        visit(quick, icons);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dynamic_groups_keep_known_icons_and_cover_nested_actions() {
+    let mut model = Model::plain(vec![Item::heading("Status"), Item::separator(),
+        Item::submenu(8_100_012, "A", vec![Item::command(101, "Open"),
+            Item::submenu(8_100_013, "B", vec![Item::command(102, "Vendor").enabled(false)])])]);
+    model.quick = Some(vec![Item::command(103, "Custom")]);
+    let mut icons = BTreeMap::from([(101, chrome_ui::Icon::Shared(Glyph::Open))]);
+    fill_dynamic_icons(&model, &mut icons);
+    assert_eq!(icons.len(), 5);
+    assert!(matches!(icons[&101], chrome_ui::Icon::Shared(Glyph::Open)));
+    assert!(matches!(icons[&8_100_013], chrome_ui::Icon::Shared(Glyph::MoreActions)));
+    assert!(matches!(icons[&102], chrome_ui::Icon::Shared(Glyph::Application)));
+    assert!(icons.contains_key(&103));
+}
+
 struct FullMenuRequest {
     deadline: Instant,
     started: bool,
@@ -683,7 +722,7 @@ impl Browser {
             Item::command(COPY_UNAVAILABLE_PATH_ID,fm_settings::localization::tr("复制路径")),
         ]);
         let icons=std::collections::BTreeMap::from([
-            (COPY_UNAVAILABLE_PATH_ID,chrome_ui::Icon::Shared(Glyph::Link)),
+            (COPY_UNAVAILABLE_PATH_ID,chrome_ui::Icon::Shared(Glyph::CopyPath)),
         ]);
         if let Some(menu)=&self.file_context.menu {
             menu.update(cx,|m,cx|{
@@ -1642,8 +1681,12 @@ impl Browser {
         let presentation = &prefs.prefs.context_menu;
         stamp.preferences_revision = prefs.revision;
         self.file_context.presentation_stamp = Some(stamp);
-        let item=|row:&fm_application::context_menu::Row| {
-            let index=MENU_COMMANDS.iter().position(|s|s.command==row.spec.command).unwrap();
+        use crate::shortcuts::{Command, current_label};
+        use crate::ui_catalog::CommandId;
+        // The application builds these rows in MENU_COMMANDS order, before
+        // visibility, user layout and localized captions are applied.
+        let item=|index: usize, row:&fm_application::context_menu::Row| {
+            debug_assert_eq!(MENU_COMMANDS[index].command, row.spec.command);
             let host_enabled=self.chrome_action_enabled(row.spec.key,cx);
             let mut reason=row.disabled.map(|why|fm_settings::localization::tr(policy::reason_key(why, shell_block)).to_owned());
             if selection_failed {
@@ -1668,16 +1711,24 @@ impl Browser {
             } else {
                 row.spec.label
             };
-            Item::command(ID_BASE+index as u64,fm_settings::localization::tr(label))
-                .enabled(reason.is_none()).disabled_reason(reason)
+            let mut item = Item::command(ID_BASE+index as u64,fm_settings::localization::tr(label))
+                .enabled(reason.is_none()).disabled_reason(reason);
+            item.shortcut = match row.spec.command {
+                MenuCommand::Cut => current_label(Command::Cut, cx),
+                MenuCommand::Copy => current_label(Command::Copy, cx),
+                MenuCommand::Paste => current_label(Command::Paste, cx),
+                MenuCommand::Rename => current_label(Command::Rename, cx),
+                MenuCommand::Recycle => Some("Delete".into()),
+                MenuCommand::Open => Some(CommandId::Open.spec().shortcut.into()),
+                MenuCommand::OpenWith => Some(CommandId::OpenWith.spec().shortcut.into()),
+                MenuCommand::CopyPath => Some(CommandId::CopyPath.spec().shortcut.into()),
+                MenuCommand::Properties => current_label(Command::Properties, cx),
+                _ => None,
+            };
+            item
         };
         let quick: [Item;5]=std::array::from_fn(|i|{
-            let mut command=item(&model.rows[i]);
-            use crate::shortcuts::{Command, current_label};
-            command.shortcut = match [Some(Command::Cut), Some(Command::Copy), Some(Command::Paste), None, Some(Command::Rename)][i] {
-                Some(action) => current_label(action, cx),
-                None => Some("Delete".into()),
-            };
+            let mut command = item(i, &model.rows[i]);
             if i==3 {
                 command.label=fm_settings::localization::tr(if prefs.prefs.operations.permanent_delete {
                     "operation.permanent_delete"
@@ -1685,12 +1736,16 @@ impl Browser {
             }
             command
         });
-        let primary=compact::primary(model.rows.iter().skip(5).filter(|r| policy::visible(r.spec.key,
+        let primary=compact::primary(model.rows.iter().enumerate().skip(5).filter(|(_, r)| policy::visible(r.spec.key,
             r.implementation == fm_application::context_menu::Implementation::ExistingRoute,
-            current.selected, current.selected_directories)).map(|row|(row.spec.key,item(row))).collect(),
+            current.selected, current.selected_directories)).map(|(index, row)|(row.spec.key,item(index, row))).collect(),
             fm_settings::localization::tr("context.compact.more_file_actions"));
-        let properties=item(model.rows.iter().find(|r|r.spec.command==MenuCommand::Properties).unwrap());
-        let mut more=item(model.rows.iter().find(|r|r.spec.command==MenuCommand::MoreOptions).unwrap());
+        let extra = |command| {
+            let (index, row) = model.rows.iter().enumerate().find(|(_,r)|r.spec.command==command).unwrap();
+            item(index, row)
+        };
+        let properties=extra(MenuCommand::Properties);
+        let mut more=extra(MenuCommand::MoreOptions);
         let mut shell_lazy=std::collections::BTreeSet::new();
         let mut shell_seen=std::collections::BTreeSet::new();
         let mut shell_rows = shell_snapshot.as_ref().map(|snapshot| {
@@ -1748,9 +1803,14 @@ impl Browser {
         captured_model.items.push(Item::submenu(WINDOWS_EXTENSIONS_ID,
             fm_settings::localization::tr("context.compact.windows_extensions"), extension_items));
         let target_ready=self.context_single_target(cx).is_some();
-        for (id,label) in [(REVEAL_ID,"在文件夹中定位"),(PREVIEW_ID,"预览")] {
-            captured_model.items.push(Item::command(id,label).enabled(target_ready)
-                .disabled_reason((!target_ready).then(||fm_settings::localization::tr("请选择一个可访问的文件或文件夹").into())));
+        for (id, label, shortcut) in [
+            (REVEAL_ID, "在文件夹中定位", Some(CommandId::Reveal.spec().shortcut.into())),
+            (PREVIEW_ID, "预览", current_label(Command::QuickPreview, cx)),
+        ] {
+            let mut target = Item::command(id, fm_settings::localization::tr(label)).enabled(target_ready)
+                .disabled_reason((!target_ready).then(||fm_settings::localization::tr("请选择一个可访问的文件或文件夹").into()));
+            target.shortcut = shortcut;
+            captured_model.items.push(target);
         }
         if current.selected > 0 {
             captured_model.items.push(Item::command(SEARCH_MENU_ID, fm_settings::localization::tr("commands.find_in_menu")));
@@ -1827,47 +1887,32 @@ impl Browser {
             };
             view_model.items.insert(last, Item::heading(reason_heading));
         }
-        let mut icons=std::collections::BTreeMap::new();
-        icons.insert(SEARCH_MENU_ID, Glyph::Search.into());
-        icons.insert(COMPRESS_ID, Glyph::Files.into());
-        icons.insert(EXTRACT_SUBFOLDER_ID, Glyph::Files.into());
-        icons.insert(EXTRACT_CURRENT_ID, Glyph::Folder.into());
-        icons.insert(SPACE_MAP_ID, Glyph::View.into());
-        icons.insert(FILE_HASH_ID, Glyph::Info.into());
-        icons.insert(SEND_TO_DEVICE_MENU_ID, Glyph::Share.into());
-        icons.insert(SEND_QR_WEB_ID, Glyph::QrCode.into());
-        icons.insert(SEND_QUICK_PANEL_ID, Glyph::Share.into());
-        for (cmd_id, icon) in send_extra_icons {
-            icons.insert(cmd_id, icon);
+        let mut icons = BTreeMap::from([
+            (SEARCH_MENU_ID, Glyph::Search.into()),
+            (COMPRESS_ID, Glyph::Compress.into()),
+            (EXTRACT_SUBFOLDER_ID, Glyph::ExtractFolder.into()),
+            (EXTRACT_CURRENT_ID, Glyph::ExtractHere.into()),
+            (SPACE_MAP_ID, Glyph::SpaceMap.into()),
+            (FILE_HASH_ID, Glyph::Checksum.into()),
+            (SEND_TO_DEVICE_MENU_ID, Glyph::Devices.into()),
+            (SEND_QR_WEB_ID, Glyph::QrCode.into()),
+            (SEND_QUICK_PANEL_ID, Glyph::Share.into()),
+            (WINDOWS_EXTENSIONS_ID, Glyph::Extensions.into()),
+            (RETRY_EXTENSIONS_ID, Glyph::Refresh.into()),
+            (REVEAL_ID, Glyph::Locate.into()),
+            (PREVIEW_ID, Glyph::Preview.into()),
+            (56700, Glyph::ChevronDown.into()),
+            (56701, Glyph::ChevronRight.into()),
+            (56702, Glyph::Tree.into()),
+            (73402, Glyph::Tree.into()),
+        ]);
+        icons.extend(MENU_COMMANDS.iter().enumerate().map(|(i, spec)|
+            (ID_BASE + i as u64, Glyph::file_action(spec.command).into())));
+        icons.extend(send_extra_icons);
+        for id in 56710..=56715 {
+            icons.insert(id, Glyph::Tree.into());
         }
-        icons.insert(WINDOWS_EXTENSIONS_ID, Glyph::Folder.into());
-        icons.insert(RETRY_EXTENSIONS_ID, Glyph::Refresh.into());
-        for (command,icon) in [
-            (MenuCommand::Cut,chrome_ui::Icon::Shared(Glyph::Cut)),
-            (MenuCommand::Copy,chrome_ui::Icon::Shared(Glyph::Copy)),
-            (MenuCommand::Paste,chrome_ui::Icon::Shared(Glyph::Paste)),
-            (MenuCommand::Rename,chrome_ui::Icon::Shared(Glyph::Rename)),
-            (MenuCommand::Recycle,chrome_ui::Icon::Shared(Glyph::Recycle)),
-            (MenuCommand::Open,chrome_ui::Icon::Shared(Glyph::Open)),
-            (MenuCommand::OpenWith,chrome_ui::Icon::Shared(Glyph::OpenWith)),
-            (MenuCommand::CopyPath,chrome_ui::Icon::Shared(Glyph::Link)),
-            (MenuCommand::Tags,chrome_ui::Icon::Tag),
-            (MenuCommand::Bookmark,chrome_ui::Icon::Bookmark),
-            (MenuCommand::Collect,chrome_ui::Icon::Collection),
-            (MenuCommand::MoveTo,chrome_ui::Icon::Shared(Glyph::Move)),
-            (MenuCommand::Terminal,chrome_ui::Icon::Terminal),
-            (MenuCommand::LockOwners,chrome_ui::Icon::Shared(Glyph::Info)),
-            (MenuCommand::Properties,chrome_ui::Icon::Shared(Glyph::Info)),
-            (MenuCommand::MoreOptions,chrome_ui::Icon::Shared(Glyph::More)),
-        ] {
-            let index=MENU_COMMANDS.iter().position(|spec|spec.command==command).unwrap();
-            icons.insert(ID_BASE+index as u64,icon);
-        }
-        icons.insert(REVEAL_ID,chrome_ui::Icon::Shared(Glyph::Folder));
-        icons.insert(PREVIEW_ID,chrome_ui::Icon::Shared(Glyph::Info));
-        icons.insert(56700,chrome_ui::Icon::Shared(Glyph::ChevronDown));
-        icons.insert(56701,chrome_ui::Icon::Shared(Glyph::ChevronRight));
-        icons.insert(56702,chrome_ui::Icon::Tree);
+        fill_dynamic_icons(&view_model, &mut icons);
         self.publish_preview_capabilities(&model, current, bridge, cx);
         self.file_context.model=Some(model);
         if let Some(menu)=&self.file_context.menu {

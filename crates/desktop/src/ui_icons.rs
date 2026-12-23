@@ -75,6 +75,9 @@ const NAMES: &[&str] = &[
 ];
 impl AssetSource for Assets {
     fn load(&self,path:&str)->Result<Option<Cow<'static,[u8]>>> {
+        if path.starts_with("commands/") {
+            return Ok(crate::ui_catalog::Glyph::asset(path).map(Cow::Borrowed));
+        }
         if let Some(name) = path.strip_prefix("tag-icons/").and_then(|path| path.strip_suffix(".svg")) {
             return Ok(crate::host_tags::icons::asset(name).map(Cow::Borrowed));
         }
@@ -167,7 +170,7 @@ impl AssetSource for Assets {
         Ok(Some(Cow::Borrowed(bytes)))
     }
     fn list(&self,path:&str)->Result<Vec<SharedString>> {
-        Ok(NAMES.iter().copied().filter(|name|name.starts_with(path)).map(SharedString::from).collect())
+        Ok(NAMES.iter().chain(crate::ui_catalog::Glyph::PATHS).copied().filter(|name|name.starts_with(path)).map(SharedString::from).collect())
     }
 }
 pub fn brand(side:f32)->Img {bundled::icon("filesmate/brand-c.svg".into(),side)}

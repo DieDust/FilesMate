@@ -213,16 +213,19 @@ pub fn font(t: &ThemeSnapshot) -> Font {
 pub fn glyph(icon: Glyph, size: f32, ink: u32) -> Div {
     glyph_inherited(icon, size).text_color(rgb(ink))
 }
-/// The parent control supplies its enabled, disabled and hover foreground.
+
+/// Resolve the colour at paint time so inherited hover and disabled states work.
+/// GPUI caches the monochrome tile by artwork path and physical size.
 pub fn glyph_inherited(icon: Glyph, size: f32) -> Div {
-    div()
-        .font_family("Segoe Fluent Icons")
-        .text_size(px(size))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(icon.text())
+    div().size(px(size)).flex_none().flex().items_center().justify_center().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let color = window.text_style().color;
+                let _ = window.paint_svg(bounds, icon.path().into(), Default::default(), color, cx);
+            },
+        ).size(px(size)).flex_none(),
+    )
 }
 pub fn command_content(p: &Presentation, show_label: bool, t: &ThemeSnapshot) -> Div {
     let mut d = div().flex().items_center().gap(px(t.gap * 0.5)).min_w_0();

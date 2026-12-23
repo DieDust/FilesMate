@@ -4,7 +4,9 @@ use fm_contracts::ThemeSnapshot;
 use gpui::{prelude::*, *};
 pub(super) fn quick_action(item: &Item, icon: Icon, selected: bool, show_tooltips: bool, theme: &ThemeSnapshot) -> Stateful<Div> {
     crate::chrome_ui::action_with_pending_tooltip(
-        ("menu-quick", item.id), item.label.clone(), icon,
+        ("menu-quick", item.id),
+        item.shortcut.as_ref().map_or_else(|| item.label.clone(), |key| format!("{} · {key}", item.label)),
+        icon,
         false, item.enabled, selected, false, false,
         show_tooltips && item.disabled_reason.is_none(), theme,
     )

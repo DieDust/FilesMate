@@ -350,14 +350,14 @@ fn tab_bitmap(size: Size, scale: f32, preview: &TabDragPreview, owner: isize,
             if *pixel & 0xff_ffff == background & 0xff_ffff { *pixel = t.hover; }
         }
     } else {
-        use crate::ui_catalog::Glyph;
+        // The transient GDI drag bitmap renders native symbols without a GPUI window.
         bitmap.pixels().fill(t.hover);
         let left = device(12., scale);
         if preview.show_icon {
             let (_, icon_size) = crate::navigation::tab_icon(preview.kind);
             let icon_slot = device(chrome_ui::ChromeRoles::TAB_ICON_SLOT, scale);
             if matches!(preview.kind, TabKind::Settings | TabKind::Home) {
-                let symbol = if preview.kind == TabKind::Settings { Glyph::Settings.text() } else { "\u{e80f}" };
+                let symbol = if preview.kind == TabKind::Settings { "\u{e713}" } else { "\u{e80f}" };
                 bitmap.label(symbol, left, left + icon_slot, device(icon_size, scale), t.muted, "Segoe Fluent Icons");
             } else {
                 bitmap.folder_icon(left + icon_slot / 2, device(icon_size, scale), cx);
@@ -368,7 +368,7 @@ fn tab_bitmap(size: Size, scale: f32, preview: &TabDragPreview, owner: isize,
         let close = device(chrome_ui::ChromeRoles::TAB_CLOSE_SLOT, scale);
         bitmap.label(&preview.label, title_left, size.width - margin - close,
             device(chrome_ui::ChromeRoles::TAB - 1., scale), t.text, &t.font);
-        bitmap.label(Glyph::Close.text(), size.width - margin - close / 2 - device(4., scale),
+        bitmap.label("\u{e711}", size.width - margin - close / 2 - device(4., scale),
             size.width - margin, device(10., scale), t.muted, "Segoe Fluent Icons");
     }
 

@@ -17,15 +17,24 @@ fn bookmark_folder_context_node(folder: u64) -> u64 { (1u64 << 44) + 72_000_000 
 
 fn sort_item_icon(sort: SortKey) -> Icon {
     match sort {
-        SortKey::Name => Icon::Details,
-        SortKey::Type | SortKey::Attributes | SortKey::ReadOnly | SortKey::Compressed
-        | SortKey::Hidden | SortKey::System | SortKey::ArchiveFlag | SortKey::Encrypted => Glyph::Info.into(),
-        SortKey::Extension | SortKey::NameLength | SortKey::PathLength => Glyph::Document.into(),
+        SortKey::Name => Glyph::Text.into(),
+        SortKey::Type => Glyph::Files.into(),
+        SortKey::Attributes => Glyph::Details.into(),
+        SortKey::ReadOnly => Glyph::ReadOnly.into(),
+        SortKey::Compressed => Glyph::Archive.into(),
+        SortKey::Hidden => Glyph::Hidden.into(),
+        SortKey::System => Glyph::Settings.into(),
+        SortKey::ArchiveFlag => Glyph::Flag.into(),
+        SortKey::Encrypted => Glyph::LockOwners.into(),
+        SortKey::Extension => Glyph::Document.into(),
+        SortKey::NameLength | SortKey::PathLength => Glyph::Ruler.into(),
         SortKey::Location | SortKey::FolderName => Glyph::Folder.into(),
         SortKey::FullPath => Glyph::Link.into(),
         SortKey::Tags => Icon::Tag,
         SortKey::Size => Icon::FolderSize,
-        SortKey::Created | SortKey::Accessed | SortKey::Modified => Glyph::Calendar.into(),
+        SortKey::Created => Glyph::Calendar.into(),
+        SortKey::Accessed => Glyph::History.into(),
+        SortKey::Modified => Glyph::Clock.into(),
     }
 }
 
@@ -72,7 +81,7 @@ impl Browser {
                         crate::shell_ui::context_menu::editor::editing::alias(preferences, spec.key)
                             .unwrap_or_else(|| tr(spec.label))
                     };
-                    let icon = ui_catalog::from_action_key(spec.key).and_then(|id| id.spec().icon).unwrap_or(Glyph::More);
+                    let icon = Glyph::file_action(command);
                     rows.push(builder.item(7_160_000 + index as u64, label, icon.into(), true, None, move |s, cx| {
                         let Some(now) = s.palette_context(cx).filter(|now| now.binding == current.binding) else { return };
                         if let Ok(model) = s.file_context_menu_model(now, cx) {
@@ -81,7 +90,7 @@ impl Browser {
                     }));
                 }
                 if current.selected == 1 && !current.selected_unavailable {
-                    rows.push(builder.item(7_160_101, tr("在文件夹中定位"), Glyph::Folder.into(), true, None,
+                    rows.push(builder.item(7_160_101, tr("在文件夹中定位"), Glyph::Locate.into(), true, None,
                         move |s, cx| {
                             if s.palette_context(cx).is_some_and(|now| now.binding == current.binding) {
                                 s.system_command(SystemCommand::Reveal, CommandOrigin::Menu, None, cx);
@@ -104,12 +113,12 @@ impl Browser {
             .map(|(_, e)| e.file.path.clone());
         if let Some(path) = selected_file.clone().filter(|p| crate::archive_extract::is_zip(p)) {
             let zip_sub = path.clone();
-            rows.push(builder.item(7_160_110, tr("解压 ZIP 到同名文件夹"), Glyph::Folder.into(), true, None, move |s, cx| {
+            rows.push(builder.item(7_160_110, tr("解压 ZIP 到同名文件夹"), Glyph::ExtractFolder.into(), true, None, move |s, cx| {
                 s.run_zip_extract(zip_sub.clone(), crate::archive_extract::ExtractMode::IntoSubfolder, cx);
             }));
         }
         if let Some(path) = selected_file.filter(|p| p.is_file()) {
-            rows.push(builder.item(7_160_111, tr("计算文件校验值 (MD5 / SHA-256)"), Glyph::Check.into(), true, None, move |s, cx| {
+            rows.push(builder.item(7_160_111, tr("计算文件校验值 (MD5 / SHA-256)"), Glyph::Checksum.into(), true, None, move |s, cx| {
                 let theme = s.theme.clone();
                 let target = path.clone();
                 cx.defer(move |cx| crate::file_hash::open_dialog(target, theme, cx));
@@ -563,7 +572,7 @@ impl Browser {
         let mut rows=Vec::new();
         for (node,label,icon,run) in [
             (68900,fm_settings::localization::tr("重命名"),Glyph::Rename,Self::rename_pin as fn(&mut Self,&mut Context<Self>)),
-            (68901,fm_settings::localization::tr("取消固定"),Glyph::Close,Self::unpin),
+            (68901,fm_settings::localization::tr("取消固定"),Glyph::Unpin,Self::unpin),
         ] {
             rows.push(b.item(node,label,icon.into(),true,None,move|s,cx|{
                 if s.selected_pin==Some(id){run(s,cx);}
@@ -582,10 +591,10 @@ impl Browser {
         let Some((index,pin))=pins.iter().enumerate().find(|(_,p)|Some(p.id)==self.functionality.bookmark_context) else {return Vec::new();};
         let id=pin.id;
         vec![Item::heading(crate::known_folder_labels::pin_caption(&pin).to_owned()),
-            b.item(68920,"打开",Glyph::Folder.into(),pin.unavailable.is_none(),None,move|s,cx|s.open_reference(Surface::Bar,id,cx)),
+            b.item(68920,tr("打开"),Glyph::Open.into(),pin.unavailable.is_none(),None,move|s,cx|s.open_reference(Surface::Bar,id,cx)),
             b.item(68921,tr("从书签栏移除"),Glyph::Close.into(),true,None,move|s,cx|{s.apply_reference(Surface::Bar,Command::Remove(id),cx);}),
-            b.item(68922,"前移",Glyph::SortAscending.into(),index>0,None,move|s,cx|{s.apply_reference(Surface::Bar,Command::Shift{id,down:false},cx);}),
-            b.item(68923,"后移",Glyph::SortDescending.into(),index+1<pins.len(),None,move|s,cx|{s.apply_reference(Surface::Bar,Command::Shift{id,down:true},cx);})]
+            b.item(68922,tr("前移"),Glyph::Back.into(),index>0,None,move|s,cx|{s.apply_reference(Surface::Bar,Command::Shift{id,down:false},cx);}),
+            b.item(68923,tr("后移"),Glyph::Forward.into(),index+1<pins.len(),None,move|s,cx|{s.apply_reference(Surface::Bar,Command::Shift{id,down:true},cx);})]
     }
     fn main_bookmark_folder_context_items(&self, b: &mut Commands, cx: &App) -> Vec<Item> {
         use crate::settings_tab::bookmarks::{FolderAction, Folders};
@@ -610,7 +619,7 @@ impl Browser {
             items.push(Item::separator());
         }
         items.extend([
-            b.item(68910, "添加当前目录", Glyph::Pin.into(),
+            b.item(68910, fm_settings::localization::tr("添加当前目录"), Glyph::Pin.into(),
                 writable && self.current_bookmark_directory().is_some(), None,
                 |host, cx| host.bookmark_current(cx)),
             b.item(68915, fm_settings::localization::tr("添加书签…"), Glyph::Add.into(), writable, None,
@@ -775,10 +784,10 @@ impl Browser {
             .and_then(|tab|tab.root_file.clone());
         if let Some(directory) = &owner_directory {
             let root = directory.path.clone();
-            rows.push(b.item(68672, tr("磁盘空间分析"), Glyph::View.into(), true, None,
+            rows.push(b.item(68672, tr("磁盘空间分析"), Glyph::SpaceMap.into(), true, None,
                 move |s, cx| s.analyze_space(root.clone(), cx)));
         }
-        rows.push(b.item(68657,fm_settings::localization::tr("当前目录占用"),Glyph::Info.into(),owner_directory.is_some(),None,move|s,cx|{
+        rows.push(b.item(68657,fm_settings::localization::tr("当前目录占用"),Glyph::FolderSize.into(),owner_directory.is_some(),None,move|s,cx|{
             if let Some(directory)=&owner_directory{s.open_lock_owners(vec![directory.clone()],cx);}
         }));
         // Capture this pane's actual local root when the visible menu is built.
@@ -786,7 +795,7 @@ impl Browser {
         let owner_root=(self.tabs[self.active].kind==TabKind::Directory).then(||self.tabs[self.active].session.directory.ancestors().last())
             .flatten().filter(|root|chrome_ui::drive_identity::root_letter(root).is_some())
             .and_then(|root|crate::host_lock_owners::drive_query_path(root).ok());
-        rows.push(b.item(68656,fm_settings::localization::tr("磁盘谁在占用"),Glyph::Info.into(),owner_root.is_some(),None,move|s,cx|{
+        rows.push(b.item(68656,fm_settings::localization::tr("磁盘谁在占用"),Glyph::LockOwners.into(),owner_root.is_some(),None,move|s,cx|{
             if let Some(root)=&owner_root{s.open_drive_lock_owners(root.clone(),cx);}
         }));
         #[cfg(windows)]
@@ -878,7 +887,7 @@ impl Browser {
         rows.push(b.item(68650,fm_settings::localization::tr("操作历史"),Glyph::History.into(),true,Some(self.show_history),|s,cx|{
             s.toggle_operation_details(cx);
         }));
-        rows.push(b.item(68651,fm_settings::localization::tr("休眠当前标签页"),Glyph::Folder.into(),self.tabs[self.active].kind==TabKind::Directory,None,|s,cx|s.sleep_active_tab(cx)));
+        rows.push(b.item(68651,fm_settings::localization::tr("休眠当前标签页"),Glyph::Theme.into(),self.tabs[self.active].kind==TabKind::Directory,None,|s,cx|s.sleep_active_tab(cx)));
         rows.push(b.item(68652,fm_settings::localization::tr("重新打开关闭的标签页"),Glyph::History.into(),self.can_reopen_closed_tab(),None,|s,cx|s.reopen_closed_tab(cx)));
         let history=self.operations.read(cx);
         rows.push(b.item(68654,fm_settings::localization::tr("撤销"),Glyph::Undo.into(),self.recent_undo_action(cx).is_some(),None,|s,cx|s.undo_recent(cx)));

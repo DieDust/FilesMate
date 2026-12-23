@@ -687,7 +687,7 @@ impl MenuView {
             let text: SharedString = value.to_owned().into();
             let run = TextRun {
                 len: text.len(),
-                font: Font { weight: FontWeight::NORMAL, ..ui_style::font(t) },
+                font: ui_style::font(t),
                 color: rgb(t.text).into(),
                 background_color: None,
                 underline: None,
@@ -698,7 +698,7 @@ impl MenuView {
                     .text_system()
                     .shape_line(text, px(size), &[run], None)
                     .width,
-            );
+            ).ceil();
             if widths.count>=512 {widths.store.clear();widths.count=0;}
             widths.store.entry(key).or_default().insert(value.to_owned(),measured);widths.count+=1;
             measured
@@ -712,8 +712,8 @@ impl MenuView {
                     measure(&item.label, if self.pdf_overflow && item.kind==Kind::Heading {super::MenuRoles::SECONDARY}else{super::MenuRoles::LABEL}),
                     item.shortcut.as_ref().map(|s| measure(s, super::MenuRoles::SECONDARY)),
                     has_icons, matches!(item.kind, Kind::Submenu(_)),
-                    m.gap, m.glyph_slot, m.command_icon_size * 0.7, super::metrics::popup_row_padding(t),
-                ) + if item.show_choice_mark&&item.choice&&!matches!(item.kind,Kind::Submenu(_)){m.command_icon_size+m.gap}else{0.}
+                    m.gap, super::MenuRoles::ICON_SLOT, super::MenuRoles::ICON * 0.7, super::metrics::popup_row_padding(t),
+                ) + if item.show_choice_mark&&item.choice&&!matches!(item.kind,Kind::Submenu(_)){super::MenuRoles::ICON+m.gap}else{0.}
             })
             .fold(0., f32::max);
         let quick_height = if root && self.model.quick.is_some() {
@@ -788,7 +788,9 @@ impl MenuView {
                 RootLayout::Commands => {}
             }
         }
-        let width = menu_geometry::panel_width(width, root && !self.pdf_overflow,
+        // A fractional DPI scale can round the icon, the flex cell and the
+        // shortcut in opposite directions. Leave the label its full advance.
+        let width = menu_geometry::panel_width(width + 4., root && !self.pdf_overflow,
             root && self.model.quick.is_some(), root && self.filter.is_some(),
             m.gap, super::action_min_width(t));
         let query_height = if root && self.filter.is_some() {
@@ -1034,12 +1036,12 @@ impl MenuView {
                         d.when(has_icons && !footer, |d| {
                             d.child(
                                 div()
-                                    .w(px(if field_label.is_some(){m.glyph_slot+m.gap}else{m.glyph_slot}))
-                                    .h(px(if field_label.is_some(){m.glyph_slot+m.gap}else{m.command_icon_size}))
+                                    .w(px(if field_label.is_some(){super::MenuRoles::ICON_SLOT+m.gap}else{super::MenuRoles::ICON_SLOT}))
+                                    .h(px(if field_label.is_some(){super::MenuRoles::ICON_SLOT+m.gap}else{super::MenuRoles::ICON}))
                                     .flex_shrink_0().flex().items_center().justify_center()
-                                    .children(self.row_icon.as_ref().and_then(|render| render(item.id, m.command_icon_size))
-                                        .or_else(|| icon.map(|icon| icon.render(t, m.command_icon_size,
-                                            if item.enabled { t.text } else { t.muted }).into_any_element()))),
+                                    .children(self.row_icon.as_ref().and_then(|render| render(item.id, super::MenuRoles::ICON))
+                                        .or_else(|| icon.map(|icon| icon.render(t, super::MenuRoles::ICON,
+                                            if !item.enabled { t.muted } else if selected { t.accent } else { t.text }).into_any_element()))),
                             )
                         })
                         .when_some(field_label,|d,(_,label)|d.child(div().flex_1().min_w(px(super::MenuRoles::LABEL*4.)).truncate().font_weight(FontWeight::MEDIUM).child(label)))
@@ -1047,12 +1049,12 @@ impl MenuView {
                             extension_grid::summary(values, t)
                         } else {
                             div().when(field_label.is_none(),|d|d.flex_1()).when(field_label.is_some(),|d|d.max_w(px(super::MenuRoles::LABEL*9.))).min_w_0().truncate().when(footer || filter_value,|d|d.text_center())
-                            .when(filter_value && has_icons, |d| d.mr(px(m.glyph_slot + m.gap)))
-                            .when(filter_value && !has_icons, |d| d.mx(px(m.command_icon_size + m.gap)))
+                            .when(filter_value && has_icons, |d| d.mr(px(super::MenuRoles::ICON_SLOT + m.gap)))
+                            .when(filter_value && !has_icons, |d| d.mx(px(super::MenuRoles::ICON + m.gap)))
                             .child(item.label.clone())
                         })
                         .when(item.show_choice_mark&&item.choice&&item.selected&&!submenu&&!direction&&field_label.is_none(),|d|
-                            d.child(ui_style::glyph(Glyph::Check,m.command_icon_size,t.accent)
+                            d.child(ui_style::glyph(Glyph::Check,super::MenuRoles::ICON,t.accent)
                                 .when(filter_value, |g| g.absolute().right(px(super::metrics::popup_row_padding(t)))
                                     .top_0().bottom_0())))
                         .children(item.shortcut.as_ref().map(|s| {
@@ -1066,7 +1068,7 @@ impl MenuView {
                         .when(submenu, |d| {
                             d.child(ui_style::glyph(
                                 Glyph::ChevronRight,
-                                m.command_icon_size * 0.7,
+                                super::MenuRoles::ICON * 0.7,
                                 t.muted,
                             ))
                         })
@@ -1148,7 +1150,7 @@ impl MenuView {
             content = content.child(
                 div()
                     .flex()
-                    .justify_between()
+                    .items_center()
                     .flex_shrink_0()
                     .gap(px(m.gap * 0.25))
                     .pb(px(m.gap * 0.75))
@@ -1167,6 +1169,13 @@ impl MenuView {
                                     &item, icon.into(), self.navigation.quick_cursor == Some(index), show_tooltips, t,
                                 )
                                 .h(px(m.control_height))
+                                .flex_1()
+                                .relative()
+                                .when(index > 0, |button| button.child(
+                                    div().absolute().left(px(-m.gap * 0.125 - 0.5))
+                                        .top(px(4.)).bottom(px(4.)).w(px(1.))
+                                        .bg(rgba((t.border << 8) | 0x94)),
+                                ))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     if enabled {
                                         s.accept(Outcome::Invoke(id), cx);

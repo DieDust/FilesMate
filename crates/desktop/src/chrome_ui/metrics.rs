@@ -36,7 +36,9 @@ pub struct MenuRoles;
 impl MenuRoles {
     pub const LABEL: f32 = crate::ui_style::Typography::BODY;
     pub const SECONDARY: f32 = crate::ui_style::Typography::HELP;
-    pub const ROW_HEIGHT: f32 = Self::LABEL * 1.5 + 6.;
+    pub const ROW_HEIGHT: f32 = Self::LABEL * 1.5 + 10.;
+    pub const ICON: f32 = 17.;
+    pub const ICON_SLOT: f32 = 22.;
 }
 pub fn action_min_width(_t: &ThemeSnapshot) -> f32 { ChromeRoles::TOOLBAR_CONTROL + 4. }
 /// Check remaining chrome width without squeezing the path or stealing

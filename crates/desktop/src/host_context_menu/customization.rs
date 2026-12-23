@@ -140,7 +140,7 @@ pub(super) fn apply_layout(model:Model,layout:&Layout,batch:bool,native_keys:&BT
     }
  }
  // Recursive-view controls have their own captured IDs and remain available.
- if !rest.is_empty(){let at=result.items.len().saturating_sub(2);result.items.insert(at,Item::submenu(73402,"文件夹视图",rest));}
+ if !rest.is_empty(){let at=result.items.len().saturating_sub(2);result.items.insert(at,Item::submenu(73402,fm_settings::localization::tr("递归视图"),rest));}
  result
 }
 
