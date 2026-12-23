@@ -10,8 +10,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-core = "=0.61.2"
-windows = { version = "=0.61.3", features = [
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
