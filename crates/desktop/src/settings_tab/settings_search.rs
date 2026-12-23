@@ -137,10 +137,10 @@ fn results(query: &str) -> Vec<Item> {
         title: category.title().into(),
         words: match category {
             Category::Bookmarks => "bookmarks favorites 收藏夹 收藏 書籤 书签栏 管理书签 固定文件夹 新建书签文件夹 快速访问",
-            Category::Tags => "管理标签 分类 标签颜色 标签分组 新建标签 标签图标 tags labels",
+            Category::Tags => "管理标签 分类 标签颜色 标签分组 新建标签 新建类别 标签图标 新增標籤 新增類別 標籤圖示 タグを作成 カテゴリを作成 アイコン new tags labels category icon color",
             Category::History => "操作记录 记录打开历史 访问记录 最近使用 历史记录搜索范围 删除记录 history",
             Category::Shortcuts => "快捷键 键盘 快捷鍵 按鍵 ショートカット keyboard shortcuts hotkeys F1 F2 F3 F4 按键冲突 重置快捷键",
-            Category::Devices => "设备 传输 快传 局域网 LocalSend QUIC 远端 黑名单 白名单 WebDAV SFTP 二维码 共享 devices transfer share lan quick transfer remote server qr code 裝置 傳輸 デバイス 転送 共有",
+            Category::Devices => "设备 传输 快传 局域网 LocalSend QUIC 远端 黑名单 白名单 WebDAV SFTP 二维码 共享 devices transfers share lan quick transfer remote server qr code 设备与传输 裝置與傳輸 デバイスと転送 共有",
             Category::Mcp => "MCP 外部 AI 客户端 接入 工具 协议 自动化 窗口连接 配置 复制 只读 Claude Cursor Codex Antigravity model context protocol bridge automation 人工智慧 ツール 連携",
             Category::Toolbar => "工具栏自定义 显示 隐藏 顺序 toolbar customize commands",
             Category::Diagnostics => "诊断 恢复 崩溃 日志 重置 默认设置 修复 兼容 配置诊断 diagnostics recovery logs debug console crash report restore 診斷 偵錯 診断 デバッグ ログ",
@@ -462,6 +462,19 @@ mod tests {
                 assert_ne!(label, key);
                 assert!(results(&label.to_lowercase()).iter().any(|item|
                     item.destination.control == Some(53421)), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn localized_tag_commands_and_transfer_title_find_their_settings_pages() {
+        use fm_settings::localization::{Language, text};
+        for language in Language::ALL {
+            assert_ne!(text(language, "新建标签"), text(language, "新建标签页"));
+            for (key, category) in [("新建标签", Category::Tags), ("新建类别", Category::Tags),
+                                    ("settings.nav.devices", Category::Devices)] {
+                let query = text(language, key).to_lowercase();
+                assert!(results(&query).iter().any(|item| item.destination.category == category), "{query}");
             }
         }
     }

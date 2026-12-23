@@ -217,7 +217,7 @@ impl Browser {
         let field = cx.new(|cx| {
             let mut field = input::Input::new(
                 if matches!(mode, Mode::Results(_)) { fm_settings::localization::tr("按文件名筛选标签结果") }
-                else if self.tags.type_editor.is_some() { fm_settings::localization::tr("类型名称") }
+                else if self.tags.type_editor.is_some() { fm_settings::localization::tr("类别名称") }
                 else { fm_settings::localization::tr("标签名称") }, self.theme.clone(), cx);
             if matches!(mode, Mode::Results(_)) { field.role=input::InputRole::ChromeField; }
             field.buffer = buffer;

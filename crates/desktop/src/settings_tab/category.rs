@@ -112,6 +112,7 @@ impl Category {
         match self {
             Self::Files => fm_settings::localization::tr("文件操作"),
             Self::Shortcuts => fm_settings::localization::tr("settings.nav.shortcuts"),
+            Self::Devices => fm_settings::localization::tr("settings.nav.devices"),
             Self::Diagnostics => fm_settings::localization::tr("settings.nav.diagnostics"),
             _ => self.title(),
         }

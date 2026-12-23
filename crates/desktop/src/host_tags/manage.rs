@@ -45,7 +45,7 @@ impl Browser {
         let creating = Action::primary_when(!self.tags.show_definition
             && self.tags.type_editor.is_none() && self.tags.batch.is_none());
         let new_tag = tr("新建标签");
-        let new_type = tr("新建类型");
+        let new_type = tr("新建类别");
         let refresh = tr("刷新");
         let controls = self.settings_management_flow(width, [
             (self.settings_management_button_width(new_tag, creating, window, cx),
@@ -77,7 +77,7 @@ impl Browser {
         let t = self.theme.read(cx);
         let margin = ui_style::Metrics::new(t).gap * 0.5;
         div().min_w_0().flex().flex_wrap().items_center().gap(px(margin))
-            .child(div().pr(px(margin)).text_color(rgb(t.muted)).child(tr("类型")))
+            .child(div().pr(px(margin)).text_color(rgb(t.muted)).child(tr("类别")))
             .children(std::iter::once(None).chain(catalog.types.iter().map(|item| Some(item.id))).enumerate().map(|(index, id)| {
                 self.view_available_choice(if batch { 72100 } else { 72200 } + index as u64,
                     layout::type_name(catalog, id), selected == Some(id), self.tags.ready(),
@@ -123,7 +123,7 @@ impl Browser {
                         self.settings_management_button(72400 + index as u64, label,
                             Action::Secondary, ready, move |host, cx| host.new_tag_for_type(id, cx), cx)));
                     if let Some(id) = id {
-                        let label = tr("编辑类型");
+                        let label = tr("编辑类别");
                         actions.push((self.settings_management_button_width(label, Action::Secondary, window, cx),
                             self.settings_management_button(72500 + index as u64, label,
                                 Action::Secondary, ready, move |host, cx| host.edit_tag_type(Some(id), cx), cx)));
@@ -381,9 +381,9 @@ impl Browser {
                 }));
             (32., semantic::element(cell, node, 1, Role::RadioButton, title, Some(semantic::Route::Button {
                 key: "tag-type-icon", run: Rc::new(move |host, cx| host.select_tag_type_icon(icon, cx)),
-            }), Some(focus), frame).into_any_element())
+            }), Some(focus), frame).selected(selected).into_any_element())
         }).collect::<Vec<_>>();
-        let save = tr("保存类型");
+        let save = tr("tag.save_category");
         let cancel = tr("取消");
         let search_field = div().min_w_0().w_full().flex().items_center().pl(px(m.gap))
             .border_1().border_color(rgb(t.border)).rounded(px(m.control_radius))
@@ -400,7 +400,7 @@ impl Browser {
             (220., search_field.into_any_element()),
         ], cx);
         let mut card = self.settings_management_card(cx)
-            .child(self.settings_management_title(if editor.id.is_some() { tr("编辑类型") } else { tr("新建类型") }, cx))
+            .child(self.settings_management_title(if editor.id.is_some() { tr("编辑类别") } else { tr("新建类别") }, cx))
             .child(fields)
             .when(!cells.is_empty(), |card| card.child(self.settings_management_flow(width, cells, cx)))
             .when(matches.is_empty(), |body| body.child(self.settings_note(tr("没有匹配的图标"), cx)));

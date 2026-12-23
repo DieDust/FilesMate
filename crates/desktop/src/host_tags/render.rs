@@ -58,14 +58,14 @@ impl Browser {
                 fm_settings::localization::tr(label),
                 ready.then(||semantic::Route::Button{key:"tag-color",run:Rc::new(move|s,cx| {
                     s.tags.color=color;cx.notify();
-                })}),Some(focus),frame).disabled(!ready).into_any_element()
+                })}),Some(focus),frame).selected(active).disabled(!ready).into_any_element()
         }))
     }
     pub(super) fn tag_input(&self, frame: &semantic::Frame, cx: &App) -> AnyElement {
         let Some(input) = &self.tags.input else { return div().into_any_element(); };
         semantic::element(input.clone(),70201,1,fm_platform_windows::accessibility::Role::TextInput,
             if matches!(self.tags.mode, Mode::Results(_)) { fm_settings::localization::tr("按文件名筛选标签结果") }
-            else if self.tags.type_editor.is_some() { fm_settings::localization::tr("类型名称") }
+            else if self.tags.type_editor.is_some() { fm_settings::localization::tr("类别名称") }
             else { fm_settings::localization::tr("标签名称") },
             Some(semantic::Route::InputEntity(input.clone())),Some(input.read(cx).focus.clone()),frame)
             .value(input.read(cx).buffer.text.clone()).into_any_element()
