@@ -562,13 +562,13 @@ impl CommandId {
             ),
             Self::NewTab => (
                 "new-tab",
-                fm_settings::localization::tr("\u{65b0}\u{5efa}\u{6807}\u{7b7e}"),
+                fm_settings::localization::tr("新建标签页"),
                 Some(Glyph::Add),
                 "Ctrl+T",
             ),
             Self::CloseTab => (
                 "close-tab",
-                fm_settings::localization::tr("\u{5173}\u{95ed}\u{6807}\u{7b7e}"),
+                fm_settings::localization::tr("关闭标签页"),
                 Some(Glyph::Close),
                 "Ctrl+W",
             ),
@@ -834,6 +834,13 @@ pub fn host_state(id: CommandId, c: HostCapabilities) -> CommandState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tab_actions_use_tab_labels_instead_of_file_tags() {
+        use fm_settings::localization::tr;
+        assert_eq!(from_action_key("new-tab").unwrap().spec().label, tr("新建标签页"));
+        assert_ne!(CommandId::NewTab.spec().label, tr("新建标签"));
+        assert_eq!(CommandId::CloseTab.spec().label, tr("关闭标签页"));
+    }
     #[test]
     fn more_menu_system_commands_have_presentation_and_selection_gates() {
         for key in ["system-open", "system-open-with", "system-reveal", "system-properties",

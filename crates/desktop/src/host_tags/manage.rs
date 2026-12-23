@@ -381,7 +381,7 @@ impl Browser {
                 }));
             (32., semantic::element(cell, node, 1, Role::RadioButton, title, Some(semantic::Route::Button {
                 key: "tag-type-icon", run: Rc::new(move |host, cx| host.select_tag_type_icon(icon, cx)),
-            }), Some(focus), frame).selected(selected).into_any_element())
+            }), Some(focus), frame).checked(selected).into_any_element())
         }).collect::<Vec<_>>();
         let save = tr("tag.save_category");
         let cancel = tr("取消");

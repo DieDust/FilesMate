@@ -58,7 +58,7 @@ impl Browser {
                 fm_settings::localization::tr(label),
                 ready.then(||semantic::Route::Button{key:"tag-color",run:Rc::new(move|s,cx| {
                     s.tags.color=color;cx.notify();
-                })}),Some(focus),frame).selected(active).disabled(!ready).into_any_element()
+                })}),Some(focus),frame).checked(active).disabled(!ready).into_any_element()
         }))
     }
     pub(super) fn tag_input(&self, frame: &semantic::Frame, cx: &App) -> AnyElement {

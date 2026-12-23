@@ -364,7 +364,10 @@ impl Browser {
         let row_width = (width - 2. * (panel_padding + 1.)).max(0.);
         let row_content = (row_width - 2. * row_padding).max(0.);
         let show_arrow = row_content >= arrow_size + arrow_gap + 4. * layout.field;
-        let text_width = if show_arrow { row_content - arrow_size - arrow_gap } else { row_content };
+        let available = if show_arrow { row_content - arrow_size - arrow_gap } else { row_content };
+        let icon_size = ui_style::Typography::ICON;
+        let show_icon = available >= icon_size + arrow_gap + 7. * layout.field;
+        let text_width = if show_icon { available - icon_size - arrow_gap } else { available };
         let mut matches = div().id("settings-search-results").w(px(width)).min_w_0()
             .max_h(px(278.)).overflow_y_scroll().track_scroll(&scroll).flex().flex_col().gap(px(2.)).p(px(panel_padding))
             .rounded(px(ui_style::CornerRadii::new(&theme).surface)).border_1().border_color(rgb(theme.border))
@@ -378,25 +381,33 @@ impl Browser {
         for (index, item) in hits.iter().enumerate() {
             let item_query = query.clone();
             let destination = item.destination;
-            let category = destination.category.navigation_destination().title();
+            let page = destination.category.navigation_destination();
+            let category = page.title();
+            let show_category = item.title != category;
             // Wrapped text needs a definite width before GPUI measures the scroll contents.
             let text = div().w(px(text_width)).min_w_0().flex_none().flex().flex_col()
                 .whitespace_normal().overflow_hidden().line_height(relative(1.25)).gap(px(1.))
                 .child(div().w(px(text_width)).min_w_0().text_size(px(layout.field))
                     .text_color(rgb(theme.text)).child(item.title.clone()))
-                .child(div().w(px(text_width)).min_w_0().text_size(px(layout.description))
-                    .text_color(rgb(theme.muted)).child(category));
+                .when(show_category, |text| text.child(div().w(px(text_width)).min_w_0()
+                    .text_size(px(layout.description)).text_color(rgb(theme.muted)).child(category)));
             let row = div().w(px(row_width)).min_w_0().min_h(px(layout.control_height))
                 .px(px(row_padding)).py(px(4.)).rounded(px(ui_style::CornerRadii::new(&theme).row))
                 .when(index == selected, |d| d.bg(ui_style::surface(&theme, theme.selected)))
-                .flex().items_center().gap(px(arrow_gap)).child(text)
+                .flex().items_center().gap(px(arrow_gap))
+                .when(show_icon, |row| row.child(div().size(px(icon_size)).flex_none()
+                    .child(ui_style::glyph(page.icon(), icon_size,
+                        if index == selected { theme.text } else { theme.muted }))))
+                .child(text)
                 .when(show_arrow, |row| row.child(div().w(px(arrow_size)).flex_none()
                     .child(ui_style::glyph(Glyph::ChevronRight, arrow_size, theme.muted))));
             let action = self.settings_visual_action(item.id, &item.title, Role::Button,
                 SettingsActionState::Checked(false), true, row,
                 move |host, cx| host.open_settings_result(destination, &item_query, cx), cx);
             let tooltip_theme = theme.clone();
-            let tooltip = (text_width < 6. * layout.field).then(|| format!("{}\n{category}", item.title));
+            let tooltip = (text_width < 6. * layout.field).then(|| {
+                if show_category { format!("{}\n{category}", item.title) } else { item.title.clone() }
+            });
             matches = matches.child(div().id(("settings-search-result", item.id))
                 .w(px(row_width)).flex_none().child(action)
                 .when_some(tooltip, |row, text| row.tooltip(move |_, cx| {
