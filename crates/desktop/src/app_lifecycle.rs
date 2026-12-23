@@ -54,7 +54,7 @@ pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<f
     // The coordinator can serve tray/hotkey/activation requests with no GPUI windows.
     cx.set_quit_on_last_window_closed(false);
     let show_tray_icon = !review_only && settings::entity(cx).read(cx).prefs.runtime.show_tray_icon;
-    let tray = match Tray::start_visible(tray_text(), show_tray_icon) {
+    let tray = match Tray::start_with_icons(tray_text(), show_tray_icon, Some(crate::ui_icons::tray_menu_mask)) {
         Ok(tray) => { let _ = NATIVE_STATUS.set(tray.status()); Some(tray) }
         Err(error) => { record(serde_json::json!({"event":"tray_start_failed","error":error.to_string()})); None }
     };

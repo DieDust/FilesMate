@@ -3,8 +3,6 @@ use fm_contracts::ThemeSnapshot;
 use gpui::{prelude::*, *};
 #[path="pane_diagram.rs"]
 mod pane_diagram;
-#[path="search_mode_glyph.rs"]
-mod search_mode_glyph;
 
 /// Fallback for an unhandled Tab at the Browser root. Descendants (inputs,
 /// popovers, dialogs) keep first refusal; this does not bind Enter or Space.
@@ -70,9 +68,6 @@ impl From<Glyph> for Icon {
 }
 impl Icon {
     pub fn render(self, t: &ThemeSnapshot, side: f32, ink: u32) -> Div {
-        if let Self::SearchContent(mode) = self {
-            return search_mode_glyph::render(mode, side);
-        }
         if let Self::SearchFolder { filled } = self {
             let glyph = if filled { Glyph::FolderFilled } else { Glyph::Folder };
             return ui_style::glyph(glyph, side, ui_style::blend(t.accent, t.text, 0.65));
@@ -153,7 +148,15 @@ impl Icon {
             Self::SinglePane => Glyph::SinglePane,
             Self::SplitVertical => Glyph::SplitVertical,
             Self::SplitHorizontal => Glyph::SplitHorizontal,
-            Self::SearchFolder { .. } | Self::SearchContent(_) | Self::File { .. }
+            Self::SearchContent(mode) => {
+                use fm_settings::search_preferences::GlobalSearchMode;
+                match mode {
+                    GlobalSearchMode::Files => Glyph::Folder,
+                    GlobalSearchMode::Text => Glyph::Document,
+                    GlobalSearchMode::Both => Glyph::FolderText,
+                }
+            }
+            Self::SearchFolder { .. } | Self::File { .. }
             | Self::Dot(_) | Self::PaneLayout(_) | Self::SidebarDrive(_) => unreachable!(),
         };
         ui_style::glyph(glyph, side, ink)

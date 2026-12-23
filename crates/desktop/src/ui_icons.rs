@@ -11,6 +11,42 @@ pub(crate) mod system;
 #[path = "cover_c_quality_assets.rs"]
 pub(crate) mod cover_c_quality_assets;
 pub struct Assets;
+
+/// Rasterize only when the Windows notification menu opens. Use the same
+/// vector paths as GPUI and leave color selection to the native menu.
+pub(crate) fn tray_menu_mask(action: fm_platform_windows::tray::MenuAction, edge: u32) -> Option<Vec<u8>> {
+    use crate::ui_catalog::Glyph;
+    use fm_platform_windows::tray::MenuAction;
+    use resvg::{tiny_skia, usvg};
+    if !(16..=48).contains(&edge) { return None; }
+    let glyph = match action {
+        MenuAction::Restore => Glyph::RestoreWindow,
+        MenuAction::Search => Glyph::Search,
+        MenuAction::Exit => Glyph::Exit,
+    };
+    let tree = usvg::Tree::from_data(Glyph::asset(glyph.path())?, &usvg::Options::default()).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(edge, edge)?;
+    let scale = edge as f32 / tree.size().width();
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    Some(pixmap.pixels().iter().map(|p| p.alpha()).collect())
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn tray_menu_glyphs_are_distinct_at_each_monitor_scale() {
+    use fm_platform_windows::tray::MenuAction::*;
+    for edge in [16, 20, 24, 28, 32, 40, 48] {
+        let mut seen = std::collections::BTreeSet::new();
+        for action in [Restore, Search, Exit] {
+            let mask = tray_menu_mask(action, edge).unwrap();
+            assert_eq!(mask.len(), (edge * edge) as usize);
+            assert!(mask.iter().any(|&a| a > 200));
+            assert!(mask.contains(&0));
+            assert!(seen.insert(mask));
+        }
+    }
+}
+
 const NAMES: &[&str] = &[
     #[cfg(feature = "c-folder-cover-v4")] "filesmate/cover-c-empty.svg",
     #[cfg(feature = "c-folder-cover-v4")] "filesmate/cover-c-back.svg",

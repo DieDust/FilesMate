@@ -2601,6 +2601,8 @@ impl SearchPanel {
                     if row_action { (roles.command_icon_size - 2.).max(14.) } else { roles.command_icon_size },
                     if disabled || history_row || row_action {
                         t.muted
+                    } else if self.surface == Surface::Quick && key == "search-submit" {
+                        ui_style::blend(t.accent, t.text, 0.78)
                     } else if kind == Kind::Primary {
                         t.canvas
                     } else {
@@ -3138,6 +3140,8 @@ impl SearchPanel {
             }
             row = row.child(div().flex_none().flex().items_center().gap(px(2.))
                 .rounded(px(ui_style::Metrics::new(&t).control_radius))
+                .when(m.viewport_width >= 480., |bar| bar.child(
+                    div().w(px(1.)).h(px(18.)).mr(px(4.)).bg(quick_hairline(&t))))
                 .child(self.mode_trigger(w, cx))
                 .child(self.trigger(Flyout::Matching, fm_settings::localization::tr("筛选"), filtered, m, w, cx)));
         }
@@ -3968,10 +3972,12 @@ impl SearchPanel {
         };
         let badge_size = (size * 0.86).max(10.5);
         let badge_pad = 5.;
-        // Keep the same column for files and apps, including longer labels such as 應用程式.
-        let app_kind = fm_settings::localization::tr("quick.result.app");
-        let kind_width = measure(w, "JSON", badge_size, FontWeight::SEMIBOLD)
-            .max(measure(w, app_kind, badge_size, FontWeight::SEMIBOLD));
+        // Reserve the same column for every row, including localized folder
+        // names such as フォルダー. Selecting an app must not shift the hints.
+        let kind_width = ["JSON", fm_settings::localization::tr("quick.result.app"),
+            fm_settings::localization::tr("文件夹"), fm_settings::localization::tr("文件")]
+            .into_iter().map(|kind| measure(w, kind, badge_size, FontWeight::SEMIBOLD))
+            .fold(0., f32::max);
         let badge_col_width = (kind_width + 2. * badge_pad + 4.).max(44.);
         let type_limit = (size * 3.65 + 10.).ceil().max(badge_col_width);
         let action_width = if list_width >= 451. + type_limit {
@@ -4050,7 +4056,7 @@ impl SearchPanel {
             };
             let key = quick_keycap_shell(&t).w(px(key_width)).h(px(height));
             let key = if is_return {
-                key.child(quick_return_mark(key_size, quick_detail_ink(&t, false)))
+                key.child(ui_style::glyph(ui_catalog::Glyph::ReturnKey, key_size, quick_detail_ink(&t, false)))
             } else {
                 key.px(px(key_pad)).line_height(px(height - 2.))
                     .child(label(hint, key_size, Elide::Tail)
@@ -4650,17 +4656,23 @@ fn quick_section(
     frame: &crate::semantic::Frame,
 ) -> AnyElement {
     use result_layout::Section::*;
-    let label = fm_settings::localization::tr(match section {
-        Apps => "应用程序",
-        Files => "文件",
-        Folders => "文件夹",
-        FilesAndFolders => "文件与文件夹",
-        Contents => "正文匹配",
-    });
+    use ui_catalog::Glyph;
+    let (key, icon) = match section {
+        Apps => ("应用程序", Glyph::Applications),
+        Files => ("文件", Glyph::Files),
+        Folders => ("文件夹", Glyph::Folder),
+        FilesAndFolders => ("文件与文件夹", Glyph::FolderText),
+        Contents => ("正文匹配", Glyph::Document),
+    };
+    let label = fm_settings::localization::tr(key);
+    let ink = quick_detail_ink(theme, false);
+    let icon_size = (style.details + 2.).clamp(14., 18.);
     let heading = div().flex_none().h(px(quick_section_height(style))).px(px(style.row_padding())).pt(px(2.))
         .flex().items_center().gap(px(style.gap))
-        .text_size(px((style.details - 0.5).max(11.5))).text_color(rgb(quick_detail_ink(theme, false)))
-        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(label))
+        .text_size(px((style.details - 0.5).max(11.5))).text_color(rgb(ink))
+        .child(div().flex_none().flex().items_center().gap(px(6.))
+            .child(ui_style::glyph(icon, icon_size, ink))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(label)))
         .child(div().flex_1().h(px(1.)).bg(rgba((theme.border << 8) | 0x55)));
     crate::semantic::element(heading, 54760 + slot as u64, 54100,
         fm_platform_windows::accessibility::Role::Label, label, None, None, frame).into_any_element()
@@ -4703,22 +4715,6 @@ fn quick_selection_mark(t: &ThemeSnapshot, row_height: f32) -> Div {
     div().absolute().left(px(1.5)).top(px((row_height - height) / 2.))
         .w(px(2.5)).h(px(height)).rounded_full().bg(rgb(ink))
 }
-fn quick_return_mark(size: f32, ink: u32) -> impl IntoElement {
-    canvas(|_, _, _| (), move |bounds, _, window, _| {
-        let at = |x: f32, y: f32| point(bounds.left() + px(size * x), bounds.top() + px(size * y));
-        let mut mark = PathBuilder::stroke(px((size * 0.11).max(1.)));
-        mark.move_to(at(0.82, 0.18));
-        mark.line_to(at(0.82, 0.56));
-        mark.line_to(at(0.20, 0.56));
-        mark.move_to(at(0.44, 0.32));
-        mark.line_to(at(0.20, 0.56));
-        mark.line_to(at(0.44, 0.80));
-        if let Ok(mark) = mark.build() {
-            window.paint_path(mark, rgb(ink));
-        }
-    }).size(px(size)).flex_none()
-}
-
 fn quick_keycap_shell(t: &ThemeSnapshot) -> Div {
     ui_style::keycap::shell(t, quick_query_well(t), quick_detail_ink(t, false), t.border)
 }

@@ -25,12 +25,13 @@ enum ModeIcon {
 }
 
 impl ModeIcon {
-    fn render(self, theme: &ThemeSnapshot) -> AnyElement {
-        let (icon, side) = match self {
-            Self::Content(mode) => (crate::chrome_ui::Icon::SearchContent(mode), 20.),
-            Self::Action(glyph) => (crate::chrome_ui::Icon::Shared(glyph), 16.),
+    fn render(self, theme: &ThemeSnapshot, selected: bool) -> AnyElement {
+        let icon = match self {
+            Self::Content(mode) => crate::chrome_ui::Icon::SearchContent(mode),
+            Self::Action(glyph) => crate::chrome_ui::Icon::Shared(glyph),
         };
-        icon.render(theme, side, theme.text).into_any_element()
+        let ink = if selected { theme.accent } else { theme.text };
+        icon.render(theme, ui_style::Typography::ICON, ink).into_any_element()
     }
 }
 
@@ -114,7 +115,7 @@ impl SearchPanel {
             .active(|s|s.bg(rgb(quick_pressed_ink(&t))))
             .border_1().border_color(transparent_black())
             .when(!semantic_focus, |d| d.focus(|s|s.border_color(rgb(t.accent))))
-            .when_some(icons,|d,(icon,_)| d.child(icon.render(&t)))
+            .when_some(icons,|d,(icon,_)| d.child(icon.render(&t, check)))
             .children(text.map(|label| div().min_w_0().truncate().child(fm_settings::localization::tr(label))))
             .when(icons.is_some_and(|(_,down)|down), |d| d.child(ui_style::glyph(Glyph::ChevronDown,10.,t.muted)))
             .when(selected_option, |d| d.child(div().flex_1().min_w_0())
@@ -223,7 +224,7 @@ impl SearchPanel {
                 cx.defer(move|cx|{if let Some(host)=host{let _=host.update(cx,|h,cx|h.pick_quick_content_root(cx));}});cx.notify();
             }),w,cx).h(px(row_height)).flex_none());
             if self.content_projection.root.is_some() {
-                card=card.child(self.focusable_mode_button("mode-revoke",Some(fm_settings::localization::tr("恢复全局范围")),Some((ModeIcon::Action(Glyph::Close),false)),false,Rc::new(|s,cx|{
+                card=card.child(self.focusable_mode_button("mode-revoke",Some(fm_settings::localization::tr("恢复全局范围")),Some((ModeIcon::Action(Glyph::Globe),false)),false,Rc::new(|s,cx|{
                     s.content_menu.open=false;let host=s.host.clone();
                     cx.defer(move|cx|{if let Some(host)=host{let _=host.update(cx,|h,cx|h.clear_quick_content_root(cx));}});cx.notify();
                 }),w,cx).h(px(row_height)).flex_none());

@@ -1477,6 +1477,7 @@ dependencies = [
  "png 0.18.1",
  "quantizr",
  "raw-window-handle",
+ "resvg",
  "ring",
  "rusqlite",
  "serde",

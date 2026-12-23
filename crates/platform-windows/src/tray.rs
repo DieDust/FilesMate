@@ -1,5 +1,8 @@
 //! One process-owned notification icon. The invisible top-level owner receives
 //! TaskbarCreated; message-only windows do not receive that broadcast.
+mod menu_art;
+pub use menu_art::{MenuAction, MenuRenderer};
+
 use serde::Serialize;
 use std::{
     cell::Cell,
@@ -107,10 +110,14 @@ impl Tray {
         Self::start_visible(text, true)
     }
     pub fn start_visible(text: Text, visible: bool) -> std::io::Result<Self> {
+        Self::start_with_icons(text, visible, None)
+    }
+    /// Render on the notification thread only when the native popup is opened.
+    pub fn start_with_icons(text: Text, visible: bool, render: Option<MenuRenderer>) -> std::io::Result<Self> {
         let status = Arc::new(Status::new(text, visible));
         let worker = status.clone();
         let thread = thread::Builder::new().name("fm-notification-icon".into()).spawn(move || {
-            if let Err(error) = run(worker.clone()) { worker.error(error); }
+            if let Err(error) = run(worker.clone(), render) { worker.error(error); }
             worker.ready.store(false, Ordering::Release);
             worker.hwnd.store(0, Ordering::Release);
             worker.stopped.store(true, Ordering::Release);
@@ -157,6 +164,7 @@ impl Drop for Tray { fn drop(&mut self) { self.stop(); } }
 
 struct Native {
     status: Arc<Status>,
+    render: Option<MenuRenderer>,
     hwnd: Cell<HWND>,
     icon: HICON,
     added: Cell<bool>,
@@ -228,6 +236,8 @@ impl Native {
                 .and_then(|_| AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()))
                 .and_then(|_| AppendMenuW(menu, MF_STRING, MENU_EXIT, PCWSTR(exit.as_ptr())))
         };
+        let artwork = self.render.filter(|_| result.is_ok())
+            .map(|render| menu_art::attach(menu, point, render));
         if result.is_ok() {
             let _ = unsafe { SetForegroundWindow(self.hwnd.get()) };
             let selected = unsafe { TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
@@ -236,6 +246,8 @@ impl Native {
             let _ = unsafe { PostMessageW(Some(self.hwnd.get()), WM_NULL, WPARAM(0), LPARAM(0)) };
         }
         let _ = unsafe { DestroyMenu(menu) };
+        // Windows borrows each HBITMAP, including during nested menu messages.
+        drop(artwork);
         let _ = unsafe { Shell_NotifyIconW(NIM_SETFOCUS, &self.data()) };
     }
     fn command(&self, command: usize) {
@@ -270,12 +282,12 @@ fn owned_icon() -> windows::core::Result<HICON> {
     // Copy the shared fallback before taking ownership; never DestroyIcon a shared handle.
     unsafe { CopyIcon(LoadIconW(None, IDI_APPLICATION)?) }
 }
-fn run(status: Arc<Status>) -> windows::core::Result<()> {
+fn run(status: Arc<Status>, render: Option<MenuRenderer>) -> windows::core::Result<()> {
     let instance = unsafe { GetModuleHandleW(PCWSTR::null()) };
     let class: Vec<u16> = format!("FilesMate.Rust.Tray.{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
     let icon = Icon(owned_icon()?, status.clone());
     status.icon_alive.store(true, Ordering::Release);
-    let native = Box::new(Native { status: status.clone(), hwnd: Cell::new(HWND::default()), icon: icon.0,
+    let native = Box::new(Native { render, status: status.clone(), hwnd: Cell::new(HWND::default()), icon: icon.0,
         added: Cell::new(false), version4: Cell::new(false),
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) } });
     if native.taskbar_created==0 {return Err(windows::core::Error::from_win32());}

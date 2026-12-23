@@ -110,6 +110,7 @@ impl Category {
 
     pub(crate) fn navigation_title(self) -> &'static str {
         match self {
+            Self::Files => fm_settings::localization::tr("文件操作"),
             Self::Shortcuts => fm_settings::localization::tr("settings.nav.shortcuts"),
             Self::Diagnostics => fm_settings::localization::tr("settings.nav.diagnostics"),
             _ => self.title(),
