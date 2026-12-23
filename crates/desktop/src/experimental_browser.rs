@@ -70,7 +70,7 @@ impl Browser {
     }
     pub(crate) fn experimental_navigate_with_reveal(&mut self,index:usize,path:PathBuf,expected:Option<FileId>,saved:Option<fm_settings::SavedTab>,remember:bool,history:Option<HistoryCommit>,child:Option<LocatedFile>,reveal:bool,cx:&mut Context<Self>){
         let mut options=saved.as_ref().map(|s|s.options.clone()).unwrap_or_default();
-        options.show_hidden=self.applied_preferences.view.show_hidden;
+        options.show_hidden=self.applied_preferences.show_hidden;
         let scope=saved.as_ref().map(|s|match s.scope{fm_settings::SearchScope::Directory=>SearchScope::Directory,fm_settings::SearchScope::Subtree=>SearchScope::Subtree,fm_settings::SearchScope::Global=>SearchScope::Global}).unwrap_or_else(||self.default_folder_search_scope(cx));
         let expected=expected.or_else(||saved.as_ref().and_then(|s|s.directory.id));
         if saved.as_ref().is_some_and(|s|s.sleeping||s.unavailable.is_some()){

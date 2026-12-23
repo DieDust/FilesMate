@@ -70,7 +70,8 @@ impl Browser {
             let revision = entity.read(cx).revision;
             if s.settings_revision != revision {
                 s.settings_revision = revision;
-                let prefs = entity.read(cx).prefs.clone();
+                let prefs = browser_preferences::AppliedPreferences::read(&entity.read(cx).prefs);
+                let search = entity.read(cx).prefs.search.clone();
                 let previous = s.applied_preferences.clone();
                 if previous.search.global_hotkey != prefs.search.global_hotkey {s.sync_hotkey_setting(cx);}
                 if previous.use_system_file_icons != prefs.use_system_file_icons {
@@ -84,10 +85,10 @@ impl Browser {
                     s.close_font_picker(cx);
                 }
                 s.applied_preferences = prefs.clone();
-                if previous.sidebar.cloud_folders != prefs.sidebar.cloud_folders { s.sync_cloud_locations(cx); }
-                let sort_changed = previous.sort != prefs.sort;
-                let order_changed = previous.descending != prefs.descending;
-                let grouping_changed = previous.view.grouping != prefs.view.grouping;
+                if previous.cloud_folders != prefs.cloud_folders { s.sync_cloud_locations(cx); }
+                let sort_changed = previous.sort.default.key != prefs.sort.default.key;
+                let order_changed = previous.sort.default.descending != prefs.sort.default.descending;
+                let grouping_changed = previous.sort.default.grouping != prefs.sort.default.grouping;
                 let depth_changed = previous.recursive_depth != prefs.recursive_depth;
                 // A changed default applies to new folder contexts. Existing
                 // accepted queries and unsubmitted per-query scopes stay owned
@@ -95,13 +96,13 @@ impl Browser {
                 for t in &mut s.tabs {
                     if t.kind == TabKind::Directory {
                         if sort_changed {
-                            t.options.sort = prefs.sort;
+                            t.options.sort = prefs.sort.default.key;
                         }
                         if order_changed {
-                            t.options.descending = prefs.descending;
+                            t.options.descending = prefs.sort.default.descending;
                         }
                         if grouping_changed {
-                            t.options.grouping = prefs.view.grouping;
+                            t.options.grouping = prefs.sort.default.grouping;
                         }
                         if depth_changed {
                             t.depth = prefs.recursive_depth;
@@ -118,15 +119,15 @@ impl Browser {
                         }
                     }
                 }
-                if previous.view.show_hidden != prefs.view.show_hidden {
-                    s.sync_hidden_file_visibility(prefs.view.show_hidden,cx);
+                if previous.show_hidden != prefs.show_hidden {
+                    s.sync_hidden_file_visibility(prefs.show_hidden,cx);
                 }
                 s.search_panel.update(cx, |panel, cx| {
-                    let _ = panel.preferences(&prefs.search, cx);
+                    let _ = panel.preferences(&search, cx);
                 });
-                s.update_search_page_preferences(&prefs.search, cx);
+                s.update_search_page_preferences(&search, cx);
                 if crate::search_usage::reproject_after_preferences(&previous.search, &prefs.search) {
-                    s.sync_search_ranking(&prefs.search, previous.search.sort != prefs.search.sort || previous.search.descending != prefs.search.descending, cx);
+                    s.sync_search_ranking(&search, previous.search.sort != prefs.search.sort || previous.search.descending != prefs.search.descending, cx);
                 }
                 if previous.font != prefs.font
                     || previous.name_size != prefs.name_size
@@ -403,7 +404,7 @@ impl Browser {
             pref_hotkey,
             settings_revision: preferences.read(cx).revision,
             last_row_height: theme.read(cx).row_height,
-            applied_preferences: preferences.read(cx).prefs.clone(),
+            applied_preferences: browser_preferences::AppliedPreferences::read(&preferences.read(cx).prefs),
             settings_return_session: None,
             tabs: vec![],
             closed_tabs: Default::default(),

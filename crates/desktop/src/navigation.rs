@@ -582,13 +582,13 @@ impl Browser {
     pub(super) fn install_saved(&mut self, i: usize, saved: &SavedTab) {
         let restored = for_current_window(saved, self.picker_active_file_patterns());
         let saved = restored.as_ref();
-        let show_hidden=self.applied_preferences.view.show_hidden;
+        let show_hidden=self.applied_preferences.show_hidden;
         let prefs=&self.applied_preferences;
         let sort=(self.is_primary && saved.page_kind==fm_settings::SavedPageKind::Directory
             && saved.options.query.is_none() && saved.options.search.is_none()
-            && crate::folder_view_memory::has_memory(prefs))
-            .then(||crate::folder_view_memory::folder_sort(prefs,&saved.directory.path));
-        let default_recursive=self.is_primary && self.applied_preferences.view.default_recursive;
+            && prefs.sort.has_memory())
+            .then(||prefs.sort.folder_sort(&saved.directory.path));
+        let default_recursive=self.is_primary && self.applied_preferences.default_recursive;
         let t = &mut self.tabs[i];
         if let Some(panes)=&saved.panes {
             t.panes.restore=Some(panes.clone());

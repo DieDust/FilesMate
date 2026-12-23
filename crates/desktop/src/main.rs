@@ -81,6 +81,7 @@ mod chrome_context;
 mod main_menu;
 mod directory_sort;
 mod folder_view_memory;
+mod browser_preferences;
 mod sort_viewport_intent;
 mod main_chrome;
 mod sidebar;
@@ -1291,7 +1292,7 @@ struct Browser {
     pref_hotkey: Entity<input::Input>,
     settings_revision: u64,
     last_row_height: f32,
-    applied_preferences: fm_settings::Preferences,
+    applied_preferences: std::rc::Rc<browser_preferences::AppliedPreferences>,
     settings_return_session: Option<u64>,
     tabs: Vec<Tab>,
     closed_tabs: std::collections::VecDeque<tab_lifecycle::ClosedTab>,
@@ -1466,9 +1467,11 @@ impl Browser {
                 return;
             }
             if state.sidebar_only_update_since(s.settings_revision) {
-                let sidebar = state.prefs.sidebar.clone();
-                let cloud_changed = s.applied_preferences.sidebar.cloud_folders != sidebar.cloud_folders;
-                s.applied_preferences.sidebar = sidebar;
+                let folders = &state.prefs.sidebar.cloud_folders;
+                let cloud_changed = s.applied_preferences.cloud_folders != *folders;
+                if cloud_changed {
+                    std::rc::Rc::make_mut(&mut s.applied_preferences).cloud_folders.clone_from(folders);
+                }
                 s.settings_revision = revision;
                 if cloud_changed { s.sync_cloud_locations(cx); }
                 cx.notify();
@@ -1476,7 +1479,8 @@ impl Browser {
             }
             if s.settings_revision != revision {
                 s.settings_revision = revision;
-                let prefs = entity.read(cx).prefs.clone();
+                let prefs = browser_preferences::AppliedPreferences::read(&entity.read(cx).prefs);
+                let search = entity.read(cx).prefs.search.clone();
                 let previous = std::mem::replace(&mut s.applied_preferences, prefs.clone());
                 if previous.search.global_hotkey != prefs.search.global_hotkey {s.sync_hotkey_setting(cx);}
                 if previous.use_system_file_icons != prefs.use_system_file_icons {
@@ -1489,26 +1493,25 @@ impl Browser {
                     s.close_active_settings_picker(cx);
                     s.close_font_picker(cx);
                 }
-                if previous.sidebar.cloud_folders != prefs.sidebar.cloud_folders { s.sync_cloud_locations(cx); }
-                let sort_changed = previous.sort != prefs.sort;
-                let order_changed = previous.descending != prefs.descending;
-                let grouping_changed = previous.view.grouping != prefs.view.grouping;
+                if previous.cloud_folders != prefs.cloud_folders { s.sync_cloud_locations(cx); }
+                let sort_changed = previous.sort.default.key != prefs.sort.default.key;
+                let order_changed = previous.sort.default.descending != prefs.sort.default.descending;
+                let grouping_changed = previous.sort.default.grouping != prefs.sort.default.grouping;
                 let depth_changed = previous.recursive_depth != prefs.recursive_depth;
-                let sort_scope_changed = folder_view_memory::scope(&previous).ok()
-                    != folder_view_memory::scope(&prefs).ok();
+                let sort_scope_changed = previous.sort.scope != prefs.sort.scope;
                 // A pending root has not been admitted yet. Cancel its own transaction
                 // before a global Options broadcast can replace its query identity.
                 s.cancel_tab_admissions_for_preferences(sort_changed,order_changed,grouping_changed,
-                    depth_changed,previous.view.show_hidden != prefs.view.show_hidden,cx);
+                    depth_changed,previous.show_hidden != prefs.show_hidden,cx);
                 // A changed default applies to new folder contexts. Existing
                 // accepted queries and unsubmitted per-query scopes stay owned
                 // by their tab instead of being rewritten by preferences.
                 for t in &mut s.tabs {
                     if t.kind == TabKind::Directory {
-                        let choice=folder_view_memory::folder_sort(&prefs,&t.session.directory);
+                        let choice=prefs.sort.folder_sort(&t.session.directory);
                         let plain=t.options.search.is_none() && t.options.query.is_none();
                         let sync_scope=plain && t.pending_tab_admission.is_none()
-                            && (sort_scope_changed || choice != folder_view_memory::folder_sort(&previous,&t.session.directory));
+                            && (sort_scope_changed || choice != previous.sort.folder_sort(&t.session.directory));
                         let changes=(sort_changed||sync_scope,order_changed||sync_scope,grouping_changed||sync_scope);
                         let submit_sort=sort_viewport_intent::preferences_need_sort(&t.options,choice.key,choice.descending,choice.grouping,changes);
                         if submit_sort {t.capture_sort_viewport();}
@@ -1539,19 +1542,20 @@ impl Browser {
                         }
                     }
                 }
-                if previous.view.show_hidden != prefs.view.show_hidden {
-                    s.sync_hidden_file_visibility(prefs.view.show_hidden,cx);
+                if previous.show_hidden != prefs.show_hidden {
+                    s.sync_hidden_file_visibility(prefs.show_hidden,cx);
                 }
-                let app_order_update = crate::search_order_bridge::effective_change(&previous, &prefs);
+                let app_order_update = (previous.app_order != prefs.app_order)
+                    .then(|| prefs.app_order.clone());
                 s.search_panel.update(cx, |panel, cx| {
-                    let _ = panel.preferences(&prefs.search, cx);
+                    let _ = panel.preferences(&search, cx);
                     if let Some(effective) = app_order_update {
                         panel.refresh_registered_app_order(effective, cx);
                     }
                 });
-                s.update_search_page_preferences(&prefs.search, cx);
+                s.update_search_page_preferences(&search, cx);
                 if search_usage::reproject_after_preferences(&previous.search, &prefs.search) {
-                    s.sync_search_ranking(&prefs.search, previous.search.sort != prefs.search.sort || previous.search.descending != prefs.search.descending, cx);
+                    s.sync_search_ranking(&search, previous.search.sort != prefs.search.sort || previous.search.descending != prefs.search.descending, cx);
                 }
                 if previous.font != prefs.font
                     || previous.name_size != prefs.name_size
@@ -1981,7 +1985,7 @@ impl Browser {
             pref_hotkey,
             settings_revision: preferences.read(cx).revision,
             last_row_height: theme.read(cx).row_height,
-            applied_preferences: preferences.read(cx).prefs.clone(),
+            applied_preferences: browser_preferences::AppliedPreferences::read(&preferences.read(cx).prefs),
             settings_return_session: None,
             tabs: vec![],
             closed_tabs: Default::default(),

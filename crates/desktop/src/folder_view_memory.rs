@@ -151,6 +151,48 @@ fn record<'a>(prefs: &'a Preferences, path: &Path) -> Option<&'a Value> {
     folders?.iter().rev().find(|folder| folder["path"].as_str() == Some(path))
 }
 
+/// The window only compares sort choices. Avoid keeping the whole layout
+/// JSON or deserializing it again for every tab on each settings change.
+#[derive(Clone)]
+pub(crate) struct AppliedSort {
+    pub default: Sort,
+    pub scope: Option<Scope>,
+    // None means no valid memory exists. An empty memory still overrides
+    // saved tab sort options with the current defaults.
+    folders: Option<std::collections::BTreeMap<String, Sort>>,
+}
+
+impl AppliedSort {
+    pub fn read(prefs: &Preferences) -> Self {
+        let default = legacy::default_sort(prefs);
+        let (scope, rows) = match header(prefs) {
+            Ok((scope, rows)) => (Some(scope), rows),
+            Err(_) => (None, None),
+        };
+        let folders = rows.map(|rows| {
+            let mut map = std::collections::BTreeMap::new();
+            if scope == Some(Scope::ThisFolder) {
+                for row in rows {
+                    if let Some(path) = row["path"].as_str() {
+                        // Like record(), the last entry wins, including a
+                        // newer layout-only entry with no explicit sort.
+                        map.insert(path.to_owned(), Sort::deserialize(&row["sort"]).unwrap_or(default));
+                    }
+                }
+            }
+            map
+        });
+        Self { default, scope, folders }
+    }
+
+    pub fn has_memory(&self) -> bool { self.folders.is_some() }
+
+    pub fn folder_sort(&self, path: &Path) -> Sort {
+        self.folders.as_ref().and_then(|rows| rows.get(path.to_str()?))
+            .copied().unwrap_or(self.default)
+    }
+}
+
 pub(crate) fn scope(prefs: &Preferences) -> Result<Scope, String> {
     header(prefs).map(|(scope, _)| scope)
 }
@@ -292,6 +334,33 @@ mod tests {
         assert_eq!(view(&prefs, Some(&first)).width(Column::Name), 480.);
         // The folder only changed a column. Its view mode still follows the default.
         assert_eq!(view(&prefs, Some(&first)).mode, ViewMode::Icons);
+    }
+
+    #[test]
+    fn applied_sorts_match_live_defaults_legacy_overrides_and_invalid_records() {
+        let mut prefs = Preferences::default();
+        let first = directory("A");
+        let second = directory("B");
+        let check = |p: &Preferences| {
+            let applied = AppliedSort::read(p);
+            assert_eq!(applied.scope, scope(p).ok());
+            assert_eq!(applied.has_memory(), has_memory(p));
+            for path in [&first, &second] {
+                assert_eq!(applied.folder_sort(path), folder_sort(p, path));
+            }
+        };
+        check(&prefs);
+        legacy::remember(&mut prefs, &first, modified()).unwrap();
+        check(&prefs);
+        set_scope(&mut prefs, Scope::ThisFolder).unwrap();
+        check(&prefs);
+        let extra = serde_json::json!({"path": first, "layout": {}});
+        prefs.extensions.get_mut(KEY).unwrap()["folders"].as_array_mut().unwrap().push(extra);
+        check(&prefs);
+        prefs.extensions.get_mut(KEY).unwrap()["scope"] = serde_json::json!("all_folders");
+        check(&prefs);
+        prefs.extensions.get_mut(KEY).unwrap()["folders"] = Value::Null;
+        check(&prefs);
     }
 
     #[test]

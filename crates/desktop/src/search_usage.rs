@@ -3,13 +3,36 @@ use crate::*;
 use fm_query::{conditions::SearchQuery, ranking::OpenContext};
 use fm_settings::search_preferences::SearchPreferences;
 
-pub(super) fn reproject_after_preferences(previous: &SearchPreferences, next: &SearchPreferences) -> bool {
+/// Remember ranking changes and the transition to empty usage without
+/// retaining a second copy of the usage log or saved queries per window.
+#[derive(Clone)]
+pub(crate) struct AppliedSearch {
+    pub global_hotkey: String,
+    ranking: fm_contracts::SearchRanking,
+    pub sort: String,
+    pub descending: bool,
+    has_usage: bool,
+}
+
+impl From<&SearchPreferences> for AppliedSearch {
+    fn from(p: &SearchPreferences) -> Self {
+        Self {
+            global_hotkey: p.global_hotkey.clone(),
+            ranking: p.ranking.clone(),
+            sort: p.sort.clone(),
+            descending: p.descending,
+            has_usage: !p.usage.is_empty(),
+        }
+    }
+}
+
+pub(super) fn reproject_after_preferences(previous: &AppliedSearch, next: &AppliedSearch) -> bool {
     // A recorded open contributes to the next query. Replaying the visible
     // query now would send an unsupported Options command to Lertaro.
     previous.ranking != next.ranking
         || previous.sort != next.sort
         || previous.descending != next.descending
-        || (!previous.usage.is_empty() && next.usage.is_empty())
+        || (previous.has_usage && !next.has_usage)
 }
 
 impl Browser {
@@ -212,12 +235,15 @@ fn inherit_search_ranking(directory: bool, local: bool, explicit_snapshot: bool)
         };
         assert!(next.record_successful_open(opened, 1).unwrap());
         assert_eq!(next.usage_scores(&query)[0].file, file);
-        assert!(!super::reproject_after_preferences(&previous, &next));
+        let reproject = |before: &super::SearchPreferences, after: &super::SearchPreferences| {
+            super::reproject_after_preferences(&before.into(), &after.into())
+        };
+        assert!(!reproject(&previous, &next));
         let mut cleared = next.clone();
         cleared.clear_usage().unwrap();
-        assert!(super::reproject_after_preferences(&next, &cleared));
+        assert!(reproject(&next, &cleared));
         cleared.set_primary_sort("name", !previous.descending).unwrap();
-        assert!(super::reproject_after_preferences(&previous, &cleared));
+        assert!(reproject(&previous, &cleared));
     }
     #[test] fn plain_local_folder_filter_keeps_directory_sort() {
         assert!(!inherit(true,true,false));
