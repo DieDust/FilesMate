@@ -404,7 +404,9 @@ fn read_checked(mut f: File) -> Result<Vec<u8>, String> {
     if meta.len() > LIMIT {
         return Err(crate::localization::tr("配置超过 1 MiB").into());
     }
-    let mut bytes = Vec::new();
+    // The checked length is a hint only. Keep the bounded read in case the
+    // file grows while it is open.
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
     Read::by_ref(&mut f)
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)
@@ -581,6 +583,7 @@ impl Store {
                         }
                         snapshot.schema = SCHEMA;
                     }
+                    drop(bytes);
                     let normalized = serde_json::to_value(&snapshot).map_err(|e| e.to_string())?;
                     // Schemas 1–6 can carry opaque metadata in the archived outer document.
                     // Preferences are checked for every schema before enabling writes.
@@ -589,12 +592,12 @@ impl Store {
                     } else {
                         preserved_json_fields(&original, &normalized)
                     }.err();
-                    // Preserve the legacy migration contract before granting write access.
-                    // The current schema has already passed structural validation.
-                    // A migrated document still needs validation under the new schema.
+                    drop(original);
+                    drop(normalized);
+                    // An existing document may be saved compactly. Migration
+                    // still requires the new schema and readable JSON to fit.
                     let budget_error = field_error.or_else(|| {
-                        if migrating { encode_profile(&snapshot, false).err() }
-                        else { encode_validated_profile(&snapshot, true).err() }
+                        check_profile_budget(&snapshot, migrating).err()
                     });
                     if budget_error.is_some() { store.blocked = true; store.sessions.disable(); }
                     let writable = budget_error.is_none();
@@ -855,49 +858,62 @@ fn encode_profile(snapshot: &Snapshot, allow_compact: bool) -> Result<Vec<u8>, S
 }
 
 fn encode_validated_profile(snapshot: &Snapshot, allow_compact: bool) -> Result<Vec<u8>, String> {
-    if let Some(bytes) = bounded_json(snapshot, true)? { return Ok(bytes); }
-    if allow_compact && let Some(bytes) = bounded_json(snapshot, false)? { return Ok(bytes); }
+    let mut bytes = Vec::new();
+    if bounded_json(snapshot, true, Some(&mut bytes))?.is_some() { return Ok(bytes); }
+    bytes.clear();
+    if allow_compact && bounded_json(snapshot, false, Some(&mut bytes))?.is_some() { return Ok(bytes); }
     Err("Settings exceed 1 MiB".into())
 }
 
-/// Prefer readable JSON. A large workspace can use the same schema without indentation.
-fn bounded_json(snapshot: &Snapshot, pretty: bool) -> Result<Option<Vec<u8>>, String> {
-    #[derive(Default)]
-    struct Buffer { bytes: Vec<u8>, exceeded: bool }
-    impl Write for Buffer {
+fn check_profile_budget(snapshot: &Snapshot, migrating: bool) -> Result<(), String> {
+    if migrating { validate_snapshot_structure(snapshot)?; }
+    bounded_json(snapshot, migrating, None)?.map(|_| ()).ok_or_else(|| "Settings exceed 1 MiB".into())
+}
+
+/// Count the same escaped UTF-8 bytes for preflight and persistence. Only the
+/// writer needs a copy. Stop at the budget even for very large histories.
+fn bounded_json(value: &impl serde::Serialize, pretty: bool, output: Option<&mut Vec<u8>>)
+    -> Result<Option<usize>, String>
+{
+    struct Buffer<'a> { output: Option<&'a mut Vec<u8>>, size: usize, exceeded: bool }
+    impl Write for Buffer<'_> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > LIMIT as usize - self.bytes.len() {
+            if bytes.len() > LIMIT as usize - self.size {
                 self.exceeded = true;
                 return Err(std::io::Error::other("Settings exceed 1 MiB"));
             }
-            self.bytes.try_reserve(bytes.len()).map_err(std::io::Error::other)?;
-            self.bytes.extend_from_slice(bytes);
+            if let Some(buffer) = &mut self.output {
+                buffer.try_reserve(bytes.len()).map_err(std::io::Error::other)?;
+                buffer.extend_from_slice(bytes);
+            }
+            self.size += bytes.len();
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
     }
-    let mut output = Buffer::default();
-    let result = if pretty { serde_json::to_writer_pretty(&mut output, snapshot) }
-                 else { serde_json::to_writer(&mut output, snapshot) };
-    if output.exceeded { Ok(None) } else { result.map(|()| Some(output.bytes)).map_err(|e| e.to_string()) }
+    let mut buffer = Buffer { output, size: 0, exceeded: false };
+    let result = if pretty { serde_json::to_writer_pretty(&mut buffer, value) }
+                 else { serde_json::to_writer(&mut buffer, value) };
+    if buffer.exceeded { Ok(None) } else { result.map(|()| Some(buffer.size)).map_err(|e| e.to_string()) }
 }
 
 /// Open tabs take priority over the oldest entries in the window's reopen history.
 /// Preflight and persistence use the same records. Other preferences and live tabs are preserved.
 pub fn fit_navigation_history(snapshot: &mut Snapshot, primary: bool) -> Result<(), String> {
     validate_snapshot_structure(snapshot)?;
-    if bounded_json(snapshot, false)?.is_some() { return Ok(()); }
+    if bounded_json(snapshot, false, None)?.is_some() { return Ok(()); }
     let nav = if primary { &mut snapshot.preferences.navigation } else { &mut snapshot.preferences.search_navigation };
     if nav.closed.is_empty() { return Err("Settings exceed 1 MiB".into()); }
     let closed = std::mem::take(&mut nav.closed);
-    let size_without_closed = bounded_json(snapshot, false);
+    let size_without_closed = bounded_json(snapshot, false, None);
     let nav = if primary { &mut snapshot.preferences.navigation } else { &mut snapshot.preferences.search_navigation };
     nav.closed = closed;
     let bytes = size_without_closed?.ok_or("Settings exceed 1 MiB")?;
-    let mut remaining = LIMIT as usize - bytes.len();
+    let mut remaining = LIMIT as usize - bytes;
     let mut keep = 0;
     for tab in nav.closed.iter().rev() {
-        let bytes = serde_json::to_vec(tab).map_err(|e| e.to_string())?.len() + usize::from(keep > 0);
+        let Some(size) = bounded_json(tab, false, None)? else { break; };
+        let bytes = size + usize::from(keep > 0);
         if bytes > remaining { break; }
         remaining -= bytes;
         keep += 1;
@@ -969,6 +985,36 @@ fn migrate(name: &str, v: &serde_json::Value, p: &mut Preferences) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preflight_counts_escaped_utf8_exactly_and_respects_the_inclusive_limit() {
+        let value = serde_json::json!({"folder": "日本語 资料 🌱", "path": "C:\\新建\\a\t\"b\n", "n": [1, 2]});
+        for pretty in [false, true] {
+            let expected = if pretty { serde_json::to_vec_pretty(&value) } else { serde_json::to_vec(&value) }.unwrap();
+            assert_eq!(bounded_json(&value, pretty, None).unwrap(), Some(expected.len()));
+            let mut output = Vec::new();
+            assert_eq!(bounded_json(&value, pretty, Some(&mut output)).unwrap(), Some(expected.len()));
+            assert_eq!(output, expected);
+        }
+        let mut text = "a".repeat(LIMIT as usize - 2);
+        assert_eq!(bounded_json(&text, false, None).unwrap(), Some(LIMIT as usize));
+        text.push('a');
+        assert_eq!(bounded_json(&text, false, None).unwrap(), None);
+    }
+
+    #[test]
+    fn compact_only_profile_can_reopen_but_cannot_skip_the_migration_budget() {
+        let mut snapshot = Snapshot { schema: SCHEMA, revision: 2, preferences: Preferences::default() };
+        snapshot.preferences.extensions.insert("extra".to_string(), serde_json::json!(""));
+        let available = LIMIT as usize - serde_json::to_vec(&snapshot).unwrap().len();
+        snapshot.preferences.extensions.insert("extra".to_string(), serde_json::json!("x".repeat(available)));
+        assert!(check_profile_budget(&snapshot, false).is_ok());
+        assert!(check_profile_budget(&snapshot, true).is_err());
+        let bytes = encode_validated_profile(&snapshot, true).unwrap();
+        assert_eq!(bytes.len(), LIMIT as usize);
+        assert_eq!(bytes, serde_json::to_vec(&snapshot).unwrap());
+        assert!(encode_validated_profile(&snapshot, false).is_err());
+    }
+
     #[test]
     fn schema1_original_is_retained_before_navigation_schema2_restart() {
         let p = fixture("navigation-v2");
