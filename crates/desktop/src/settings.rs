@@ -316,6 +316,7 @@ impl Browser {
                         let choice = navigation_choices.item(destination.navigation_id(), self.settings_navigation_choice(
                             destination.navigation_id(),
                             destination.title(),
+                            destination.navigation_title(),
                             icon,
                             navigation_category == destination,
                             layout.compact_navigation,

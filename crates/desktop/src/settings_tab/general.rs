@@ -73,7 +73,14 @@ impl Browser {
         let d = self.settings_design(cx);
         let scale = d.text_scale;
         let inner = (width - d.card_padding * 2. - 2.).max(0.);
-        let prefs = self.preferences.read(cx).prefs.clone();
+        let prefs = &self.preferences.read(cx).prefs;
+        let launcher_enabled = crate::quick_hotkey::launcher_enabled(prefs);
+        let pinned_grid = prefs.workspace.pinned_grid;
+        let notify_enabled = prefs.operations.notify;
+        let hardware_rendering = prefs.runtime.hardware_rendering;
+        let companion_enabled = prefs.dialog_companion_enabled_with_default(self.default_folders_active());
+        let companion_auto = prefs.dialog_companion_auto_handoff();
+        let git_enabled = crate::git_integration::enabled(prefs);
         let selected = match &prefs.workspace.startup {
             Some(StartupTarget::Home) => Some(0), Some(StartupTarget::Restore) => Some(1), Some(StartupTarget::Directory(_)) => Some(2),
             None if prefs.navigation.restore && prefs.navigation.initialized && !prefs.navigation.tabs.is_empty() => Some(1), None => None,
@@ -112,7 +119,7 @@ impl Browser {
         );
         let mut opening_controls = div().w_full().min_w_0().flex().flex_col().gap(px(d.card_gap * 0.65))
             .child(actions);
-        if let Some(StartupTarget::Directory(path)) = &prefs.workspace.startup {
+        if let Some(StartupTarget::Directory(path)) = &self.preferences.read(cx).prefs.workspace.startup {
             let detail = fm_settings::localization::format("启动文件夹：{}", &[("0", format!("{}", path.display()))]);
             let hint = detail.clone();
             let hint_theme = t.clone();
@@ -161,18 +168,20 @@ impl Browser {
         let startup_opening = self.startup_row(opening_title, title_column, opening_controls, cx)
             .id(STARTUP_OPENING_REVEAL);
         // HOME_COMPONENT_CONTROLS_ATTACH_POINT: one adapter, real Home keys and writer.
-        let home_controls = self.settings_home_switches(&prefs, cx);
+        let controls_width = title_column.map_or(inner, |title| inner - title - d.column_gap);
+        let item_width = self.settings_home_item_width(controls_width, window, cx);
+        let home_controls = self.settings_home_switches(item_width, cx);
         let home = self.startup_row(home_title, title_column, home_controls, cx).id(HOME_SWITCHES_REVEAL);
-        let pin_controls = self.settings_default_pin_switches(&prefs, &page, cx);
+        let pin_controls = self.settings_default_pin_switches(item_width, &page, cx);
         use crate::quick_hotkey::{LAUNCHER_CONTROL, LAUNCHER_LABEL, LAUNCHER_SETTING};
         let launcher = self.settings_toggle_available(
-            LAUNCHER_CONTROL, tr(LAUNCHER_LABEL), crate::quick_hotkey::launcher_enabled(&prefs),
+            LAUNCHER_CONTROL, tr(LAUNCHER_LABEL), launcher_enabled,
             self.preferences.read(cx).sidebar_writable(), Self::toggle_search_launcher, cx,
         );
         let launcher = self.settings_content_row(tr(LAUNCHER_LABEL), "",
             inner, d.toggle_width, launcher, cx).id(LAUNCHER_SETTING);
         let grid_label = tr("workspace.sidebar.pinned_grid");
-        let grid = self.settings_toggle(53421, grid_label, prefs.workspace.pinned_grid, |host, cx| {
+        let grid = self.settings_toggle(53421, grid_label, pinned_grid, |host, cx| {
             let enabled = host.preferences.read(cx).prefs.workspace.pinned_grid;
             host.settings_workspace_command(WorkspaceCommand::SetPinnedGrid(!enabled), cx);
         }, cx);
@@ -196,7 +205,7 @@ impl Browser {
         let window_controls = self.general_navigation_rows(inner,page.clone(),cx)
             .w(px(inner)).min_w_0().flex_none();
         let notify_page = page.clone();
-        let notify = self.settings_toggle(53410, fm_settings::localization::tr("任务完成提醒"), prefs.operations.notify, move |host, cx| {
+        let notify = self.settings_toggle(53410, fm_settings::localization::tr("任务完成提醒"), notify_enabled, move |host, cx| {
             notify_page.update(cx, |ui, _| ui.dismiss_picker(false));
             host.preferences.update(cx, |state, cx| state.change(|p| p.operations.notify = !p.operations.notify, cx));
             if !host.preferences.read(cx).prefs.operations.notify {
@@ -238,7 +247,7 @@ impl Browser {
         }, cx);
         use fm_settings::localization::tr;
         let gpu = window.graphics_rendering_status();
-        let rendering = if prefs.runtime.hardware_rendering != gpui::hardware_rendering_enabled() {
+        let rendering = if hardware_rendering != gpui::hardware_rendering_enabled() {
             tr("重启后切换").to_owned()
         } else {
             match gpu {
@@ -247,14 +256,11 @@ impl Browser {
                 None => String::new(),
             }
         };
-        let hardware=self.settings_toggle_available(53513,tr("硬件渲染"),prefs.runtime.hardware_rendering,
+        let hardware=self.settings_toggle_available(53513,tr("硬件渲染"),hardware_rendering,
             self.preferences.read(cx).sidebar_writable(),|host,cx|{
                 host.preferences.update(cx,|state,cx|
                     state.change(|p|p.runtime.hardware_rendering=!p.runtime.hardware_rendering,cx));
             },cx);
-        let folders_on = self.default_folders_active();
-        let companion_enabled = prefs.dialog_companion_enabled_with_default(folders_on);
-        let companion_auto = prefs.dialog_companion_auto_handoff();
         let dialog_companion = self.settings_toggle_available(
             crate::dialog_companion::SETTING_CONTROL,
             tr(crate::dialog_companion::SETTING_LABEL),
@@ -318,7 +324,7 @@ impl Browser {
             cx,
         ).id(crate::dialog_companion::AUTO_HANDOFF_SETTING_ID);
         let git = self.settings_toggle_available(crate::git_integration::TOGGLE, tr("git.enabled"),
-            crate::git_integration::enabled(&prefs), self.preferences.read(cx).sidebar_writable(),
+            git_enabled, self.preferences.read(cx).sidebar_writable(),
             |host, cx| host.preferences.update(cx, |state, cx| {
                 state.change(|prefs| {
                     let next = !crate::git_integration::enabled(prefs);

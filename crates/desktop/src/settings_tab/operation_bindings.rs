@@ -190,7 +190,7 @@ impl Browser {
             .when(!prefs.permanent_delete, |group| group.child(self.files_row(confirm_label, "",
                 width, d.toggle_width, confirm_recycle, cx)))
             .child(self.files_line(cx))
-            .child(self.files_row(notifications_label, tr("history.card.show_notifications_hint"),
+            .child(self.files_row(notifications_label, "",
                 width, d.toggle_width, notifications, cx))
             .child(self.files_line(cx))
             .child(self.files_row(tr("显示操作进度"), "", width, d.toggle_width, progress, cx))

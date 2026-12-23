@@ -108,6 +108,14 @@ impl Category {
         }
     }
 
+    pub(crate) fn navigation_title(self) -> &'static str {
+        match self {
+            Self::Shortcuts => fm_settings::localization::tr("settings.nav.shortcuts"),
+            Self::Diagnostics => fm_settings::localization::tr("settings.nav.diagnostics"),
+            _ => self.title(),
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::General => fm_settings::localization::tr("常规"),

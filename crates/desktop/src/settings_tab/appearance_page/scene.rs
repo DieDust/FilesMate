@@ -41,7 +41,7 @@ pub(super) fn style_sample(theme: &ThemeSnapshot, width: f32, inline: bool, d: D
                 .text_size(px(d.description)).text_color(rgb(theme.muted)).child(kind.to_owned())))
     };
 
-    let sidebar_width = if labelled_rail { 96. } else { d.control_height + inset };
+    let sidebar_width = if labelled_rail { 116. } else { d.control_height + inset };
     let sidebar = div().w(px(sidebar_width)).min_w_0().flex_none().p(px(inset / 2.))
         .bg(ui_style::surface(theme, theme.sidebar)).flex().flex_col().gap(px(inset / 3.))
         .children([

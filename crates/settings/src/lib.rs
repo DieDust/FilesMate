@@ -325,7 +325,8 @@ impl Preferences {
         self.theme_for_mode(self.skin, revision)
     }
 
-    fn theme_for_mode(&self, mode: Skin, revision: u64) -> ThemeSnapshot {
+    /// Preview a palette without changing or cloning the user's preferences.
+    pub fn theme_for_mode(&self, mode: Skin, revision: u64) -> ThemeSnapshot {
         let mut t = ThemeSnapshot::new(mode, revision);
         if let Some(skin) = skin::builtin_skins::effective_document(self) { skin.palette(mode).apply(&mut t); }
         t.font = self.font.clone();

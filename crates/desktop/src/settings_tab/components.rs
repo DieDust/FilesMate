@@ -135,7 +135,7 @@ impl Browser {
     }
 
     pub(crate) fn settings_navigation_choice(
-        &self, id: u64, label: &str, icon: crate::ui_catalog::Glyph,
+        &self, id: u64, label: &str, short_label: &str, icon: crate::ui_catalog::Glyph,
         selected: bool, compact: bool, width: f32,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -160,7 +160,7 @@ impl Browser {
                 .text_size(px(ui_style::Typography::NAVIGATION * design.text_scale)).line_height(relative(1.35))
                 .text_color(rgb(if selected { t.text } else { ui_style::blend(t.text, t.muted, 0.84) }))
                 .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                .child(label.to_owned())));
+                .child(short_label.to_owned())));
         let choice = self.settings_visual_action(id, label, Role::RadioButton,
             SettingsActionState::Checked(selected), true, body, action, cx);
         if compact {

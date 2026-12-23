@@ -35,7 +35,10 @@ impl Browser {
     pub(crate) fn render_settings_appearance_page(&self, width: f32, state: Entity<SettingsUi>, frame: &semantic::Frame, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let d = self.settings_design(cx);
-        let p = self.preferences.read(cx).prefs.clone();
+        let p = &self.preferences.read(cx).prefs;
+        let (scale, reduce_motion, folder_animation) = (p.ui_scale_percent, p.reduce_motion, p.folder_transition_animation);
+        let light = p.theme_for_mode(Skin::Light, t.revision);
+        let dark = p.theme_for_mode(Skin::Dark, t.revision);
         let li = d.panel(width).content;
         let gap = d.card_gap;
         let option_gap = gap / 2.;
@@ -56,18 +59,17 @@ impl Browser {
         let themes = ui_style::ChoiceGroup::new("appearance-themes", Some(selected), &t);
         let mut theme_tiles = div().w(px(li)).min_w_0().flex_none()
             .flex().flex_row().flex_wrap().gap(px(option_gap));
-        let mut preview_preferences = p.clone();
+        let longest = options.iter().map(|(_, _, label)|
+            self.settings_text_width(label, d.field, FontWeight::SEMIBOLD, window, cx))
+            .fold(0., f32::max);
+        // Keep the three choices visually aligned when space is tight.
+        let swatch_width = mode_swatch_width.min(theme_width - longest - d.card_gap * 1.5 - 2.);
         for (id, skin, label) in options {
-            preview_preferences.skin = skin.unwrap_or(Skin::Light);
-            let preview = preview_preferences.theme(t.revision);
-            let dark = if skin.is_none() {
-                preview_preferences.skin = Skin::Dark;
-                Some(preview_preferences.theme(t.revision))
-            } else { None };
             let target = skin.map_or(ThemePolicy::System, ThemePolicy::Fixed);
-            let label_width = self.settings_text_width(label, d.field, FontWeight::SEMIBOLD, window, cx);
-            let show_swatch = theme_width >= mode_swatch_width + label_width + d.card_gap * 1.5 + 2.;
-            let swatch = show_swatch.then(|| scene::palette(&preview, dark.as_ref(), mode_swatch_width, d));
+            let swatch = (swatch_width >= 28.).then(|| {
+                let left = if skin == Some(Skin::Dark) { &dark } else { &light };
+                scene::palette(left, skin.is_none().then_some(&dark), swatch_width, d)
+            });
             let body = self.appearance_option(
                 theme_width, policy == target, true, label, swatch, cx,
             );
@@ -125,14 +127,14 @@ impl Browser {
             super::components::SettingsPickerOption {
                 id: 58761 + index as u64,
                 title: scale_label(percent),
-                selected: p.ui_scale_percent == percent,
+                selected: scale == percent,
                 enabled: scale_writable,
                 run: std::rc::Rc::new(move |s, cx| s.preferences.update(cx, |state, cx| {
                     if state.sidebar_writable() { state.change(|p| p.ui_scale_percent = percent, cx); }
                 })),
             }
         }).collect();
-        let scale_control = self.settings_picker(58760, tr("ui.scale.title"), &scale_label(p.ui_scale_percent),
+        let scale_control = self.settings_picker(58760, tr("ui.scale.title"), &scale_label(scale),
             scale_options, state.clone(), cx);
         let scale_anchor = super::settings_search::APPLICATION_SCALE;
         let application_scale = self.settings_inline_row_sized(
@@ -158,16 +160,16 @@ impl Browser {
                 .child(palette)
                 .child(scene::style_sample(&t, color_layout.preview, color_layout.inline, d)));
         let material_studio = self.render_window_material_studio(li, state.clone(), frame, window, cx);
-        let motion = self.settings_toggle(52363, fm_settings::localization::tr("减少动态效果"), p.reduce_motion,
+        let motion = self.settings_toggle(52363, fm_settings::localization::tr("减少动态效果"), reduce_motion,
             |s, cx| { s.preferences.update(cx, |state, cx| state.change(|p| p.reduce_motion = !p.reduce_motion, cx)); }, cx);
         let animations = self.settings_inline_row_sized(fm_settings::localization::tr("减少动态效果"), "", li, d.toggle_width, motion, cx);
         let animations = self.settings_search_reveal(super::settings_search::REDUCE_MOTION,
             animations.id(super::settings_search::REDUCE_MOTION), cx);
-        let folder_motion = self.settings_toggle(52364, tr("ui.folder_transition.title"), p.folder_transition_animation,
+        let folder_motion = self.settings_toggle(52364, tr("ui.folder_transition.title"), folder_animation,
             |s, cx| s.preferences.update(cx, |state, cx| state.change(
                 |p| p.folder_transition_animation = !p.folder_transition_animation, cx)), cx);
         let folder_motion = self.settings_inline_row_sized(tr("ui.folder_transition.title"),
-            tr("ui.folder_transition.detail"), li, d.toggle_width, folder_motion, cx)
+            "", li, d.toggle_width, folder_motion, cx)
             .id(super::settings_search::FOLDER_TRANSITION);
         let folder_motion = self.settings_search_reveal(super::settings_search::FOLDER_TRANSITION, folder_motion, cx);
         let reset = self.settings_button(53845, fm_settings::localization::tr("恢复字体与效果默认值"), true, |s, cx| {
@@ -225,16 +227,19 @@ impl Browser {
     }
 
     fn appearance_skin_choices(&self, width: f32, page: Entity<SettingsUi>, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.preferences.read(cx).prefs.clone(); let d = self.settings_design(cx);
+        let p = &self.preferences.read(cx).prefs;
+        let d = self.settings_design(cx);
         use fm_settings::skin::builtin_skins;
-        let selected_builtin = builtin_skins::active(&p);
+        let selected_builtin = builtin_skins::active(p);
         // A color edit creates a real, unsaved document. Keep it available when
         // the user temporarily selects Original or a saved skin.
         if let Some(document) = p.custom_skin.as_ref().filter(|document|
-            builtin_skins::identify_document(document).is_none()
-                && !p.skin_library.entries.iter().any(|entry| &entry.document == *document)) {
-            page.update(cx, |ui, _| ui.unsaved_skin = Some(document.clone()));
+            page.read(cx).unsaved_skin.as_ref() != Some(*document)
+                && builtin_skins::identify_document(document).is_none()
+                && !p.skin_library.entries.iter().any(|entry| &entry.document == *document)).cloned() {
+            page.update(cx, |ui, _| ui.unsaved_skin = Some(document));
         }
+        let p = &self.preferences.read(cx).prefs;
         let draft = page.read(cx).unsaved_skin.clone().filter(|document|
             builtin_skins::identify_document(document).is_none()
                 && !p.skin_library.entries.iter().any(|entry| &entry.document == document));
