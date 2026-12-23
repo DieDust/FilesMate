@@ -1337,7 +1337,7 @@
   "显示托盘图标": "Show tray icon",
   "重新打开 FilesMate 可恢复窗口。": "Open FilesMate again to restore the window.",
   "打开主程序": "Open FilesMate",
-  "打开启动器": "Open search launcher",
+  "打开启动器": "Open launcher",
   "关闭启动器时清空搜索框": "Clear search text when closing the launcher",
   "点击播放以加载媒体": "Click Play to load media",
   "点击标签添加到所选文件；再次点击已全部选中的标签即可移除。部分选中显示实际数量。": "Click a tag to add it to selected files. Click a fully selected tag again to remove it. Partial selection shows the actual count.",
