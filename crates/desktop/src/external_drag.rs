@@ -1,7 +1,39 @@
 //! Clear the GPUI gesture before crossing into native OLE; foreign execution is never retried.
 use crate::*;
 
-const WAITING_FOR_DROP: &str = "外部目标仍在处理；正在等待完成确认";
+/// A delayed acknowledgement is not a failed file operation. Debounce fast
+/// Explorer drops and never persist this hint in the shared history/error slot.
+#[derive(Default)]
+pub(super) struct DropNotice {
+    since: Option<std::time::Instant>,
+    pub(super) visible: bool,
+}
+
+impl DropNotice {
+    fn update(&mut self, waiting: bool, now: std::time::Instant) -> bool {
+        let visible = if waiting {
+            let elapsed = now.saturating_duration_since(*self.since.get_or_insert(now));
+            (Duration::from_millis(500)..Duration::from_secs(5)).contains(&elapsed)
+        } else {
+            self.since = None;
+            false
+        };
+        std::mem::replace(&mut self.visible, visible) != visible
+    }
+}
+
+fn drag_error(error: String) -> String {
+    use fm_settings::localization::{current, format as localize, lookup};
+    for (prefix, key) in [
+        ("拖出来源身份核实失败：", "drag.verify_failed"),
+        ("Native drag input queue attachment failed: ", "drag.input_failed"),
+    ] {
+        if let Some(reason) = error.strip_prefix(prefix) {
+            return localize(key, &[("error", reason.to_owned())]);
+        }
+    }
+    lookup(current(), &error).map(str::to_owned).unwrap_or(error)
+}
 
 /// Virtual files can come from archives or mail. The inherited TEMP may point
 /// to Windows\Temp where a standard user cannot reopen the parent chain.
@@ -71,19 +103,13 @@ fn reference_drop_target(surface: fm_settings::bookmarks::Surface, before: Optio
     }
 }
 
-struct TransferDrop(std::collections::BTreeSet<String>);
-impl Global for TransferDrop {}
-
-/// Remember an OLE drop that was consumed by our own transfer surface.
-pub(crate) fn transfer_drop_paths(paths: &ExternalPaths, cx: &mut App) -> Vec<PathBuf> {
+/// Transfers only stage copies. An inbound move belongs to the file operation
+/// coordinator. Confirmed copies never modify the message of the receiving UI.
+pub(crate) fn transfer_drop_paths(paths: &ExternalPaths) -> Vec<PathBuf> {
     if paths.move_transfer().is_some() {
         return Vec::new();
     }
-    let paths = paths.paths().to_vec();
-    if fm_platform_windows::native_drag::is_active() && !paths.is_empty() {
-        cx.set_global(TransferDrop(paths.iter().map(|path| fm_contracts::path_key(path)).collect()));
-    }
-    paths
+    paths.paths().to_vec()
 }
 
 #[derive(Clone)]
@@ -284,7 +310,6 @@ impl Browser {
                 || !reference.current(cx)
                 || !fm_platform_windows::native_drag::left_button_down()
                 || self.session_closing.is_some()
-                || self.native_drag.is_some()
                 || !self.operations.read(cx).shell_available()
             {
                 return;
@@ -317,10 +342,7 @@ impl Browser {
             drop(capture);
             match handoff {
                 Ok(task) => {
-                    if cx.has_global::<TransferDrop>() {
-                        cx.remove_global::<TransferDrop>();
-                    }
-                    self.native_drag = Some(task);
+                    self.native_drags.push(task);
                     let owner = cx.weak_entity();
                     let wh = window.window_handle();
                     cx.defer(move |cx| {
@@ -329,7 +351,7 @@ impl Browser {
                         }
                     });
                 }
-                Err(e) => self.operation_error(e, cx),
+                Err(e) => self.operation_error(drag_error(e), cx),
             }
             return;
         }
@@ -340,7 +362,6 @@ impl Browser {
             return;
         }
         if self.session_closing.is_some()
-            || self.native_drag.is_some()
             || self
                 .pending_operations
                 .values()
@@ -436,10 +457,7 @@ impl Browser {
         };
         match handoff {
             Ok(task) => {
-                if cx.has_global::<TransferDrop>() {
-                    cx.remove_global::<TransferDrop>();
-                }
-                self.native_drag = Some(task);
+                self.native_drags.push(task);
                 let owner = cx.weak_entity();
                 let window = binding.window;
                 cx.defer(move |cx| {
@@ -456,68 +474,53 @@ impl Browser {
                 record(
                     serde_json::json!({"event":"native_drag_rejected","hwnd":self.native_handle,"error":e}),
                 );
-                self.operation_error(e, cx);
+                self.operation_error(drag_error(e), cx);
             }
         }
     }
     pub(super) fn poll_native_drag(&mut self, cx: &mut Context<Self>) -> bool {
-        let waiting = self.native_drag.as_ref().is_some_and(|d| d.take_waiting_notice());
-        if waiting {
+        let ready = self.native_drags.drain_ready();
+        let waiting = self.native_drags.waiting() && !self.native_drags.dragging();
+        let changed = self.drop_notice.update(waiting, std::time::Instant::now());
+        if ready.is_empty() {
+            return changed;
+        }
+        // Completion order is independent of input order. Apply every receipt
+        // and refresh all changed sources, without letting a successful copy or
+        // cancellation hide another operation's error or transfer feedback.
+        let mut paths = Vec::new();
+        let mut notice = None;
+        for result in ready {
+            let assessment = result.as_ref().ok().map(|outcome| outcome.assessment());
+            record(serde_json::json!({
+                "event":"native_drag_terminal", "hwnd":self.native_handle, "result":result,
+                "completion_scope":"local_handoff", "assessment":assessment,
+            }));
+            match result {
+                Ok(outcome) => {
+                    if let Some(reason) = assessment.and_then(|a| a.message()) {
+                        notice = Some(fm_settings::localization::tr(reason).to_owned());
+                    }
+                    paths.extend(outcome.sources.into_iter()
+                        .filter(|(_, state)| state != "Unchanged")
+                        .map(|(file, _)| file.path));
+                }
+                Err(error) => notice = Some(drag_error(error)),
+            }
+        }
+        if notice.is_some() || !paths.is_empty() {
             self.operations.update(cx, |h, cx| {
-                h.message = fm_settings::localization::tr(WAITING_FOR_DROP).into();
+                if let Some(message) = notice {
+                    h.message = message;
+                }
+                if !paths.is_empty() {
+                    h.changed_paths = paths;
+                    h.resync_required = true;
+                    h.revision = h.revision.saturating_add(1);
+                }
                 cx.notify();
             });
         }
-        let result = match self.native_drag.as_ref().map(|d| d.rx.try_recv()) {
-            Some(Ok(result)) => result,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                Err(fm_settings::localization::tr("原生拖出工作线程异常退出；结果需核验").into())
-            }
-            _ => return waiting,
-        };
-        self.native_drag = None;
-        if cx.has_global::<TransferDrop>() {
-            let received = cx.remove_global::<TransferDrop>();
-            if let Ok(outcome) = &result {
-                let sources: std::collections::BTreeSet<_> = outcome.sources.iter()
-                    .map(|(file, _)| fm_contracts::path_key(&file.path)).collect();
-                if outcome.assessment().confirmed_effect == Some(1) && received.0 == sources {
-                    return true;
-                }
-            }
-        }
-        let assessment=result.as_ref().ok().map(|outcome|outcome.assessment());
-        record(
-            serde_json::json!({"event":"native_drag_terminal","hwnd":self.native_handle,"result":result,
-                "completion_scope":"local_handoff","assessment":assessment}),
-        );
-        self.operations.update(cx, |h, cx| {
-            match result {
-                Ok(outcome) => {
-                    let assessment=outcome.assessment();
-                    if assessment.confirmed_effect.is_some()
-                        || assessment.status == fm_platform_windows::native_drag::TransferStatus::CancelledUnchanged
-                    {
-                        if fm_settings::localization::is_text(WAITING_FOR_DROP, &h.message) {
-                            h.message.clear();
-                        }
-                    } else {
-                        h.message = fm_settings::localization::tr(assessment.message().unwrap_or(
-                            "外部拖放结果待核验；请检查来源和目标")).into();
-                    }
-                    let changed: Vec<_> = outcome.sources.iter()
-                        .filter(|(_, state)| state != "Unchanged")
-                        .map(|(file, _)| file.path.clone()).collect();
-                    if !changed.is_empty() {
-                        h.changed_paths = changed;
-                        h.resync_required = true;
-                        h.revision = h.revision.saturating_add(1);
-                    }
-                }
-                Err(error) => h.message = error,
-            }
-            cx.notify();
-        });
         true
     }
 }
@@ -561,4 +564,62 @@ impl Browser {
     let claim=host_collection::bridge::DropClaim::bound(session.clone(),Cancel::default());session.cancel();assert!(!claim.available());
     state.pointer_up();assert!(bound.press_for(11,ticket(7),&state).is_none());
  }
+}
+
+#[cfg(test)]
+mod drop_notice_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn native_drag_receipts_and_waiting_feedback_have_all_four_translations() {
+        use fm_settings::localization::{Language, lookup};
+        use fm_platform_windows::native_drag::{TransferAssessment, TransferStatus::*, SourceCounts};
+        let mut reasons = vec![
+            "drag.waiting_for_target", "drag.input_failed", "drag.verify_failed",
+            "原生拖出工作线程异常退出；结果需核验", "原生拖出交接前已取消", "已有原生拖出尚未结束",
+        ];
+        for status in [
+            CompletionTimedOut, WaitStopped, InvalidFeedback, TargetCancelled, TargetFailed,
+            NonFinalSuccessCode, HandoffFailed, HandoffUnconfirmed, SourceCleanupUnsupported,
+            MoveIncomplete, SourcesUnverified, Unverified,
+        ] {
+            for source_cleanup_rejected in [false, true] {
+                for same_identity in [0, 1] {
+                    let receipt = TransferAssessment {
+                        status, confirmed_effect: None, source_cleanup_rejected, source_cleanup_supported: false,
+                        target_end_received: false, local_wait_abandoned: false,
+                        sources: SourceCounts { total: 1, same_identity, missing: 1 - same_identity, ..Default::default() },
+                    };
+                    reasons.push(receipt.message().unwrap());
+                }
+            }
+        }
+        for key in reasons {
+            for language in Language::ALL {
+                assert!(lookup(language, key).is_some(), "{} {key}", language.tag());
+            }
+        }
+        let raw = r"C:\user\路径\file.zip (os error 2)";
+        assert_eq!(drag_error(raw.into()), raw);
+        assert!(drag_error(format!("拖出来源身份核实失败：{raw}")).contains(raw));
+    }
+
+    #[test]
+    fn waiting_is_debounced_temporary_and_cleared_on_the_next_gesture() {
+        let mut notice = DropNotice::default();
+        let now = Instant::now();
+        assert!(!notice.update(true, now));
+        assert!(!notice.update(false, now + Duration::from_millis(400)));
+        assert!(!notice.update(true, now + Duration::from_secs(1)));
+        assert!(notice.update(true, now + Duration::from_secs(2)));
+        assert!(notice.visible);
+        assert!(notice.update(false, now + Duration::from_secs(3)));
+        assert!(!notice.visible);
+        assert!(!notice.update(true, now + Duration::from_secs(4)));
+        assert!(notice.update(true, now + Duration::from_secs(5)));
+        assert!(notice.update(true, now + Duration::from_secs(10)));
+        assert!(!notice.visible);
+        assert!(!notice.update(true, now + Duration::from_secs(100)));
+    }
 }

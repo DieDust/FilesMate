@@ -1063,7 +1063,7 @@ impl Browser {
                 && self.operations.read(cx).system_pending == 0
                 && self.operations.read(cx).shell.controller.is_stopped()
                 && self.pending_operations.is_empty()
-                && self.native_drag.is_none()
+                && self.native_drags.is_empty()
                 && self.preferences.read(cx).saved >= self.preferences.read(cx).revision
             {
                 self.session_close_ready = true;
@@ -1077,7 +1077,7 @@ impl Browser {
                             // Recheck here: global exit may have begun after this defer was queued.
                             if crate::app_lifecycle::compact_owns_window_close(cx) {return;}
                             let hub=s.operations.read(cx);
-                            if hub.busy || hub.system_pending>0 || !hub.shell.controller.is_stopped() || !s.pending_operations.is_empty() || s.native_drag.is_some() || !crate::workspace_host::panes_close_idle(s,cx) || !crate::workspace_host::pane_memory_ready(s,cx) {
+                            if hub.busy || hub.system_pending>0 || !hub.shell.controller.is_stopped() || !s.pending_operations.is_empty() || !s.native_drags.is_empty() || !crate::workspace_host::panes_close_idle(s,cx) || !crate::workspace_host::pane_memory_ready(s,cx) {
                                 s.session_close_ready=false;s.session_closing=None;
                                 s.show_after_incomplete_close();
                                 record(serde_json::json!({"event":"shutdown_deferred_late_operation","hwnd":s.native_handle}));
@@ -1119,9 +1119,7 @@ impl Browser {
         }
 
         self.cancel_tab_transfer(cx);
-        if let Some(drag) = &self.native_drag {
-            drag.cancel();
-        }
+        self.native_drags.cancel_all();
         self.pending_operations
             .retain(|_, a| !matches!(a, crate::CapturedAction::NativeDrag(_)));
         if self.session_close_ready && !crate::workspace_host::pane_memory_ready(self,cx) { self.session_close_ready=false; }

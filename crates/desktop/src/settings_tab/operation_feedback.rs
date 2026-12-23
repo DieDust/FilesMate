@@ -22,6 +22,15 @@ impl Browser {
         {
             feedback = operation_feedback_model::feedback(text, None, false, false, &recent);
         }
+        if self.drop_notice.visible && self.preferences.read(cx).prefs.operations.show_progress
+            && matches!(feedback.kind, operation_feedback_model::Kind::Idle | operation_feedback_model::Kind::Completion)
+        {
+            feedback = operation_feedback_model::Feedback {
+                kind: operation_feedback_model::Kind::Prepared,
+                label: fm_settings::localization::tr("drag.waiting_for_target").into(),
+                details: None,
+            };
+        }
         if hub.busy && hub.delete_feedback.running_id().is_some()
             && self.preferences.read(cx).prefs.operations.show_progress {
             feedback.label.clear();

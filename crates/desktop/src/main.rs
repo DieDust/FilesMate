@@ -1301,7 +1301,8 @@ struct Browser {
     runtime: Runtime,
     directories: DirectoryRuntime,
     directory_adapter_dirty: bool,
-    native_drag: Option<fm_platform_windows::native_drag::Handoff>,
+    native_drags: fm_platform_windows::native_drag::Handoffs,
+    drop_notice: external_drag::DropNotice,
     directory_marquee: directory_marquee::State,
     recycle_input: host_recycle_page::interaction::State,
     pending_operations: std::collections::HashMap<u64, CapturedAction>,
@@ -1842,7 +1843,7 @@ impl Browser {
                             if pane_dispatch::is_interactive(cx) {
                                 return false;
                             }
-                            s.native_drag.is_none()
+                            !s.native_drags.dragging()
                                 && s.pending_operations.is_empty()
                                 && s.tabs.iter().all(|t| {
                                     t.anchor_retry.is_none()
@@ -1994,7 +1995,8 @@ impl Browser {
             runtime: Runtime::new(),
             directories,
             directory_adapter_dirty: false,
-            native_drag: None,
+            native_drags: Default::default(),
+            drop_notice: Default::default(),
             directory_marquee: Default::default(),
             recycle_input: Default::default(),
             pending_operations: Default::default(),

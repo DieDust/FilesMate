@@ -2575,7 +2575,7 @@ impl TransferHubView {
                     .bg(rgba((accent_drag << 8) | 0x16))
             })
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
-                let staged = crate::external_drag::transfer_drop_paths(paths, cx);
+                let staged = crate::external_drag::transfer_drop_paths(paths);
                 if !staged.is_empty() {
                     v.stage_paths_for_send(staged, cx);
                 }
@@ -4484,7 +4484,7 @@ impl TransferHubView {
             .drag_over::<ExternalAttachments>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
-                let staged = crate::external_drag::transfer_drop_paths(paths, cx);
+                let staged = crate::external_drag::transfer_drop_paths(paths);
                 if !staged.is_empty() {
                     v.add_qr_share_files(staged, cx);
                 }

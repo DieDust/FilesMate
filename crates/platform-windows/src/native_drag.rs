@@ -2,6 +2,8 @@
 use super::*;
 use fm_contracts::Cancel;
 mod async_state;
+mod receipts;
+pub use receipts::Handoffs;
 mod shell_items;
 mod terminal;
 mod private_formats;
@@ -299,12 +301,8 @@ pub struct Handoff {
     cancel: Cancel,
     thread: Arc<AtomicU32>,
     phase: Arc<AtomicU32>,
-    waiting_notified: Cell<bool>,
 }
 impl Handoff {
-    pub fn take_waiting_notice(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == 1 && !self.waiting_notified.replace(true)
-    }
     pub fn cancel(&self) {
         self.cancel.cancel();
         let id = self.thread.load(Ordering::Acquire);
@@ -429,6 +427,7 @@ struct Effects {
     logical: Cell<Option<u32>>,
     paste: Cell<Option<u32>>,
     asynchronous: Cell<AsyncState>,
+    synchronous_only: Cell<bool>,
     feedback_conflict: Cell<bool>,
     source_cleanup_rejected: Cell<bool>,
     // Source-STA-only, bounded helper metadata; never interpreted as receipts.
@@ -665,6 +664,9 @@ impl IDataObject_Impl for PathsData_Impl {
 #[allow(non_snake_case)]
 impl IDataObjectAsyncCapability_Impl for PathsData_Impl {
     fn SetAsyncMode(&self, enabled: BOOL) -> WResult<()> {
+        if enabled.as_bool() && self.effects.synchronous_only.get() {
+            return Err(NOT_IMPL.into());
+        }
         let mut state = self.effects.asynchronous.get();
         state.set_mode(enabled.as_bool()).map_err(|_| windows::core::Error::from_hresult(INVALID))?;
         self.effects.asynchronous.set(state);
@@ -920,7 +922,7 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
     let task = cancel.clone();
     let thread = Arc::new(AtomicU32::new(0));
     let tid = thread.clone();
-    let phase = Arc::new(AtomicU32::new(0));
+    let phase = Arc::new(AtomicU32::new(receipts::DRAGGING));
     let progress = phase.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let spawned = std::thread::Builder::new()
@@ -974,7 +976,9 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
                 }
                 .into();
                 let asynchronous: IDataObjectAsyncCapability = object.cast().map_err(|e| e.to_string())?;
-                unsafe { asynchronous.SetAsyncMode(true) }.map_err(|e| e.to_string())?;
+                let slot = receipts::AsyncSlot::acquire();
+                effects.synchronous_only.set(slot.is_none());
+                unsafe { asynchronous.SetAsyncMode(slot.is_some()) }.map_err(|e| e.to_string())?;
                 let mut effect = DROPEFFECT_NONE;
                 let _deadline = PumpDeadline::new(60_000)?;
                 if guard.is_some() {
@@ -1002,9 +1006,12 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
                 // Release the global drag gate as soon as DoDragDrop returns so
                 // a long async copy (e.g. Explorer copying large videos) never
                 // blocks the user from starting another drag gesture.
+                // Publish this particular gesture's release before another window
+                // can acquire the global OLE input gate. Verification may take minutes.
+                progress.store(receipts::RELEASED, Ordering::Release);
                 drop(_active);
                 let in_operation = unsafe { asynchronous.InOperation() }.map_err(|e| e.to_string())?;
-                if in_operation.as_bool() { progress.store(1, Ordering::Release); }
+                if in_operation.as_bool() { progress.store(receipts::WAITING, Ordering::Release); }
                 let desktop = if in_operation.as_bool() && returned.0 == 0x40100 && matches!(effect.0, 0 | 1 | 2) {
                     crate::shell_commands::features::home::desktop_directory().ok()
                         .and_then(|path| locate(&path).ok())
@@ -1038,7 +1045,8 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
                         next_desktop_check = Instant::now() + Duration::from_millis(300);
                         moved_to_desktop(&files, desktop).then_some(Completion::DesktopMoveVerified)
                     });
-                progress.store(2, Ordering::Release);
+                progress.store(receipts::RELEASED, Ordering::Release);
+                drop(slot);
                 let states = observe_sources(files);
                 Ok(Outcome {
                     returned: returned.0,
@@ -1059,7 +1067,7 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
         ACTIVE.store(false, Ordering::Release);
         return Err(e.to_string());
     }
-    Ok(Handoff { rx, cancel, thread, phase, waiting_notified: Cell::new(false) })
+    Ok(Handoff { rx, cancel, thread, phase })
 }
 
 #[cfg(test)]

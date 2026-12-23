@@ -84,7 +84,7 @@ pub(super) fn release_hidden_window(cx: &mut App) {
         if !browser.quick_presentation.hidden() || browser.quick_transition.is_some()
             || operations.busy || operations.system_pending > 0 || operations.recycle.is_busy()
             || !operations.shell.controller.is_stopped() || !browser.pending_operations.is_empty()
-            || browser.native_drag.is_some()
+            || !browser.native_drags.is_empty()
         {
             return None;
         }

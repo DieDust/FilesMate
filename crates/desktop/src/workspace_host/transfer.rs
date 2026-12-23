@@ -22,7 +22,7 @@ pub(crate) fn locally_ready_to_close(s: &Browser) -> bool {
 fn local_state(s:&Browser)->super::policy::DetachState {
     super::policy::DetachState {
         captures: !s.pending_operations.is_empty(),
-        native_drag: s.native_drag.is_some(),
+        native_drag: s.native_drags.dragging(),
         editing: s.naming.is_some() || s.batch_rename.is_some() || s.directory_marquee.active(),
         closing: s.pending_tab_close.is_some() || s.session_closing.is_some(),
         transfer: s.pending_tab_transfer.is_some() || s.workspace_transfer.is_some(),
@@ -311,7 +311,7 @@ pub(crate) fn tick(s: &mut Browser, cx: &mut Context<Browser>) {
         || pending.split.is_some() && !can_move_to_split(s, &pending.drag)
         || !super::tab_panes::can_close_tab(s,index,cx)
         || !s.pending_operations.is_empty()
-        || s.native_drag.is_some()
+        || s.native_drags.dragging()
         || s.naming.is_some()
         || s.batch_rename.is_some()
         || s.session_closing.is_some()

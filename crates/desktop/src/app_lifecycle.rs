@@ -675,7 +675,7 @@ impl Browser {
         self.workspace_transfer=None; // Ownership moves only inside its synchronous commit.
         self.workspace_policy.cancel_rename();self.naming=None;self.cancel_batch_rename();
         self.pending_tab_close=None;
-        if let Some(drag)=&self.native_drag {drag.cancel();}
+        self.native_drags.cancel_all();
         self.cancel_collection_drop(cx);
         self.cancel_settings_delete(cx);
         self.suspend_view_thumbnails(cx);

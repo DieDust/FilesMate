@@ -112,7 +112,7 @@ fn quick_drop(row: Stateful<Div>, accent: u32, priority: u8, cx: &Context<Browse
             cx.stop_propagation();
         }))
         .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-            s.quick_drop_paths_to_default_or_hub(crate::external_drag::transfer_drop_paths(paths, cx), cx);
+            s.quick_drop_paths_to_default_or_hub(crate::external_drag::transfer_drop_paths(paths), cx);
             cx.stop_propagation();
         }))
 }
@@ -221,7 +221,7 @@ impl Browser {
                     cx.stop_propagation();
                 }))
                 .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                    let files = crate::external_drag::transfer_drop_paths(paths, cx);
+                    let files = crate::external_drag::transfer_drop_paths(paths);
                     s.drop_to_endpoint((*external).clone(), files, cx);
                     cx.stop_propagation();
                 }))
@@ -371,7 +371,7 @@ impl Browser {
                     }))
                     .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
                         s.start_web_drop_with_paths(
-                            crate::external_drag::transfer_drop_paths(paths, cx),
+                            crate::external_drag::transfer_drop_paths(paths),
                             cx,
                         );
                         cx.stop_propagation();

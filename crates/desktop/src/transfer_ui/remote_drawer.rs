@@ -1054,7 +1054,7 @@ impl Browser {
                             if drawer.browse_request == request
                                 && let Ok(destination) = drawer.upload_destination_for(Some(&external_path))
                             {
-                                let paths = crate::external_drag::transfer_drop_paths(files, cx);
+                                let paths = crate::external_drag::transfer_drop_paths(files);
                                 if !paths.is_empty() { host.upload_remote_paths(destination, paths, cx); }
                             }
                             cx.stop_propagation();
@@ -1588,7 +1588,7 @@ impl Browser {
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                let staged = crate::external_drag::transfer_drop_paths(paths, cx);
+                let staged = crate::external_drag::transfer_drop_paths(paths);
                 if !staged.is_empty() {
                     s.remote_drawer_upload_local_paths(staged, cx);
                 }

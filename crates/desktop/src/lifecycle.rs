@@ -67,13 +67,13 @@ pub(super) fn update(s: &Browser, cx: &App) {
     let safe = !hub.busy
         && hub.shell.controller.is_stopped()
         && hub.system_pending == 0
-        && s.native_drag.is_none()
+        && s.native_drags.is_empty()
         && s.pending_operations.is_empty()
         && s.pending_tab_transfer.is_none();
     state
         .windows
         .retain(|hwnd, _| *hwnd != 0 || s.native_handle == 0);
-    state.windows.insert(s.native_handle,serde_json::json!({"hwnd":s.native_handle,"file_operation_active":hub.busy,"system_commands_active":hub.system_pending,"native_drag_active":s.native_drag.is_some(),"captures_pending":s.pending_operations.len(),"session_save_pending":s.session_closing.is_some(),"safe_to_request_close":safe}));
+    state.windows.insert(s.native_handle,serde_json::json!({"hwnd":s.native_handle,"file_operation_active":hub.busy,"system_commands_active":hub.system_pending,"native_drag_active":s.native_drags.dragging(),"native_drag_waiting":s.native_drags.waiting(),"captures_pending":s.pending_operations.len(),"session_save_pending":s.session_closing.is_some(),"safe_to_request_close":safe}));
     if state.last.elapsed() >= Duration::from_millis(500) {
         write(&mut state, "running");
     }

@@ -476,3 +476,63 @@ fn v45_source_sta_pump_receives_real_marshalled_end_operation_from_another_threa
     worker.join().unwrap();
     assert_eq!(received.try_recv().unwrap(), (true, true, true));
 }
+
+#[test]
+fn two_path_drop_succeeds_before_a_previous_target_calls_end_operation() {
+    let _ole = Ole::new();
+    let original = Fixture::new();
+    let files = original.files();
+    let bytes = payload(&files).unwrap();
+    let first = data(bytes.clone(), Some((files.clone(), None)));
+    let asynchronous: IDataObjectAsyncCapability = first.0.cast().unwrap();
+    start(&asynchronous);
+    let mut queue = Handoffs::default();
+    let mut track = |phase| {
+        let (tx, rx) = mpsc::channel();
+        queue.push(Handoff { rx, thread: Arc::new(AtomicU32::new(0)), cancel: Cancel::default(),
+            phase: Arc::new(AtomicU32::new(phase)) });
+        tx
+    };
+    let slow = track(receipts::WAITING);
+    let fast = track(receipts::RELEASED);
+
+    // A separate consumer requests a CF_HDROP while the first still holds the object.
+    let (chat, effects) = data(bytes.clone(), Some((files.clone(), None)));
+    let mut medium = unsafe { chat.GetData(&etc(15)) }.unwrap();
+    unsafe {
+        let h = medium.u.hGlobal.0;
+        assert!(GlobalSize(h) >= bytes.len());
+        let ptr = GlobalLock(h);
+        assert!(!ptr.is_null());
+        let paths = std::slice::from_raw_parts(ptr as *const u8, bytes.len()).to_vec();
+        GlobalUnlock(h);
+        ReleaseStgMedium(&mut medium);
+        assert_eq!(paths, bytes);
+        assert!(asynchronous.InOperation().unwrap().as_bool());
+    }
+    fast.send(Ok(outcome(&effects, wait(&effects), files.clone(), 1))).unwrap();
+    let done = queue.drain_ready();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].as_ref().unwrap().assessment().status, TransferStatus::ConfirmedCopy);
+    assert!(queue.waiting() && !queue.dragging());
+    unsafe { asynchronous.EndOperation(S_OK_, None, 1).unwrap(); }
+    slow.send(Ok(outcome(&first.1, wait(&first.1), files, 1))).unwrap();
+    assert_eq!(queue.drain_ready()[0].as_ref().unwrap().assessment().status, TransferStatus::ConfirmedCopy);
+    assert!(queue.is_empty());
+    original.unchanged();
+}
+
+#[test]
+fn synchronous_fallback_keeps_file_data_available_when_async_slots_are_full() {
+    let _ole = Ole::new();
+    let (object, asynchronous, effects) = object();
+    effects.synchronous_only.set(true);
+    unsafe {
+        asynchronous.SetAsyncMode(false).unwrap();
+        assert!(!asynchronous.GetAsyncMode().unwrap().as_bool());
+        assert!(asynchronous.SetAsyncMode(true).is_err());
+        let mut medium = object.GetData(&etc(15)).unwrap();
+        ReleaseStgMedium(&mut medium);
+    }
+    assert_eq!(wait(&effects), Completion::Synchronous);
+}
