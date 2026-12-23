@@ -145,7 +145,7 @@ impl Browser {
         let row_height = design.navigation_height;
         let icon_size = ui_style::Typography::ICON;
         let padding = if compact { 3. } else { 10. };
-        let gap = 9.;
+        let gap = 11.;
         let label_width = (width - padding * 2. - gap - icon_size - 2.).max(0.);
         let body = ui_style::choice_group_card(&t, ui_style::ChoiceCardState { selected, enabled: true })
             .w(px(width)).min_w_0().min_h(px(row_height)).flex_none()
@@ -155,7 +155,7 @@ impl Browser {
             .when(compact, |d| d.justify_center())
             .child(div().size(px(icon_size)).flex_none()
                 .flex().items_center().justify_center()
-                .child(ui_style::glyph(icon, icon_size, if selected { t.accent } else { t.muted })))
+                .child(ui_style::glyph(icon, icon_size, if selected { t.accent } else { ui_style::blend(t.text, t.muted, 0.54) })))
             .when(!compact, |d| d.child(div().w(px(label_width)).flex_none().min_w_0()
                 .text_size(px(ui_style::Typography::NAVIGATION * design.text_scale)).line_height(relative(1.35))
                 .text_color(rgb(if selected { t.text } else { ui_style::blend(t.text, t.muted, 0.84) }))
@@ -181,7 +181,26 @@ impl Browser {
         body: impl IntoElement,
         cx: &App,
     ) -> Stateful<Div> {
-        self.settings_card_with_icon(id, title, None, width, body, cx)
+        use crate::ui_catalog::Glyph;
+        let icon = match id {
+            "settings-font" => Glyph::Text,
+            "settings-index-status" => Glyph::Index,
+            "settings-view-options" => Glyph::List,
+            "settings-skin-library" | "settings-compatible-themes" => Glyph::Palette,
+            "toolbar-editor-layout" => Glyph::Toolbar,
+            "toolbar-editor-fixed" => Glyph::Pin,
+            "toolbar-context-menu" => Glyph::ContextMenu,
+            "diagnostics-backup" => Glyph::Archive,
+            "diagnostics-recovery" => Glyph::Help,
+            "diagnostics-support" => Glyph::Tools,
+            "filter-sort-categories" => Glyph::View,
+            "filter-sort-category-editor" => Glyph::Rename,
+            "filter-sort-global-extensions" | "filter-sort-common-extensions" => Glyph::Document,
+            "filter-sort-shown" => Glyph::Preview,
+            "filter-sort-available" => Glyph::Add,
+            _ => Glyph::Adjust,
+        };
+        self.settings_card_with_icon(id, title, Some(icon), width, body, cx)
     }
 
     pub(crate) fn settings_stack(&self, cx: &App) -> Div {
@@ -245,7 +264,7 @@ impl Browser {
             .gap(px(if row.stacked { d.card_gap / 2. } else { row.gap }))
             .py(px(d.row_padding))
             .child(div().w(px(row.label)).min_w_0().flex_none().flex().flex_col().gap(px(3.))
-                .child(self.settings_subtitle(title,cx).w(px(row.label)).min_w_0().flex_none().font_weight(FontWeight::MEDIUM))
+                .child(self.settings_subtitle(title,cx).w(px(row.label)).min_w_0().flex_none().font_weight(FontWeight::NORMAL))
                 .when(!detail.is_empty(), |body| body.child(
                     self.settings_note(detail,cx).w(px(row.label.min(540.))).min_w_0().flex_none()
                 )))
@@ -298,7 +317,7 @@ impl Browser {
 
     pub(crate) fn settings_divider(&self, cx: &App) -> Div {
         let theme = self.theme.read(cx);
-        div().w_full().h(px(1.)).flex_none().bg(rgb(ui_style::blend(theme.border, theme.panel, 0.60)))
+        div().w_full().h(px(1.)).flex_none().bg(rgb(ui_style::blend(theme.border, theme.panel, 0.46)))
     }
 }
 

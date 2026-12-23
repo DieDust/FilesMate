@@ -57,9 +57,14 @@ fn fill_dynamic_icons(model: &Model, icons: &mut BTreeMap<u64, chrome_ui::Icon>)
                 Kind::Separator | Kind::Heading => continue,
                 Kind::Submenu(children) => {
                     visit(children, icons);
-                    Glyph::MoreActions
+                    if extension_policy::native_node(item.id).is_some() || pinned::is_pin(item.id) {
+                        Glyph::ContextMenu
+                    } else {
+                        Glyph::MoreActions
+                    }
                 }
-                Kind::Command => Glyph::Application,
+                Kind::Command if extension_policy::is_native_menu_fallback(item.id) => Glyph::More,
+                Kind::Command => Glyph::ContextMenu,
             };
             icons.entry(item.id).or_insert_with(|| glyph.into());
         }
@@ -71,19 +76,20 @@ fn fill_dynamic_icons(model: &Model, icons: &mut BTreeMap<u64, chrome_ui::Icon>)
 }
 
 #[cfg(test)]
-#[test]
+#[::core::prelude::v1::test]
 fn dynamic_groups_keep_known_icons_and_cover_nested_actions() {
     let mut model = Model::plain(vec![Item::heading("Status"), Item::separator(),
         Item::submenu(8_100_012, "A", vec![Item::command(101, "Open"),
-            Item::submenu(8_100_013, "B", vec![Item::command(102, "Vendor").enabled(false)])])]);
-    model.quick = Some(vec![Item::command(103, "Custom")]);
+            Item::submenu(7_970_013, "B", vec![Item::command(7_970_102, "Vendor").enabled(false)])])]);
+    model.quick = Some(vec![Item::command(8_080_003, "Custom")]);
     let mut icons = BTreeMap::from([(101, chrome_ui::Icon::Shared(Glyph::Open))]);
     fill_dynamic_icons(&model, &mut icons);
     assert_eq!(icons.len(), 5);
     assert!(matches!(icons[&101], chrome_ui::Icon::Shared(Glyph::Open)));
-    assert!(matches!(icons[&8_100_013], chrome_ui::Icon::Shared(Glyph::MoreActions)));
-    assert!(matches!(icons[&102], chrome_ui::Icon::Shared(Glyph::Application)));
-    assert!(icons.contains_key(&103));
+    assert!(matches!(icons[&8_100_012], chrome_ui::Icon::Shared(Glyph::MoreActions)));
+    for id in [7_970_013, 7_970_102, 8_080_003] {
+        assert!(matches!(icons[&id], chrome_ui::Icon::Shared(Glyph::ContextMenu)));
+    }
 }
 
 struct FullMenuRequest {
@@ -1777,8 +1783,8 @@ impl Browser {
         ));
         self.file_context.pinned.settled = !extensions_pending;
         self.file_context.pinned.project(&mut shell_rows, &mut native_keys, registered_verbs);
-        let raster_icons = extension_policy::shell_row_icons(shell_snapshot.as_ref(), &shell_branches, &shell_rows,
-            &self.file_context.pinned, &native_keys, &prefs.prefs, &self.file_context_icons);
+        let raster_icons = extension_policy::shell_row_icons(shell_snapshot.as_ref(), &shell_branches,
+            &self.file_context.pinned, &self.file_context_icons);
         let recursive=recursive.map(|(_,expanded)|chrome_ui::model::RecursiveFolder {
             expanded,depth:chrome_ui::model::Depth::Levels(self.tabs[self.active].depth.min(255) as u8),
             expand_id:56700,collapse_id:56701,depth_menu_id:56702,depth_ids:[56710,56711,56712,56713,56714,56715],

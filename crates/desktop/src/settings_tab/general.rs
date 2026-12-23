@@ -164,19 +164,19 @@ impl Browser {
         let home_controls = self.settings_home_switches(&prefs, cx);
         let home = self.startup_row(home_title, title_column, home_controls, cx).id(HOME_SWITCHES_REVEAL);
         let pin_controls = self.settings_default_pin_switches(&prefs, &page, cx);
-        use crate::quick_hotkey::{LAUNCHER_CONTROL, LAUNCHER_DETAIL, LAUNCHER_LABEL, LAUNCHER_SETTING};
+        use crate::quick_hotkey::{LAUNCHER_CONTROL, LAUNCHER_LABEL, LAUNCHER_SETTING};
         let launcher = self.settings_toggle_available(
             LAUNCHER_CONTROL, tr(LAUNCHER_LABEL), crate::quick_hotkey::launcher_enabled(&prefs),
             self.preferences.read(cx).sidebar_writable(), Self::toggle_search_launcher, cx,
         );
-        let launcher = self.settings_content_row(tr(LAUNCHER_LABEL), tr(LAUNCHER_DETAIL),
+        let launcher = self.settings_content_row(tr(LAUNCHER_LABEL), "",
             inner, d.toggle_width, launcher, cx).id(LAUNCHER_SETTING);
         let grid_label = tr("workspace.sidebar.pinned_grid");
         let grid = self.settings_toggle(53421, grid_label, prefs.workspace.pinned_grid, |host, cx| {
             let enabled = host.preferences.read(cx).prefs.workspace.pinned_grid;
             host.settings_workspace_command(WorkspaceCommand::SetPinnedGrid(!enabled), cx);
         }, cx);
-        let grid_row = self.general_row(grid_label, tr("workspace.sidebar.pinned_grid_hint"),
+        let grid_row = self.general_row(grid_label, "",
             inner, d.toggle_width, grid, cx).id("settings-pinned-grid");
         let startup = div().w(px(inner)).min_w_0().flex_none().flex().flex_col()
             .gap(px(d.card_gap / 2.))
@@ -280,7 +280,7 @@ impl Browser {
         );
         let dialog_companion_row = self.settings_content_row(
             tr(crate::dialog_companion::SETTING_LABEL),
-            tr(crate::dialog_companion::SETTING_DETAIL),
+            "",
             inner,
             d.toggle_width,
             dialog_companion,
@@ -311,7 +311,7 @@ impl Browser {
         );
         let dialog_companion_auto_row = self.settings_content_row(
             tr(crate::dialog_companion::AUTO_HANDOFF_LABEL),
-            tr(crate::dialog_companion::AUTO_HANDOFF_DETAIL),
+            tr("settings.dialog.mode"),
             inner,
             d.toggle_width,
             dialog_companion_auto,
@@ -341,14 +341,14 @@ impl Browser {
         self.settings_sections(cx).when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
                 |bounds, _, _| general_layout_trace("body", bounds)))
             .id("settings-general-body")
-            .child(self.general_card("settings-startup", fm_settings::localization::tr("启动与主页"), Glyph::Open, width, startup, cx))
+            .child(self.general_card("settings-startup", fm_settings::localization::tr("启动与主页"), Glyph::Home, width, startup, cx))
             .child(self.settings_sections(cx).when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
                     |bounds, _, _| general_layout_trace("middle-cards", bounds)))
-                .child(self.general_card("settings-window", fm_settings::localization::tr("窗口与标签页"), Glyph::View, width, window_controls, cx))
-                .child(self.general_card("settings-tray", fm_settings::localization::tr("托盘与后台"), Glyph::Pin, width, tray, cx)))
+                .child(self.general_card("settings-window", fm_settings::localization::tr("窗口与标签页"), Glyph::Tabs, width, window_controls, cx))
+                .child(self.general_card("settings-tray", fm_settings::localization::tr("托盘与后台"), Glyph::Tray, width, tray, cx)))
             .child(self.render_update_settings(width, cx))
             .child(self.general_card("settings-system-toggles",tr("系统"), Glyph::Settings, width,system,cx))
-            .child(self.general_card("settings-language", fm_settings::localization::tr("提醒与语言"), Glyph::Info, width, hints, cx))
+            .child(self.general_card("settings-language", fm_settings::localization::tr("提醒与语言"), Glyph::Bell, width, hints, cx))
             .child(div().when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
                     |bounds, _, _| general_layout_trace("footer", bounds)))
                 .w_full().min_w_0().flex_none().flex().justify_end().child(reset))

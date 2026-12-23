@@ -270,41 +270,14 @@ impl Browser {
             .items_center()
             .when(measured.compact, |d| d.justify_center())
             .gap(px(9.))
-            .child(
-                div()
-                    .size(px(28.))
-                    .flex_none()
-                    .rounded(px(7.))
-                    .bg(crate::ui_style::surface(&t, crate::ui_style::blend(t.accent, t.sidebar, 0.10)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(crate::ui_icons::brand(20.)),
-            )
-            .when(!measured.compact, |d| {
-                d.child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t.text))
-                                .truncate()
-                                .child("FilesMate"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(t.muted))
-                                .truncate()
-                                .child(fm_settings::localization::tr("设置")),
-                        ),
-                )
-            });
+            .child(crate::ui_icons::brand(26.))
+            .when(!measured.compact, |d| d.child(
+                div().min_w_0().flex_1().truncate()
+                    .text_size(px(design.card_title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.text))
+                    .child("FilesMate"),
+            ));
         let mut navigation = div()
             .id("settings-navigation")
             .w(px(layout.navigation_width))
@@ -334,24 +307,9 @@ impl Browser {
                     Category::NAVIGATION
                     .into_iter()
                     .map(|destination| {
-                        let icon = match destination {
-                            Category::General => crate::ui_catalog::Glyph::Settings,
-                            Category::Appearance | Category::Skins => crate::ui_catalog::Glyph::Theme,
-                            Category::Files => crate::ui_catalog::Glyph::Folder,
-                            Category::ViewPreview => crate::ui_catalog::Glyph::View,
-                            Category::SearchIndex => crate::ui_catalog::Glyph::Search,
-                            Category::Shortcuts => crate::ui_catalog::Glyph::Keyboard,
-                            Category::Devices => crate::ui_catalog::Glyph::Devices,
-                            Category::Mcp => crate::ui_catalog::Glyph::Share,
-                            Category::FilterSort => crate::ui_catalog::Glyph::Filter,
-                            Category::Toolbar => crate::ui_catalog::Glyph::More,
-                            Category::Bookmarks => crate::ui_catalog::Glyph::Pin,
-                            Category::Tags => crate::ui_catalog::Glyph::Tag,
-                            Category::History => crate::ui_catalog::Glyph::History,
-                            Category::Diagnostics => crate::ui_catalog::Glyph::Info,
-                        };
+                        let icon = destination.icon();
                         let settings_ui = settings_ui.clone();
-                        navigation_choices.item(destination.navigation_id(), self.settings_navigation_choice(
+                        let choice = navigation_choices.item(destination.navigation_id(), self.settings_navigation_choice(
                             destination.navigation_id(),
                             destination.title(),
                             icon,
@@ -369,7 +327,15 @@ impl Browser {
                                 s.set_settings_category(destination.index(), cx);
                             },
                             cx,
-                        ))
+                        ));
+                        // Group related pages without adding more labels or focus stops.
+                        div().w_full().flex_none()
+                            .when(!measured.compact && matches!(destination,
+                                Category::Files | Category::Devices | Category::Shortcuts), |rail| {
+                                rail.child(div().mx(px(10.)).my(px(6.)).h(px(1.))
+                                    .bg(rgb(crate::ui_style::blend(t.border, t.sidebar, 0.55))))
+                            })
+                            .child(choice)
                     }),
                 ),
         ), cx).flex_1().min_h_0().flex().flex_col());

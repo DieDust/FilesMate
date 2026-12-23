@@ -77,12 +77,7 @@ impl Browser {
 
         // Status subtitle (never shows ":0")
         let service_status_text = if !tp.enabled {
-            l10n(
-                "当前未开启；开启后将在侧栏显示「附近与远程」并启动局域网互传服务",
-                "目前未開啟；開啟後將在側欄顯示「附近與遠端」並啟動區域網路互傳服務",
-                "Disabled; turn on to show Nearby & Remote in sidebar and start LAN discovery",
-                "無効です。オンにするとサイドバーに「周辺とリモート」が表示され LAN 検出を開始します",
-            )
+            fm_settings::localization::tr("settings.transfer.lan")
             .to_owned()
         } else if snap.running && snap.localsend_port > 0 && !snap.local_ip.is_empty() {
             fm_settings::localization::format("服务运行中 · 本机 {}:{} (LocalSend) · QUIC {}", &[("0", (snap.local_ip).to_string()), ("1", (snap.localsend_port).to_string()), ("2", (snap.fmlink_port).to_string())])
@@ -100,8 +95,8 @@ impl Browser {
 
         // ── Card 1: 本机服务与接收设置 ──────────────────────────────────────────────
         let target_labels = [
-            l10n("使用默认地址", "使用預設地址", "Default Folder", "既定フォルダー"),
-            l10n("每次询问地址", "每次詢問地址", "Ask Every Time", "毎回確認する"),
+            l10n("默认文件夹", "預設資料夾", "Default Folder", "既定フォルダー"),
+            l10n("每次询问", "每次詢問", "Ask Every Time", "毎回確認する"),
         ];
         let target_seg_width = self.settings_choice_row_width(&target_labels, window, cx) + 12.;
         let target_group = ui_style::ChoiceGroup::new(
@@ -202,11 +197,6 @@ impl Browser {
                 )
         };
 
-        let receive_note = format!(
-            "{}{}",
-            l10n("当前默认保存至：", "目前預設儲存至：", "Current inbox: ", "現在の保存先: "),
-            receive_dir.to_string_lossy()
-        );
         let receive_actions = div()
             .flex()
             .items_center()
@@ -251,12 +241,7 @@ impl Browser {
             .when(tp.enabled, |col| {
                 col.child(self.settings_divider(cx)).child(self.settings_content_row(
                     l10n("独立悬浮快传窗口", "獨立懸浮快傳視窗", "Floating Transfer Hub", "フローティング転送ウィンドウ"),
-                    l10n(
-                        "可自由拖拽位置与置顶，支持多设备选择、直接拖入发送、手机扫码与 WebDAV / SFTP",
-                        "可自由拖曳位置與置頂，支援多裝置選擇、直接拖入傳送、手機掃碼與 WebDAV / SFTP",
-                        "Draggable, pinnable window for multi-device drag-drop, QR Web Drop, and WebDAV/SFTP",
-                        "ドラッグ移動・最前面固定対応。複数デバイス選択、ドロップ送信、QR、WebDAV/SFTP を統合",
-                    ),
+                    "",
                     inner,
                     156.,
                     self.settings_primary_button(
@@ -272,12 +257,7 @@ impl Browser {
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(
                 l10n("本机设备名称", "本機裝置名稱", "Device Name", "デバイス名"),
-                l10n(
-                    "局域网内其他 FilesMate 或 LocalSend 设备看到本机时显示的名称",
-                    "區域網路內其他 FilesMate 或 LocalSend 裝置看到本機時顯示的名稱",
-                    "Name shown to nearby FilesMate and LocalSend devices",
-                    "同一 LAN の FilesMate / LocalSend に表示される名前",
-                ),
+                "",
                 inner,
                 268.,
                 div()
@@ -337,8 +317,7 @@ impl Browser {
                                     .child(self.settings_subtitle(
                                         l10n("默认接收文件夹", "預設接收資料夾", "Default Receive Folder", "既定の受信フォルダー"),
                                         cx,
-                                    ))
-                                    .child(self.settings_note(&receive_note, cx)),
+                                    )),
                             )
                             .child(receive_actions),
                     )
@@ -346,13 +325,8 @@ impl Browser {
             )
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(
-                l10n("发送目标目录策略", "傳送目標目錄策略", "Send Target Folder", "送信先フォルダー設定"),
-                l10n(
-                    "默认将拖入的文件直接发往对方默认接收目录；选择「每次询问」后发送前会先选择目标目录",
-                    "預設將拖入的檔案直接發往對方預設接收目錄；選擇「每次詢問」後傳送前會先選擇目標目錄",
-                    "Send directly to receiver's default inbox, or prompt to choose a folder each time",
-                    "既定フォルダーへ直接送信するか、送信前に毎回保存先を選択するかを設定します",
-                ),
+                l10n("发送到", "傳送至", "Send Target Folder", "送信先フォルダー設定"),
+                "",
                 inner,
                 target_seg_width,
                 target_control.into_any_element(),
@@ -361,12 +335,7 @@ impl Browser {
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(
                 l10n("受信任设备自动接收", "受信任裝置自動接收", "Auto-accept from trusted devices", "信頼済みデバイスを自動受信"),
-                l10n(
-                    "已信任的电脑或手机发来文件时免弹窗确认，直接保存到默认接收目录",
-                    "已信任的電腦或手機傳來檔案時免彈窗確認，直接儲存到預設接收目錄",
-                    "Save incoming transfers from trusted peers automatically without prompting",
-                    "信頼済みデバイスからのファイルを確認なしで既定フォルダーに保存します",
-                ),
+                fm_settings::localization::tr("settings.transfer.trusted"),
                 inner,
                 d.toggle_width,
                 self.settings_toggle_available(
@@ -387,12 +356,7 @@ impl Browser {
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(
                 l10n("接收 PIN 码保护", "接收 PIN 碼保護", "Require Receive PIN", "受信 PIN 保護"),
-                l10n(
-                    "开启后通过 LocalSend 向本机发送文件时需输入匹配的 PIN 码",
-                    "開啟後透過 LocalSend 向本機傳送檔案時需輸入符合的 PIN 碼",
-                    "Require a matching PIN code for incoming LocalSend transfers",
-                    "LocalSend 受信時に一致する PIN コードの入力を要求します",
-                ),
+                fm_settings::localization::tr("settings.transfer.pin"),
                 inner,
                 d.toggle_width,
                 self.settings_toggle_available(
@@ -637,19 +601,9 @@ impl Browser {
             .child(self.settings_content_row(
                 l10n("访问控制模式", "存取控制模式", "Access Control Mode", "アクセス制御モード"),
                 if is_blacklist {
-                    l10n(
-                        "黑名单模式：下方勾选的磁盘允许已配对设备访问，取消勾选或添加到列表的目录将被禁止访问。",
-                        "黑名單模式：下方勾選的磁碟允許已配對裝置存取，取消勾選或新增至清單的目錄將被禁止存取。",
-                        "Blacklist mode: checked drives are accessible to paired peers; unchecked or listed paths are blocked.",
-                        "ブラックリスト：チェックされたドライブのみ許可し、一覧のフォルダーを拒否します。",
-                    )
+                    fm_settings::localization::tr("settings.transfer.block")
                 } else {
-                    l10n(
-                        "白名单模式：仅允许已配对设备访问下方明确勾选的磁盘、添加的目录及默认接收目录。",
-                        "白名單模式：僅允許已配對裝置存取下方明確勾選的磁碟、新增的目錄及預設接收目錄。",
-                        "Whitelist mode: paired peers can only access explicitly checked drives, listed paths, and the inbox.",
-                        "ホワイトリスト：明示的に許可したドライブとフォルダーのみアクセス可能です。",
-                    )
+                    fm_settings::localization::tr("settings.transfer.allow")
                 },
                 inner,
                 mode_seg_width,
@@ -796,12 +750,7 @@ impl Browser {
             .settings_stack(cx)
             .when(manual_rows.is_empty() && trusted_rows.is_empty(), |d| {
                 d.child(self.settings_note(
-                    l10n(
-                        "尚未添加固定 IP 或配对设备。可在「快传」窗口中添加对方 IP 或点击「远端浏览」完成首次配对。",
-                        "尚未新增固定 IP 或配對裝置。可在「快傳」視窗中新增對方 IP 或點擊「遠端瀏覽」完成首次配對。",
-                        "No saved IPs or paired devices yet. Add an IP or start pairing from the Transfer Hub.",
-                        "保存済み IP やペアリング済みデバイスはまだありません。転送ウィンドウから追加できます。",
-                    ),
+                    fm_settings::localization::tr("settings.transfer.empty"),
                     cx,
                 ))
             })
@@ -879,12 +828,7 @@ impl Browser {
             .settings_stack(cx)
             .child(self.settings_content_row(
                 l10n("连接公网或局域网服务器", "連線公網或區域網路伺服器", "Connect WebDAV / SFTP Servers", "WebDAV / SFTP サーバー接続"),
-                l10n(
-                    "密码使用 Windows DPAPI 本机加密存储；连接后可在主窗口右侧远端抽屉直接浏览与双向复制",
-                    "密碼使用 Windows DPAPI 本機加密儲存；連線後可在主視窗右側遠端抽屜直接瀏覽與雙向複製",
-                    "Passwords are encrypted via Windows DPAPI; browse connected servers in the right Remote Drawer",
-                    "パスワードは Windows DPAPI で暗号化保存され、右ドロワーから直接閲覧できます",
-                ),
+                fm_settings::localization::tr("settings.transfer.protected"),
                 inner,
                 168.,
                 self.settings_button(
@@ -909,7 +853,7 @@ impl Browser {
             ))
             .child(self.settings_card_with_icon(
                 "transfer-access",
-                l10n("远端访问控制（黑名单 / 白名单）", "遠端存取控制（黑名單 / 白名單）", "Remote Access Control", "リモートアクセス制御"),
+                l10n("远程访问权限", "遠端存取權限", "Remote Access Control", "リモートアクセス制御"),
                 Some(Glyph::Shield),
                 width,
                 access_body,
@@ -926,7 +870,7 @@ impl Browser {
             .child(self.settings_card_with_icon(
                 "transfer-servers",
                 l10n("远程服务器（WebDAV / SFTP）", "遠端伺服器（WebDAV / SFTP）", "Remote Servers (WebDAV / SFTP)", "リモートサーバー (WebDAV / SFTP)"),
-                Some(Glyph::Files),
+                Some(Glyph::Server),
                 width,
                 servers_body,
                 cx,

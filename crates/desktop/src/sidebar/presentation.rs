@@ -25,9 +25,9 @@ pub(crate) fn metrics(t: &ThemeSnapshot) -> Metrics {
         secondary: t.details_font_size,
         row: (t.font_size * 1.5 + 10.).ceil().max(30.),
         heading: (t.details_font_size * 1.5 + 8.).ceil(),
-        icon: 18.,
-        slot: details.icon_slot,
-        gap: details.name_gap,
+        icon: chrome::ChromeRoles::TOOLBAR_ICON,
+        slot: details.icon_slot.max(20.),
+        gap: details.name_gap.max(7.),
         padding: 12.,
         radius: ui_style::Metrics::new(t).row_radius,
         drive: (t.font_size * 1.5 + 20.).ceil().max(40.),
@@ -273,7 +273,10 @@ pub(crate) fn heading(
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(t.muted))
         .when(density.sidebar_labels(), |d| {
-            d.child(div().flex_1().min_w_0().truncate().child(label))
+            d.gap(px(m.gap))
+                .child(div().w(px(m.slot)).flex_none().flex().items_center().justify_center()
+                    .child(icon.render(t, 16., t.muted)))
+                .child(div().flex_1().min_w_0().truncate().child(label))
                 .children(trailing)
         })
         .when(!density.sidebar_labels(), |d| {
@@ -365,8 +368,11 @@ pub(crate) fn drive(
     let hint = format!("{label}\n{capacity}");
     let theme = t.clone();
     let bar = chrome::capacity_fraction(used, total);
-    let icon =
-        Icon::SidebarDrive(letter).render(t, m.icon, if is_selected { t.accent } else { t.text });
+    // The expanded caption already shows the drive letter. Reserve the
+    // miniature on the disk itself for the collapsed, icon-only rail.
+    let icon = if density.sidebar_labels() { Icon::Drive } else { Icon::SidebarDrive(letter) };
+    let icon = icon.render(t, if density.sidebar_labels() { m.icon } else { chrome::ChromeRoles::SIDEBAR_DRIVE_ICON },
+        if is_selected { t.accent } else { t.text });
     let row = div()
         .id(id).w_full()
         .h_auto().min_h(px(if density.sidebar_labels() {m.drive}else{m.row}))
@@ -386,8 +392,8 @@ pub(crate) fn drive(
                 .w_full().min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(if letter.is_some() { m.gap * 0.5 } else { m.gap }))
-                .child(div().w(px(m.icon)).flex_none().flex().items_center().justify_center().child(icon))
+                .gap(px(if density.sidebar_labels() { m.gap } else { 0. }))
+                .child(div().w(px(m.slot)).flex_none().flex().items_center().justify_center().child(icon))
                 .when(density.sidebar_labels(), |d| d.child(
                     drive_caption(label, letter, &capacity, bar, t)
                 ))

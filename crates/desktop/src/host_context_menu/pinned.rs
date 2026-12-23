@@ -6,6 +6,10 @@ use std::{collections::{BTreeMap, BTreeSet}, rc::Rc};
 const FIRST: u64 = 8_080_000;
 const LOADING: u64 = 7_990_001;
 
+pub(super) fn is_pin(id: u64) -> bool {
+    (FIRST..FIRST + tree::MAX_NODES as u64).contains(&id)
+}
+
 pub(super) fn loading_heading() -> Item {
     let mut heading = Item::heading(fm_settings::localization::tr("context.compact.extensions_loading"));
     heading.id = LOADING;
@@ -38,6 +42,8 @@ pub(super) enum Route {
 pub(super) struct Pinned {
     labels: Rc<BTreeMap<u64, String>>,
     pub routes: BTreeMap<u64, Route>,
+    // Unlike a dispatch route, an artwork identity can belong to a disabled row.
+    pub(super) artwork: BTreeMap<u64, u64>,
     pub requested: bool,
     pub settled: bool,
 }
@@ -66,6 +72,7 @@ impl Pinned {
     pub fn project(&mut self, rows: &mut Vec<Item>, keys: &mut BTreeMap<u64, String>,
         registrations: Option<&BTreeMap<String, String>>) {
         self.routes.clear();
+        self.artwork.clear();
         if rows.is_empty() {
             return;
         }
@@ -93,6 +100,7 @@ impl Pinned {
                 1 => {
                     let mut item = matches.pop().unwrap();
                     let original = item.id;
+                    self.artwork.insert(pin, original);
                     if item.enabled && matches!(item.kind, Kind::Submenu(_)) {
                         self.routes.insert(pin, Route::Expand(original));
                     } else if item.enabled && item.kind == Kind::Command {

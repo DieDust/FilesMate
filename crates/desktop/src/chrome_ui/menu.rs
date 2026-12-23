@@ -792,7 +792,7 @@ impl MenuView {
         // shortcut in opposite directions. Leave the label its full advance.
         let width = menu_geometry::panel_width(width + 4., root && !self.pdf_overflow,
             root && self.model.quick.is_some(), root && self.filter.is_some(),
-            m.gap, super::action_min_width(t));
+            m.gap, super::action_min_width(t) + 2. * m.gap);
         let query_height = if root && self.filter.is_some() {
             m.input_height + m.gap
         } else {
@@ -1165,8 +1165,10 @@ impl MenuView {
                                 let icon=self.icons.get(&item.id).copied().unwrap_or(Glyph::More.into());
                                 let id = item.id;
                                 let enabled = item.enabled;
+                                let artwork = self.row_icon.as_ref().and_then(|render|
+                                    render(id, super::ChromeRoles::TOOLBAR_ICON));
                                 let control = tooltips::quick_action(
-                                    &item, icon.into(), self.navigation.quick_cursor == Some(index), show_tooltips, t,
+                                    &item, icon, artwork, self.navigation.quick_cursor == Some(index), show_tooltips, t,
                                 )
                                 .h(px(m.control_height))
                                 .flex_1()

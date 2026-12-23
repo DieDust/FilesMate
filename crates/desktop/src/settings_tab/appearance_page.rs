@@ -194,10 +194,10 @@ impl Browser {
             .child(folder_motion);
         let dismiss = state.clone();
         self.settings_sections(cx).id("settings-appearance-body")
-            .child(self.settings_card_with_icon("settings-appearance", tr("主题"), Some(crate::ui_catalog::Glyph::Theme), width, settings, cx))
+            .child(self.settings_card_with_icon("settings-appearance", tr("主题"), Some(crate::ui_catalog::Glyph::Palette), width, settings, cx))
             .child(self.settings_card_with_icon("settings-interface", tr("界面"), Some(crate::ui_catalog::Glyph::View), width, interface, cx))
             .child(self.settings_card("settings-font", tr("字体与字号"), width, font_fields, cx))
-            .child(self.settings_card_with_icon("settings-material", tr("窗口材质"), Some(crate::ui_catalog::Glyph::Settings), width, material_studio, cx))
+            .child(self.settings_card_with_icon("settings-material", tr("窗口材质"), Some(crate::ui_catalog::Glyph::Layers), width, material_studio, cx))
             .child(div().w_full().min_w_0().flex().justify_end().child(reset))
             .on_click(cx.listener(move |_, _, _, cx| dismiss.update(cx, |ui, cx| { ui.dismiss_picker(false); cx.notify(); })))
             .into_any_element()

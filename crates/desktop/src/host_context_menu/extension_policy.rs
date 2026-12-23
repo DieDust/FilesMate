@@ -376,9 +376,9 @@ pub(super) fn projected_row(node:u32,entry:&fm_platform_windows::shell_menu::Ite
         if branch.error {
             children.push(Item::heading(fm_settings::localization::tr("context.compact.extension_failed")));
         } else if branch.truncated {
-            children.push(Item::heading("请使用完整 Windows 菜单查看其余操作"));
+            children.push(Item::heading(fm_settings::localization::tr("context.compact.extensions_truncated")));
         }
-        if children.is_empty(){children.push(Item::heading("没有可用操作"));}children
+        if children.is_empty(){children.push(Item::heading(fm_settings::localization::tr("没有可用操作")));}children
     }else{vec![super::pinned::loading_heading()]};
     Item::submenu(id,label,children)
  }else{Item::command(id,label)};
@@ -394,13 +394,9 @@ pub(super) fn projected_row(node:u32,entry:&fm_platform_windows::shell_menu::Ite
 pub(super) fn shell_row_icons(
     snapshot: Option<&fm_platform_windows::shell_menu::Snapshot>,
     branches: &std::collections::BTreeMap<u32, fm_application::native_shell_menu::ProjectedBranch>,
-    rows: &[crate::chrome_ui::model::Item],
     pinned: &super::pinned::Pinned,
-    native_keys: &std::collections::BTreeMap<u64, String>,
-    preferences: &fm_settings::Preferences,
     cache: &crate::shell_ui::context_menu::editor::library_icons::ArtworkCache,
 ) -> Option<crate::chrome_ui::menu::RowIcon> {
-    use crate::chrome_ui::model::Kind;
     use gpui::{ObjectFit, img, prelude::*};
     use std::{collections::BTreeMap, rc::Rc};
     let roots = snapshot.into_iter().flat_map(|snapshot| snapshot.items.iter().enumerate())
@@ -412,21 +408,12 @@ pub(super) fn shell_row_icons(
             images.insert(PROJECTED_FIRST + u64::from(node), image);
         }
     }
-    for row in rows {
-        let source = match pinned.routes.get(&row.id) {
-            Some(super::pinned::Route::Command(target) | super::pinned::Route::Expand(target)) => Some(*target),
-            _ => match &row.kind {
-                Kind::Submenu(children) if row.id >= 8_080_000 =>
-                    children.iter().find(|child| images.contains_key(&child.id)).map(|child| child.id),
-                _ => None,
-            }
-        };
-        let image = source.and_then(|id| images.get(&id)).cloned().or_else(|| {
-            let key = native_keys.get(&row.id)?;
-            cache.saved(preferences, key)
-        });
-        if let Some(image) = image {
-            images.insert(row.id, image);
+    // Live rows use only their own snapshot. Saved pictures keyed by title
+    // belong to the offline editor and could otherwise mask a new logo or
+    // give two unrelated extensions with the same caption each other's art.
+    for (&pin, source) in &pinned.artwork {
+        if let Some(image) = images.get(source).cloned() {
+            images.insert(pin, image);
         }
     }
     if images.is_empty() { return None; }

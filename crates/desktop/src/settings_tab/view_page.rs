@@ -197,7 +197,7 @@ impl Browser {
                     .child(self.settings_card_with_icon(
                         "settings-recursive",
                         fm_settings::localization::tr("递归视图"),
-                        Some(crate::ui_catalog::Glyph::Folder),
+                        Some(crate::ui_catalog::Glyph::Tree),
                         width,
                         recursive,
                         cx,
@@ -214,7 +214,7 @@ impl Browser {
                         cx,
                     )),
             )
-            .child(self.settings_card_with_icon("settings-other-view", fm_settings::localization::tr("其他显示方式"), Some(crate::ui_catalog::Glyph::View), width, other_view, cx)
+            .child(self.settings_card_with_icon("settings-other-view", fm_settings::localization::tr("其他显示方式"), Some(crate::ui_catalog::Glyph::List), width, other_view, cx)
                 .mt(px(d.section_gap)))
             .child(self.settings_card_with_icon("settings-quick-preview", tr("快速预览"), Some(crate::ui_catalog::Glyph::Preview), width, quick_preview, cx)
                 .mt(px(d.section_gap)))

@@ -101,10 +101,10 @@ impl Icon {
             ).size_full());
         }
         if let Self::SidebarDrive(letter) = self {
-            let edge = ui_style::blend(t.accent, t.text, 0.68);
-            let label_ink = rgb(ui_style::blend(t.accent, t.text, 0.33));
+            let edge = ink;
+            let label_ink = rgb(ink);
             return ui_style::glyph(Glyph::Drive, side, edge).relative().when_some(letter, |d, letter| d.child(
-                div().absolute().left_0().top(px(side*0.14)).w_full().h(px(side*0.44))
+                div().absolute().left_0().top(px(side*0.125)).w_full().h(px(side*0.44))
                     .flex().items_center().justify_center().font(ui_style::font(t))
                     .text_size(px(side*0.39)).font_weight(FontWeight::SEMIBOLD)
                     .line_height(px(side*0.44)).text_color(label_ink).child(letter.to_string())));
@@ -128,7 +128,7 @@ impl Icon {
             Self::Home => Glyph::Home,
             Self::Cloud => Glyph::Cloud,
             Self::RecycleBin => Glyph::Recycle,
-            Self::Tools => Glyph::Settings,
+            Self::Tools => Glyph::Tools,
             Self::Drive => Glyph::Drive,
             Self::NewWindow => Glyph::NewWindow,
             Self::Picture => Glyph::Picture,

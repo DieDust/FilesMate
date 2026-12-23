@@ -71,7 +71,7 @@ impl Browser {
         let blank_title = fm_settings::localization::tr("opening.blank_parent");
         let blank_parent = self.settings_toggle(53438, blank_title, p.opening.double_click_blank_parent,
             Browser::toggle_blank_parent, cx);
-        let blank_row = self.files_row(blank_title, fm_settings::localization::tr("opening.blank_parent_hint"),
+        let blank_row = self.files_row(blank_title, "",
             inner, toggle_width, blank_parent, cx).id("settings-blank-parent");
         let hover_path_title = fm_settings::localization::tr("悬停时显示文件完整路径");
         let hover_path = self.settings_toggle(52155, hover_path_title, p.show_file_path_tooltip, |host, cx| {
@@ -90,7 +90,7 @@ impl Browser {
             .child(self.files_line(cx))
             .child(self.files_row(fm_settings::localization::tr("再次单击名称重命名"), if rename_available { "" } else { fm_settings::localization::tr("当前打开方式不使用此规则；保留原设置。") }, inner, toggle_width, slow_rename, cx))
             .child(self.files_line(cx))
-            .child(self.files_row(fm_settings::localization::tr("保留文件扩展名"), fm_settings::localization::tr("重命名先选中名称主体，仍可修改后缀。"), inner, toggle_width, preserve, cx))
+            .child(self.files_row(fm_settings::localization::tr("保留文件扩展名"), "", inner, toggle_width, preserve, cx))
             .child(self.files_line(cx))
             .child(self.settings_search_reveal("settings-full-path-hover", hover_path_row, cx));
         let new_types = self.render_new_file_types(inner, page.clone(), window, cx);
@@ -118,8 +118,8 @@ impl Browser {
             .child(self.files_card("settings-opening", fm_settings::localization::tr("打开与重命名"), Glyph::Folder, width, opening, cx))
             .child(self.files_card("settings-file-order", fm_settings::localization::tr("排列与排序"), Glyph::Sort, width, sorting, cx))
             .child(self.files_card("settings-file-operations", fm_settings::localization::tr("文件操作"), Glyph::Copy, width, operations, cx))
-            .child(self.files_card("settings-new-types", fm_settings::localization::tr("新建类型"), Glyph::Open, width, new_types, cx))
-            .child(self.files_card("settings-config-backup", fm_settings::localization::tr("备份与安全"), Glyph::Undo, width, backup, cx))
+            .child(self.files_card("settings-new-types", fm_settings::localization::tr("新建类型"), Glyph::NewDocument, width, new_types, cx))
+            .child(self.files_card("settings-config-backup", fm_settings::localization::tr("备份与安全"), Glyph::Shield, width, backup, cx))
             .child(div().w_full().min_w_0().flex().justify_end().child(reset)).into_any_element()
     }
 }

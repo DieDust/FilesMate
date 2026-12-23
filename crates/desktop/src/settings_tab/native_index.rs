@@ -331,7 +331,7 @@ impl Browser {
                 kpi_theme.accent,
             ))
             .child(kpi_tile(
-                crate::ui_catalog::Glyph::Folder,
+                crate::ui_catalog::Glyph::Drive,
                 tr("索引磁盘占用"),
                 allocated.clone(),
                 tr("含主库与变更日志"),
@@ -562,28 +562,28 @@ impl Browser {
         let svc = &view.ntfs_service;
         let (badge_text, badge_color, dot_color, btn_label, enable_action) = match svc.mode {
             runtime::NtfsServiceMode::DirectAdmin => (
-                tr("管理员直连 · MFT + USN 极速模式"),
+                tr("settings.index.direct"),
                 0x16a34a_u32,
                 0x16a34a_u32,
                 None,
                 false,
             ),
             runtime::NtfsServiceMode::Running => (
-                tr("极速服务运行中 · MFT 快速建库 + USN 实时同步"),
+                tr("settings.index.fast"),
                 0x16a34a_u32,
                 0x16a34a_u32,
                 Some(tr("停用并卸载服务")),
                 false,
             ),
             runtime::NtfsServiceMode::Stopped => (
-                tr("服务已停止 · 请启动以恢复全盘索引"),
+                tr("settings.index.paused"),
                 0xc88a1e_u32,
                 0xc88a1e_u32,
                 Some(tr("启动极速服务")),
                 true,
             ),
             runtime::NtfsServiceMode::NotInstalled => (
-                tr("等待授权启用 · 全盘 MFT 快速建库 + USN 实时同步"),
+                tr("settings.index.permission"),
                 0xc88a1e_u32,
                 0xc88a1e_u32,
                 Some(tr("一键授权并建立索引")),
@@ -608,7 +608,7 @@ impl Browser {
         let card_inner = (width - 26.).max(0.);
         let layout = d.content_row(card_inner, action_width);
 
-        let desc = tr("通过只读服务从 MFT 建立全盘索引，并用 USN 日志实时更新。文件变更合并后再写入磁盘。");
+        let desc = tr("settings.index.explain");
         let header_row = div()
             .w_full()
             .min_w_0()
@@ -626,7 +626,7 @@ impl Browser {
                     .py(px(1.5))
                     .rounded(px(99.))
                     .bg(rgba((badge_color << 8) | 0x1c))
-                    .text_size(px(10.5))
+                    .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(badge_color))
                     .child(badge_text),
@@ -735,21 +735,10 @@ impl Browser {
                     .justify_center()
                     .child(ui_style::glyph(crate::ui_catalog::Glyph::Shield, 12.5, 0x16a34a)),
             )
-            .child(self.settings_subtitle(tr("排除目录与高频降噪"), cx))
-            .child(
-                div()
-                    .px(px(6.))
-                    .py(px(1.5))
-                    .rounded(px(99.))
-                    .bg(rgba(0x16a34a1c))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x16a34a))
-                    .child(tr("自动暂停追踪 · 支持白名单")),
-            );
+            .child(self.settings_subtitle(tr("排除目录与高频降噪"), cx));
 
         let desc = self.settings_note(
-            tr("某个子目录连续 60 秒高频改写时会自动暂缓追踪以防高 CPU 与反复写盘，安静 5 分钟后自动恢复并补扫。可自定义永久排除，或加入白名单确保始终实时追踪。"),
+            tr("settings.index.pause_hint"),
             cx,
         );
 
@@ -1089,21 +1078,10 @@ impl Browser {
                     .justify_center()
                     .child(ui_style::glyph(crate::ui_catalog::Glyph::Globe, 12.5, 0x0ea5e9)),
             )
-            .child(self.settings_subtitle(tr("NAS 与网络共享索引"), cx))
-            .child(
-                div()
-                    .px(px(6.))
-                    .py(px(1.5))
-                    .rounded(px(99.))
-                    .bg(rgba(0x0ea5e91c))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x0ea5e9))
-                    .child(tr("SMB / 映射盘 · 离线秒搜")),
-            );
+            .child(self.settings_subtitle(tr("NAS 与网络共享索引"), cx));
 
         let desc = self.settings_note(
-            tr("搜索读取本地索引缓存。支持保留离线快照、定时刷新或手动刷新，减少唤醒 NAS 硬盘的次数。"),
+            tr("settings.index.network_hint"),
             cx,
         );
 

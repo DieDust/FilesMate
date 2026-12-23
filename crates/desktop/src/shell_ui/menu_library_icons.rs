@@ -11,6 +11,10 @@ fn caption(label: &str) -> String {
     label.split('\t').next().unwrap_or_default().replace('&', "").trim().to_lowercase()
 }
 
+fn visible(icon: &MenuIcon) -> bool {
+    icon.valid() && icon.bgra.chunks_exact(4).any(|pixel| pixel[3] != 0)
+}
+
 fn encode(icon: &MenuIcon) -> String {
     let mut pixels = format!("{}x{}:", icon.width, icon.height);
     for pixel in &icon.bgra {
@@ -37,7 +41,7 @@ pub(crate) fn observed(snapshot: &Snapshot, prefs: &Preferences, candidates: &[&
     let known = prefs.extensions.get(KEY).and_then(serde_json::Value::as_object);
     let mut found = BTreeMap::new();
     for item in candidates {
-        let Some(icon) = item.icon.as_ref().filter(|icon| icon.valid() && icon.width <= 24 && icon.height <= 24) else { continue; };
+        let Some(icon) = item.icon.as_ref().filter(|icon| visible(icon) && icon.width <= 24 && icon.height <= 24) else { continue; };
         let label = caption(&item.label);
         if label.is_empty() || label.len() > 256 { continue; }
         let add = |found: &mut BTreeMap<_, _>, label: String| {
@@ -105,7 +109,7 @@ struct ArtworkList {
 
 impl ArtworkList {
     fn get(&mut self, icon: &MenuIcon) -> Option<Arc<RenderImage>> {
-        if !icon.valid() {
+        if !visible(icon) {
             return None;
         }
         let entry = if let Some(index) = self.entries.iter().position(|item| {
@@ -194,12 +198,20 @@ mod artwork_tests {
     use super::*;
     fn tile(i: u32, n: u32) -> MenuIcon {
         let mut bgra = vec![255; (n * n * 4) as usize];
-        bgra[..4].copy_from_slice(&i.to_le_bytes());
+        bgra[..3].copy_from_slice(&i.to_le_bytes()[..3]);
         MenuIcon {
             width: n,
             height: n,
             bgra,
         }
+    }
+    #[test]
+    fn empty_or_malformed_artwork_does_not_create_a_blank_tile() {
+        let cache = ArtworkCache::default();
+        for bgra in [vec![0, 0, 255, 0], vec![], vec![255; 3]] {
+            assert!(cache.image(&MenuIcon { width: 1, height: 1, bgra }).is_none());
+        }
+        assert!(cache.icons.borrow().entries.is_empty());
     }
     #[test]
     fn identical_pixels_share_a_texture_until_the_bytes_or_shape_change() {

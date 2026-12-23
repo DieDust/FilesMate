@@ -72,26 +72,34 @@ fn menu_icon(cache: &library_icons::ArtworkCache, node: &Node, preferences: &fm_
 
 fn glyph(node: &Node) -> Glyph {
     match &node.kind {
-        Kind::Group(_) => Glyph::Folder,
+        Kind::Group(_) => Glyph::MoreActions,
         Kind::Separator => Glyph::More,
         Kind::Command(key) => match key.as_str() {
-            WINDOWS_EXTENSIONS => Glyph::Folder,
-            NATIVE_ESCAPE => Glyph::Pin,
+            WINDOWS_EXTENSIONS => Glyph::Extensions,
+            NATIVE_ESCAPE => Glyph::More,
             SEARCH_COMMANDS => Glyph::Search,
-            COMPRESS_COPY | "compress-selection" => Glyph::Files,
+            COMPRESS_COPY => Glyph::Compress,
             "system-preview" => Glyph::Preview,
-            "manage-tags" => Glyph::Tag,
-            "bookmark-selection" => Glyph::Pin,
-            "collect-selection" => Glyph::Files,
-            "lock-owners" => Glyph::Unlock,
-            "select-same-type" => Glyph::Filter,
-            "invert-selection" => Glyph::Check,
-            "create-shortcut" => Glyph::Link,
-            "extract-selection" => Glyph::Folder,
-            _ => crate::ui_catalog::from_action_key(key).and_then(|command| command.spec().icon)
-                .unwrap_or(Glyph::More),
+            "system-reveal" => Glyph::Locate,
+            _ => MENU_COMMANDS.iter().find(|spec| spec.key == key)
+                .map(|spec| Glyph::file_action(spec.command))
+                .unwrap_or(Glyph::ContextMenu),
         },
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn editor_matches_live_context_menu_artwork() {
+    let icon = |key: &str| glyph(&Node {
+        id: 1, parent: None, hidden: false, kind: Kind::Command(key.into()),
+    });
+    for spec in MENU_COMMANDS {
+        assert_eq!(icon(spec.key), Glyph::file_action(spec.command), "{}", spec.key);
+    }
+    assert_eq!(icon("shell:Unknown"), Glyph::ContextMenu);
+    assert_eq!(icon(COMPRESS_COPY), Glyph::Compress);
+    assert_eq!(icon(WINDOWS_EXTENSIONS), Glyph::Extensions);
 }
 fn locked(n:&Node)->bool{matches!(&n.kind,Kind::Command(k)if k==NATIVE_ESCAPE)}
 fn menu_edit_error(error:Error)->&'static str{tr(match error{

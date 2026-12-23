@@ -131,6 +131,7 @@ pub(super) fn apply_layout(model:Model,layout:&Layout,batch:bool,native_keys:&BT
         .position(|i| i.id == super::COMPRESS_ID)
         .map(|i| i + 1)
         .or_else(|| result.items.iter().position(|i| i.id == super::SEND_TO_DEVICE_MENU_ID))
+        .or_else(|| result.items.iter().position(|i| !layout.custom && i.id == super::WINDOWS_EXTENSIONS_ID))
         .or_else(|| result.items.iter().position(|i| matches!(i.kind, Kind::Separator)).map(|i| i + 1))
         .unwrap_or_else(|| result.items.len().saturating_sub(2));
     for tool in extra_tools {
@@ -138,6 +139,22 @@ pub(super) fn apply_layout(model:Model,layout:&Layout,batch:bool,native_keys:&BT
         result.items.insert(pos, tool);
         at += 1;
     }
+ }
+ // Keep built-in file operations and Windows commands visually separate.
+ // Never insert separators into a layout the user has arranged.
+ if !layout.custom {
+    let mut previous = false;
+    let mut grouped = Vec::with_capacity(result.items.len() + 3);
+    for row in result.items {
+        let boundary = row.id == super::WINDOWS_EXTENSIONS_ID
+            || row.id == super::COMPRESS_ID
+            || row.id.checked_sub(super::ID_BASE).and_then(|i| MENU_COMMANDS.get(i as usize))
+                .is_some_and(|spec| spec.command == fm_contracts::context_menu::MenuCommand::CopyPath);
+        if previous && boundary { grouped.push(Item::separator()); }
+        previous = matches!(row.kind, Kind::Command | Kind::Submenu(_));
+        grouped.push(row);
+    }
+    result.items = grouped;
  }
  // Recursive-view controls have their own captured IDs and remain available.
  if !rest.is_empty(){let at=result.items.len().saturating_sub(2);result.items.insert(at,Item::submenu(73402,fm_settings::localization::tr("递归视图"),rest));}

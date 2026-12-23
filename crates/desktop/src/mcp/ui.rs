@@ -182,7 +182,7 @@ impl Browser {
         let bridge_card = self.settings_card_with_icon(
             SETTINGS_CARD_ID,
             tr("mcp.section_title"),
-            Some(Glyph::Share),
+            Some(Glyph::Plug),
             width,
             div()
                 .w_full()
@@ -261,7 +261,7 @@ impl Browser {
         let setup_card = self.settings_card_with_icon(
             "settings-mcp-setup",
             tr("mcp.server_title"),
-            Some(Glyph::Link),
+            Some(Glyph::Terminal),
             width,
             div()
                 .w_full()
@@ -335,7 +335,7 @@ impl Browser {
         let tools_card = self.settings_card_with_icon(
             "settings-mcp-capabilities",
             tr("mcp.tools_card_title"),
-            Some(Glyph::View),
+            Some(Glyph::Tools),
             width,
             div()
                 .w_full()
@@ -349,7 +349,7 @@ impl Browser {
                     "mcp.cap_browse_desc",
                 ))
                 .child(feature_item(
-                    Glyph::View,
+                    Glyph::SpaceMap,
                     "mcp.cap_space_title",
                     "mcp.cap_space_desc",
                 ))

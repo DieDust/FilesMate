@@ -88,6 +88,26 @@ impl Category {
         }
     }
 
+    pub(crate) const fn icon(self) -> crate::ui_catalog::Glyph {
+        use crate::ui_catalog::Glyph;
+        match self {
+            Self::General => Glyph::Adjust,
+            Self::Appearance | Self::Skins => Glyph::Palette,
+            Self::Files => Glyph::Folder,
+            Self::ViewPreview => Glyph::View,
+            Self::SearchIndex => Glyph::Search,
+            Self::Shortcuts => Glyph::Keyboard,
+            Self::Devices => Glyph::Devices,
+            Self::Mcp => Glyph::Plug,
+            Self::FilterSort => Glyph::Filter,
+            Self::Toolbar => Glyph::Toolbar,
+            Self::Bookmarks => Glyph::Bookmark,
+            Self::Tags => Glyph::Tag,
+            Self::History => Glyph::History,
+            Self::Diagnostics => Glyph::Diagnostics,
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::General => fm_settings::localization::tr("常规"),
@@ -113,6 +133,14 @@ impl Category {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_navigation_target_has_its_own_artwork() {
+        let mut art = std::collections::BTreeSet::new();
+        for category in Category::NAVIGATION {
+            assert!(art.insert(category.icon().path()), "{category:?}");
+        }
+    }
 
     #[test]
     fn legacy_route_ids_remain_stable() {

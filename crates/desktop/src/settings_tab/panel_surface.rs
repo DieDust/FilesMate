@@ -8,9 +8,8 @@ pub(crate) fn surface(theme: &ThemeSnapshot) -> Div {
     div()
         .rounded(px(ui_style::CornerRadii::new(theme).surface))
         .border_1()
-        .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.56)))
+        .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.74)))
         .bg(ui_style::card_surface(theme, theme.panel))
-        .shadow(vec![ui_style::elevation::control(theme)])
 }
 
 pub(crate) fn group(
@@ -37,15 +36,14 @@ pub(crate) fn group(
         .p(px(geometry.padding))
         .when(!title.is_empty(), |surface| surface.child(
             div().w(px(geometry.content)).max_w_full().min_w_0().flex_none()
-                .flex().items_center().gap(px(design.card_gap * 0.75))
+                .flex().items_center().gap(px(design.card_gap))
                 .children(icon.map(|icon| {
-                    div().size(px(design.control_height - 5.)).flex_none().flex()
+                    div().size(px(design.control_height - 2.)).flex_none().flex()
                         .items_center().justify_center()
                         .rounded(px(ui_style::CornerRadii::new(theme).row))
-                        .border_1()
-                        .border_color(rgb(ui_style::blend(theme.accent, theme.panel, 0.16)))
-                        .bg(ui_style::surface(theme, ui_style::blend(theme.accent, theme.panel, 0.11)))
-                        .child(ui_style::glyph(icon, design.field, theme.accent))
+                        .bg(ui_style::surface(theme, ui_style::blend(theme.accent, theme.panel, 0.10)))
+                        .child(ui_style::glyph(icon, ui_style::Typography::ICON,
+                            ui_style::color_math::readable(theme.accent, theme.panel, 3.)))
                 }))
                 .child(
                     div().flex_1().min_w_0()

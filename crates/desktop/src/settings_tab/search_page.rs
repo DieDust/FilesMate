@@ -284,7 +284,7 @@ impl Browser {
         let locations_title = fm_settings::localization::tr(if disk_index { "磁盘索引" } else { "索引位置" });
         self.settings_sections(cx)
             .gap(px(d.card_gap * 1.5))
-            .child(self.settings_card_with_icon("settings-index-locations", locations_title, Some(crate::ui_catalog::Glyph::Folder), width, locations, cx))
+            .child(self.settings_card_with_icon("settings-index-locations", locations_title, Some(crate::ui_catalog::Glyph::Index), width, locations, cx))
             .children(management)
             .child(launcher)
             .child(self.settings_card_with_icon("settings-query", fm_settings::localization::tr("搜索行为"), Some(crate::ui_catalog::Glyph::Search), width, query, cx))
