@@ -874,7 +874,7 @@ impl Browser {
         let rd = &mut self.transfer_ui.remote_drawer;
         rd.open = true;
         rd.source = None;
-        rd.title = l10n("远端文件抽屉", "遠端檔案抽屜", "Remote Files", "リモートファイル").into();
+        rd.title = fm_settings::localization::tr("远端文件抽屉").into();
         rd.protocol_badge = l10n("双端实时浏览 · WebDAV · SFTP", "雙端即時瀏覽 · WebDAV · SFTP", "FM-Link · WebDAV · SFTP", "FM-Link · WebDAV · SFTP").into();
         rd.needs_pairing = false;
         rd.error = None;
@@ -1794,18 +1794,18 @@ impl Browser {
     }
 
     fn load_remote_roots(&mut self, keep_location: bool, cx: &mut Context<Self>) {
-        let Some(svc) = self.transfer_ui.service.clone() else {
-            return;
-        };
         let Some(source) = self.transfer_ui.remote_drawer.source.clone() else {
             return;
         };
         let drawer = &mut self.transfer_ui.remote_drawer;
         let request = crate::next();
         drawer.browse_request = request;
-        drawer.loading = true;
-        drawer.error = None;
-        if !keep_location {
+        let service = self.transfer_ui.service.as_ref();
+        drawer.loading = service.is_some();
+        drawer.error = service.is_none().then(|| fm_settings::localization::tr("跨设备传输服务尚未启动").into());
+        // Never present the previous source's files as the contents of a new
+        // destination, including when the local service could not start.
+        if !keep_location || service.is_none() {
             drawer.current_root_id.clear();
             drawer.current_rel_path.clear();
             drawer.roots.clear();
@@ -1815,6 +1815,7 @@ impl Browser {
             drawer.selection.cancel();
         }
         cx.notify();
+        let Some(svc) = service else { return };
         let rx = svc.remote_list_roots(source.clone());
         cx.spawn(async move |this, cx| {
             let res = rx.await;

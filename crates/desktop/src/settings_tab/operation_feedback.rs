@@ -22,7 +22,8 @@ impl Browser {
         {
             feedback = operation_feedback_model::feedback(text, None, false, false, &recent);
         }
-        if self.drop_notice.visible && self.preferences.read(cx).prefs.operations.show_progress
+        if self.drop_notice.visible && !self.native_drags.dragging()
+            && self.preferences.read(cx).prefs.operations.show_progress
             && matches!(feedback.kind, operation_feedback_model::Kind::Idle | operation_feedback_model::Kind::Completion)
         {
             feedback = operation_feedback_model::Feedback {

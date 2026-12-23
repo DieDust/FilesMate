@@ -193,6 +193,25 @@ impl Render for DrawerResize {
     }
 }
 
+fn remote_empty_label(loading: bool, failed: bool, entries: usize, has_root: bool) -> Option<&'static str> {
+    if loading || failed || entries != 0 {
+        return None;
+    }
+    Some(if has_root { "此文件夹为空" } else { "context.reason.destination" })
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn a_remote_error_or_pending_directory_never_invites_a_drop() {
+    for has_root in [true, false] {
+        assert_eq!(remote_empty_label(true, false, 0, has_root), None);
+        assert_eq!(remote_empty_label(false, true, 0, has_root), None);
+        assert_eq!(remote_empty_label(false, false, 1, has_root), None);
+    }
+    assert_eq!(remote_empty_label(false, false, 0, false), Some("context.reason.destination"));
+    assert_eq!(remote_empty_label(false, false, 0, true), Some("此文件夹为空"));
+}
+
 fn remote_type_badge_label(entry: &RemoteEntry) -> String {
     if entry.is_dir {
         return fm_settings::localization::tr("文件夹").to_owned();
@@ -380,7 +399,7 @@ impl Browser {
             })
         });
 
-        let total_visible = entries.len();
+        let empty_label = remote_empty_label(loading, error.is_some(), entries.len(), !current_root_id.is_empty());
         let entry_order = Rc::new(entries.iter().map(|e| e.rel_path.clone()).collect::<Vec<_>>());
         let open_preferences = self.preferences.read(cx).prefs.opening.clone();
         let folder_name_click = open_preferences.mode(true) == fm_contracts::item_interaction::ItemOpeningMode::NameClick;
@@ -1156,7 +1175,7 @@ impl Browser {
                                     .child(l10n("正在加载远端目录…", "正在載入遠端目錄…", "Loading…", "読み込み中…")),
                             )
                         })
-                        .when(!loading && total_visible == 0, |d| {
+                        .when_some(empty_label, |d, label| {
                             d.child(
                                 div()
                                     .px(px(12.))
@@ -1164,12 +1183,7 @@ impl Browser {
                                     .text_center()
                                     .text_size(px(dt.font_size))
                                     .text_color(rgb(dt.muted))
-                                    .child(l10n(
-                                        "此远端目录为空 · 可直接从左侧拖入文件复制上传",
-                                        "此遠端目錄為空 · 可直接從左側拖入檔案複製上傳",
-                                        "Folder is empty · drag files here to copy",
-                                        "フォルダーは空です・ドロップでコピー送信",
-                                    )),
+                                    .child(fm_settings::localization::tr(label)),
                             )
                         })
                         .when(spacer_top > 0., |d| d.child(div().w_full().h(px(spacer_top)).flex_none()))
@@ -1647,8 +1661,9 @@ impl Browser {
         radii: ui_style::CornerRadii,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let davs = self.preferences.read(cx).prefs.transfer.webdav_servers.clone();
-        let sftps = self.preferences.read(cx).prefs.transfer.sftp_servers.clone();
+        let transfer = &self.preferences.read(cx).prefs.transfer;
+        let davs = &transfer.webdav_servers;
+        let sftps = &transfer.sftp_servers;
         let mut choices: Vec<AnyElement> = Vec::new();
         for (idx, peer) in self.transfer_ui.snapshot.nearby_peers().enumerate() {
             if !peer.supports_fmlink() {

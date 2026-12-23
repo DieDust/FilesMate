@@ -343,7 +343,8 @@ impl Browser {
                 key: "sidebar-remote-drawer",
                 label: tr("远端文件抽屉").into(),
                 glyph: Glyph::RemoteDrawer,
-                selected: self.transfer_ui.remote_drawer.open,
+                selected: self.transfer_ui.remote_drawer.open
+                    && self.transfer_ui.remote_drawer.source.is_none(),
                 menu: DevicesMenu::RemoteDrawer,
                 run: Rc::new(|s, cx| s.toggle_remote_drawer_launcher(cx)),
             }

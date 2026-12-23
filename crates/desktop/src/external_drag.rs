@@ -480,8 +480,7 @@ impl Browser {
     }
     pub(super) fn poll_native_drag(&mut self, cx: &mut Context<Self>) -> bool {
         let ready = self.native_drags.drain_ready();
-        let waiting = self.native_drags.waiting() && !self.native_drags.dragging();
-        let changed = self.drop_notice.update(waiting, std::time::Instant::now());
+        let changed = self.drop_notice.update(self.native_drags.waiting(), std::time::Instant::now());
         if ready.is_empty() {
             return changed;
         }
@@ -606,7 +605,7 @@ mod drop_notice_tests {
     }
 
     #[test]
-    fn waiting_is_debounced_temporary_and_cleared_on_the_next_gesture() {
+    fn waiting_is_debounced_temporary_and_cleared_on_completion() {
         let mut notice = DropNotice::default();
         let now = Instant::now();
         assert!(!notice.update(true, now));
