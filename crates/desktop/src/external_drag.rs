@@ -22,6 +22,44 @@ impl DropNotice {
     }
 }
 
+/// Keep the detailed receipt in the shared operation hub. A separate, short
+/// status fits next to History even when the full explanation spans several lines.
+#[derive(Clone, Copy)]
+pub(super) struct DropMessage {
+    summary: &'static str,
+    reason: &'static str,
+}
+
+impl DropMessage {
+    fn from_receipt(receipt: fm_platform_windows::native_drag::TransferAssessment) -> Option<Self> {
+        use fm_platform_windows::native_drag::TransferStatus::*;
+        let reason = receipt.message()?;
+        let summary = match receipt.status {
+            ConfirmedCopy | ConfirmedTargetMove | ConfirmedLink | CancelledUnchanged => return None,
+            TargetFailed | HandoffFailed => "drag.summary.failed",
+            TargetCancelled => "drag.summary.cancelled",
+            CompletionTimedOut => "drag.summary.timeout",
+            WaitStopped => "drag.summary.stopped",
+            MoveIncomplete => "drag.summary.move_incomplete",
+            SourceCleanupUnsupported => "drag.summary.unsupported",
+            InvalidFeedback | HandoffUnconfirmed | NonFinalSuccessCode | SourcesUnverified
+            | Unverified => "drag.summary.verify",
+        };
+        Some(Self { summary, reason })
+    }
+
+    pub(super) fn feedback(self, current: &str) -> Option<operation_feedback_model::Feedback> {
+        use fm_settings::localization::{is_text, tr};
+        // A later operation may have replaced the message. Never abbreviate
+        // another error, a user path, or a receipt with appended diagnostics.
+        is_text(self.reason, current).then(|| operation_feedback_model::Feedback {
+            kind: operation_feedback_model::Kind::Notice,
+            label: tr(self.summary).to_owned(),
+            details: Some(tr(self.reason).to_owned()),
+        })
+    }
+}
+
 fn drag_error(error: String) -> String {
     use fm_settings::localization::{current, format as localize, lookup};
     for (prefix, key) in [
@@ -497,20 +535,21 @@ impl Browser {
             }));
             match result {
                 Ok(outcome) => {
-                    if let Some(reason) = assessment.and_then(|a| a.message()) {
-                        notice = Some(fm_settings::localization::tr(reason).to_owned());
+                    if let Some(receipt) = assessment.and_then(DropMessage::from_receipt) {
+                        notice = Some((fm_settings::localization::tr(receipt.reason).to_owned(), Some(receipt)));
                     }
                     paths.extend(outcome.sources.into_iter()
                         .filter(|(_, state)| state != "Unchanged")
                         .map(|(file, _)| file.path));
                 }
-                Err(error) => notice = Some(drag_error(error)),
+                Err(error) => notice = Some((drag_error(error), None)),
             }
         }
         if notice.is_some() || !paths.is_empty() {
             self.operations.update(cx, |h, cx| {
-                if let Some(message) = notice {
+                if let Some((message, receipt)) = notice {
                     h.message = message;
+                    h.drop_message = receipt;
                 }
                 if !paths.is_empty() {
                     h.changed_paths = paths;
@@ -590,7 +629,19 @@ mod drop_notice_tests {
                         target_end_received: false, local_wait_abandoned: false,
                         sources: SourceCounts { total: 1, same_identity, missing: 1 - same_identity, ..Default::default() },
                     };
-                    reasons.push(receipt.message().unwrap());
+                    let message = super::DropMessage::from_receipt(receipt).unwrap();
+                    assert_eq!(message.reason, receipt.message().unwrap());
+                    reasons.extend([message.reason, message.summary]);
+                    for language in Language::ALL {
+                        let full = lookup(language, message.reason).unwrap();
+                        let brief = lookup(language, message.summary).unwrap();
+                        assert!(brief.chars().count() <= 36 && !brief.contains('…'), "{brief}");
+                        let feedback = message.feedback(full).unwrap();
+                        assert_eq!(feedback.label, fm_settings::localization::tr(message.summary));
+                        assert_eq!(feedback.details.as_deref(), Some(fm_settings::localization::tr(message.reason)));
+                        assert!(message.feedback(&format!("{full} (os error 5)")).is_none());
+                        assert!(message.feedback("report.zip").is_none());
+                    }
                 }
             }
         }

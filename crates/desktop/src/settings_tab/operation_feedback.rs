@@ -12,6 +12,9 @@ impl Browser {
 
     pub(crate) fn compact_operation_feedback(&self,cx:&App)->operation_feedback_model::Feedback {
         let hub=self.operations.read(cx);
+        if !hub.busy && let Some(feedback) = hub.drop_message.and_then(|drop| drop.feedback(&hub.message)) {
+            return feedback;
+        }
         let recent=hub.history.as_ref().and_then(|h|h.recent.last()).map(crate::operation_history::compact_summary)
             .unwrap_or_else(||fm_settings::localization::tr("最近操作").into());
         let mut feedback=operation_feedback_model::feedback(&hub.message,hub.terminal_message.as_deref(),hub.busy,

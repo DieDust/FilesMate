@@ -745,8 +745,8 @@ impl Browser {
         let theme=self.theme.read(cx).clone();
         let t=&theme;
         let feedback=self.compact_operation_feedback(cx);
-        let summary=feedback.label;
-        let visible_feedback=(!summary.is_empty() && feedback.kind!=crate::operation_feedback_model::Kind::Idle).then(||summary.clone());
+        let summary=feedback.details.unwrap_or_else(||feedback.label.clone());
+        let visible_feedback=(!feedback.label.is_empty() && feedback.kind!=crate::operation_feedback_model::Kind::Idle).then_some(feedback.label);
         let ink = match feedback.kind {
             crate::operation_feedback_model::Kind::Active => crate::notification_card::status_ink(t, false, false),
             _ => t.muted,
