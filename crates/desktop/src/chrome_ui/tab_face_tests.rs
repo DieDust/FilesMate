@@ -78,6 +78,19 @@ fn split_titles_use_equal_tracks_across_scripts_and_fractional_widths() {
 }
 
 #[test]
+fn split_titles_keep_gutters_for_text_and_the_hover_close() {
+    for text in [8., 24., 41.25, 260.] {
+        let track = pane_caption_width(text);
+        let inset = pane_caption_inset(track);
+        assert_eq!(inset, 20.);
+        assert!(track - inset * 2. >= text);
+        assert!(inset > 16. + 3.);
+    }
+    assert_eq!(pane_caption_inset(42.), 8.);
+    assert_eq!(pane_caption_inset(10.), 4.);
+}
+
+#[test]
 fn inline_editor_returns_its_space_to_the_other_panes() {
     let mut group = (0..3).map(|_| PaneTabCaption {
         text: String::new(), selected: false, width: 40.,

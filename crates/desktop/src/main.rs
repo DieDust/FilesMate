@@ -6725,10 +6725,9 @@ impl Render for Browser {
             let display = ui_elided_label::limit_tab_title(&label, title_limit).into_owned();
             let pane_titles = pane_labels.iter().enumerate().map(|(position, (name, selected))| {
                 let text = ui_elided_label::split_tab_title(name, title_limit, position, pane_labels.len()).into_owned();
-                // The same slot fits the caption, its insets and the hover-close button.
-                let width = (ui_elided_label::tab_title_width(&text, chrome_ui::TAB_TITLE_SIZE,
-                    Font { weight: FontWeight::SEMIBOLD, ..tab_font.clone() }, rgb(t.text).into(), w)
-                    .ceil() + 26.).max(46.);
+                let width = chrome_ui::pane_caption_width(ui_elided_label::tab_title_width(
+                    &text, chrome_ui::TAB_TITLE_SIZE,
+                    Font { weight: FontWeight::SEMIBOLD, ..tab_font.clone() }, rgb(t.text).into(), w));
                 chrome_ui::PaneTabCaption { text, selected: *selected, width }
             }).collect::<Vec<_>>();
             let width = if let Some((_, position, _, field_width)) = editing.as_ref().filter(|(at, ..)| *at == index) {

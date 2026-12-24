@@ -263,6 +263,21 @@ struct TabFaceEditor {
     field: AnyElement,
 }
 
+// The 16 DIP close button lives in the gutter. On a normal track it can
+// appear without shifting the centered name or pushing its neighbor.
+const PANE_GUTTER: f32 = 20.;
+const PANE_MIN_TEXT: f32 = 26.;
+
+pub(crate) fn pane_caption_width(text_width: f32) -> f32 {
+    text_width.ceil().max(PANE_MIN_TEXT) + PANE_GUTTER * 2.
+}
+
+fn pane_caption_inset(track: f32) -> f32 {
+    // Only collapse the gutters on a compressed strip, keeping two CJK
+    // characters (or a character and ellipsis) whenever the track permits.
+    ((track - PANE_MIN_TEXT) * 0.5).clamp(4., PANE_GUTTER)
+}
+
 const PANE_EDIT_INSET: f32 = 6.;
 const PANE_EDIT_ACTIONS: f32 = 46.; // two 22 DIP buttons with a 2 DIP gap
 pub(crate) const PANE_EDIT_RESERVE: f32 = PANE_EDIT_INSET * 2. + PANE_EDIT_ACTIONS;
@@ -324,11 +339,14 @@ fn tab_face(
                         .px(px(4.)).child(editor.field);
                 }
                 let focused = active && caption.selected;
-                let segment = base.px(px(4.))
+                let padding = pane_caption_inset(caption.width);
+                let segment = base.px(px(padding))
                     .text_color(rgb(if focused { emphasis } else { t.muted }))
                     .font_weight(if focused { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .child(div().flex_1().min_w_0()
-                        .when(decorate.is_some(), |label| label.group_hover("pane-segment", |label| label.pr(px(16.))))
+                        .when(decorate.is_some() && padding < PANE_GUTTER, |label| {
+                            label.group_hover("pane-segment", move |label| label.pr(px(PANE_GUTTER - padding)))
+                        })
                         .child(crate::ui_elided_label::label(caption.text.clone(), TAB_TITLE_SIZE,
                             crate::ui_elided_label::Elide::Tail).align_center_ink()));
                 match decorate {
