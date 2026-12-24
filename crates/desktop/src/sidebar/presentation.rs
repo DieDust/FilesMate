@@ -256,9 +256,19 @@ pub(crate) fn heading(
     density: Density,
     t: &ThemeSnapshot,
 ) -> Div {
+    let side = if density.sidebar_labels() { 16. } else { metrics(t).icon };
+    heading_with_icon(label, icon.render(t, side, t.muted).into_any_element(), trailing, density, t)
+}
+
+pub(super) fn heading_with_icon(
+    label: impl Into<SharedString>,
+    icon: AnyElement,
+    trailing: Option<AnyElement>,
+    density: Density,
+    t: &ThemeSnapshot,
+) -> Div {
     let m = metrics(t);
-    let label = label.into();
-    div()
+    let heading = div()
         .h(px(m.heading))
         .line_height(px(m.heading))
         .flex_none()
@@ -271,17 +281,18 @@ pub(crate) fn heading(
         }))
         .text_size(px(m.secondary))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(t.muted))
-        .when(density.sidebar_labels(), |d| {
-            d.gap(px(m.gap))
-                .child(div().w(px(m.slot)).flex_none().flex().items_center().justify_center()
-                    .child(icon.render(t, 16., t.muted)))
-                .child(div().flex_1().min_w_0().truncate().child(label))
-                .children(trailing)
-        })
-        .when(!density.sidebar_labels(), |d| {
-            d.child(icon.render(t, m.icon, t.muted))
-        })
+        .text_color(rgb(t.muted));
+    if !density.sidebar_labels() {
+        return heading.child(icon);
+    }
+    heading.gap(px(m.gap))
+        .child(div().w(px(m.slot)).flex_none().flex().items_center().justify_center().child(icon))
+        .child(div().flex_1().min_w_0().child(
+            ui_elided_label::label(label, m.secondary, ui_elided_label::Elide::Tail)
+                .with_inherited_line_height()
+                .with_clipped_tooltip(Some(t)),
+        ))
+        .children(trailing)
 }
 /// Use the final space after the icon, padding and any sidebar animation.
 /// Both fonts share one baseline, even when the two text sizes differ.

@@ -83,6 +83,12 @@ impl Browser {
     /// Constant geometry for pending, failed and acknowledged persistence. Never
     /// insert a flow row on queue/ACK; the full diagnostic remains in the tooltip.
     pub(crate) fn render_reference_save_status(&self,id:&'static str,cx:&mut Context<Self>)->AnyElement {
+        self.reference_save_badge(id, None, cx)
+    }
+
+    pub(crate) fn reference_save_badge(
+        &self, id: &'static str, idle_icon: Option<Div>, cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p=self.preferences.read(cx);
         let state=reference_feedback::save_state(self.functionality.bookmark_save_revision,p.saved,
             p.last_save_failure.as_ref().map(|(revision,_)|*revision));
@@ -98,9 +104,13 @@ impl Browser {
         // Keep the same fixed-size painted badge, but expose its full diagnostic
         // to assistive technology instead of a tooltip-only exclamation mark.
         let label=message.clone();
+        let content = match (state, idle_icon) {
+            (reference_feedback::SaveState::Idle, Some(icon)) => icon.into_any_element(),
+            _ => glyph.into_any_element(),
+        };
         let badge=div().id(id).flex_none().w(px(20.)).h(px(20.)).flex().items_center().justify_center()
             .text_size(px(t.details_font_size)).text_color(rgb(if danger {t.danger}else{t.muted}))
-            .child(glyph).tooltip(move|_,cx|cx.new(|_|ui_style::Hint{text:message.clone(),theme:t.clone()}).into());
+            .child(content).tooltip(move|_,cx|cx.new(|_|ui_style::Hint{text:message.clone(),theme:t.clone()}).into());
         let frame=self.accessibility_frame.as_ref().expect("current browser frame");
         let node=reference_feedback::status_node(id);
         semantic::element(badge,node,1,fm_platform_windows::accessibility::Role::Label,label,
