@@ -5,65 +5,69 @@
 <p align="center">以 Rust 開發的 Windows 11 x64 開放原始碼檔案管理員</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261224.polish435/FilesMate-Rust-Polish435-Upgrade-x64.exe">安裝版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261224.polish435/FilesMate-Polish435-Portable-x64.zip">可攜版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261224.polish435.md#繁體中文">更新紀錄</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261224.polish436/FilesMate-Rust-Polish436-Upgrade-x64.exe">安裝版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261224.polish436/FilesMate-Polish436-Portable-x64.zip">可攜版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261224.polish436.md#繁體中文">更新紀錄</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">所有版本</a> ·
   <a href="#下載與建置">建置指南</a>
 </p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/zh-TW/advanced-tabs-dark.png">
-  <img src="docs/screenshots/zh-TW/advanced-tabs.png" width="100%" alt="左右窗格分別釘選專案與資料庫，側邊欄列出 WebDAV 和 SFTP 伺服器">
+  <img src="docs/screenshots/zh-TW/advanced-tabs.png" width="100%" alt="霧藍佈景主題下，左右窗格分別釘選專案與資料庫，側邊欄列出 WebDAV 和 SFTP 伺服器">
 </picture>
 
 <table align="center">
   <tr>
-    <td width="340" align="center" valign="top"><strong><a href="#分割窗格與資料夾分頁">分割窗格</a></strong><br>雙欄、三欄各有獨立分頁</td>
-    <td width="340" align="center" valign="top"><strong><a href="#全域搜尋與啟動器">全域搜尋</a></strong><br>Alt+空白鍵找檔案、內文和程式</td>
-    <td width="340" align="center" valign="top"><strong><a href="#檔案工具">檔案工具</a></strong><br>空白鍵預覽、批次改名、查佔用</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#分割窗格與資料夾分頁">分割窗格</a></strong><br>兩到四個窗格可獨立切換資料夾</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#全域搜尋與啟動器">全域搜尋</a></strong><br>Alt+空白鍵找檔案、內文和程式</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#檔案工具">檔案工具</a></strong><br>空白鍵預覽、批次改名、查佔用</td>
   </tr>
   <tr>
-    <td width="340" align="center" valign="top"><strong><a href="#檔案傳輸">跨裝置快傳</a></strong><br>區網互傳，手機掃碼收發</td>
-    <td width="340" align="center" valign="top"><strong><a href="#收納與遠端傳輸">收納與遠端</a></strong><br>收納檔案、WebDAV 與 SFTP</td>
-    <td width="340" align="center" valign="top"><strong><a href="#同名檔案比對與復原">比對與復原</a></strong><br>比對同名檔案，還原舊版</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#檔案傳輸">跨裝置快傳</a></strong><br>區網互傳，手機掃碼收發</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#收納與遠端傳輸">收納與遠端</a></strong><br>收納檔案、WebDAV 與 SFTP</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#同名檔案比對與復原">比對與復原</a></strong><br>比對同名檔案，還原舊版</td>
   </tr>
   <tr>
-    <td width="340" align="center" valign="top"><strong><a href="#選單書籤與標籤">選單與書籤</a></strong><br>自訂工具列和檔案標籤</td>
-    <td width="340" align="center" valign="top"><strong><a href="#內建佈景主題">佈景主題</a></strong><br>六款主題，支援深淺色</td>
-    <td width="340" align="center" valign="top"><strong><a href="#設定與移轉">設定移轉</a></strong><br>換電腦時還原書籤和工作階段</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#選單書籤與標籤">選單與書籤</a></strong><br>自訂工具列和檔案標籤</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#內建佈景主題">佈景主題</a></strong><br>六款主題，支援深淺色</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#設定與移轉">設定移轉</a></strong><br>換電腦時還原書籤和工作階段</td>
   </tr>
   <tr>
-    <td width="340" align="center" valign="top"><strong><a href="#space-analysis">磁碟空間分析</a></strong><br>依資料夾、類型與大型檔案檢視用量</td>
-    <td width="340" align="center" valign="top"><strong><a href="#ai-clients">MCP 連接</a></strong><br>讓外部用戶端呼叫本機檔案工具</td>
-    <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git 工作台</a></strong><br>檢視差異、暫存、提交與切換分支</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#space-analysis">磁碟空間分析</a></strong><br>依資料夾、類型與大型檔案檢視用量</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#ai-clients">MCP 連接</a></strong><br>讓外部用戶端呼叫本機檔案工具</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#git-workspace">Git 工作台</a></strong><br>檢視差異、暫存、提交與切換分支</td>
   </tr>
 </table>
 
 ## 分割窗格與資料夾分頁
 
-在左欄切換專案，右欄仍可顯示參考資料。在 **設定 → 一般 → 視窗與分頁** 開啟 **進階分頁**，分成兩欄或三欄時，每個窗格都有自己的資料夾分頁。頂端分頁與窗格內的分頁可以分別重新命名，還原上次工作階段時會保留名稱。
+在左欄切換專案，右欄仍可顯示參考資料。在 **設定 → 一般 → 視窗與分頁** 開啟 **進階分頁**，分成兩到四個窗格時，每個窗格都有自己的資料夾分頁。頂端分頁與窗格內的分頁可以分別重新命名，還原上次工作階段時會保留名稱。
 
 - **釘選與開啟**　釘選的資料夾會排在各欄最前面，重新展開窗格時會回到原位。從釘選的分頁開啟其他資料夾會另開分頁。按住 <kbd>Ctrl</kbd> 開啟資料夾也能另開分頁。
 - **複製與移動**　在窗格分頁列的空白處按兩下即可複製目前的分頁。一般分頁可以拖到其他窗格或視窗，拖曳時停留在目標分頁上即可切換。
 - **切換與復原**　<kbd>Ctrl+1</kbd> 到 <kbd>Ctrl+8</kbd> 切換頂端分頁，<kbd>Ctrl+9</kbd> 跳到最後一個。首頁可以分別顯示「最近使用」和「最近關閉」，點選已關閉的分頁即可重新開啟。
 
+按一下頂部分頁的資料夾名稱即可切換窗格。各窗格平分標題字數上限，設為 0 時自動調整。 [查看三個窗格的配置](docs/screenshots/zh-TW/split-panes-wide.png)
+
+<a href="docs/screenshots/zh-TW/split-panes.png"><img src="docs/screenshots/zh-TW/split-panes.png" alt="四個窗格共用一個頂部分頁，目前的「研究」窗格以藍色標示" width="100%"></a>
+
 <table>
 <tr>
-<td width="50%" valign="top">
-
-**分頁列右鍵選單**
-
-<a href="docs/screenshots/zh-TW/tab-context-menu.png"><img src="docs/screenshots/zh-TW/tab-context-menu.png" alt="頂端分頁列右鍵選單中的分頁與視窗指令" width="100%"></a>
+  <th width="50%">分頁列右鍵選單</th>
+  <th width="50%">位址列與導覽</th>
+</tr>
+<tr>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-TW/tab-context-menu.png"><img src="docs/screenshots/zh-TW/tab-context-menu-detail.png" alt="頂端分頁列右鍵選單中的分頁與視窗指令" width="100%"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-TW/address-bar.png"><img src="docs/screenshots/zh-TW/address-bar-detail.png" alt="位址列與導覽" width="100%"></a></td>
+</tr>
+<tr>
+<td valign="top">
 
 在分頁上按右鍵可釘選、重新命名或還原預設名稱。加號右側的選單將分頁與視窗指令分組顯示，還能一次關閉閒置至少五分鐘的未釘選分頁。
 
 </td>
-<td width="50%" valign="top">
-
-**位址列與導覽**
-
-<a href="docs/screenshots/zh-TW/address-bar.png"><img src="docs/screenshots/zh-TW/address-bar.png" alt="位址列與導覽" width="100%"></a>
+<td valign="top">
 
 按 <kbd>Ctrl+L</kbd> 編輯完整路徑或貼上要前往的位址。滑鼠側鍵可在目前窗格中前進或後退，還能設定在檔案清單空白處按兩下回到上一層。
 
@@ -87,24 +91,24 @@
 
 **啟動器**　按 <kbd>Alt+Space</kbd> 搜尋檔案、文件內文和已安裝的應用程式。按 <kbd>Enter</kbd> 開啟選取的結果，按 <kbd>Space</kbd> 預覽支援的檔案。未選取時會使用第一筆結果。
 
-<p align="center"><a href="docs/screenshots/zh-TW/launcher-search.png"><img src="docs/screenshots/zh-TW/launcher-search.png" alt="啟動器的搜尋結果與空白鍵預覽提示" width="530"></a></p>
+<p align="center"><a href="docs/screenshots/zh-TW/launcher-search.png"><img src="docs/screenshots/zh-TW/launcher-search.png" alt="啟動器的搜尋結果與空白鍵預覽提示" width="100%"></a></p>
 
 <table>
 <tr>
-<td width="50%" valign="top">
-
-**命令面板**
-
-<a href="docs/screenshots/zh-TW/command-palette.png"><img src="docs/screenshots/zh-TW/command-palette.png" alt="命令面板" width="100%"></a>
+  <th width="50%">命令面板</th>
+  <th width="50%">常用資料夾</th>
+</tr>
+<tr>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-TW/command-palette.png"><img src="docs/screenshots/zh-TW/command-palette-detail.png" alt="命令面板" width="100%"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-TW/quick-jump.png"><img src="docs/screenshots/zh-TW/quick-jump-detail.png" alt="常用資料夾" width="100%"></a></td>
+</tr>
+<tr>
+<td valign="top">
 
 按 <kbd>Ctrl+K</kbd> 輸入操作名稱，從目前的資料夾開啟終端機、複製完整路徑、切換窗格或計算檔案雜湊值。
 
 </td>
-<td width="50%" valign="top">
-
-**常用資料夾**
-
-<a href="docs/screenshots/zh-TW/quick-jump.png"><img src="docs/screenshots/zh-TW/quick-jump.png" alt="常用資料夾" width="100%"></a>
+<td valign="top">
 
 按 <kbd>Ctrl+J</kbd> 尋找常用資料夾。用 `#標籤名稱` 或 `@書籤名稱` 篩選，按 <kbd>Enter</kbd> 前往，或按 <kbd>Ctrl+Enter</kbd> 在新分頁中開啟。
 
@@ -134,8 +138,8 @@
   <th width="50%">手機掃碼收發</th>
 </tr>
 <tr>
-  <td align="center"><a href="docs/screenshots/zh-TW/quick-transfer.png"><img src="docs/screenshots/zh-TW/quick-transfer.png" alt="快傳視窗已選取 Studio，三份旅遊資料準備傳送，下方列出 FilesMate 與 LocalSend 裝置" width="320"></a></td>
-  <td align="center"><a href="docs/screenshots/zh-TW/qr-transfer.png"><img src="docs/screenshots/zh-TW/qr-transfer.png" alt="掃碼頁面顯示兩份可下載的檔案和手機傳來的集合時間，QR Code 僅供示範" width="320"></a></td>
+  <td width="50%" align="center" valign="top"><a href="docs/screenshots/zh-TW/quick-transfer.png"><img src="docs/screenshots/zh-TW/quick-transfer.png" alt="快傳視窗已選取 Studio，三份旅遊資料準備傳送，下方列出 FilesMate 與 LocalSend 裝置" width="100%"></a></td>
+  <td width="50%" align="center" valign="top"><a href="docs/screenshots/zh-TW/qr-transfer.png"><img src="docs/screenshots/zh-TW/qr-transfer.png" alt="掃碼頁面顯示兩份可下載的檔案和手機傳來的集合時間，QR Code 僅供示範" width="100%"></a></td>
 </tr>
 <tr>
 <td valign="top">
@@ -161,59 +165,51 @@
   <th width="50%">暖紙</th>
 </tr>
 <tr>
-  <td align="center"><a href="docs/screenshots/zh-TW/skin-mist-blue-light.png"><img src="docs/screenshots/zh-TW/skin-mist-blue-light.png" alt="FilesMate · 霧藍 · 淺色" width="340"></a></td>
-  <td align="center"><a href="docs/screenshots/zh-TW/skin-warm-paper-light.png"><img src="docs/screenshots/zh-TW/skin-warm-paper-light.png" alt="FilesMate · 暖紙 · 淺色" width="340"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-TW/advanced-tabs.png"><img src="docs/screenshots/zh-TW/skin-mist-blue-detail.png" alt="FilesMate · 霧藍 · 淺色" width="100%"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-TW/skin-warm-paper-light.png"><img src="docs/screenshots/zh-TW/skin-warm-paper-detail.png" alt="FilesMate · 暖紙 · 淺色" width="100%"></a></td>
 </tr>
 <tr>
-  <th>青林</th>
-  <th>Windows 11</th>
+  <th width="50%">灰色</th>
+  <th width="50%">Windows 11</th>
 </tr>
 <tr>
-  <td align="center"><a href="docs/screenshots/zh-TW/skin-grove-dark.png"><img src="docs/screenshots/zh-TW/skin-grove-dark.png" alt="FilesMate · 青林 · 深色" width="340"></a></td>
-  <td align="center"><a href="docs/screenshots/zh-TW/skin-explorer-dark.png"><img src="docs/screenshots/zh-TW/skin-explorer-dark.png" alt="FilesMate · Windows 11 · 深色" width="340"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-TW/skin-gray-light.png"><img src="docs/screenshots/zh-TW/skin-gray-detail.png" alt="FilesMate · 灰色 · 淺色" width="100%"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-TW/skin-explorer-light.png"><img src="docs/screenshots/zh-TW/skin-explorer-detail.png" alt="FilesMate · Windows 11 · 淺色" width="100%"></a></td>
 </tr>
 </table>
 
-在 **設定 → 外觀** 切換佈景主題。
+在 **設定 → 外觀** 切換佈景主題。Windows 11 預設使用系統圖示，可個別更換。 [查看 Windows 11 深色模式](docs/screenshots/zh-TW/skin-explorer-dark.png)
 
 ## 檔案工具
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 **快速預覽**
-
-<a href="docs/screenshots/zh-TW/quick-preview.png"><img src="docs/screenshots/zh-TW/quick-preview.png" alt="快速預覽中顯示文件大綱與 Markdown 內容" width="100%"></a>
 
 按 <kbd>Space</kbd> 預覽文件、圖片、音訊或影片。閱讀 Markdown 時可從大綱跳轉，PDF 可用縮圖翻頁。按 <kbd>Alt+P</kbd> 顯示右側預覽窗格。
 
-</td>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-TW/quick-preview.png"><img src="docs/screenshots/zh-TW/quick-preview.png" alt="快速預覽中顯示文件大綱與 Markdown 內容" width="100%"></a>
 
 **批次重新命名**
 
-<a href="docs/screenshots/zh-TW/batch-rename.png"><img src="docs/screenshots/zh-TW/batch-rename.png" alt="批次重新命名中顯示原始檔名與加上編號後的名稱" width="100%"></a>
-
 先設定編號與命名規則，比對原始檔名和新名稱，確認後再套用至選取的檔案。
 
-</td>
+<a href="docs/screenshots/zh-TW/batch-rename.png"><img src="docs/screenshots/zh-TW/batch-rename.png" alt="批次重新命名中顯示原始檔名與加上編號後的名稱" width="100%"></a>
+
+<table>
+<tr>
+  <th width="50%">誰在佔用</th>
+  <th width="50%">資料夾樹狀檢視</th>
 </tr>
 <tr>
-<td width="50%" valign="top">
-
-**誰在佔用**
-
-<a href="docs/screenshots/zh-TW/lock-owners.png"><img src="docs/screenshots/zh-TW/lock-owners.png" alt="展開佔用處理程序後顯示的檔案路徑" width="100%"></a>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-TW/lock-owners.png"><img src="docs/screenshots/zh-TW/lock-owners.png" alt="展開佔用處理程序後顯示的檔案路徑" width="100%"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-TW/tree-view.png"><img src="docs/screenshots/zh-TW/tree-view.png" alt="帶有連續階層導引線的多層資料夾" width="100%"></a></td>
+</tr>
+<tr>
+<td valign="top">
 
 遇到檔案無法移動或刪除時，查看哪些處理程序正在使用檔案或資料夾。展開清單核對路徑後，可以要求解除佔用。
 
 </td>
-<td width="50%" valign="top">
-
-**資料夾樹狀檢視**
-
-<a href="docs/screenshots/zh-TW/tree-view.png"><img src="docs/screenshots/zh-TW/tree-view.png" alt="帶有連續階層導引線的多層資料夾" width="100%"></a>
+<td valign="top">
 
 直接在清單中逐層展開資料夾，保留目前的位置。可在設定中切換各層之間的導引線。
 
@@ -229,36 +225,25 @@
 
 批次複製遇到同名檔案時，可逐項查看衝突，並排比對新舊文字，再決定略過、取代或保留兩份。在同一資料夾複製時，會自動產生加上編號的副本。
 
-<p align="center"><a href="docs/screenshots/zh-TW/file-conflicts.png"><img src="docs/screenshots/zh-TW/file-conflicts.png" alt="同名項目清單和文字新舊版本的並排比較" width="710"></a></p>
+<p align="center"><a href="docs/screenshots/zh-TW/file-conflicts.png"><img src="docs/screenshots/zh-TW/file-conflicts.png" alt="同名項目清單和文字新舊版本的並排比較" width="100%"></a></p>
 
 操作記錄會保留各項結果，支援復原的取代操作可以在這裡還原。關閉視窗時，為下次工作階段保留的分頁不會列為手動關閉。
 
 ## 收納與遠端傳輸
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 **收納**
-
-<a href="docs/screenshots/zh-TW/collection.png"><img src="docs/screenshots/zh-TW/collection.png" alt="深色模式下的收納列，顯示來自專案和資料庫的三個檔案" width="100%"></a>
 
 將不同資料夾的檔案拖入收納列，或直接加入選取的項目。切換到目的地後可全選，一起複製或移動。按兩下開啟項目，移出收納時會保留原始檔案。
 
-</td>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-TW/collection.png"><img src="docs/screenshots/zh-TW/collection.png" alt="收納列中來自專案與資料庫的三個檔案" width="100%"></a>
 
 **遠端檔案抽屜**
-
-<a href="docs/screenshots/zh-TW/remote-drawer.png"><img src="docs/screenshots/zh-TW/remote-drawer.png" alt="本機專案與 WebDAV 資料夾並排顯示，遠端位址列已開啟右鍵選單" width="100%"></a>
 
 從首頁或資料夾開啟遠端窗格，並排瀏覽本機和已連線的裝置、WebDAV 或 SFTP 目錄。縮窄窗格時，類型、大小和日期會移到檔名下方。
 
 在遠端位址列貼上遠端檔案的完整路徑，按 Enter 即可下載到本機目前的資料夾。貼上資料夾路徑則會開啟該資料夾。
 
-</td>
-</tr>
-</table>
+<a href="docs/screenshots/zh-TW/remote-drawer.png"><img src="docs/screenshots/zh-TW/remote-drawer.png" alt="本機專案與 WebDAV 資料夾並排顯示，遠端位址列已開啟右鍵選單" width="100%"></a>
 
 - **拖放位置**　拖到醒目提示的資料夾時，檔案會存入該資料夾。拖到清單的空白處則存入目前的資料夾。
 - **連線至裝置和伺服器**　在快傳視窗按 **＋** 新增固定 IP、WebDAV 或 SFTP 伺服器。連線後可在遠端窗格瀏覽及傳輸檔案。上傳資料夾時會保留子資料夾。目的地已有同名檔案時，新檔名會自動加上編號，例如 `報告 (2).pdf`，原檔會保留。
@@ -270,48 +255,29 @@
 
 <a href="docs/screenshots/zh-TW/menu-details.png"><img src="docs/screenshots/zh-TW/menu-details.png" alt="側邊欄捷徑、檔案右鍵選單、縮圖顯示選項與系統匣選單" width="100%"></a>
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 **右鍵選單編輯**
-
-<a href="docs/screenshots/zh-TW/context-menu-editor.png"><img src="docs/screenshots/zh-TW/context-menu-editor.png" alt="顯示指令與子選單的右鍵選單編輯器" width="100%"></a>
 
 調整指令順序、顯示方式與子選單，把常用操作排在前面。其他擴充指令可從完整的 Windows 右鍵選單開啟。
 
-</td>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-TW/context-menu-editor.png"><img src="docs/screenshots/zh-TW/context-menu-editor.png" alt="顯示指令與子選單的右鍵選單編輯器" width="100%"></a>
 
 **工具列配置**
 
-<a href="docs/screenshots/zh-TW/toolbar-layout.png"><img src="docs/screenshots/zh-TW/toolbar-layout.png" alt="工具列配置" width="100%"></a>
-
 重新排列群組與按鈕，修改按鈕名稱時即時預覽，依習慣安排新增、排序和檢視等指令。
 
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-TW/toolbar-layout.png"><img src="docs/screenshots/zh-TW/toolbar-layout.png" alt="工具列配置" width="100%"></a>
 
 **書籤與瀏覽歷程**
 
-<a href="docs/screenshots/zh-TW/bookmarks.png"><img src="docs/screenshots/zh-TW/bookmarks.png" alt="書籤設定中靠左對齊的群組與巢狀資料夾" width="100%"></a>
-
 用多層資料夾整理書籤，把常用位置加到書籤列。管理書籤和瀏覽歷程時，可拖曳框選，或按 <kbd>Alt+A</kbd> 全選篩選後的項目。
 
-</td>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-TW/bookmarks.png"><img src="docs/screenshots/zh-TW/bookmarks.png" alt="書籤設定中靠左對齊的群組與巢狀資料夾" width="100%"></a>
 
 **標籤與圖示**
 
-<a href="docs/screenshots/zh-TW/tag-icons.png"><img src="docs/screenshots/zh-TW/tag-icons.png" alt="標籤與圖示" width="100%"></a>
-
 依顏色與類別整理檔案標籤，為各類選擇 Kubai 線條圖示，方便在側欄辨識專案。
 
-</td>
-</tr>
-</table>
+<a href="docs/screenshots/zh-TW/tag-icons.png"><img src="docs/screenshots/zh-TW/tag-icons.png" alt="標籤與圖示" width="100%"></a>
 
 <a id="ai-clients"></a>
 
@@ -358,32 +324,21 @@ FilesMate 沒有內建 AI，也不會自動新增用戶端設定。需要時，�
 <details>
 <summary>快速設定 · 試試這些功能</summary>
 
-<a href="docs/screenshots/zh-TW/quick-setup.png"><img src="docs/screenshots/zh-TW/quick-setup.png" alt="快速設定" width="780"></a>
+<a href="docs/screenshots/zh-TW/quick-setup.png"><img src="docs/screenshots/zh-TW/quick-setup.png" alt="快速設定" width="100%"></a>
 
 </details>
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 **一般設定與搜尋**
-
-<a href="docs/screenshots/zh-TW/settings-general.png"><img src="docs/screenshots/zh-TW/settings-general.png" alt="一般設定中對齊的啟動選項與首頁開關" width="100%"></a>
 
 設定啟動位置、還原上次工作階段，或調整首頁顯示的內容。設定搜尋會顯示項目所屬的類別，選取結果即可跳到對應的控制項。
 
-</td>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-TW/settings-general.png"><img src="docs/screenshots/zh-TW/settings-general.png" alt="一般設定中對齊的啟動選項與首頁開關" width="100%"></a>
 
 **匯出與匯入設定**
 
-<a href="docs/screenshots/zh-TW/diagnostics-backup.png"><img src="docs/screenshots/zh-TW/diagnostics-backup.png" alt="匯出與匯入設定" width="100%"></a>
-
 從 **設定 → 診斷與復原 → 設定匯入與匯出** 匯出設定。換電腦後可還原偏好設定、書籤、檔案標籤、分割窗格、佈景主題和歷程記錄。
 
-</td>
-</tr>
-</table>
+<a href="docs/screenshots/zh-TW/diagnostics-backup.png"><img src="docs/screenshots/zh-TW/diagnostics-backup.png" alt="匯出與匯入設定" width="100%"></a>
 
 **系統檔案對話框助手**　開啟後，支援的應用程式可使用 FilesMate 開啟檔案、另存新檔和選擇資料夾。助手會沿用應用程式指定的位置和檔案類型篩選條件，也可以切回 Windows 對話方塊。
 
@@ -398,7 +353,7 @@ FilesMate 沒有內建 AI，也不會自動新增用戶端設定。需要時，�
 
 FilesMate 以 Rust 開發，透過 GPUI 提供 GPU 加速介面。
 
-[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261224.polish435.md#繁體中文)
+[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261224.polish436.md#繁體中文)
 
 ## 致謝
 

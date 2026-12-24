@@ -5,65 +5,69 @@
 <p align="center">用 Rust 编写的 Windows 11 x64 开源文件管理器</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261224.polish435/FilesMate-Rust-Polish435-Upgrade-x64.exe">安装版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261224.polish435/FilesMate-Polish435-Portable-x64.zip">便携版</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261224.polish435.md#简体中文">更新日志</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261224.polish436/FilesMate-Rust-Polish436-Upgrade-x64.exe">安装版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261224.polish436/FilesMate-Polish436-Portable-x64.zip">便携版</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261224.polish436.md#简体中文">更新日志</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a> ·
   <a href="#下载与构建">构建指南</a>
 </p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/zh-CN/advanced-tabs-dark.png">
-  <img src="docs/screenshots/zh-CN/advanced-tabs.png" width="100%" alt="左右两栏分别固定了项目和资料库，侧边栏列出 WebDAV 和 SFTP 服务器">
+  <img src="docs/screenshots/zh-CN/advanced-tabs.png" width="100%" alt="雾蓝皮肤下，左右两栏分别固定项目和资料库，侧栏列出 WebDAV 和 SFTP 服务器">
 </picture>
 
 <table align="center">
   <tr>
-    <td width="340" align="center" valign="top"><strong><a href="#分栏与文件夹标签页">分栏标签页</a></strong><br>双栏、三栏各有独立标签页</td>
-    <td width="340" align="center" valign="top"><strong><a href="#全局搜索与启动器">全局搜索</a></strong><br>Alt+空格搜文件、正文和应用</td>
-    <td width="340" align="center" valign="top"><strong><a href="#文件工具">文件工具</a></strong><br>空格预览、批量改名、查占用</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#分栏与文件夹标签页">分栏标签页</a></strong><br>两到四栏，独立切换文件夹</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#全局搜索与启动器">全局搜索</a></strong><br>Alt+空格搜文件、正文和应用</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#文件工具">文件工具</a></strong><br>空格预览、批量改名、查占用</td>
   </tr>
   <tr>
-    <td width="340" align="center" valign="top"><strong><a href="#文件传输">跨设备快传</a></strong><br>局域网互传，手机扫码收发</td>
-    <td width="340" align="center" valign="top"><strong><a href="#收纳与远程传输">收纳与远端</a></strong><br>跨目录收纳、WebDAV 和 SFTP</td>
-    <td width="340" align="center" valign="top"><strong><a href="#同名文件对比与撤销">对比与撤销</a></strong><br>对比同名文件，撤销替换</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#文件传输">跨设备快传</a></strong><br>局域网互传，手机扫码收发</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#收纳与远程传输">收纳与远端</a></strong><br>跨目录收纳、WebDAV 和 SFTP</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#同名文件对比与撤销">对比与撤销</a></strong><br>对比同名文件，撤销替换</td>
   </tr>
   <tr>
-    <td width="340" align="center" valign="top"><strong><a href="#菜单书签与标签">菜单与书签</a></strong><br>调整工具栏，用标签整理文件</td>
-    <td width="340" align="center" valign="top"><strong><a href="#内置皮肤">内置皮肤</a></strong><br>六款皮肤，支持深浅色</td>
-    <td width="340" align="center" valign="top"><strong><a href="#设置与配置迁移">配置迁移</a></strong><br>换电脑时带上书签和标签页</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#菜单书签与标签">菜单与书签</a></strong><br>调整工具栏，用标签整理文件</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#内置皮肤">内置皮肤</a></strong><br>六款皮肤，支持深浅色</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#设置与配置迁移">配置迁移</a></strong><br>换电脑时带上书签和标签页</td>
   </tr>
   <tr>
-    <td width="340" align="center" valign="top"><strong><a href="#space-analysis">磁盘空间分析</a></strong><br>按目录、类型和大文件查看占用</td>
-    <td width="340" align="center" valign="top"><strong><a href="#ai-clients">MCP 接入</a></strong><br>让外部客户端调用本地文件工具</td>
-    <td width="340" align="center" valign="top"><strong><a href="#git-workspace">Git 工作台</a></strong><br>查看差异、暂存、提交与切换分支</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#space-analysis">磁盘空间分析</a></strong><br>按目录、类型和大文件查看占用</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#ai-clients">MCP 接入</a></strong><br>让外部客户端调用本地文件工具</td>
+    <td width="33%" align="center" valign="top"><strong><a href="#git-workspace">Git 工作台</a></strong><br>查看差异、暂存、提交与切换分支</td>
   </tr>
 </table>
 
 ## 分栏与文件夹标签页
 
-左栏切换项目，右栏保留参考资料。在 **设置 → 常规 → 窗口与标签页** 开启 **高级标签页**，双栏、三栏就能各自保留一组文件夹。顶部标签和栏内标签可以独立改名，恢复上次会话时会保留这些名称。
+左栏切换项目，右栏保留参考资料。在 **设置 → 常规 → 窗口与标签页** 开启 **高级标签页**，两到四栏都能各自保留一组文件夹。顶部标签和栏内标签可以独立改名，恢复上次会话时会保留这些名称。
 
 - **固定与新开**　固定的文件夹排在本栏最前，重新展开时回到原栏。从固定标签进入其他文件夹会另开标签。按住 <kbd>Ctrl</kbd> 打开文件夹也能另开标签。
 - **复制与移动**　双击栏内标签栏的空白处，复制当前文件夹标签。普通标签可以拖到其他分栏或窗口，拖动时悬停在目标标签上即可切换。
 - **切换与找回**　<kbd>Ctrl+1</kbd> 至 <kbd>Ctrl+8</kbd> 切换到对应的顶部标签，<kbd>Ctrl+9</kbd> 跳到最后一个。主页的「最近使用」和「最近关闭」可分别开关，点选关闭过的标签即可重新打开。
 
+点击顶部标签中的文件夹名即可切换分栏。各栏平分标签标题的字数上限，设为 0 时自动适应。 [查看三栏布局](docs/screenshots/zh-CN/split-panes-wide.png)
+
+<a href="docs/screenshots/zh-CN/split-panes.png"><img src="docs/screenshots/zh-CN/split-panes.png" alt="四栏共用一个顶部标签，当前栏「调研」以蓝色突出显示" width="100%"></a>
+
 <table>
 <tr>
-<td width="50%" valign="top">
-
-**标签栏右键菜单**
-
-<a href="docs/screenshots/zh-CN/tab-context-menu.png"><img src="docs/screenshots/zh-CN/tab-context-menu.png" alt="顶部标签栏右键菜单中的标签页和窗口操作" width="100%"></a>
+  <th width="50%">标签栏右键菜单</th>
+  <th width="50%">地址栏与导航</th>
+</tr>
+<tr>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-CN/tab-context-menu.png"><img src="docs/screenshots/zh-CN/tab-context-menu-detail.png" alt="顶部标签栏右键菜单中的标签页和窗口操作" width="100%"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-CN/address-bar.png"><img src="docs/screenshots/zh-CN/address-bar-detail.png" alt="地址栏与导航" width="100%"></a></td>
+</tr>
+<tr>
+<td valign="top">
 
 右键点击标签可以固定、改名或恢复默认名称。在加号右边的空白处打开菜单，还能按组管理标签和窗口，一次关闭闲置至少五分钟的未固定标签。
 
 </td>
-<td width="50%" valign="top">
-
-**地址栏与导航**
-
-<a href="docs/screenshots/zh-CN/address-bar.png"><img src="docs/screenshots/zh-CN/address-bar.png" alt="地址栏与导航" width="100%"></a>
+<td valign="top">
 
 按 <kbd>Ctrl+L</kbd> 编辑完整路径，或粘贴地址直接前往。鼠标侧键在当前分栏的历史中前进、后退，也可设置双击文件列表空白处返回上一级。
 
@@ -87,24 +91,24 @@
 
 **启动器**　按 <kbd>Alt+Space</kbd> 查找文件、文档正文和已安装的应用。按 <kbd>Enter</kbd> 打开所选结果，按 <kbd>Space</kbd> 预览支持的文件。没有选中时，操作作用于第一项。
 
-<p align="center"><a href="docs/screenshots/zh-CN/launcher-search.png"><img src="docs/screenshots/zh-CN/launcher-search.png" alt="启动器的搜索结果和空格预览提示" width="530"></a></p>
+<p align="center"><a href="docs/screenshots/zh-CN/launcher-search.png"><img src="docs/screenshots/zh-CN/launcher-search.png" alt="启动器的搜索结果和空格预览提示" width="100%"></a></p>
 
 <table>
 <tr>
-<td width="50%" valign="top">
-
-**命令面板**
-
-<a href="docs/screenshots/zh-CN/command-palette.png"><img src="docs/screenshots/zh-CN/command-palette.png" alt="命令面板" width="100%"></a>
+  <th width="50%">命令面板</th>
+  <th width="50%">常用目录直达</th>
+</tr>
+<tr>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-CN/command-palette.png"><img src="docs/screenshots/zh-CN/command-palette-detail.png" alt="命令面板" width="100%"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-CN/quick-jump.png"><img src="docs/screenshots/zh-CN/quick-jump-detail.png" alt="常用目录直达" width="100%"></a></td>
+</tr>
+<tr>
+<td valign="top">
 
 按 <kbd>Ctrl+K</kbd> 输入操作名。在当前文件夹打开终端、复制完整路径、切换分栏或计算校验值，都可以在这里完成。
 
 </td>
-<td width="50%" valign="top">
-
-**常用目录直达**
-
-<a href="docs/screenshots/zh-CN/quick-jump.png"><img src="docs/screenshots/zh-CN/quick-jump.png" alt="常用目录直达" width="100%"></a>
+<td valign="top">
 
 按 <kbd>Ctrl+J</kbd> 搜索常用目录。输入 `#标签名` 或 `@书签名` 缩小范围，按 <kbd>Enter</kbd> 跳转，按 <kbd>Ctrl+Enter</kbd> 在新标签中打开。
 
@@ -134,8 +138,8 @@
   <th width="50%">手机扫码收发</th>
 </tr>
 <tr>
-  <td align="center"><a href="docs/screenshots/zh-CN/quick-transfer.png"><img src="docs/screenshots/zh-CN/quick-transfer.png" alt="快传窗口中已选中 Studio，三份旅行资料等待发送，下方列出 FilesMate 和 LocalSend 设备" width="320"></a></td>
-  <td align="center"><a href="docs/screenshots/zh-CN/qr-transfer.png"><img src="docs/screenshots/zh-CN/qr-transfer.png" alt="扫码页显示两份可下载的文件和手机发来的集合时间，二维码仅作演示" width="320"></a></td>
+  <td width="50%" align="center" valign="top"><a href="docs/screenshots/zh-CN/quick-transfer.png"><img src="docs/screenshots/zh-CN/quick-transfer.png" alt="快传窗口中已选中 Studio，三份旅行资料等待发送，下方列出 FilesMate 和 LocalSend 设备" width="100%"></a></td>
+  <td width="50%" align="center" valign="top"><a href="docs/screenshots/zh-CN/qr-transfer.png"><img src="docs/screenshots/zh-CN/qr-transfer.png" alt="扫码页显示两份可下载的文件和手机发来的集合时间，二维码仅作演示" width="100%"></a></td>
 </tr>
 <tr>
 <td valign="top">
@@ -161,59 +165,51 @@
   <th width="50%">暖纸</th>
 </tr>
 <tr>
-  <td align="center"><a href="docs/screenshots/zh-CN/skin-mist-blue-light.png"><img src="docs/screenshots/zh-CN/skin-mist-blue-light.png" alt="FilesMate · 雾蓝 · 浅色" width="340"></a></td>
-  <td align="center"><a href="docs/screenshots/zh-CN/skin-warm-paper-light.png"><img src="docs/screenshots/zh-CN/skin-warm-paper-light.png" alt="FilesMate · 暖纸 · 浅色" width="340"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-CN/advanced-tabs.png"><img src="docs/screenshots/zh-CN/skin-mist-blue-detail.png" alt="FilesMate · 雾蓝 · 浅色" width="100%"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-CN/skin-warm-paper-light.png"><img src="docs/screenshots/zh-CN/skin-warm-paper-detail.png" alt="FilesMate · 暖纸 · 浅色" width="100%"></a></td>
 </tr>
 <tr>
-  <th>青林</th>
-  <th>Windows 11</th>
+  <th width="50%">灰色</th>
+  <th width="50%">Windows 11</th>
 </tr>
 <tr>
-  <td align="center"><a href="docs/screenshots/zh-CN/skin-grove-dark.png"><img src="docs/screenshots/zh-CN/skin-grove-dark.png" alt="FilesMate · 青林 · 深色" width="340"></a></td>
-  <td align="center"><a href="docs/screenshots/zh-CN/skin-explorer-dark.png"><img src="docs/screenshots/zh-CN/skin-explorer-dark.png" alt="FilesMate · Windows 11 · 深色" width="340"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-CN/skin-gray-light.png"><img src="docs/screenshots/zh-CN/skin-gray-detail.png" alt="FilesMate · 灰色 · 浅色" width="100%"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-CN/skin-explorer-light.png"><img src="docs/screenshots/zh-CN/skin-explorer-detail.png" alt="FilesMate · Windows 11 · 浅色" width="100%"></a></td>
 </tr>
 </table>
 
-在 **设置 → 外观** 中切换皮肤。
+在 **设置 → 外观** 中切换皮肤。Windows 11 默认使用系统图标，可单独更换。 [查看 Windows 11 深色效果](docs/screenshots/zh-CN/skin-explorer-dark.png)
 
 ## 文件工具
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 **快速预览**
-
-<a href="docs/screenshots/zh-CN/quick-preview.png"><img src="docs/screenshots/zh-CN/quick-preview.png" alt="快速预览中带目录的 Markdown 文档" width="100%"></a>
 
 按 <kbd>Space</kbd> 查看文档、图片、音频和视频。阅读 Markdown 时可按目录跳转，查看 PDF 时可点缩略图翻页。按 <kbd>Alt+P</kbd> 打开右侧预览面板。
 
-</td>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-CN/quick-preview.png"><img src="docs/screenshots/zh-CN/quick-preview.png" alt="快速预览中带目录的 Markdown 文档" width="100%"></a>
 
 **批量重命名**
 
-<a href="docs/screenshots/zh-CN/batch-rename.png"><img src="docs/screenshots/zh-CN/batch-rename.png" alt="批量重命名里的原名和编号后的拟定名称" width="100%"></a>
-
 先设置编号与命名规则，对照原文件名和拟定名称，确认后再应用到所选文件。
 
-</td>
+<a href="docs/screenshots/zh-CN/batch-rename.png"><img src="docs/screenshots/zh-CN/batch-rename.png" alt="批量重命名里的原名和编号后的拟定名称" width="100%"></a>
+
+<table>
+<tr>
+  <th width="50%">谁在占用</th>
+  <th width="50%">文件树</th>
 </tr>
 <tr>
-<td width="50%" valign="top">
-
-**谁在占用**
-
-<a href="docs/screenshots/zh-CN/lock-owners.png"><img src="docs/screenshots/zh-CN/lock-owners.png" alt="展开占用进程后显示的文件路径列表" width="100%"></a>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-CN/lock-owners.png"><img src="docs/screenshots/zh-CN/lock-owners.png" alt="展开占用进程后显示的文件路径列表" width="100%"></a></td>
+  <td width="50%" valign="top"><a href="docs/screenshots/zh-CN/tree-view.png"><img src="docs/screenshots/zh-CN/tree-view.png" alt="带有连续连接线的多层文件树" width="100%"></a></td>
+</tr>
+<tr>
+<td valign="top">
 
 遇到文件无法移动或删除时，查看哪些进程打开了文件或文件夹。展开进程核对路径，再决定是否请求解除占用。
 
 </td>
-<td width="50%" valign="top">
-
-**文件树**
-
-<a href="docs/screenshots/zh-CN/tree-view.png"><img src="docs/screenshots/zh-CN/tree-view.png" alt="带有连续连接线的多层文件树" width="100%"></a>
+<td valign="top">
 
 在当前列表中逐层展开文件夹，保留上下文。可以在设置中开关各层之间的连接线。
 
@@ -229,36 +225,25 @@
 
 批量复制遇到同名文件时，逐项检查冲突，左右对照新旧文本，再决定跳过、替换或保留两份。在同一目录复制时会自动生成带编号的副本。
 
-<p align="center"><a href="docs/screenshots/zh-CN/file-conflicts.png"><img src="docs/screenshots/zh-CN/file-conflicts.png" alt="同名项目清单和文本新旧双栏对照" width="710"></a></p>
+<p align="center"><a href="docs/screenshots/zh-CN/file-conflicts.png"><img src="docs/screenshots/zh-CN/file-conflicts.png" alt="同名项目清单和文本新旧双栏对照" width="100%"></a></p>
 
 操作记录按项目保留结果，支持撤销的替换可以在这里还原。关闭窗口时为下次会话保留的标签不会计为手动关闭。
 
 ## 收纳与远程传输
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 **收纳**
-
-<a href="docs/screenshots/zh-CN/collection.png"><img src="docs/screenshots/zh-CN/collection.png" alt="深色模式下，收纳栏列出了来自项目和资料库的三个文件" width="100%"></a>
 
 把不同目录的文件拖到收纳栏，或点「加入所选」。切到目标目录后可全选并一起复制或移动。双击打开项目，移出收纳会保留原文件。
 
-</td>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-CN/collection.png"><img src="docs/screenshots/zh-CN/collection.png" alt="收纳栏中的三份文件分别来自项目和资料库" width="100%"></a>
 
 **远端文件抽屉**
-
-<a href="docs/screenshots/zh-CN/remote-drawer.png"><img src="docs/screenshots/zh-CN/remote-drawer.png" alt="本地项目与 WebDAV 目录并排显示，右键菜单提供复制路径、编辑路径和粘贴并转向" width="100%"></a>
 
 从主页或文件夹打开远端分栏，并排浏览本机与已连接的设备、WebDAV 或 SFTP 目录。栏宽不足时，类型、大小和日期会移到文件名下方。
 
 把远端文件的完整路径粘贴到远端地址栏，按 Enter 即可下载到本机当前文件夹。粘贴文件夹路径仍会打开目录。
 
-</td>
-</tr>
-</table>
+<a href="docs/screenshots/zh-CN/remote-drawer.png"><img src="docs/screenshots/zh-CN/remote-drawer.png" alt="本地项目与 WebDAV 目录并排显示，右键菜单提供复制路径、编辑路径和粘贴并转向" width="100%"></a>
 
 - **拖放落点**　拖到高亮的文件夹时存进该文件夹，拖到列表留白处则存入当前目录。
 - **连接设备与服务器**　在快传窗口点 **＋** 添加固定 IP、WebDAV 或 SFTP 服务器。连接后可在远端分栏中浏览和传输文件。上传文件夹时会保留子目录。目标位置已有同名文件时，新文件会自动加上序号，例如 `报告 (2).pdf`，原文件保留。
@@ -270,48 +255,29 @@
 
 <a href="docs/screenshots/zh-CN/menu-details.png"><img src="docs/screenshots/zh-CN/menu-details.png" alt="侧边栏快捷入口、文件右键菜单、缩略图显示选项和系统托盘菜单" width="100%"></a>
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 **右键菜单编辑**
-
-<a href="docs/screenshots/zh-CN/context-menu-editor.png"><img src="docs/screenshots/zh-CN/context-menu-editor.png" alt="显示命令和子菜单的右键菜单编辑器" width="100%"></a>
 
 调整命令的顺序、可见性和子菜单结构，把常用操作放在前面。需要扩展命令时可打开完整 Windows 右键菜单。
 
-</td>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-CN/context-menu-editor.png"><img src="docs/screenshots/zh-CN/context-menu-editor.png" alt="显示命令和子菜单的右键菜单编辑器" width="100%"></a>
 
 **工具栏布局**
 
-<a href="docs/screenshots/zh-CN/toolbar-layout.png"><img src="docs/screenshots/zh-CN/toolbar-layout.png" alt="工具栏布局" width="100%"></a>
-
 重新排列分组和按钮，修改按钮名称时实时预览，按自己的习惯安排新建、排序和视图等入口。
 
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-CN/toolbar-layout.png"><img src="docs/screenshots/zh-CN/toolbar-layout.png" alt="工具栏布局" width="100%"></a>
 
 **书签与访问历史**
 
-<a href="docs/screenshots/zh-CN/bookmarks.png"><img src="docs/screenshots/zh-CN/bookmarks.png" alt="书签设置中左对齐的一级分类与嵌套文件夹" width="100%"></a>
-
 用多级文件夹整理书签，把常用位置放到书签栏。管理书签和访问历史时可以拖动框选，按 <kbd>Alt+A</kbd> 全选筛选结果。
 
-</td>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-CN/bookmarks.png"><img src="docs/screenshots/zh-CN/bookmarks.png" alt="书签设置中左对齐的一级分类与嵌套文件夹" width="100%"></a>
 
 **标签与图标**
 
-<a href="docs/screenshots/zh-CN/tag-icons.png"><img src="docs/screenshots/zh-CN/tag-icons.png" alt="标签与图标" width="100%"></a>
-
 用颜色和分类整理文件标签。为每类选一个 Kubai 线条图标，便于从侧栏辨认不同项目。
 
-</td>
-</tr>
-</table>
+<a href="docs/screenshots/zh-CN/tag-icons.png"><img src="docs/screenshots/zh-CN/tag-icons.png" alt="标签与图标" width="100%"></a>
 
 <a id="ai-clients"></a>
 
@@ -358,32 +324,21 @@ FilesMate 不内置 AI，也不会自动为客户端添加配置。需要时，�
 <details>
 <summary>快速设置 · 试试这些功能</summary>
 
-<a href="docs/screenshots/zh-CN/quick-setup.png"><img src="docs/screenshots/zh-CN/quick-setup.png" alt="快速设置" width="780"></a>
+<a href="docs/screenshots/zh-CN/quick-setup.png"><img src="docs/screenshots/zh-CN/quick-setup.png" alt="快速设置" width="100%"></a>
 
 </details>
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 **常规设置与搜索**
-
-<a href="docs/screenshots/zh-CN/settings-general.png"><img src="docs/screenshots/zh-CN/settings-general.png" alt="常规设置中对齐显示的启动选项和主页开关" width="100%"></a>
 
 设置启动位置、恢复上次会话，或调整主页显示的内容。搜索设置时，结果会显示所属分类，选中后可直接跳转到对应控件。
 
-</td>
-<td width="50%" valign="top">
+<a href="docs/screenshots/zh-CN/settings-general.png"><img src="docs/screenshots/zh-CN/settings-general.png" alt="常规设置中对齐显示的启动选项和主页开关" width="100%"></a>
 
 **设置导入与导出**
 
-<a href="docs/screenshots/zh-CN/diagnostics-backup.png"><img src="docs/screenshots/zh-CN/diagnostics-backup.png" alt="设置导入与导出" width="100%"></a>
-
 在 **设置 → 诊断与恢复 → 设置导入与导出** 导出设置。换电脑后可恢复设置、书签、文件标签、分栏会话、皮肤和历史记录。
 
-</td>
-</tr>
-</table>
+<a href="docs/screenshots/zh-CN/diagnostics-backup.png"><img src="docs/screenshots/zh-CN/diagnostics-backup.png" alt="设置导入与导出" width="100%"></a>
 
 **系统文件对话框助手**　开启后，受支持应用的打开、另存为和选择文件夹窗口可以使用 FilesMate。助手沿用应用指定的位置和文件类型筛选，也可以随时切回 Windows 对话框。
 
@@ -398,7 +353,7 @@ FilesMate 不内置 AI，也不会自动为客户端添加配置。需要时，�
 
 FilesMate 使用 Rust 开发，通过 GPUI 提供 GPU 加速界面。
 
-[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261224.polish435.md#简体中文)
+[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261224.polish436.md#简体中文)
 
 ## 致谢
 
