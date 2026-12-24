@@ -79,6 +79,11 @@ pub fn metrics(t: &ThemeSnapshot) -> Metrics {
     m.menu_height = MenuRoles::ROW_HEIGHT;
     m.command_icon_size = 16.;
     m.badge_radius = 6.;
+    if t.explorer {
+        m.card_radius = 8.;
+        m.control_radius = 4.;
+        m.address_radius = 5.;
+    }
     m
 }
 

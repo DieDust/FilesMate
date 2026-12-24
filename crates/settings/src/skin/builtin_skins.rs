@@ -193,18 +193,47 @@ fn explorer_factory(current: &SkinDocument, preferences: &Preferences) -> Option
     }
 }
 
+fn active_explorer_factory(prefs: &Preferences) -> Option<&'static SkinDocument> {
+    let current = prefs.custom_skin.as_ref()?;
+    explorer_factory(current, prefs)
+        .filter(|_| !prefs.skin_library.entries.iter().any(|saved| saved.document == *current))
+}
+
 pub fn explorer_active(preferences: &Preferences) -> bool {
-    active(preferences) == Some(BuiltinSkinId::Explorer)
+    active_explorer_factory(preferences).is_some()
+}
+
+impl Preferences {
+    pub fn effective_system_file_icons(&self) -> bool {
+        if explorer_active(self) {
+            self.explorer_system_file_icons.unwrap_or(true)
+        } else {
+            self.use_system_file_icons
+        }
+    }
+
+    pub fn set_system_file_icons(&mut self, enabled: bool) {
+        if explorer_active(self) {
+            // The absence of an override also survives import from older profiles.
+            self.explorer_system_file_icons = (!enabled).then_some(false);
+        } else {
+            self.use_system_file_icons = enabled;
+        }
+    }
+}
+
+pub(crate) fn resolved_document(prefs: &Preferences) -> Option<(std::borrow::Cow<'_, SkinDocument>, bool)> {
+    let current = prefs.custom_skin.as_ref()?;
+    if let Some(factory) = active_explorer_factory(prefs) {
+        let mut effective = document(BuiltinSkinId::Explorer);
+        copy_accent_edits(&mut effective, current, factory);
+        return Some((std::borrow::Cow::Owned(effective), true));
+    }
+    Some((std::borrow::Cow::Borrowed(current), false))
 }
 
 pub(crate) fn effective_document(prefs: &Preferences) -> Option<std::borrow::Cow<'_, SkinDocument>> {
-    let current = prefs.custom_skin.as_ref()?;
-    if let Some(factory) = explorer_factory(current, prefs).filter(|_| explorer_active(prefs)) {
-        let mut effective = document(BuiltinSkinId::Explorer);
-        copy_accent_edits(&mut effective, current, factory);
-        return Some(std::borrow::Cow::Owned(effective));
-    }
-    Some(std::borrow::Cow::Borrowed(current))
+    resolved_document(prefs).map(|(document, _)| document)
 }
 
 pub fn active(preferences: &Preferences) -> Option<BuiltinSkinId> {
@@ -222,6 +251,48 @@ pub fn active(preferences: &Preferences) -> Option<BuiltinSkinId> {
 #[cfg(test)]
 mod palette_tests {
     use super::*;
+    #[test]
+    fn explorer_icon_choice_is_independent_across_profiles_and_modes() {
+        let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!prefs.effective_system_file_icons());
+        for doc in [windows_palette(true), windows_palette(false), document(BuiltinSkinId::Windows11)] {
+            prefs.custom_skin = Some(doc);
+            assert!(prefs.effective_system_file_icons());
+            for mode in [Skin::Light, Skin::Dark, Skin::Forest] {
+                assert!(prefs.theme_for_mode(mode, 1).explorer);
+            }
+        }
+        prefs.set_system_file_icons(false);
+        let mut prefs: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        let mut explorer = prefs.export_skin();
+        explorer.set_accent(Skin::Dark, Color::new(0x86cde7).unwrap());
+        prefs.custom_skin = Some(document(BuiltinSkinId::Ocean));
+        assert!(!prefs.effective_system_file_icons());
+        prefs.set_system_file_icons(true);
+        prefs.custom_skin = Some(explorer);
+        assert!(prefs.theme_for_mode(Skin::Dark, 2).explorer);
+        assert!(!prefs.effective_system_file_icons());
+        prefs.set_system_file_icons(true);
+        assert!(prefs.effective_system_file_icons());
+        prefs.custom_skin = None;
+        assert!(prefs.effective_system_file_icons());
+        assert!(!prefs.theme(3).explorer);
+    }
+
+    #[test]
+    fn named_and_modified_skins_do_not_inherit_explorer_controls_or_icons() {
+        let mut prefs = Preferences::default();
+        let doc = document(BuiltinSkinId::Explorer);
+        prefs.custom_skin = Some(doc.clone());
+        prefs.custom_skin.as_mut().unwrap().dark.text = Color::new(0xf3f3f3).unwrap();
+        assert!(!prefs.theme(1).explorer);
+        assert!(!prefs.effective_system_file_icons());
+        prefs.skin_library.add_new(doc.clone()).unwrap();
+        prefs.custom_skin = Some(doc);
+        assert!(!prefs.theme(2).explorer);
+        assert!(!prefs.effective_system_file_icons());
+    }
+
     #[test]
     fn gray_and_windows_are_separate_presets_and_legacy_windows_recovers_its_palette() {
         assert!(!list().iter().any(|entry| entry.id == BuiltinSkinId::Windows11));

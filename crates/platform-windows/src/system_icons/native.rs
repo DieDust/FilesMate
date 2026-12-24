@@ -299,6 +299,9 @@ impl Surface {
 
 pub(super) fn extract(key: &IconKey) -> io::Result<Pixels> {
     key.validate()?;
+    if let Some(location) = &key.location {
+        return location_icon(location, key.pixels);
+    }
     if let Some(id) = &key.packaged {
         return packaged_icon(id, key.pixels).ok_or_else(|| io::Error::other("AppsFolder icon unavailable"));
     }
@@ -313,6 +316,64 @@ pub(super) fn extract(key: &IconKey) -> io::Result<Pixels> {
         };
     }
     extract_frame(key).map(|(pixels, _)| pixels)
+}
+
+// Only well-known Shell locations cross the helper boundary. Do not open user
+// paths or probe mapped volumes to draw navigation controls.
+fn location_icon(location: &super::ShellLocation, edge: u16) -> io::Result<Pixels> {
+    use super::ShellLocation::*;
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
+    if unsafe { CoInitializeEx(ptr::null_mut(), 0) } < 0 {
+        return Err(io::Error::other("Shell icon COM initialization failed"));
+    }
+    let _apartment = Apartment;
+    let small = edge <= 20;
+    let unavailable = || io::Error::other("Shell location icon unavailable");
+    let icon = match location {
+        Drive | SystemDrive | NetworkDrive | RecycleBin => {
+            let id = match location {
+                NetworkDrive => SIID_DRIVENET,
+                // Windows supplies the system volume artwork at stock index 107.
+                SystemDrive => SHSTOCKICONID(107),
+                RecycleBin => SIID_RECYCLER,
+                _ => SIID_DRIVEFIXED,
+            };
+            let flags = SHGSI_ICON | if small { SHGSI_SMALLICON } else { SHGSI_LARGEICON };
+            let mut info = SHSTOCKICONINFO {
+                cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default()
+            };
+            unsafe { SHGetStockIconInfo(id, flags, &mut info) }.map_err(|_| unavailable())?;
+            info.hIcon.0
+        }
+        _ => {
+            let pidl = if matches!(location, Home) {
+                unsafe { ILCreateFromPathW(windows::core::w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}")) }
+            } else {
+                let id = match location {
+                    Desktop => FOLDERID_Desktop,
+                    Downloads => FOLDERID_Downloads,
+                    Documents => FOLDERID_Documents,
+                    Pictures => FOLDERID_Pictures,
+                    Music => FOLDERID_Music,
+                    Videos => FOLDERID_Videos,
+                    Computer => FOLDERID_ComputerFolder,
+                    _ => unreachable!(),
+                };
+                unsafe { SHGetKnownFolderIDList(&id, KF_FLAG_DONT_VERIFY.0 as u32, None) }
+                    .map_err(|_| unavailable())?
+            };
+            if pidl.is_null() { return Err(unavailable()); }
+            let mut info: FileInfo = unsafe { std::mem::zeroed() };
+            let flags = SHGFI_ICON.0 | SHGFI_PIDL.0 | if small { SHGFI_SMALLICON.0 } else { 0 };
+            unsafe {
+                self::SHGetFileInfoW(pidl.cast(), 0, &mut info, size_of::<FileInfo>() as u32, flags);
+                CoTaskMemFree(Some(pidl.cast()));
+            }
+            info.icon
+        }
+    };
+    if icon.is_null() { return Err(unavailable()); }
+    icon_pixels(Icon(icon), edge)
 }
 
 fn packaged_icon(id: &str, edge: u16) -> Option<Pixels> {
@@ -377,24 +438,18 @@ fn extract_frame(key: &IconKey) -> io::Result<(Pixels, u16)> {
         return Err(io::Error::other("System association icon unavailable"));
     }
     let fallback = Icon(info.icon);
-    let (icon, native_edge) = if key.pixels > 32 {
-        system_list_icon(info.index, key.pixels).unwrap_or((fallback, 32))
-    } else { (fallback, if key.pixels <= 20 { 16 } else { 32 }) };
-    let mut surface = Surface::new(key.pixels)?;
-    // Preserve the Shell color bitmap's alpha and single-pixel outlines.
-    // GDI's double-matte draw drops parts of the generic file icon on Windows 11.
-    let bgra = match surface.color_bitmap(&icon, key.pixels) {
-        Some(pixels) => pixels,
-        None => {
-            let black = surface.draw(&icon, key.pixels, 0)?;
-            let white = surface.draw(&icon, key.pixels, 255)?;
-            recover_alpha(&black, &white)?
+    if key.pixels > 32 && let Some((icon, native_edge)) = system_list_icon(info.index, key.pixels) {
+        let pixels = icon_pixels(icon, key.pixels)?;
+        if !pixels.has_jumbo_padding() { return Ok((pixels, native_edge)); }
+        // Prefer the original extra-large art to upscaling the tiny corner of
+        // an already downsampled image. Reuse this helper and its Shell index.
+        if let Some((icon, edge)) = system_list_icon(info.index, 48)
+            && edge < native_edge && let Ok(pixels) = icon_pixels(icon, key.pixels)
+        {
+            return Ok((pixels, edge));
         }
-    };
-    Ok((Pixels {
-        edge: key.pixels,
-        bgra,
-    }, native_edge))
+    }
+    Ok((icon_pixels(fallback, key.pixels)?, if key.pixels <= 20 { 16 } else { 32 }))
 }
 
 #[cfg(test)]

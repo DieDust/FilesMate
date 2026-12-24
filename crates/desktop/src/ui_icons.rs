@@ -250,10 +250,16 @@ pub fn bundled_file_icon(name: &str, is_dir: bool, side: f32) -> Img {
 pub fn system_file_icon(name: &str, is_dir: bool, side: f32) -> Img {
     system::icon(name, is_dir, side, bundled_icon_path(name, is_dir))
 }
+#[path = "shell_locations.rs"]
+pub(crate) mod locations;
+
 /// Navigation conveys a location without probing folder contents. The neutral
 /// silhouette is the same existing asset used while thumbnail occupancy is unknown.
 pub(crate) fn navigation_directory(letter: Option<char>, side: f32, theme: &fm_contracts::ThemeSnapshot) -> AnyElement {
     if system::enabled() {
+        if theme.explorer && letter.is_some() {
+            return locations::drive(letter, false, side, theme.muted).into_any_element();
+        }
         return system_file_icon("", true, side).into_any_element();
     }
     if letter.is_some() {

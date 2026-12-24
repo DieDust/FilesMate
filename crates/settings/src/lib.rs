@@ -174,6 +174,9 @@ pub struct Preferences {
     pub folder_transition_animation: bool,
     /// Missing in older profiles: retain the existing FilesMate icon presentation.
     pub use_system_file_icons: bool,
+    /// The Windows 11 preset has its own choice, defaulting to Shell artwork.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explorer_system_file_icons: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub show_file_path_tooltip: bool,
     pub background_opacity: u8,
@@ -223,6 +226,7 @@ impl Default for Preferences {
             reduce_motion: false,
             folder_transition_animation: true,
             use_system_file_icons: false,
+            explorer_system_file_icons: None,
             show_file_path_tooltip: false,
             background_opacity: 100,
             sort: SortKey::Name,
@@ -328,7 +332,10 @@ impl Preferences {
     /// Preview a palette without changing or cloning the user's preferences.
     pub fn theme_for_mode(&self, mode: Skin, revision: u64) -> ThemeSnapshot {
         let mut t = ThemeSnapshot::new(mode, revision);
-        if let Some(skin) = skin::builtin_skins::effective_document(self) { skin.palette(mode).apply(&mut t); }
+        if let Some((skin, explorer)) = skin::builtin_skins::resolved_document(self) {
+            skin.palette(mode).apply(&mut t);
+            t.explorer = explorer;
+        }
         t.font = self.font.clone();
         t.font_size = self.name_size;
         t.details_font_size = self.details_size;

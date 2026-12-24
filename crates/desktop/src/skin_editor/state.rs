@@ -142,8 +142,6 @@ impl State {
         Ok(())
     }
     pub(crate) fn publish_theme(&self, cx: &mut Context<Self>) {
-        // Preset identity is resolved on preference publication, outside list rendering.
-        self.explorer_list.set(super::super::explorer_document(&self.prefs));
         let mut snapshot =
             self.prefs.theme_policy()
                 .theme(&self.prefs, self.system_appearance, self.revision);

@@ -68,6 +68,18 @@ impl From<Glyph> for Icon {
 }
 impl Icon {
     pub fn render(self, t: &ThemeSnapshot, side: f32, ink: u32) -> Div {
+        if crate::ui_icons::locations::enabled(t) {
+            use crate::ui_icons::locations::{ShellLocation, icon};
+            match self {
+                Self::Home => return icon(ShellLocation::Home, Glyph::Home, side, ink),
+                Self::RecycleBin => return icon(ShellLocation::RecycleBin, Glyph::Recycle, side, ink),
+                Self::SearchFolder { filled: false } | Self::BookmarkFolder => {
+                    return Self::File { name: "", directory: true }.render(t, side, ink);
+                }
+                Self::Drive => return icon(ShellLocation::Drive, Glyph::Drive, side, ink),
+                _ => {}
+            }
+        }
         if let Self::SearchFolder { filled } = self {
             let glyph = if filled { Glyph::FolderTree } else { Glyph::Folder };
             return ui_style::glyph(glyph, side, ui_style::blend(t.accent, t.text, 0.65));
@@ -214,6 +226,10 @@ pub(crate) fn action_face(id: impl Into<ElementId>, label: impl Into<SharedStrin
     let id = id.into();
     let nav = matches!(&id, ElementId::Name(name) if matches!(name.as_ref(), "back" | "forward" | "up" | "refresh"));
     let icon_size = if nav {super::ChromeRoles::TOOLBAR_ICON - 2.} else {super::ChromeRoles::TOOLBAR_ICON};
+    let command = if t.explorer && icon.is_some() {
+        ui_style::explorer::command(&id, icon_size, if enabled { t.text } else { t.disabled }, enabled, t)
+    } else { None };
+    let primary = primary && !t.explorer;
     let emphasized=primary && (enabled || pending);
     use ui_style::button::{Face, Tone};
     let tone = if primary { Tone::Primary } else if selected { Tone::Selected } else { Tone::Quiet };
@@ -242,7 +258,8 @@ pub(crate) fn action_face(id: impl Into<ElementId>, label: impl Into<SharedStrin
         .when(emphasized, |d|d.bg(rgb(t.accent)))
         .when(selected && !primary, |d| d.bg(ui_style::surface(t, face.fill))))
         .children(icon.map(|icon| div().size(px(super::ChromeRoles::TOOLBAR_ICON_SLOT))
-            .flex_none().flex().items_center().justify_center().child(icon.render(t, icon_size, ink))))
+            .flex_none().flex().items_center().justify_center()
+            .child(command.unwrap_or_else(|| icon.render(t, icon_size, ink)))))
         .when(show_label, |d| d.child(hint))
         .when(component_tooltip, |d| d.tooltip(move |_, cx| {
             cx.new(|_| ui_style::Hint {
@@ -331,8 +348,11 @@ pub(crate) fn toolbar_action_face(id: &'static str, label: String, glyph: Glyph,
     action_face(id, label, icon, show_label, enabled, checked, id == "toolbar-new-folder", pending,
         !matches!(id, "new-file-window" | "split-workspace" | "folder-size-menu"), t)
         .when(id == "toolbar-new-folder", |d| d.gap(px(super::metrics(t).gap)).mr(px(4.)))
+        .when(t.explorer && id == "toolbar-new-folder", |d| d.relative().child(
+            div().absolute().right(px(-2.)).top(px(5.)).w(px(1.)).h(px(20.))
+                .bg(rgb(ui_style::explorer::divider(t)))))
         .when(matches!(id, "back" | "forward" | "up" | "refresh" | "search" | "new-tab"), |d| d.min_w(px(super::metrics(t).control_height)))
         .when(id == "split-workspace" || (show_label && matches!(id, "toolbar-new-folder" | "sort-menu" | "view-menu" | "filter-menu")), |d|
             d.child(ui_style::glyph(Glyph::ChevronDown, super::ChromeRoles::CHEVRON,
-                if id == "toolbar-new-folder" && (enabled || pending) { t.on_accent } else { t.muted })))
+                if id == "toolbar-new-folder" && !t.explorer && (enabled || pending) { t.on_accent } else { t.muted })))
 }

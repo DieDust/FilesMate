@@ -148,6 +148,15 @@ fn icon(
     cover_eligible: bool,
     window: &mut Window,
 ) -> Div {
+    // Keep actual photo covers, but do not replace empty folders or placeholders
+    // with FilesMate's cover artwork when the user chose Windows icons.
+    if is_dir && ui_icons::locations::enabled(theme)
+        && !snapshot.as_ref().is_some_and(|s| s.slots.iter().take(s.reserved)
+            .any(|slot| matches!(slot, Slot::Ready { .. })))
+    {
+        return div().size(px(edge)).flex_none()
+            .child(ui_icons::file_icon_with_viewport(name, true, edge, viewport));
+    }
     #[cfg(feature = "c-folder-cover-v4")]
     if cover_eligible && is_dir && (16.0..=256.0).contains(&edge)
         && candidate == folder_cover::Candidate::Partition

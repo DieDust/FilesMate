@@ -61,8 +61,12 @@ fn locations() -> &'static RwLock<Locations> {
     })
 }
 
+pub(crate) fn known_folder(path: &Path) -> Option<DefaultPinnedFolder> {
+    locations().read().ok()?.label(path)
+}
+
 pub(crate) fn alias(path: &Path) -> Option<&'static str> {
-    let folder = locations().read().ok()?.label(path)?;
+    let folder = known_folder(path)?;
     Some(tr(folder.label()))
 }
 
@@ -94,14 +98,15 @@ pub(crate) fn caption(path: &Path) -> String {
     })
 }
 
-pub(crate) fn entry_name(entry: &fm_contracts::Entry) -> &str {
-    if entry.is_dir
-        && !entry.is_link
-        && let Some(label) = alias(&entry.file.path)
-    {
-        return label;
+pub(crate) fn entry_name_and_folder(entry: &fm_contracts::Entry) -> (&str, Option<DefaultPinnedFolder>) {
+    if entry.is_dir && !entry.is_link && let Some(folder) = known_folder(&entry.file.path) {
+        return (tr(folder.label()), Some(folder));
     }
-    &entry.name
+    (&entry.name, None)
+}
+
+pub(crate) fn entry_name(entry: &fm_contracts::Entry) -> &str {
+    entry_name_and_folder(entry).0
 }
 
 pub(crate) fn current_path(folder: DefaultPinnedFolder) -> Result<PathBuf, String> {

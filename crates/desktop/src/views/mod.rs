@@ -498,7 +498,7 @@ impl Browser {
         let t = theme_override.cloned().unwrap_or_else(|| self.view_presentation_theme(cx));
         let m = ui_style::Metrics::new(&t);
         let entry = &row.entry;
-        let display_name = crate::known_folder_labels::entry_name(entry);
+        let (display_name, known_folder) = crate::known_folder_labels::entry_name_and_folder(entry);
         let clipped_name_hint = (!self.preferences.read(cx).prefs.show_file_path_tooltip
             && self.file_context.menu.is_none() && !self.directory_marquee.active()
             && !self.operation_decision_open(cx)).then_some(&t);
@@ -597,7 +597,15 @@ impl Browser {
         let indent = geometry::tree_indent(row.depth);
         let show_guides = recursive && self.preferences.read(cx).prefs.view.tree_guides;
         let file_icon = |edge: f32, cx: &Context<Self>| {
-            let icon = if let Some(face) = thumbnail_renderer::folder_when_contents_hidden(
+            let icon = if row.entry.is_dir && g.kind != LayoutKind::Icons
+                && crate::ui_icons::locations::enabled(&t)
+            {
+                if let Some(folder) = known_folder {
+                    crate::ui_icons::locations::folder(folder, edge).into_any_element()
+                } else {
+                    crate::ui_icons::file_icon_with_viewport("", true, edge, Some(cx.entity_id().as_u64())).into_any_element()
+                }
+            } else if let Some(face) = thumbnail_renderer::folder_when_contents_hidden(
                 &row.entry, row.available, self.preferences.read(cx).prefs.view.thumbnails.folders, edge,
             ) {
                 face
@@ -734,7 +742,7 @@ impl Browser {
                                             .with_clipped_tooltip(clipped_name_hint).into_any_element()
                                     }, &details)
                             ).children(locator)
-                    } else if column == fm_settings::Column::Type {
+                    } else if column == fm_settings::Column::Type && !t.explorer {
                         presentation::table_parts::type_cell(cell, width, &details).child(
                             presentation::table_parts::type_badge(columns::type_badge(entry), &entry.name, entry.is_dir,
                                 row.selected, text_alpha, &t, &details)
@@ -960,7 +968,7 @@ impl Browser {
         frame: &semantic::Frame,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut t = self.view_presentation_theme(cx);
+        let t = self.view_presentation_theme(cx);
         if self.tabs[self.active].retained_sort_frame() {
             let node=self.semantic_row_id(self.tabs[self.active].session.id,row.id);
             let content=self.view_row_content(index,&row,g,layout,frame,node,
@@ -1030,9 +1038,6 @@ impl Browser {
         let comparison_hint = compare_label.map_or_else(String::new, |label| format!(" · {label}"));
         let hint = self.preferences.read(cx).prefs.show_file_path_tooltip
             .then(|| format!("{}{state}{metadata}{comparison_hint}", e.file.path.display()));
-        if display_selected && self.preferences.read(cx).uses_explorer_dark_colors(&t) {
-            t.selected = 0x505050;
-        }
         let folder_drop = expected.filter(|_| drop_directory).map(|key| folder_drop::FolderDrop {
             owner: cx.weak_entity(), index, key, folder: e.file.clone(), row: id, pointer,
         });

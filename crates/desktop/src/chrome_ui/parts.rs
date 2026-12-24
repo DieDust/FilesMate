@@ -48,9 +48,9 @@ pub(crate) fn shell_contents(slots: ShellSlots, t: &ThemeSnapshot) -> Div {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .rounded_tl(px(super::metrics(t).card_radius))
+                    .when(!t.explorer, |d| d.rounded_tl(px(super::metrics(t).card_radius)))
                     .overflow_hidden()
-                    .border_t_1().border_l_1().border_color(rgb(t.border))
+                    .when(!t.explorer, |d| d.border_t_1()).border_l_1().border_color(rgb(ui_style::explorer::divider(t)))
                     .bg(ui_style::underlay_surface(t, t.panel))
                     .child(slots.bookmarks)
                     .child(slots.toolbar)
@@ -313,13 +313,14 @@ fn tab_face(
         .items_center()
         .gap(px(TAB_FACE_GAP))
         .font(tab_caption_font(t))
-        .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+        .when(active && !t.explorer, |d| d.font_weight(FontWeight::MEDIUM))
         .text_size(px(super::ChromeRoles::TAB))
-        .text_color(rgb(if active { t.text } else { t.muted }))
+        .text_color(rgb(if active || t.explorer { t.text } else { t.muted }))
         .rounded_t(px(m.card_radius))
         .when(!active, |d| d.rounded(px(m.card_radius.min(m.tab_height * 0.5))))
         .when(active && !joined, |d| d.border_t_1().border_l_1().border_r_1())
         .border_color(rgb(if active && !joined { active_tab_border(t) } else { t.border }))
+        .when(active && t.explorer && !joined, |d| d.bg(ui_style::surface(t, t.raised)))
         .when(!active, |d| d.bg(transparent_black()))
         .when(!active && show_separator, |d| d.child(
             div().absolute().right(px(0.)).top(relative(0.31)).h(relative(0.38))
@@ -500,13 +501,14 @@ fn tab_strip_body(
     let active_border = active_tab_border(t);
     let top_radius = px(m.card_radius);
     let hover_radius = px(m.control_radius);
+    let explorer_fill = t.explorer.then(|| ui_style::surface(t, t.raised));
     div()
         .id("approved-titlebar").relative().w_full().min_w_0()
         .h(px(m.title_height))
         .flex_shrink_0()
         .flex()
         .items_end()
-        // The shell already owns the canvas behind this strip.
+        .when(t.explorer, |d| d.bg(ui_style::underlay_surface(t, ui_style::explorer::caption(t))))
         .when(divider.is_none(), |d| d.border_b_1().border_color(rgb(t.border)))
         .when_some(divider, |d, divider| {let prepaint_divider=divider.clone();d.child(canvas(
             move |bounds, _, _| {reset_tab_paint(&prepaint_divider);bounds},
@@ -518,6 +520,23 @@ fn tab_strip_body(
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                         window.paint_quad(fill(fill_bounds, surface).corner_radii(radius));
                     });
+                }
+                if let Some(fill) = explorer_fill {
+                    if let Some(tab) = paint.active {
+                        let bounds = tab.join.bounds;
+                        let foot = px(tab_strip_layout::ACTIVE_TAB_FOOT).min(top_radius);
+                        let visible = tab.join.visible;
+                        let left = if visible.left() <= bounds.left() { visible.left() - foot } else { visible.left() };
+                        let right = if visible.right() >= bounds.right() { visible.right() + foot } else { visible.right() };
+                        let clip = Bounds::new(point(left, visible.top()), size(right - left, visible.size.height));
+                        let mut face = PathBuilder::fill();
+                        trace_tab_join(&mut face, bounds, top_radius, foot);
+                        face.close();
+                        if let Ok(path) = face.build() {
+                            window.with_content_mask(Some(ContentMask { bounds: clip }), |w| w.paint_path(path, fill));
+                        }
+                    }
+                    return;
                 }
                 for &tab in &paint.lowering {
                     let _ = paint_tab_in_strip(bounds, tab, top_radius, border, active_border, false, window);
@@ -596,9 +615,9 @@ pub fn navigation_with_sidebar(
                 .gap(px(m.gap * 0.5))
                  .pr(px(m.gap * 0.5))
                 .border_1()
-                .border_color(rgb(t.border))
+                .border_color(if t.explorer { transparent_black() } else { rgb(t.border).into() })
                 .rounded(px(m.address_radius))
-                .bg(ui_style::surface(t, t.panel))
+                .bg(ui_style::surface(t, ui_style::explorer::field(t)))
                   .child(div().flex_shrink_0().child(scope))
                 .child(
                     div()
@@ -633,7 +652,8 @@ fn navigation_row(
     div()
         .h(px(super::navigation_height(t)))
         .flex_shrink_0()
-        // Transparent to the continuous navigation + sidebar frame.
+        .when(t.explorer, |row| row.bg(ui_style::surface(t, t.raised))
+            .border_b_1().border_color(rgb(ui_style::explorer::divider(t))))
         .flex()
         .items_center()
         .text_size(px(super::ChromeRoles::NAVIGATION))
@@ -717,6 +737,8 @@ mod bookmark_width_tests {
 pub fn bookmarks(items: Vec<AnyElement>, overflow: AnyElement, t: &ThemeSnapshot) -> Div {
     let m = super::metrics(t);
     div().h(px(super::bookmarks_height(t))).flex_shrink_0()
+        .when(t.explorer, |bar| bar.bg(ui_style::surface(t, ui_style::blend(t.raised, t.panel, 0.66)))
+            .border_b_1().border_color(rgb(ui_style::explorer::divider(t))))
         .flex().items_center().px(px(m.gap))
         .child(div().w_full().min_w_0().h(px(m.control_height)).flex().items_center()
             .child(div().id("approved-bookmarks-scroll").flex_1().min_w_0()
@@ -735,6 +757,9 @@ pub fn toolbar_with_overflow(left: Vec<AnyElement>, right: Vec<AnyElement>, more
     let has_left=!left.is_empty();let has_right=!right.is_empty();
     div()
         .h(px(m.toolbar_height))
+        .when(t.explorer, |bar| bar.relative().bg(ui_style::surface(t, t.panel))
+            .child(div().absolute().left_0().right_0().bottom(px(1.)).h(px(1.))
+                .bg(rgb(ui_style::explorer::divider(t)))))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -750,7 +775,9 @@ pub fn toolbar_with_overflow(left: Vec<AnyElement>, right: Vec<AnyElement>, more
                 .overflow_x_scroll().flex().items_center()
                 .gap(px(super::ChromeRoles::TOOL_GAP)).children(right)))
         .when_some(more,|row,more|row.child(
-            div().id("approved-toolbar-more").flex_none().flex().items_center().child(more)))
+            div().id("approved-toolbar-more").flex_none().flex().items_center()
+                .when(t.explorer, |slot| slot.border_l_1().border_color(rgb(ui_style::explorer::divider(t))))
+                .child(more)))
 }
 
 pub fn sidebar(groups: Vec<AnyElement>, density: Density, t: &ThemeSnapshot) -> Stateful<Div> {
@@ -820,7 +847,7 @@ pub fn drive_with_letter(
     id: impl Into<ElementId>, label: impl Into<SharedString>, capacity_label: impl Into<SharedString>,
     used: u64, total: u64, density: Density, t: &ThemeSnapshot, letter: Option<char>,
 ) -> Stateful<Div> {
-    crate::sidebar::presentation::drive(id,label,capacity_label,used,total,density,t,letter,false,true)
+    crate::sidebar::presentation::drive(id,label,capacity_label,used,total,density,t,letter,false,false,true)
 }
 
 /// Home shares the approved drive icon, capacity bar, theme and interaction style.
@@ -848,7 +875,7 @@ pub fn status_with_content(count: AnyElement, recent: AnyElement, t: &ThemeSnaps
         .gap(px(t.gap))
         .px(px(t.gap * 2.))
         .border_t_1()
-        .border_color(rgb(t.border))
+        .border_color(rgb(ui_style::explorer::divider(t)))
         .text_size(px(t.details_font_size))
         .child(div().flex_1().min_w_0().child(count))
         .child(recent)

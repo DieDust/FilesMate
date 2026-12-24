@@ -548,7 +548,11 @@ impl Browser {
         let keyboard = run.clone();
         let context = run.clone();
         let fraction = crate::chrome_ui::capacity_fraction(used, total);
-        let icon = crate::chrome_ui::Icon::Drive.render(&theme, sections::TILE_ICON, theme.text);
+        let icon = if crate::ui_icons::locations::enabled(&theme) {
+            crate::ui_icons::locations::drive(letter, drive.mapped, sections::TILE_ICON, theme.text)
+        } else {
+            crate::chrome_ui::Icon::Drive.render(&theme, sections::TILE_ICON, theme.text)
+        };
         let lines = div()
             .child(div().w_full().min_w_0().flex().items_center().font_weight(FontWeight::MEDIUM)
                 .child(crate::sidebar::presentation::drive_caption(label.clone().into(), letter, &usage, fraction, &theme)))
@@ -598,21 +602,22 @@ impl Browser {
         frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
         // Share Home's bounded asynchronous cache; rendering does not query native capacity.
         if self.workspace_policy.home.generation==0 {self.refresh_home(cx);}
-        let mut t = self.theme.read(cx).clone();
-        let explorer_light = self.preferences.read(cx).uses_explorer_light_colors(&t);
-        if self.preferences.read(cx).uses_explorer_dark_colors(&t) {
-            t.selected = 0x333333;
-        } else if explorer_light {
-            t.selected = 0xd9d9d9;
-        }
+        let t = self.theme.read(cx).clone();
         let mut rows=Vec::new();
         let collapsed=self.sidebar_collapsed(fm_settings::sidebar::Group::Drives,cx);
         for (i,drive) in self.workspace_policy.home.capacities.drives.clone().into_iter().enumerate().filter(|_|!collapsed){
             let node=68800+i as u64;
             let letter=crate::chrome_ui::drive_identity::root_letter(&drive.path);
             let label = drive.label(letter);
-            let selected=self.tabs[self.active].kind==TabKind::Directory && letter.is_some()
-                && crate::sidebar::drive_selection::directory_letter(&self.tabs[self.active].session.directory)==letter;
+            // In Explorer a pin denotes the exact folder. Highlight a drive only
+            // at its root so a pinned subfolder never shows two selection bars.
+            let current = &self.tabs[self.active].session.directory;
+            let selected = self.tabs[self.active].kind == TabKind::Directory && letter.is_some()
+                && if t.explorer {
+                    crate::chrome_ui::drive_identity::root_letter(current) == letter
+                } else {
+                    crate::sidebar::drive_selection::directory_letter(current) == letter
+                };
             let (usage, (used, total)) = self.drive_display(&drive, cx);
             let focus=self.semantic_focus(node,cx);let keyboard_focus=focus.clone();
             let owner=self.tabs[self.active].session.id;
@@ -635,8 +640,7 @@ impl Browser {
             });
             let keyboard=run.clone();let context=run.clone();let context_label=label.clone();
             let row = crate::sidebar::presentation::drive(("sidebar-drive",node),label.clone(),usage.clone(),
-                used,total,density,&t,letter,selected,!self.approved_chrome.has_popup())
-                .when(explorer_light && selected, |drive| drive.text_color(rgb(t.text)))
+                used,total,density,&t,letter,drive.mapped,selected,!self.approved_chrome.has_popup())
                 .track_focus(&focus).tab_stop(true)
                 .on_mouse_down(MouseButton::Right,cx.listener(move|s,e:&MouseDownEvent,w,cx|{
                     s.sidebar_drive_context(true,&context_label,context_path.clone(),context.clone(),e.position,w,cx);cx.stop_propagation();

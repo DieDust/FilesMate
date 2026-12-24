@@ -156,13 +156,9 @@ impl Browser {
     }
 
     pub(super) fn address_field(
-        &self, t: &ThemeSnapshot, metrics: &ui_style::Metrics, cx: &App,
+        &self, t: &ThemeSnapshot, metrics: &ui_style::Metrics, _cx: &App,
     ) -> Div {
-        let address_fill = if self.preferences.read(cx).uses_explorer_dark_colors(&t) {
-            0x383838
-        } else {
-            t.panel
-        };
+        let address_fill = ui_style::explorer::field(t);
         div()
                 .text_size(px(if self.is_primary {chrome_ui::ChromeRoles::NAVIGATION} else {t.font_size}))
                 .w_full()
@@ -174,7 +170,7 @@ impl Browser {
                 .rounded(px(metrics.address_radius))
                 .bg(crate::ui_style::surface(t, address_fill))
                 .border_1()
-                .border_color(rgb(t.border))
+                .border_color(if t.explorer { transparent_black() } else { rgb(t.border).into() })
     }
 
     pub(super) fn render_path_surface(
@@ -227,6 +223,8 @@ impl Browser {
             let overflow = metrics.control_height;
             let available = self.approved_chrome.breadcrumb_width
                 .unwrap_or_else(|| workspace_host::pane_chrome_width(self, w) * 0.55);
+            let computer = crate::ui_icons::locations::enabled(&t) && available > 260.;
+            let available = if computer { available - 18. - gap } else { available };
             let widths: Vec<_> = crumbs.iter().map(|(label, _)| {
                 let label: SharedString = label.clone().into();
                 let run = TextRun { len: label.len(), font: ui_style::font(&t), color: rgb(t.text).into(),
@@ -246,6 +244,8 @@ impl Browser {
                 .gap(px(gap))
                 .min_w_0()
                 .overflow_hidden()
+                .when(computer, |row| row.child(crate::ui_icons::locations::icon(
+                    crate::ui_icons::locations::ShellLocation::Computer, Glyph::Drive, 18., t.muted)))
                 .children(
                     crumbs
                         .into_iter()
@@ -343,6 +343,7 @@ impl Browser {
         let path = semantic::element(
             self.address_field(&t, &metrics, cx)
                 .id("path-surface").relative()
+                .when(t.explorer && editing, |field| field.border_color(rgb(t.accent)).bg(ui_style::surface(&t, t.panel)))
                 .on_mouse_down(MouseButton::Right,cx.listener(|s,e:&MouseDownEvent,w,cx|{
                     s.address_context(e.position,w,cx);cx.stop_propagation();
                 }))

@@ -41,7 +41,7 @@ impl DetailsMetrics {
     }
     pub fn new(t: &ThemeSnapshot) -> Self {
         Self {
-            left_align_type: false,
+            left_align_type: t.explorer,
             // Directory content metrics are independent of toolbar glyph sizing.
             icon_slot: 18., icon_size: 18.,
             name_inset: t.gap * 0.875,
@@ -84,6 +84,8 @@ pub(crate) fn details_surface(body: Div, theme: &ThemeSnapshot) -> Div {
     body.mx(px(theme.gap)).mb(px(theme.gap)).border_1().overflow_hidden()
         .rounded(px(ui_style::Metrics::new(theme).control_radius))
         .border_color(rgba((theme.border << 8) | 0x45))
+        // Keep the same insets for header measurement, hit tests and inline rename.
+        .when(theme.explorer, |d| d.rounded_none().border_color(transparent_black()))
         .bg(ui_style::surface(theme, theme.panel))
 }
 pub fn name_leading(layout: &columns::Layout, t: &ThemeSnapshot) -> f32 {
@@ -209,6 +211,7 @@ pub fn row_highlight(index: usize, selected: bool, alternating_rows: bool, g: Ge
     row_highlight_with_region(index,selected,alternating_rows,g,layout,t,item_regions(g,layout,t,&DetailsMetrics::new(t),0))
 }
 pub(crate) fn file_row_radius(theme: &ThemeSnapshot, height: f32) -> f32 {
+    if theme.explorer { return 2_f32.min(height * 0.5); }
     ui_style::Metrics::new(theme).row_radius.min(height * 0.5)
 }
 pub(crate) fn file_row_hover(theme: &ThemeSnapshot, selected: bool) -> Hsla {
@@ -241,7 +244,9 @@ pub(super) fn row_highlight_with_drop(
 ) -> Div {
     let icon = g.kind == LayoutKind::Icons;
     let details = g.kind == LayoutKind::Details;
-    let theme = t.clone();
+    let mut theme = t.clone();
+    if selected { theme.selected = ui_style::explorer::selection(t); }
+    let t = &theme;
     let right=layout.right;
     let item_inset=t.gap*0.75;
     // Header cells start/end at these table insets. Decorations use the same
@@ -258,7 +263,11 @@ pub(super) fn row_highlight_with_drop(
         // row geometry, hit targets, scrolling and rename placement stay shared.
         let selected_fill = ui_style::role_surface(t, ui_style::SurfaceRole::FileSelected);
         let hover_fill = file_row_hover(t, true);
-        let outline = ui_style::role_surface(t, ui_style::SurfaceRole::FileHoverBorder);
+        let outline = if t.explorer {
+            ui_style::surface(t, ui_style::blend(t.accent, t.selected, 0.38))
+        } else {
+            ui_style::role_surface(t, ui_style::SurfaceRole::FileHoverBorder)
+        };
         return div().absolute().left_0().right_0().top(px(1.))
             .h(px(g.highlight_height))
             .text_color(selected_fill)

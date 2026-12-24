@@ -232,6 +232,9 @@ pub struct ThemeSnapshot {
     pub on_accent: u32,
     #[serde(default)]
     pub custom_colors: bool,
+    /// Resolved preset identity. Never infer Explorer controls from palette colors.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explorer: bool,
     pub danger: u32,
     pub folder: u32,
     pub font: String,
@@ -283,6 +286,7 @@ impl ThemeSnapshot {
             search_hit_text: text,
             on_accent: if skin == Skin::Light { 0xffffff } else { canvas },
             custom_colors: false,
+            explorer: false,
             danger,
             folder,
             font: "Segoe UI".into(),

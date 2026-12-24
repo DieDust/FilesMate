@@ -242,9 +242,6 @@ impl Browser {
         }
         let more=more_visible.then(||self.configured_toolbar_button("menu",false,cx));
         crate::chrome_ui::toolbar_with_overflow(left, right, more, &t).id("configurable-toolbar")
-            .when(self.preferences.read(cx).uses_explorer_light_colors(&t), |bar| {
-                bar.bg(crate::ui_style::surface(&t, 0xf8f8f8))
-            })
             // The directory columns can be wider than the viewport. Keep chrome
             // at the width used by the command overflow plan.
             .w(px(width.max(0.))).min_w_0().max_w(px(width.max(0.)))

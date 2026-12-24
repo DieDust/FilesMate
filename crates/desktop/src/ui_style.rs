@@ -1,6 +1,7 @@
 //! Metrics and common content rendering derived from the shared theme.
 use crate::ui_catalog::{Glyph, Presentation};
 mod typography;
+pub(crate) mod explorer;
 pub(crate) mod button;
 pub(crate) mod color_math;
 pub(crate) mod elevation;
@@ -396,7 +397,7 @@ pub fn search_highlight(t: &ThemeSnapshot) -> HighlightStyle {
 
 /// Common fill behind the tabs, navigation row, and sidebar.
 pub(crate) fn browser_frame(t: &ThemeSnapshot) -> Hsla {
-    underlay_surface(t, blend(t.sidebar, t.panel, 0.35))
+    underlay_surface(t, if t.explorer { t.sidebar } else { blend(t.sidebar, t.panel, 0.35) })
 }
 
 pub fn surface(t: &ThemeSnapshot, ink: u32) -> Hsla {

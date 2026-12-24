@@ -140,7 +140,8 @@ pub(super) fn load(profile: &Path, key: &IconKey) -> Option<(Pixels, Duration)> 
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
     )).ok()?;
     let fresh_for = FRESH.saturating_sub(Duration::from_secs((time - saved) as u64));
-    Some((Pixels { edge: key.pixels, bgra }, fresh_for))
+    let pixels = Pixels { edge: key.pixels, bgra };
+    (!pixels.has_jumbo_padding()).then_some((pixels, fresh_for))
 }
 
 /// Read a bounded set of last verified icons before the directory asks for them.
@@ -175,7 +176,8 @@ pub(super) fn recent(profile: &Path) -> Vec<(IconKey, Pixels, Duration)> {
             bytes += cost;
             let bgra = row.get(4)?;
             let fresh_for = FRESH.saturating_sub(Duration::from_secs((time - saved) as u64));
-            result.push((key, Pixels { edge, bgra }, fresh_for));
+            let pixels = Pixels { edge, bgra };
+            if !pixels.has_jumbo_padding() { result.push((key, pixels, fresh_for)); }
         }
         Ok(result)
     }).unwrap_or_default()

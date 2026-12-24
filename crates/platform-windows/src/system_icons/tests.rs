@@ -94,3 +94,28 @@ fn live_packaged_icon() {
     assert_eq!(pixels.edge, 24);
     assert!(pixels.bgra.chunks_exact(4).any(|p| p[3] > 100));
 }
+
+#[test]
+fn shell_location_keys_are_typed_and_separate_from_file_associations() {
+    use super::{IconKey, ShellLocation};
+    let mut key = IconKey::for_location(ShellLocation::Downloads, 16., 1.5);
+    assert!(key.is_resource());
+    assert_eq!(key.pixels, 24);
+    assert_ne!(key, IconKey::for_name("", true, 16., 1.5));
+    assert_eq!(serde_json::from_slice::<IconKey>(&serde_json::to_vec(&key).unwrap()).unwrap(), key);
+    assert!(key.validate().is_ok());
+    key.extension = "exe".into();
+    assert!(key.validate().is_err());
+}
+
+#[test]
+fn only_jumbo_icons_confined_to_the_upper_left_need_a_smaller_source() {
+    let mut frame = super::Pixels { edge: 64, bgra: vec![0; 64 * 64 * 4] };
+    assert!(!frame.has_jumbo_padding());
+    frame.bgra[(11 * 64 + 11) * 4 + 3] = 255;
+    assert!(frame.has_jumbo_padding());
+    frame.bgra[(32 * 64 + 32) * 4 + 3] = 255;
+    assert!(!frame.has_jumbo_padding());
+    let small = super::Pixels { edge: 24, bgra: vec![255; 24 * 24 * 4] };
+    assert!(!small.has_jumbo_padding());
+}

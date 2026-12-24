@@ -410,9 +410,13 @@ impl Browser {
             }
         }
         let kinds = self.functionality.reference_kinds.clone();
+        let shell = crate::ui_icons::locations::enabled(self.theme.read(cx));
         std::rc::Rc::new(move |id, size| {
             let key = files.get(&id)?;
             let kind = kinds.borrow().get(key).and_then(ReferenceKind::value)?;
+            if shell && kind && let Some(folder) = crate::known_folder_labels::known_folder(&key.1) {
+                return Some(crate::ui_icons::locations::folder(folder, size).into_any_element());
+            }
             let name = key.1.file_name().unwrap_or(key.1.as_os_str()).to_string_lossy();
             Some(crate::ui_icons::file_icon(&name, kind, size).into_any_element())
         })
@@ -424,6 +428,16 @@ impl Browser {
     pub(crate) fn reference_icon_sized(&self, pin: &fm_settings::Pin, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let directory = self.reference_directory_kind(pin, cx);
         let t = self.theme.read(cx);
+        if crate::ui_icons::locations::enabled(t) && directory != Some(false)
+            && let Some(file) = pin.location()
+        {
+            if let Some(folder) = pin.default_folder.or_else(|| crate::known_folder_labels::known_folder(&file.path)) {
+                return crate::ui_icons::locations::folder(folder, size).into_any_element();
+            }
+            if let Some(letter) = crate::chrome_ui::drive_identity::root_letter(&file.path) {
+                return crate::ui_icons::locations::drive(Some(letter), false, size, t.text).into_any_element();
+            }
+        }
         if let Some((file, directory)) = pin.location().zip(directory) {
             let name = file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy();
             crate::ui_icons::file_icon(&name, directory, size).into_any_element()

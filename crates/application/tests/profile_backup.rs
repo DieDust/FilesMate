@@ -62,6 +62,8 @@ fn portable_backup_restores_settings_views_tags_assets_and_history() {
     let prefs = &mut loaded.snapshot.preferences;
     prefs.language = Some(Language::Ja);
     prefs.reduce_motion = true;
+    prefs.use_system_file_icons = true;
+    prefs.explorer_system_file_icons = Some(false);
     prefs.workspace.advanced_tabs = true;
     prefs.workspace.home.show_quick_access = true;
     prefs.workspace.home.show_frequent_folders = false;
@@ -196,6 +198,8 @@ fn portable_backup_restores_settings_views_tags_assets_and_history() {
     );
     assert_eq!(prefs.workspace.home.recent_used[0].file, document);
     assert_eq!(prefs.custom_skin.as_ref().unwrap().name, "Evening");
+    assert!(prefs.effective_system_file_icons());
+    assert_eq!(prefs.explorer_system_file_icons, Some(false));
     let installed = prefs.window_material().background_image.unwrap();
     assert!(Path::new(&installed).starts_with(&destination.settings));
     assert_eq!(fs::read(installed).unwrap(), png);

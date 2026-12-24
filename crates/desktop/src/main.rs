@@ -6820,7 +6820,9 @@ impl Render for Browser {
                             tab_divider.clone().with_lift(self.approved_chrome.tab_turn.lift(tab_session, tab_motion_at))
                         };
                         let icon = show_tab_icons.then(|| if pane_labels.is_empty() {
-                            navigation::tab_icon_slot(tab.kind, drive_letter, &t)
+                            let folder = (is_directory && ui_icons::locations::enabled(&t))
+                                .then(|| known_folder_labels::known_folder(&target)).flatten();
+                            navigation::tab_location_slot(tab.kind, drive_letter, folder, &t)
                         } else {
                             chrome_ui::Icon::PaneLayout(tab.panes.model.geometry.layout.diagram())
                                 .render(&t, 14., if active { t.accent } else { t.muted }).into_any_element()
@@ -7879,9 +7881,7 @@ impl Render for Browser {
         let inspector = workspace_host::render_inspector(self,w,&frame,cx);
         let inspector = self.render_remote_drawer_or_inspector(inspector, w, cx);
         let status_bar = chrome_ui::status_with_content(status_content, status_actions.into_any_element(), &t)
-            .when(self.preferences.read(cx).uses_explorer_light_colors(&t), |bar| {
-                bar.bg(crate::ui_style::surface(&t, t.panel))
-            });
+            .when(t.explorer, |bar| bar.bg(ui_style::surface(&t, t.raised)));
         let (bookmarks_slot, status_slot) = if self.is_picker() {
             (div().into_any_element(), self.render_picker_footer(&t, &frame, w, cx))
         } else {
@@ -9082,7 +9082,7 @@ fn main() {
             record(serde_json::json!({"event":"profile_routed","mode":format!("{:?}",profile.mode),"data_dir":profile.data_directory,"settings_dir":profile.settings_directory}));
             record(serde_json::json!({"event":"settings_loaded","snapshot":loaded.snapshot,"notice":loaded.notice,"writable":loaded.writable}));
         }
-        ui_icons::system::configure(loaded.snapshot.preferences.use_system_file_icons, cx);
+        ui_icons::system::configure(loaded.snapshot.preferences.effective_system_file_icons(), cx);
         let theme = cx.new(|_| loaded.snapshot.preferences.theme(loaded.snapshot.revision));
         let browser_theme=theme.clone();
         let launch=move |cx:&mut App|->Result<(),String>{

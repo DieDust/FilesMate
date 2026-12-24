@@ -29,7 +29,7 @@ impl AppliedPreferences {
             recursive_depth: p.recursive_depth,
             cloud_folders: p.sidebar.cloud_folders.clone(),
             language: p.language,
-            use_system_file_icons: p.use_system_file_icons,
+            use_system_file_icons: p.effective_system_file_icons(),
             font: p.font.clone(),
             name_size: p.name_size,
             details_size: p.details_size,

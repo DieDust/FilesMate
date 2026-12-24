@@ -109,8 +109,8 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     (crate::dialog_companion::AUTO_HANDOFF_LABEL, "自动 切换 接管 浏览器 替换 文件对话框 停靠栏 auto handoff replace dialog automatic file picker folder picker system dialog 自動切換 系統對話方塊 ダイアログ 自動切り替え", Category::General, crate::dialog_companion::AUTO_HANDOFF_SETTING_ID, Some(crate::dialog_companion::AUTO_HANDOFF_SETTING_CONTROL)),
     ("提醒与语言", "界面语言 简体中文 繁体中文 日语 英语 任务完成提醒 操作完成提示 快速设置 新版功能介绍 language notifications task completed", Category::General, "settings-language", None),
     ("快速设置", "开始设置 首次设置 首次启动 第一次使用 新手引导 quick setup getting started onboarding welcome", Category::General, "settings-language", Some(53514)),
-    ("界面", "文件图标 系统图标 统一图标 布局 密度 去除动画 行高 导航 sidebar interface file icons density", Category::Appearance, "settings-interface", None),
-    ("皮肤", "颜色 色彩 强调色 自定义主题 皮肤库 兼容主题 skin palette accent customize", Category::Appearance, "settings-appearance", None),
+    ("界面", "文件图标 系统图标 统一图标 檔案圖示 系統圖示 ファイルアイコン システムアイコン 布局 密度 去除动画 行高 导航 sidebar interface file icons system icons density", Category::Appearance, "settings-interface", None),
+    ("皮肤", "颜色 色彩 强调色 自定义主题 皮肤库 兼容主题 外觀主題 スキン Windows 11 skin palette accent customize", Category::Appearance, "settings-appearance", None),
     ("打开与重命名", "文件打开方式 文件夹打开方式 双击 单击 再次单击名称重命名 保留文件扩展名 名称主体 open rename single double click preserve extension", Category::Files, "settings-opening", None),
     ("文件操作", "同名项目处理 文件冲突 每次询问 跳过 保留两者 自动替换 显示操作进度 删除 回收站 确认 直接永久删除 永久删除前确认 操作完成提示 右下角操作卡片 通知 显示操作通知 file operations conflicts copy move delete overwrite progress notification cards", Category::Files, "settings-file-operations", None),
     ("新建类型", "新建 文件类型 文件模板 扩展名 默认文件名 new file types templates", Category::Files, "settings-new-types", None),
@@ -579,6 +579,14 @@ mod tests {
                 category: Category::Diagnostics, card: Some("diagnostics-backup"), control: Some(913_220),
             }, "{query}");
         }
+    }
+
+    #[test]
+    fn file_icon_and_windows_skin_search_find_appearance() {
+        for query in ["文件图标", "檔案圖示", "file icons", "ファイルアイコン"] {
+            assert!(results(query).iter().any(|item| item.destination.card == Some("settings-interface")), "{query}");
+        }
+        assert!(results("windows 11").iter().any(|item| item.destination.card == Some("settings-appearance")));
     }
 
     #[test]

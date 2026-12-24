@@ -712,7 +712,10 @@ impl Browser {
         let recycle_target = matches!(&destination, Some(workspace_host::SidebarDestination::RecycleBin));
         let drag=destination.map(|destination| workspace_host::SidebarDrag::new(self, destination, label, icon, cx));
         semantic::element(chrome::sidebar_item(("main-sidebar",node),label.to_owned(),
-            icon.render(t,crate::sidebar::presentation::metrics(t).icon,if selected {t.accent}else{t.text}).into_any_element(),selected,
+            icon.render(t, crate::sidebar::presentation::metrics(t).icon,
+                if selected || t.explorer && matches!(icon, chrome::Icon::Shared(ui_catalog::Glyph::Search | ui_catalog::Glyph::SpaceMap)) {
+                    t.accent
+                } else { t.text }).into_any_element(),selected,
             if compact {Density::Rail} else {Density::Full},t)
             .when(group == Some(fm_settings::sidebar::Group::Tools),|d|d.h(px(chrome::sidebar_tool_height(t))))
             .when(recycle_target, |row| self.recycle_file_drop_target(row, CommandOrigin::Sidebar, 3, cx))
@@ -766,7 +769,9 @@ impl Browser {
             .child(ui_style::glyph(ui_catalog::Glyph::History,11.,t.muted)
                 .size(px(11.)).line_height(px(11.)))
             .child(div().min_w_0().truncate().child(fm_settings::localization::tr("操作记录")))
-            .child(div().px(px(t.gap*0.5)).rounded(px(ui_style::CornerRadii::new(t).control)).bg(ui_style::surface(t,t.selected)).text_color(rgb(t.accent)).child(count.to_string()))
+            .child(div().px(px(t.gap*0.5)).rounded(px(ui_style::CornerRadii::new(t).control))
+                .when(!t.explorer, |d| d.bg(ui_style::surface(t,t.selected)).text_color(rgb(t.accent)))
+                .child(count.to_string()))
             .child(ui_style::glyph(if self.show_history{ui_catalog::Glyph::Up}else{ui_catalog::Glyph::ChevronDown},10.,t.muted))
             .tooltip(move|_,cx|cx.new(|_|ui_style::Hint{
                 text:summary.clone(),theme:tooltip_theme.clone(),

@@ -31,9 +31,7 @@ impl ReceiptPort {
 }
 pub struct Shared(pub Entity<State>);
 impl Global for Shared {}
-use fm_settings::skin::builtin_skins::explorer_active as explorer_document;
 pub struct State {
-    explorer_list: std::cell::Cell<bool>,
     bookmark_drag_source: std::cell::RefCell<std::rc::Rc<[fm_settings::Pin]>>,
     pub prefs: Preferences,
     history: history::History,
@@ -62,7 +60,6 @@ pub struct State {
     rx: ReceiptPort,
 }
 impl State {
-    pub(crate) fn explorer_list(&self) -> bool { self.explorer_list.get() }
     // A drag owns the original order. An edit replaces this immutable snapshot,
     // leaving any in-flight drag's stale-source check intact.
     pub(crate) fn bookmark_drag_source(&self) -> std::rc::Rc<[fm_settings::Pin]> {
@@ -74,12 +71,6 @@ impl State {
 
     pub(crate) fn theme(&self) -> Entity<ThemeSnapshot> {
         self.theme.clone()
-    }
-    pub(crate) fn uses_explorer_light_colors(&self, theme: &ThemeSnapshot) -> bool {
-        self.explorer_list() && theme.skin == fm_contracts::Skin::Light
-    }
-    pub(crate) fn uses_explorer_dark_colors(&self, theme: &ThemeSnapshot) -> bool {
-        self.explorer_list() && theme.skin == fm_contracts::Skin::Dark
     }
     pub fn new(store: Store, loaded: fm_settings::Loaded, theme: Entity<ThemeSnapshot>) -> Self {
         fm_settings::localization::apply_preference(loaded.snapshot.preferences.language);
@@ -106,7 +97,6 @@ impl State {
         self.prefs = snapshot.preferences;
         crate::directory_sort::adopt_legacy_columns(&mut self.prefs);
         crate::search_order_bridge::adopt_extension_order(&mut self.prefs);
-        self.explorer_list.set(explorer_document(&self.prefs));
         fm_settings::localization::apply_preference(self.prefs.language);
         self.theme.update(cx, |theme, cx| {
             *theme = self.prefs.theme(self.revision);
@@ -121,7 +111,6 @@ impl State {
         fm_settings::localization::apply_preference(loaded.snapshot.preferences.language);
         let revision = loaded.snapshot.revision;
         Self {
-            explorer_list: std::cell::Cell::new(explorer_document(&loaded.snapshot.preferences)),
             bookmark_drag_source: Default::default(),
             history: history::History::default(), prefs: loaded.snapshot.preferences,
             sessions,
@@ -552,7 +541,7 @@ fn settings_event(revision: u64, prefs: &Preferences) -> serde_json::Value {
       "event":"settings_changed","revision":revision,"preferences":{
         "language":prefs.language,"ui_scale_percent":prefs.ui_scale_percent,
         "name_size":prefs.name_size,"details_size":prefs.details_size,
-        "reduce_motion":prefs.reduce_motion,"use_system_file_icons":prefs.use_system_file_icons,
+        "reduce_motion":prefs.reduce_motion,"use_system_file_icons":prefs.effective_system_file_icons(),
         "sort":prefs.sort,"descending":prefs.descending,"search_scope":prefs.search_scope,
         "recursive_depth":prefs.recursive_depth,
         "context_menu":{

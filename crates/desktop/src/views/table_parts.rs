@@ -21,7 +21,7 @@ pub fn name_inset(layout: &crate::columns::Layout, t: &ThemeSnapshot, details: &
     super::row_layout::name_slots(true, layout.left, details.name_inset,
         ui_style::Metrics::new(t).command_icon_size, t.gap).1
 }
-/// Same centered type cell for directory and recycle Details rows.
+/// The heading and value share the active details alignment.
 pub fn type_cell(cell: Div, width: f32, details: &DetailsMetrics) -> Div {
     let padding=details.cell_padding.min(width.max(0.)*0.5);
     cell.px(px(padding)).flex().items_center()
@@ -52,6 +52,10 @@ pub(crate) fn folder_badge_width(label: &str, details: &DetailsMetrics) -> f32 {
 }
 pub fn type_badge(label: String, name: &str, directory: bool, selected: bool, ink_opacity: f32,
     t: &ThemeSnapshot, details: &DetailsMetrics) -> Div {
+    if t.explorer {
+        return div().min_w_0().w_full().truncate().text_size(px(t.details_font_size))
+            .text_color(Hsla::from(rgb(t.muted)).opacity(ink_opacity)).child(label);
+    }
     let m = ui_style::Metrics::new(t);
     let (background, foreground) = ui_style::type_badge_palette(t, name, directory, selected);
     // Leave room for full-width localized folder labels at the default column width.

@@ -183,6 +183,7 @@ impl Browser {
                 p.background_opacity = defaults.background_opacity;
                 p.extensions.remove(fm_settings::runtime_preferences::WINDOW_MATERIAL);
                 p.use_system_file_icons = defaults.use_system_file_icons;
+                p.explorer_system_file_icons = defaults.explorer_system_file_icons;
             }, cx));
             s.sync_font_settings(cx);
         }, cx);
@@ -362,7 +363,7 @@ impl Browser {
 
     fn appearance_icon_samples(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
         let d = self.settings_design(cx);
-        let use_system = self.preferences.read(cx).prefs.use_system_file_icons;
+        let use_system = self.preferences.read(cx).prefs.effective_system_file_icons();
         let available = ui_icons::system::available();
         let sample_gap = d.card_gap / 2.;
         let side = 18.;
@@ -390,7 +391,7 @@ impl Browser {
             choices = choices.child(group.item(id, self.settings_visual_action(id, label,
                 fm_platform_windows::accessibility::Role::RadioButton,
                 SettingsActionState::Checked(selected), enabled, body, move |host, cx| {
-                    host.preferences.update(cx, |state, cx| state.change(|p| p.use_system_file_icons = system, cx));
+                    host.preferences.update(cx, |state, cx| state.change(|p| p.set_system_file_icons(system), cx));
                 }, cx)));
         }
         let control = self.settings_keyboard_choices(vec![799811, 799810], group.finish(choices), cx);

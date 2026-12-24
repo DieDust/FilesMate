@@ -283,7 +283,8 @@ pub(crate) fn column_header(
         .cursor(CursorStyle::ResizeLeftRight)
         .track_focus(&focus)
         .group("resize-grip").flex().items_center().justify_center()
-        .child(crate::drag_visuals::grip(&t,true,false))
+        .child(crate::drag_visuals::grip(&t,true,false)
+            .when(t.explorer, |line| line.h(relative(0.62))))
         .on_mouse_down(MouseButton::Left,move|e,_,_|grab.set(f32::from(e.position.x)))
         .on_drag(
             WidthDrag {

@@ -219,8 +219,20 @@ pub(crate) fn tab_icon(kind: TabKind) -> (crate::chrome_ui::Icon, f32) {
 }
 
 pub(crate) fn tab_icon_slot(kind: TabKind, drive_letter: Option<char>, t: &ThemeSnapshot) -> AnyElement {
+    tab_location_slot(kind, drive_letter, None, t)
+}
+
+pub(crate) fn tab_location_slot(kind: TabKind, drive_letter: Option<char>,
+    folder: Option<fm_settings::DefaultPinnedFolder>, t: &ThemeSnapshot) -> AnyElement {
     let (icon, size) = tab_icon(kind);
-    let glyph = if kind == TabKind::Directory {
+    let icon = match kind {
+        TabKind::Recycle if t.explorer => crate::chrome_ui::Icon::RecycleBin,
+        TabKind::Search if t.explorer => crate::chrome_ui::Icon::Shared(crate::ui_catalog::Glyph::Search),
+        _ => icon,
+    };
+    let glyph = if let Some(folder) = folder {
+        crate::ui_icons::locations::folder(folder, size).into_any_element()
+    } else if kind == TabKind::Directory {
         crate::ui_icons::navigation_directory(drive_letter, size, t)
     } else {
         icon.render(t, size, t.muted).into_any_element()
@@ -1263,6 +1275,8 @@ impl Browser {
             } else {
                 crate::sidebar::presentation::item_body(("pinned", id), label.clone(),
                     self.reference_icon(pin, cx), density, &t)
+                    .when(t.explorer && !compact && !selected, |d| d.child(
+                        ui_style::glyph(crate::ui_catalog::Glyph::Pin, 13., t.muted).opacity(0.66)))
             };
             let row = semantic::element(
                 body
@@ -1309,9 +1323,16 @@ impl Browser {
                 .when(pin_source_placeholder(cx.entity_id(),fm_settings::bookmarks::Surface::Sidebar,id,cx), |d| {
                     d.opacity(if self.functionality.insertion.borrow().source_lifted(1,id) { 0. } else { 0.35 })
                 })
-                .rounded(px(ui_style::CornerRadii::new(&t).row))
-                .when(selected,|d|d.bg(ui_style::role_surface(&t,ui_style::SurfaceRole::FileSelected)))
-                .hover(|d|d.bg(ui_style::role_surface(&t,if selected {ui_style::SurfaceRole::FileSelectedHover}else{ui_style::SurfaceRole::FileHover})))
+                .rounded(px(crate::sidebar::presentation::metrics(&t).radius))
+                .when(selected, |d| d.bg(ui_style::surface(&t, ui_style::explorer::sidebar_selection(&t))))
+                .when(selected && t.explorer && !grid, |d| d.child(div().absolute().left_0()
+                    .top(relative(0.24)).h(relative(0.52)).w(px(3.)).rounded_full().bg(rgb(t.accent))))
+                .hover(|d| d.bg(if selected && t.explorer {
+                    ui_style::surface(&t, ui_style::explorer::sidebar_selection(&t))
+                } else {
+                    ui_style::role_surface(&t, if selected {ui_style::SurfaceRole::FileSelectedHover}
+                        else {ui_style::SurfaceRole::FileHover})
+                }))
                 .child(div().flex_1().min_w(px(if compact {28.}else{0.})).child(row))
                 .when(!grid && self.is_primary && selected, |d| d.child(div()
                     .on_mouse_down(MouseButton::Left, cx.listener(move |s,_,_,_| s.selected_pin = Some(id)))
