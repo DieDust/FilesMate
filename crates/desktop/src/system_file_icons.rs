@@ -165,6 +165,8 @@ fn entry_resource_key(entry: &fm_contracts::Entry, side: f32, scale: f32) -> Opt
     let stamp = (entry.size, entry.modified_ms);
     if ext.eq_ignore_ascii_case("lnk") {
         IconKey::for_application_shortcut(file.path.clone(), file.id, stamp, side, scale)
+    } else if ext.eq_ignore_ascii_case("ico") {
+        IconKey::for_icon_file(file.path.clone(), file.id, stamp, side, scale)
     } else {
         IconKey::for_executable(file.path.clone(), file.id, Some(stamp), side, scale)
     }

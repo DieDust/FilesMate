@@ -268,7 +268,8 @@ fn resource_extension(entry: &fm_contracts::Entry) -> Option<&str> {
         return None;
     }
     let ext = entry.file.path.extension()?.to_str()?;
-    (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk")).then_some(ext)
+    (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk")
+        || ext.eq_ignore_ascii_case("ico")).then_some(ext)
 }
 
 pub(crate) fn entry_icon(entry: &fm_contracts::Entry, side: f32) -> Img {

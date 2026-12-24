@@ -367,7 +367,12 @@ impl Browser {
         let proto = rd.protocol_badge.clone();
         let copy_hint = format!("{} · {title}", l10n("复制到远端", "複製到遠端", "Copy to remote", "リモートにコピー"));
         let perm = rd.permission;
-        let roots = rd.roots.clone();
+        let mut roots = rd.roots.clone();
+        for root in &mut roots {
+            if root.kind == RemoteRootKind::Inbox && root.label == "默认接收目录" {
+                root.label = fm_settings::localization::tr("默认接收目录").to_owned();
+            }
+        }
         let current_root_id = rd.current_root_id.clone();
         let current_rel_path = rd.current_rel_path.clone();
         let request = rd.browse_request;

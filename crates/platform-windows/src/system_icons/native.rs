@@ -303,11 +303,14 @@ pub(super) fn extract(key: &IconKey) -> io::Result<Pixels> {
         return packaged_icon(id, key.pixels).ok_or_else(|| io::Error::other("AppsFolder icon unavailable"));
     }
     if let Some(file)=&key.file {
-        return if key.extension=="lnk" { shortcut_frame(file,key.pixels) }
-            else {
+        return match key.extension.as_str() {
+            "lnk" => shortcut_frame(file, key.pixels),
+            "ico" => icon_file_frame(file, key.pixels),
+            _ => {
                 let _lease = open_identified_file(file)?;
-                executable_frame(&file.path,key.pixels)
-            };
+                executable_frame(&file.path, key.pixels)
+            }
+        };
     }
     extract_frame(key).map(|(pixels, _)| pixels)
 }
@@ -579,6 +582,33 @@ fn executable_frame(path: &std::path::Path,edge:u16)->io::Result<Pixels> {
     embedded_frame(path, edge).or_else(|error| resource_icon(path, 0, edge).ok_or(error))
 }
 
+/// Only the isolated icon worker reads ICO data. Keep the verified lease
+/// through frame selection so a replacement cannot supply another icon.
+fn icon_file_frame(file: &super::model::IconFile, edge: u16) -> io::Result<Pixels> {
+    use std::{io::Read, os::windows::ffi::OsStrExt};
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x0010;
+    if !fixed_path(&file.path) {
+        return Err(io::Error::other("Icon source is not a fixed local file"));
+    }
+    let mut lease = open_identified_file(file)?;
+    let mut header = [0; 6];
+    lease.read_exact(&mut header)?;
+    let frames = u16::from_le_bytes([header[4], header[5]]);
+    let bytes = lease.metadata()?.len();
+    if header[..4] != [0, 0, 1, 0] || !(1..=256).contains(&frames)
+        || !(6 + u64::from(frames) * 16..=32 * 1024 * 1024).contains(&bytes)
+    {
+        return Err(io::Error::other("Invalid icon directory"));
+    }
+    let path: Vec<u16> = file.path.as_os_str().encode_wide().chain([0]).collect();
+    let size = i32::from(edge);
+    // Load the best matching BMP or PNG frame for the physical display size.
+    let raw = unsafe { LoadImageW(ptr::null_mut(), path.as_ptr(), IMAGE_ICON, size, size, LR_LOADFROMFILE) };
+    if raw.is_null() { return Err(io::Error::last_os_error()); }
+    icon_pixels(Icon(raw), edge)
+}
+
 fn embedded_frame(path: &std::path::Path,edge:u16)->io::Result<Pixels> {
     use std::os::windows::ffi::OsStrExt;
     struct Module(*mut std::ffi::c_void);
@@ -600,7 +630,10 @@ fn embedded_frame(path: &std::path::Path,edge:u16)->io::Result<Pixels> {
     let mut selection=Selection{edge:i32::from(edge),icon:ptr::null_mut()};
     unsafe{EnumResourceNamesW(module.0,14usize as *const u16,Some(load_first),&mut selection as *mut _ as isize);}
     if selection.icon.is_null(){return Err(io::Error::other("Executable contains no usable embedded icon"));}
-    let icon=Icon(selection.icon);
+    icon_pixels(Icon(selection.icon), edge)
+}
+
+fn icon_pixels(icon: Icon, edge: u16) -> io::Result<Pixels> {
     let mut surface=Surface::new(edge)?;
     let bgra = match surface.color_bitmap(&icon, edge) {
         Some(pixels) => pixels,
@@ -610,6 +643,6 @@ fn embedded_frame(path: &std::path::Path,edge:u16)->io::Result<Pixels> {
             recover_alpha(&black,&white)?
         }
     };
-    if !bgra.chunks_exact(4).any(|px|px[3]!=0){return Err(io::Error::other("Executable icon is transparent"));}
+    if !bgra.chunks_exact(4).any(|px|px[3]!=0){return Err(io::Error::other("Icon is transparent"));}
     Ok(Pixels {edge,bgra})
 }

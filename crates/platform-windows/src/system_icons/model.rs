@@ -70,6 +70,12 @@ impl IconKey {
         key.file=Some(IconFile{path,id,stamp});
         key.validate().ok().map(|_|key)
     }
+    pub fn for_icon_file(path: PathBuf, id: FileId, stamp: (u64, u64),
+        logical_edge: f32, scale: f32) -> Option<Self> {
+        let mut key = Self::for_name("image.ico", false, logical_edge, scale);
+        key.file = Some(IconFile { path, id, stamp: Some(stamp) });
+        key.validate().ok().map(|_| key)
+    }
     pub fn for_application_shortcut(path:PathBuf,id:FileId,stamp:(u64,u64),
         logical_edge:f32,scale:f32) -> Option<Self> {
         let mut key=Self::for_name("application.lnk",false,logical_edge,scale);
@@ -97,8 +103,8 @@ impl IconKey {
         }
         if let Some(file)=&self.file {
             let path=&file.path;
-            if self.directory || !matches!(self.extension.as_str(),"exe"|"lnk")
-                || (self.extension=="lnk" && file.stamp.is_none())
+            if self.directory || !matches!(self.extension.as_str(),"exe"|"lnk"|"ico")
+                || (self.extension!="exe" && file.stamp.is_none())
                 || file.id.volume==0 || file.id.object==0
                 || !path.is_absolute()
                 || !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))

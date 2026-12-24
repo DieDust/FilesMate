@@ -28,6 +28,26 @@ fn fixtures_key_by_type_and_physical_size_without_accepting_paths() {
 }
 
 #[test]
+fn ico_is_keyed_by_source_version_and_display_size() {
+    let id = fm_contracts::FileId { volume: 3, object: 45 };
+    let key = |name: &str, stamp, scale| IconKey::for_icon_file(name.into(), id, stamp, 16., scale);
+    let path = r"C:\Pictures\favicon.ICO";
+    let icon = key(path, (15000, 1), 2.).unwrap();
+    assert!(icon.is_resource());
+    assert_eq!(icon.pixels, 32);
+    assert_ne!(icon, IconKey::for_name("favicon.ico", false, 16., 2.));
+    assert_ne!(icon, key(path, (15000, 1), 1.).unwrap());
+    assert_ne!(icon, key(path, (15000, 2), 2.).unwrap());
+    assert_ne!(icon, key(r"C:\Pictures\other.ico", (15000, 1), 2.).unwrap());
+    for bad in [r"C:\Pictures\bad.exe", "relative.ico", r"\\host\share\a.ico"] {
+        assert!(key(bad, (16, 1), 1.).is_none());
+    }
+    let mut missing_stamp = icon;
+    missing_stamp.file.as_mut().unwrap().stamp = None;
+    assert!(missing_stamp.validate().is_err());
+}
+
+#[test]
 fn fixture_protocol_rejects_wrong_size_extra_bytes_and_transparent_mattes() {
     let key = IconKey::for_name("fixture.pdf", false, 16., 1.);
     let mut frame = MAGIC.to_vec();
