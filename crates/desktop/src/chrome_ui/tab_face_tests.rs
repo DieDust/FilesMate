@@ -56,26 +56,35 @@ fn comfortable_tabs_leave_vertical_breathing_room() {
 }
 
 #[test]
-fn split_groups_reserve_only_insets_and_real_controls() {
-    assert_eq!(pane_tab_reserve(false, false), 12.);
-    assert_eq!(pane_tab_reserve(false, true), 12. + crate::chrome_ui::ChromeRoles::TAB_CLOSE_SLOT);
-    assert_eq!(pane_tab_reserve(true, true), 12. + 22. + 2. + 22.);
+fn split_titles_use_equal_tracks_across_scripts_and_fractional_widths() {
+    for count in 2..=4 {
+        let mut parts = ["文件夹", "W", "Quarterly review", "調査"].iter().take(count).enumerate()
+            .map(|(i, name)| PaneTabCaption {
+                text: name.to_string(), selected: i == 1, width: [60., 46., 114., 51.][i],
+            }).collect::<Vec<_>>();
+        for pinned in [false, true] {
+            let width = pane_group_width(&parts, pinned);
+            assert!(width >= parts.iter().map(|c| c.width).fold(0., f32::max) * count as f32);
+        }
+        for room in [0., 144., 267.75, 503.5] {
+            fit_pane_captions(&mut parts, room, None);
+            for (i, part) in parts.iter().enumerate() {
+                assert_eq!(part.width, room / count as f32);
+                let stop = parts[..=i].iter().map(|c| c.width).sum::<f32>();
+                assert!((stop - room * (i + 1) as f32 / count as f32).abs() < 0.001);
+            }
+        }
+    }
 }
 
 #[test]
-fn two_to_four_pane_titles_share_space_without_squashing_short_names() {
-    let fit = |widths: &[f32], room: f32| {
-        let mut parts = widths.iter().map(|&width| PaneTabCaption {
-            text: String::new(), selected: false, width,
-        }).collect::<Vec<_>>();
-        fit_pane_captions(&mut parts, room);
-        parts.into_iter().map(|c| c.width).collect::<Vec<_>>()
-    };
-    assert_eq!(fit(&[50., 56.], 180.), vec![50., 56.]);
-    assert_eq!(fit(&[50., 600.], 160.), vec![50., 110.]);
-    assert_eq!(fit(&[240., 52., 430.], 232.), vec![90., 52., 90.]);
-    assert_eq!(fit(&[80., 120., 46., 200.], 144.), vec![36.; 4]);
-    // An inline editor has its own width. The other three share the remainder.
-    assert_eq!(fit(&[50., 0., 75., 400.], 205.), vec![50., 0., 75., 80.]);
-    assert_eq!(fit(&[55., 0., 300.], 0.), vec![0.; 3]);
+fn inline_editor_returns_its_space_to_the_other_panes() {
+    let mut group = (0..3).map(|_| PaneTabCaption {
+        text: String::new(), selected: false, width: 40.,
+    }).collect::<Vec<_>>();
+    assert_eq!(PANE_EDIT_RESERVE, 12. + 22. + 2. + 22.);
+    fit_pane_captions(&mut group, 300., Some((1, 168.)));
+    assert_eq!(group.iter().map(|c| c.width).collect::<Vec<_>>(), [66., 168., 66.]);
+    fit_pane_captions(&mut group, 300., None);
+    assert!(group.iter().all(|c| c.width == 100.));
 }

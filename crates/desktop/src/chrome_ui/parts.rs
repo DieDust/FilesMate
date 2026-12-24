@@ -260,41 +260,37 @@ pub(crate) fn tab_caption_width(title: f32, show_icon: bool) -> f32 {
 // Paint/layout only. Event, focus, cursor and element identity belong to tab_body.
 struct TabFaceEditor {
     pane: usize,
-    width: f32,
     field: AnyElement,
 }
 
-const PANE_TAB_INSET: f32 = 6.;
+const PANE_EDIT_INSET: f32 = 6.;
 const PANE_EDIT_ACTIONS: f32 = 46.; // two 22 DIP buttons with a 2 DIP gap
+pub(crate) const PANE_EDIT_RESERVE: f32 = PANE_EDIT_INSET * 2. + PANE_EDIT_ACTIONS;
 
-pub(crate) fn pane_tab_reserve(editing: bool, pinned: bool) -> f32 {
-    let trailing = if editing { PANE_EDIT_ACTIONS }
-        else if pinned { super::ChromeRoles::TAB_CLOSE_SLOT }
-        else { 0. };
-    PANE_TAB_INSET * 2. + trailing
+// Size the whole tab once. Each segment then gets the same fraction of the
+// final face, including its outside edges, regardless of script or focus.
+pub(crate) fn pane_group_width(group: &[PaneTabCaption], pinned: bool) -> f32 {
+    let widest = group.iter().map(|caption| caption.width).fold(0., f32::max);
+    (widest + if pinned { 8. } else { 0. }) * group.len() as f32
 }
 
-// Distribute a constrained width without making a short name yield space to a long one.
-// There are at most four panes. No allocation or measurement is needed on selection.
-pub(crate) fn fit_pane_captions(group: &mut [PaneTabCaption], available: f32) {
-    let mut budget = available.max(0.);
-    let mut remaining = group.iter().filter(|c| c.width > 0.).count();
-    let mut floor = 0.;
-    while remaining > 0 {
-        let share = budget / remaining as f32;
-        let mut consumed = 0;
-        for caption in group.iter() {
-            if caption.width > floor && caption.width <= share {
-                budget -= caption.width;
-                consumed += 1;
-            }
+pub(crate) fn fit_pane_captions(group: &mut [PaneTabCaption], available: f32, edit: Option<(usize, f32)>) {
+    let count = group.len();
+    if count == 0 { return; }
+    let room = available.max(0.);
+    let equal = room / count as f32;
+    // A live rename may need more space for the input. Only then let the
+    // siblings share the rest, and restore equal tracks on save or cancel.
+    let editor = edit.filter(|(index, _)| *index < count && count > 1);
+    let (field, sibling) = match editor {
+        Some((_, wanted)) => {
+            let field = wanted.min(room * 0.7).max(equal);
+            (field, (room - field) / (count - 1) as f32)
         }
-        if consumed == 0 {
-            for caption in group { caption.width = caption.width.min(share); }
-            break;
-        }
-        remaining -= consumed;
-        floor = share;
+        None => (equal, equal),
+    };
+    for (index, caption) in group.iter_mut().enumerate() {
+        caption.width = if editor.is_some_and(|(pane, _)| pane == index) { field } else { sibling };
     }
 }
 
@@ -308,6 +304,7 @@ fn tab_face(
     let width = tab_face_width(width, active);
     let joined = active && divider.is_some();
     let grouped = !group.is_empty();
+    let inset = if edit.is_some() { PANE_EDIT_INSET } else { 0. };
     let label: SharedString = label.into();
     let hover_surface=ui_style::surface(t,t.hover);
     let title = if group.is_empty() {
@@ -323,7 +320,7 @@ fn tab_face(
                     .when(index > 0, |d| d.child(
                         div().absolute().left_0().top_0().h_full().w(px(1.)).bg(rgb(rule))));
                 if let Some(editor) = edit.take_if(|editor| editor.pane == index) {
-                    return base.w(px(editor.width)).max_w(relative(0.7)).flex_shrink_0()
+                    return base.flex_shrink_0()
                         .px(px(4.)).child(editor.field);
                 }
                 let focused = active && caption.selected;
@@ -346,8 +343,8 @@ fn tab_face(
         .h(px(m.tab_height))
         .min_w(px(76.))
         .flex_shrink_0()
-        .pl(px(if grouped { PANE_TAB_INSET } else { TAB_LEFT_INSET }))
-        .pr(px(if grouped { PANE_TAB_INSET } else { TAB_RIGHT_INSET }))
+        .pl(px(if grouped { inset } else { TAB_LEFT_INSET }))
+        .pr(px(if grouped { inset } else { TAB_RIGHT_INSET }))
         .flex()
         .items_center()
         .gap(px(if grouped { 0. } else { TAB_FACE_GAP }))
@@ -378,9 +375,9 @@ fn tab_face(
 
 pub(crate) fn editing_tab_in_strip(id: impl Into<ElementId>, label: String, icon: Option<AnyElement>,
     actions: AnyElement, active: bool, width: f32, theme: &ThemeSnapshot, divider: TabStripDivider,
-    show_separator: bool, group: &[PaneTabCaption], editing: usize, field_width: f32, field: AnyElement) -> Stateful<Div> {
+    show_separator: bool, group: &[PaneTabCaption], editing: usize, field: AnyElement) -> Stateful<Div> {
     tab_face(label, icon, actions, active, width, theme, Some(divider), show_separator,
-        group, None, Some(TabFaceEditor { pane: editing, width: field_width, field })).id(id)
+        group, None, Some(TabFaceEditor { pane: editing, field })).id(id)
 }
 
 // Paint the joined outline below the tab contents, outside the tabs' horizontal

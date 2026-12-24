@@ -297,7 +297,11 @@ pub(crate) fn segment_handle(tab: &Tab, position: usize, label: String, segment:
     // keep clicking to switch sub-pane, omit per-segment close and per-segment drag so dragging
     // anywhere on the pinned split tab bubbles to the outer TabDrag and moves the whole tab.
     if pinned {
-        return base;
+        // The pin belongs inside the last track so it cannot shift any divider.
+        return base.when(position + 1 == model.geometry.layout.count(), |d| d.pr(px(22.))
+            .child(div().absolute().right(px(4.)).top_0().h_full().w(px(16.))
+                .flex().items_center().justify_center()
+                .child(ui_style::glyph(crate::ui_catalog::Glyph::Pin, 12., theme.accent))));
     }
     let drag = PaneTitleDrag { owner: cx.weak_entity(), group, pane, handled: Rc::new(Cell::new(false)) };
     let tooltip = fm_settings::localization::format("关闭分栏 {name}", &[("name", label.clone())]);

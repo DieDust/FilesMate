@@ -6737,14 +6737,13 @@ impl Render for Browser {
                 if pane_titles.is_empty() {
                     chrome_ui::tab_caption_width(*field_width, show_tab_icons) + 28.
                 } else {
-                    chrome_ui::pane_tab_reserve(true, false) + field_width + siblings
+                    chrome_ui::PANE_EDIT_RESERVE + field_width + siblings
                 }
             } else if pane_titles.is_empty() {
                 chrome_ui::tab_caption_width(measure(&display), show_tab_icons)
             } else {
                 label = pane_labels.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" · ");
-                let segments = pane_titles.iter().map(|caption| caption.width).sum::<f32>();
-                segments + chrome_ui::pane_tab_reserve(false, advanced_tabs && tab.top_pinned)
+                chrome_ui::pane_group_width(&pane_titles, advanced_tabs && tab.top_pinned)
             };
             (label, display, pane_labels, pane_titles, width)
         }).collect::<Vec<_>>();
@@ -6754,15 +6753,10 @@ impl Render for Browser {
         for (index, ((_, _, _, group, width), fitted_width)) in presentations.iter_mut().zip(fitted).enumerate() {
             *width = fitted_width;
             if group.is_empty() { continue; }
-            let edit = editing.as_ref().filter(|(at, ..)| *at == index);
-            let room = (fitted_width - chrome_ui::pane_tab_reserve(edit.is_some(),
-                advanced_tabs && self.tabs[index].top_pinned)).max(0.);
-            if let Some((_, position, _, field_width)) = edit {
-                group[*position].width = 0.;
-                chrome_ui::fit_pane_captions(&mut group[..], room - field_width.min(room * 0.7));
-            } else {
-                chrome_ui::fit_pane_captions(group, room);
-            }
+            let edit = editing.as_ref().filter(|(at, ..)| *at == index)
+                .map(|(_, position, _, field_width)| (*position, *field_width));
+            let reserve = if edit.is_some() { chrome_ui::PANE_EDIT_RESERVE } else { 0. };
+            chrome_ui::fit_pane_captions(group, fitted_width - reserve, edit);
         }
         let tab_widths = self.tabs.iter().zip(&presentations)
             .map(|(tab, (_, _, _, _, width))| (tab.session.id, *width))
@@ -6841,7 +6835,7 @@ impl Render for Browser {
                             navigation::tab_location_slot(tab.kind, drive_letter, folder, &t)
                         });
                         let pinned = advanced_tabs && tab.top_pinned;
-                        let close = if pinned {
+                        let close = if pinned && pane_labels.is_empty() {
                             div().size(px(chrome_ui::ChromeRoles::TAB_CLOSE_SLOT)).flex_shrink_0()
                                 .flex().items_center().justify_center()
                                 .child(ui_style::glyph(ui_catalog::Glyph::Pin, 12., t.accent))
@@ -6858,11 +6852,11 @@ impl Render for Browser {
                             workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, pinned, t.clone(), &frame, cx)
                         };
                         let hover_progress = self.tab_hover_progress(tab_session);
-                        if let Some((_, position, input, field_width)) = editing.as_ref().filter(|(index, ..)| *index == i) {
+                        if let Some((_, position, input, _)) = editing.as_ref().filter(|(index, ..)| *index == i) {
                             let input_id = input.entity_id();
                             let (field, actions) = self.tab_name_editor(input, &frame, cx);
                             let face = chrome_ui::editing_tab_in_strip(("tab", tab_session), display, icon, actions,
-                                active, tab_width, &t, face_divider, i + 1 != self.active, &pane_titles, *position, *field_width, field)
+                                active, tab_width, &t, face_divider, i + 1 != self.active, &pane_titles, *position, field)
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_action(cx.listener(move |s, _: &CancelTask, _, cx| {
                                     s.finish_top_tab_rename(input_id, false, cx);
