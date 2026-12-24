@@ -672,11 +672,12 @@ impl MenuView {
             }
         }
     }
-    fn item_height(item: &Item, t: &ThemeSnapshot) -> f32 {
-        let m = super::metrics(t);
+    fn item_height(&self, item: &Item) -> f32 {
+        let m = super::metrics(&self.theme);
         match item.kind {
             Kind::Separator => m.gap + 1.,
-            Kind::Heading => (super::MenuRoles::SECONDARY * 1.5 + m.gap).ceil(),
+            // Uniform dropdown rows align the scroll viewport at either end.
+            Kind::Heading if !self.end_dropdown => (super::MenuRoles::SECONDARY * 1.5 + m.gap).ceil(),
             _ => m.menu_height,
         }
     }
@@ -806,7 +807,7 @@ impl MenuView {
         };
         (
             width,
-            items.iter().map(|i| Self::item_height(i, t)).sum::<f32>()
+            items.iter().map(|i| self.item_height(i)).sum::<f32>()
                 + m.gap * 2.
                 + 2.
                 + quick_height
@@ -916,7 +917,7 @@ impl MenuView {
             .map(|(index, item)| {
                 if item.kind == Kind::Separator {
                     return div()
-                        .h(px(Self::item_height(item, t)))
+                        .h(px(self.item_height(item)))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -926,7 +927,7 @@ impl MenuView {
                 }
                 if item.kind == Kind::Heading {
                     let row = div().id(("menu-heading", panel_index * 1024 + index))
-                        .h(px(Self::item_height(item, t)))
+                        .h(px(self.item_height(item)))
                         .flex_shrink_0()
                         .px(px(m.gap))
                         .flex()
@@ -1313,7 +1314,8 @@ impl Render for MenuView {
         let desired=(width+delta,height+delta+heading);
         let root = if let Some(trigger) = self.opener_bounds.filter(|_| self.end_dropdown) {
             super::layout::place_end_dropdown(
-                trigger.right().into(), trigger.top().into(), trigger.bottom().into(), desired, viewport,
+                trigger.right().into(), trigger.top().into(), trigger.bottom().into(),
+                desired, viewport, super::metrics(&self.theme).menu_height,
             )
         } else {
             let x = f32::from(self.anchor.x);
@@ -1379,7 +1381,7 @@ impl Render for MenuView {
                     1. + super::metrics::popup_padding(&self.theme) + header
                         + self.scrolls.get(path.len()).map_or(0., |s| f32::from(s.offset().y))
                 } else { m.gap * 0.5 };
-                parent.y + inset + items.iter().take(index).map(|i| Self::item_height(i, &self.theme)).sum::<f32>()
+                parent.y + inset + items.iter().take(index).map(|i| self.item_height(i)).sum::<f32>()
             };
             path.push(index);
             if self.model.at(&path).is_empty() { break; }
