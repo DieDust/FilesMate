@@ -980,6 +980,7 @@ impl Browser {
                     dt.font_size,
                     crate::ui_elided_label::Elide::Tail,
                 )
+                .with_clipped_tooltip(Some(&dt))
                 .into_any_element();
                 let badge_label = remote_type_badge_label(&entry);
                 let size_text = if is_dir {
@@ -992,12 +993,7 @@ impl Browser {
                 } else {
                     columns::format_local_timestamp(entry.modified_ms)
                 };
-                let full_name = entry.name.clone();
-                let hint_theme = dt.clone();
                 let name = div().id(("remote-row-name", idx)).w_full().min_w_0().flex().items_center()
-                    .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
-                        text: full_name.clone(), theme: hint_theme.clone(),
-                    }).into())
                     .when(open_on_name, |name| name.on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
                         s.remote_pick_row(request, &rel_name, &order_name, e, true, window, cx);
                     })))

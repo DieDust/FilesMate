@@ -1,6 +1,10 @@
 //! A real vertical scrollbar for the bounded popup, shared by pointer, keyboard and UIA.
 use super::*;
 use std::{cell::Cell,rc::Rc};
+// At fractional DPI a fully visible body may report a fractional scroll
+// range after the viewport and content are rounded to physical pixels.
+const SCROLL_EPSILON: f32 = 1.0;
+
 impl HistoryPanel{
     pub(crate) fn popup_open_for(&self,generation:u64)->bool{self.popup_open&&self.time_generation==generation}
     pub(crate) fn set_scroll(&self,value:f64,cx:&mut Context<Self>){
@@ -11,10 +15,10 @@ impl HistoryPanel{
 pub(crate) fn render(panel:Entity<HistoryPanel>,frame:&crate::semantic::Frame,t:&ThemeSnapshot,cx:&mut App)->AnyElement{
     let p=panel.read(cx);let handle=p.scroll.clone();let generation=p.time_generation;let focus=p.scroll_focus.clone();
     let maximum=f32::from(handle.max_offset().height).max(0.);let value=(-f32::from(handle.offset().y)).clamp(0.,maximum);
-    if maximum <= 0.5 {
+    if maximum <= SCROLL_EPSILON {
         let owner = panel.downgrade();
         return canvas(|_, _, _| {}, move |_, _, _, cx| {
-            if handle.max_offset().height > px(0.5) {
+            if handle.max_offset().height > px(SCROLL_EPSILON) {
                 let owner = owner.clone();
                 cx.defer(move |cx| { let _ = owner.update(cx, |_, cx| cx.notify()); });
             }
