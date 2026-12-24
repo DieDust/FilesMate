@@ -1990,6 +1990,7 @@ impl Browser {
         if drawer.needs_pairing || drawer.inline_action.is_some() { return; }
         let request = drawer.browse_request;
         let path = drawer.copy_path(&drawer.current_rel_path);
+        let ready = path.is_some();
         let current = move |host: &Self| {
             let d = &host.transfer_ui.remote_drawer;
             d.open && d.active && !d.needs_pairing && d.source.as_ref() == Some(&source)
@@ -1997,7 +1998,7 @@ impl Browser {
         };
         let mut menu = Menu::default();
         let still_current = current.clone();
-        menu.add(62821, tr("复制路径"), Glyph::CopyPath.into(), path.is_some(), move |host, cx| {
+        menu.add(62821, tr("复制路径"), Glyph::CopyPath.into(), ready, move |host, cx| {
             if still_current(host) && let Some(path) = &path {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
             }
