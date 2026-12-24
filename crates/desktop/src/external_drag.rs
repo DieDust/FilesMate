@@ -313,6 +313,25 @@ impl Browser {
     pub(crate) fn drop_bookmark_external(&mut self, paths: &ExternalPaths, before: Option<u64>, cx: &mut Context<Self>) {
         self.drop_reference_external(fm_settings::bookmarks::Surface::Bar,paths,before,cx);
     }
+    /// A pin uses the identities captured on this very drag, just like a
+    /// Windows handoff. A background directory refresh can advance the actor
+    /// revision before the drop without changing any of those identities.
+    pub(crate) fn bound_reference_files(&self, source: &FileDrag, owner: u64) -> Option<Vec<LocatedFile>> {
+        let FileDragSource::Directory { ticket, .. } = &source.source else { return None; };
+        let bound = source.native_press.borrow();
+        let bound = bound.as_ref()?;
+        let tab = &self.tabs[self.active];
+        let view = tab.view.as_ref()?;
+        if bound.owner != owner || bound.ticket != *ticket || view.ticket != *ticket
+            || view.query_generation != bound.query_generation || tab.task.is_cancelled()
+            || self.selection_intent_pending() || !source.claim.valid()
+            || bound.files.len() != source.count || bound.files.is_empty()
+        {
+            return None;
+        }
+        Some(bound.files.clone())
+    }
+
     pub(crate) fn drop_reference_internal(&mut self, surface:fm_settings::bookmarks::Surface, source:&FileDrag, before:Option<u64>, cx:&mut Context<Self>) {
         self.receive_internal_drop(source,host_collection::drag::DropDestination::References(reference_drop_target(surface, before)),Modifiers::default(),cx);
     }

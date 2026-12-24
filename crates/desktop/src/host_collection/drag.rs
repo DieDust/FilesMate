@@ -90,7 +90,16 @@ impl Browser {
         destination: DropDestination, modifiers: Modifiers, cx: &mut Context<Self>) {
         if !source.claim.valid() {self.operation_error("Selection changed before drag handoff; no operation was started".into(),cx);return;}
         if !source.claim.take() { return; }
-        self.receive_drop(Incoming::Internal(source.source.clone(),source.claim.clone()), destination, modifiers, cx);
+        let incoming = if matches!(destination, DropDestination::References(_))
+            && let Some(files) = self.bound_reference_files(source, cx.entity_id().as_u64())
+        {
+            // Reference preflight below still inspects every identity and rejects
+            // links, incomplete selections, cancellation and stale destinations.
+            Incoming::ReferenceFiles(files, source.claim.clone())
+        } else {
+            Incoming::Internal(source.source.clone(), source.claim.clone())
+        };
+        self.receive_drop(incoming, destination, modifiers, cx);
     }
 
     pub(crate) fn receive_external_drop(&mut self, paths: &ExternalPaths,
@@ -144,7 +153,10 @@ impl Browser {
         if self.session_closing.is_some() || self.collection_busy(cx) || self.pending_operations.len() >= 4 {
             self.navigation_drop_notice(fm_settings::localization::tr("当前有操作进行中；未接受拖放").into(), cx); return;
         }
-        let source_claim=match &incoming {Incoming::Internal(_,claim)=>Some(claim.clone()),_=>None};
+        let source_claim = match &incoming {
+            Incoming::Internal(_, claim) | Incoming::ReferenceFiles(_, claim) => Some(claim.clone()),
+            _ => None,
+        };
         let reference = match &incoming {
             Incoming::Internal(FileDragSource::Collection(r),_) => Some(r.clone()), _ => None,
         };
@@ -189,6 +201,10 @@ impl Browser {
                 (Some((ticket,rx)), None)
             },
             Incoming::External(paths) => (None, Some(paths)),
+            Incoming::ReferenceFiles(files, _) => {
+                captured = Some(files);
+                (None, None)
+            }
             Incoming::Pin(file) => {
                 captured = Some(vec![file]);
                 (None, None)
@@ -205,7 +221,14 @@ impl Browser {
         let task = cx.background_executor().spawn(async move {
             let files = if let Some(source)=analysis{source.capture()?}else if let Some((ticket,rx)) = source {
                 match rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|e|e.to_string())? {
-                    DirectoryUpdate::Captured {ticket:actual,request:id,result} if actual==ticket && id==request => result?,
+                    DirectoryUpdate::Captured {ticket:actual,request:id,result} if actual==ticket && id==request => {
+                        result.map_err(|err| match err.as_str() {
+                            "captured source session/revision changed; no partial operation"
+                            | "captured source selection changed; no partial operation" =>
+                                fm_settings::localization::tr("drag.source_changed").to_owned(),
+                            _ => err,
+                        })?
+                    }
                     _ => return Err(fm_settings::localization::tr("拖放捕获回执不匹配；未执行操作").into()),
                 }
             } else if let Some(paths) = paths {
@@ -328,7 +351,12 @@ impl Browser {
     }
 }
 
-enum Incoming { Internal(FileDragSource,bridge::DropClaim), External(Vec<PathBuf>), Pin(LocatedFile) }
+enum Incoming {
+    Internal(FileDragSource, bridge::DropClaim),
+    ReferenceFiles(Vec<LocatedFile>, bridge::DropClaim),
+    External(Vec<PathBuf>),
+    Pin(LocatedFile),
+}
 impl Incoming{
     fn analysis(&self)->Option<crate::space_map::drag::Source>{
         if let Self::Internal(FileDragSource::Space(source),_)=self{Some(source.clone())}else{None}
