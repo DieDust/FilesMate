@@ -398,7 +398,7 @@ impl Browser {
             Item::heading(fm_settings::localization::tr("最近关闭")),
             Item::command(68100, fm_settings::localization::tr("重新打开关闭的标签页")).shortcut("Ctrl+Shift+T").enabled(s.can_reopen_closed_tab()),
         ]);
-        icons.insert(68100, Glyph::History.into());
+        icons.insert(68100, Glyph::ReopenTab.into());
         commands.insert(68100, Rc::new(|s, cx| s.reopen_closed_tab(cx)));
         s.open_chrome_menu(Model::plain(items), icons, commands, anchor, w, cx);
         s.approved_chrome.current_main=Some("tab-picker");

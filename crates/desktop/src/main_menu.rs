@@ -39,31 +39,6 @@ fn tile_size_glyph(size: IconSize) -> Glyph {
     }
 }
 
-fn sort_item_icon(sort: SortKey) -> Icon {
-    match sort {
-        SortKey::Name => Glyph::Text.into(),
-        SortKey::Type => Glyph::Files.into(),
-        SortKey::Attributes => Glyph::Details.into(),
-        SortKey::ReadOnly => Glyph::ReadOnly.into(),
-        SortKey::Compressed => Glyph::Archive.into(),
-        SortKey::Hidden => Glyph::Hidden.into(),
-        SortKey::System => Glyph::Settings.into(),
-        SortKey::ArchiveFlag => Glyph::Flag.into(),
-        SortKey::Encrypted => Glyph::LockOwners.into(),
-        SortKey::Extension => Glyph::Document.into(),
-        SortKey::NameLength => Glyph::TextLength.into(),
-        SortKey::PathLength => Glyph::Ruler.into(),
-        SortKey::Location => Glyph::Locate.into(),
-        SortKey::FolderName => Glyph::FolderText.into(),
-        SortKey::FullPath => Glyph::Link.into(),
-        SortKey::Tags => Icon::Tag,
-        SortKey::Size => Icon::FolderSize,
-        SortKey::Created => Glyph::Calendar.into(),
-        SortKey::Accessed => Glyph::History.into(),
-        SortKey::Modified => Glyph::Clock.into(),
-    }
-}
-
 struct Commands {
     owner:u64,
     actions:BTreeMap<u64,semantic::Command>,
@@ -294,6 +269,7 @@ impl Browser {
             let row_behavior = bookmarks.then(|| self.bookmark_row_behavior(cx));
             let row_icon = bookmarks.then(|| self.bookmark_menu_icons(cx));
             menu.update(cx,|menu,_|{
+                menu.checkmarks_only = matches!(key, "menu" | "column-sort-settings");
                 menu.context_commands=context_commands;
                 menu.row_behavior=row_behavior;
                 menu.row_icon=row_icon;
@@ -359,7 +335,7 @@ impl Browser {
             remove.push(b.item(semantic::ROW_NODE_BASE+(1<<44)+id,format!("{} — {}",folder.label,folder.directory.path.display()),
                 Glyph::Folder.into(),writable,None,move|s,cx|s.remove_cloud_location(id,cx)));
         }
-        if !remove.is_empty() {rows.push(Item::separator());rows.push(Item::submenu(62303,fm_settings::localization::tr("移除目录引用"),remove));}
+        if !remove.is_empty() {b.icons.insert(62303, Glyph::Unpin.into());rows.push(Item::separator());rows.push(Item::submenu(62303,fm_settings::localization::tr("移除目录引用"),remove));}
         rows
     }
     fn main_scope_items(&self,b:&mut Commands,cx:&App)->Vec<Item> {
@@ -459,7 +435,7 @@ impl Browser {
             items.push(b.item(
                 7_146_000 + crate::directory_sort::command_id(key) - 68_500,
                 crate::directory_sort::label(column),
-                sort_item_icon(key), preferences.sidebar_writable() && column != Column::Name,
+                Glyph::sort_field(key).into(), preferences.sidebar_writable() && column != Column::Name,
                 Some(columns.contains(&column)), move |browser, cx| {
                     browser.edit_directory_columns(recursive, |columns| {
                         let show = !columns.contains(&column);
@@ -482,7 +458,7 @@ impl Browser {
         for sort in self.directory_sort_keys(cx) {
             let id=crate::directory_sort::command_id(sort);
             let reason=crate::directory_sort::unavailable(sort.id()).map(|r|fm_settings::localization::tr(r).to_string());
-            rows.push(b.item(id,self.directory_sort_label(sort),sort_item_icon(sort),enabled&&reason.is_none(),Some(active_id==sort.id()),move|s,cx|{
+            rows.push(b.item(id,self.directory_sort_label(sort),Glyph::sort_field(sort).into(),enabled&&reason.is_none(),Some(active_id==sort.id()),move|s,cx|{
                 s.activate_directory_sort(sort, cx);
             }).radio(68500).disabled_reason(reason));
         }
@@ -651,7 +627,7 @@ impl Browser {
                 |host, cx| host.open_bookmark_editor(None, cx)),
             b.item(68913, fm_settings::localization::tr("新建书签文件夹"), Glyph::NewFolder.into(), writable, None,
                   |host, cx| host.begin_bookmark_folder_editor(crate::settings_tab::bookmarks::FolderAction::Create(None), cx)),
-            b.item(68911, "管理书签", Icon::Bookmark, true, None,
+            b.item(68911, tr("管理书签"), Icon::Bookmark, true, None,
                 |host, cx| host.open_bookmark_management(cx)),
             b.item(68912, tr("隐藏书签栏"), Glyph::Hidden.into(), writable, None, |host, cx| {
                 host.preferences.update(cx, |state, cx| state.change(|prefs| prefs.bookmark_bar_visible = false, cx));
@@ -790,8 +766,8 @@ impl Browser {
         let count=self.tabs[self.active].view.as_ref().map_or(0,|v|v.selected);
         vec![
             b.item(56000,fm_settings::localization::tr("统计当前目录大小"),Icon::FolderSize,bound.is_some(),None,|s,cx|s.measure_current_folder(cx)),
-            b.item(56003,fm_settings::localization::tr("统计选中文件夹大小"),Icon::FolderSize,bound.is_some()&&folder,None,|s,cx|s.measure_primary_folder(cx)),
-            b.item(56001,fm_settings::localization::tr("批量统计选中目录"),Icon::FolderSize,bound.is_some()&&(1..=64).contains(&count),None,|s,cx|s.measure_selected_folders(cx)),
+            b.item(56003,fm_settings::localization::tr("统计选中文件夹大小"),Glyph::FolderChecked.into(),bound.is_some()&&folder,None,|s,cx|s.measure_primary_folder(cx)),
+            b.item(56001,fm_settings::localization::tr("批量统计选中目录"),Glyph::FolderStack.into(),bound.is_some()&&(1..=64).contains(&count),None,|s,cx|s.measure_selected_folders(cx)),
             b.item(56002,fm_settings::localization::tr("取消统计"),Glyph::Stop.into(),bound.is_some(),None,|s,cx|{
                 let session=s.tabs[s.active].session.id;s.functionality.size_intents.insert(session,next());
                 s.cancel_folder_sizes(cx);
@@ -812,7 +788,7 @@ impl Browser {
             rows.push(b.item(68672, tr("磁盘空间分析"), Glyph::SpaceMap.into(), true, None,
                 move |s, cx| s.analyze_space(root.clone(), cx)));
         }
-        rows.push(b.item(68657,fm_settings::localization::tr("当前目录占用"),Glyph::FolderSize.into(),owner_directory.is_some(),None,move|s,cx|{
+        rows.push(b.item(68657,fm_settings::localization::tr("当前目录占用"),Glyph::FolderLocked.into(),owner_directory.is_some(),None,move|s,cx|{
             if let Some(directory)=&owner_directory{s.open_lock_owners(vec![directory.clone()],cx);}
         }));
         // Capture this pane's actual local root when the visible menu is built.
@@ -830,12 +806,12 @@ impl Browser {
                     Item::command(68670, tr("当前已以管理员身份运行"))
                         .enabled(false),
                 );
-                b.icons.insert(68670, Glyph::Info.into());
+                b.icons.insert(68670, Glyph::Shield.into());
             } else {
                 rows.push(b.item(
                     68670,
                     tr("以管理员身份重启"),
-                    Glyph::Info.into(),
+                    Glyph::Shield.into(),
                     true,
                     None,
                     |s, cx| s.relaunch_as_administrator(cx),
@@ -849,7 +825,7 @@ impl Browser {
             } else {
                 tr("诊断与调试台")
             },
-            Glyph::History.into(),
+            Glyph::Diagnostics.into(),
             true,
             None,
             |s, cx| s.open_diagnostics_console(cx),
@@ -878,6 +854,7 @@ impl Browser {
         }
         if !rows.is_empty() {rows.push(Item::separator());}
         let count=self.tabs[self.active].view.as_ref().map_or(0,|v|v.selected);
+        b.icons.insert(68603, Glyph::FolderSize.into());
         let sizes=self.main_size_items(b);
         rows.push(Item::submenu(68603,fm_settings::localization::tr("文件夹大小"),sizes));
         rows.push(b.item(68604,fm_settings::localization::tr("递归与筛选工具"),Icon::Tree,self.tabs[self.active].kind==TabKind::Directory,Some(self.tree_tools),|s,cx|{
@@ -888,7 +865,7 @@ impl Browser {
             let bookmarks = self.main_bookmark_items(b,cx);
             rows.push(Item::submenu(68606,fm_settings::localization::tr("所有书签"),bookmarks));
         }
-        rows.push(b.item(68605,fm_settings::localization::tr("显示书签栏"),Icon::Bookmark,true,Some(self.preferences.read(cx).prefs.bookmark_bar_visible),|s,cx|{
+        rows.push(b.item(68605,fm_settings::localization::tr("显示书签栏"),Glyph::BookmarkBar.into(),true,Some(self.preferences.read(cx).prefs.bookmark_bar_visible),|s,cx|{
             s.preferences.update(cx,|state,cx|state.change(|p|p.bookmark_bar_visible=!p.bookmark_bar_visible,cx));
         }));
         rows.push(Item::separator());
@@ -904,7 +881,7 @@ impl Browser {
                     if s.chrome_action_enabled(key,cx) {s.system_command(command,CommandOrigin::Menu,None,cx);}
                 }));
         }
-        rows.push(b.item(68640,fm_settings::localization::tr("独立预览"),Icon::RightPane,self.tabs[self.active].primary.is_some(),None,|s,cx|s.preview_popup(cx)));
+        rows.push(b.item(68640,fm_settings::localization::tr("独立预览"),Glyph::Preview.into(),self.tabs[self.active].primary.is_some(),None,|s,cx|s.preview_popup(cx)));
         rows.push(b.item(68641,fm_settings::localization::tr("批量重命名"),Glyph::Rename.into(),count>0,None,|s,cx|{
             s.selected_command(FileCommand::BatchRename{rule:RenameRule::default(),targets:Vec::new()},CommandOrigin::Menu,cx);
         }));
@@ -912,8 +889,8 @@ impl Browser {
         rows.push(b.item(68650,fm_settings::localization::tr("操作历史"),Glyph::History.into(),true,Some(self.show_history),|s,cx|{
             s.toggle_operation_details(cx);
         }));
-        rows.push(b.item(68651,fm_settings::localization::tr("休眠当前标签页"),Glyph::Theme.into(),self.tabs[self.active].kind==TabKind::Directory,None,|s,cx|s.sleep_active_tab(cx)));
-        rows.push(b.item(68652,fm_settings::localization::tr("重新打开关闭的标签页"),Glyph::History.into(),self.can_reopen_closed_tab(),None,|s,cx|s.reopen_closed_tab(cx)));
+        rows.push(b.item(68651,fm_settings::localization::tr("休眠当前标签页"),Glyph::SleepTab.into(),self.tabs[self.active].kind==TabKind::Directory,None,|s,cx|s.sleep_active_tab(cx)));
+        rows.push(b.item(68652,fm_settings::localization::tr("重新打开关闭的标签页"),Glyph::ReopenTab.into(),self.can_reopen_closed_tab(),None,|s,cx|s.reopen_closed_tab(cx)));
         let history=self.operations.read(cx);
         rows.push(b.item(68654,fm_settings::localization::tr("撤销"),Glyph::Undo.into(),self.recent_undo_action(cx).is_some(),None,|s,cx|s.undo_recent(cx)));
         rows.push(b.item(68655,fm_settings::localization::tr("重做"),Glyph::Redo.into(),history.history.as_ref().and_then(|h|operation_history::redo_target(h,history.busy)).is_some(),None,|s,cx|s.operations.update(cx,|h,cx|h.history_command(FileCommand::Redo,cx))));
@@ -923,9 +900,10 @@ impl Browser {
             b.item(68662,fm_settings::localization::tr("标签右移"),Glyph::Forward.into(),self.active+1<self.tabs.len(),None,|s,cx|s.shift_tab(true,cx)),
             b.item(68663,fm_settings::localization::tr("关闭标签"),Glyph::Close.into(),true,None,|s,cx|s.close_active_tab(cx)),
         ];
+        b.icons.insert(68659, Glyph::Tabs.into());
         rows.push(Item::submenu(68659,fm_settings::localization::tr("标签页"),tabs));
         if !has_toolbar_command("new-file-window") {
-            rows.push(b.item(68664,fm_settings::localization::tr("新建窗口"),Icon::SinglePane,true,None,|s,cx|workspace_host::open_from_browser(s,false,cx)));
+            rows.push(b.item(68664,fm_settings::localization::tr("新建窗口"),Icon::NewWindow,true,None,|s,cx|workspace_host::open_from_browser(s,false,cx)));
         }
         if !has_toolbar_command("settings") {
             rows.push(b.item(68653,fm_settings::localization::tr("设置"),Glyph::Settings.into(),true,None,|s,cx|s.open_settings(cx)));

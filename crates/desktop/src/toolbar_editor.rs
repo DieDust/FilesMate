@@ -194,12 +194,19 @@ impl Browser {
                 actions.insert(56523, std::rc::Rc::new(move |s, cx|
                     s.change_toolbar_item(key, |item| item.set_text_visible(!item.text_visible()), cx)));
                 let item = s.effective_toolbar_item(key, cx);
+                use ui_catalog::Glyph;
+                let icons = std::collections::BTreeMap::from([
+                    (56522, Glyph::View.into()),
+                    (56523, Glyph::Label.into()),
+                    (56520, Glyph::Rename.into()),
+                    (56521, Glyph::Undo.into()),
+                ]);
                 s.open_chrome_menu(chrome_ui::model::Model::plain(vec![
                     chrome_ui::model::Item::command(56522, tr(if item.icon_visible() { "隐藏图标" } else { "显示图标" })),
                     chrome_ui::model::Item::command(56523, tr(if item.text_visible() { "隐藏名称" } else { "显示名称" })),
                     chrome_ui::model::Item::command(56520,fm_settings::localization::tr("重命名")).shortcut("F2"),
                     chrome_ui::model::Item::command(56521,fm_settings::localization::tr("恢复默认名称")),
-                ]),Default::default(),actions,e.position,w,cx);cx.stop_propagation();
+                ]),icons,actions,e.position,w,cx);cx.stop_propagation();
             }));
         let chip=semantic::element(control,id,1,Role::RadioButton,&label,
             Some(semantic::Route::Button{key:"settings-control",run}),Some(focus),

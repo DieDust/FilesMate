@@ -68,8 +68,11 @@ impl Browser {
                 if let Some(path) = &original { cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string())); }
             }
         }));
-        let icons = BTreeMap::from([(56520, Icon::from(ui_catalog::Glyph::Open)),
-            (56521, Icon::from(ui_catalog::Glyph::Refresh))]);
+        let icons = BTreeMap::from([
+            (56520, Icon::from(ui_catalog::Glyph::Undo)),
+            (56521, Icon::from(ui_catalog::Glyph::Refresh)),
+            (56522, Icon::from(ui_catalog::Glyph::CopyPath)),
+        ]);
         self.open_chrome_menu(Model::plain(vec![
             Item::command(56520, fm_settings::localization::tr("恢复所选")).enabled(restore),
             Item::command(56521, fm_settings::localization::tr("刷新")).enabled(refresh),

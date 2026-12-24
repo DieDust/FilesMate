@@ -69,7 +69,7 @@ impl From<Glyph> for Icon {
 impl Icon {
     pub fn render(self, t: &ThemeSnapshot, side: f32, ink: u32) -> Div {
         if let Self::SearchFolder { filled } = self {
-            let glyph = if filled { Glyph::FolderFilled } else { Glyph::Folder };
+            let glyph = if filled { Glyph::FolderTree } else { Glyph::Folder };
             return ui_style::glyph(glyph, side, ui_style::blend(t.accent, t.text, 0.65));
         }
         if let Self::PaneLayout(layout) = self {

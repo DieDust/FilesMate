@@ -4,6 +4,61 @@ mod command_art;
 pub use command_art::Glyph;
 
 impl Glyph {
+    /// The same field IDs travel through the folder, search and settings views.
+    pub(crate) fn sort_field(sort: fm_contracts::SortKey) -> Self {
+        use fm_contracts::SortKey;
+        match sort {
+            SortKey::Name => Self::Text,
+            SortKey::Type => Self::Files,
+            SortKey::Attributes => Self::Details,
+            SortKey::ReadOnly => Self::ReadOnly,
+            SortKey::Compressed => Self::Archive,
+            SortKey::Hidden => Self::Hidden,
+            SortKey::System => Self::Settings,
+            SortKey::ArchiveFlag => Self::Flag,
+            SortKey::Encrypted => Self::LockOwners,
+            SortKey::Extension => Self::Document,
+            SortKey::NameLength => Self::TextLength,
+            SortKey::PathLength => Self::Ruler,
+            SortKey::Location => Self::Locate,
+            SortKey::FolderName => Self::FolderText,
+            SortKey::FullPath => Self::Link,
+            SortKey::Tags => Self::Tag,
+            SortKey::Size => Self::FolderSize,
+            SortKey::Created => Self::Calendar,
+            SortKey::Accessed => Self::History,
+            SortKey::Modified => Self::Clock,
+        }
+    }
+
+    pub(crate) fn sort_id(id: &str) -> Option<Self> {
+        if id == "priority" { return Some(Self::Flag); }
+        fm_contracts::SortKey::from_id(id).map(Self::sort_field)
+    }
+
+    pub(crate) fn size_preset(value: &str) -> Self {
+        match value {
+            "" => Self::AllValues,
+            "<1mb" => Self::SizeTiny,
+            "1mb..100mb" => Self::SizeMedium,
+            ">100mb" => Self::SizeLarge,
+            ">1gb" => Self::SizeHuge,
+            _ => Self::Ruler,
+        }
+    }
+
+    pub(crate) fn date_preset(value: &str) -> Self {
+        match value {
+            "" => Self::AllValues,
+            "today" => Self::Today,
+            "yesterday" => Self::Yesterday,
+            "7days" => Self::Week,
+            "30days" => Self::Month,
+            "90days" => Self::Quarter,
+            _ => Self::Calendar,
+        }
+    }
+
     /// Shared by the context menu and the command palette. Custom labels never
     /// affect the symbol and adding a file action requires choosing its artwork.
     pub(crate) fn file_action(command: fm_contracts::context_menu::MenuCommand) -> Self {
@@ -923,5 +978,36 @@ mod tests {
         assert_ne!(from_action_key("copy"), from_action_key("clipboard-copy"));
         assert_ne!(CommandId::PreviousFile, CommandId::PreviousPage);
         assert_ne!(CommandId::SearchCancel, CommandId::CancelOperation);
+    }
+}
+
+#[cfg(test)]
+mod consistent_menu_icons {
+    use super::Glyph;
+
+    fn distinct(icons: impl IntoIterator<Item = Glyph>) {
+        let mut artwork = std::collections::BTreeSet::new();
+        for icon in icons {
+            assert!(artwork.insert(Glyph::asset(icon.path()).unwrap()), "{icon:?}");
+        }
+    }
+
+    #[test]
+    fn sort_fields_have_one_identity_on_every_surface() {
+        use fm_contracts::SortKey;
+        distinct(SortKey::ALL.map(Glyph::sort_field));
+        for field in SortKey::ALL {
+            assert_eq!(Glyph::sort_id(field.id()), Some(Glyph::sort_field(field)));
+        }
+        distinct(fm_query::ordering::SortColumn::AVAILABLE.map(|c| Glyph::sort_id(c.id()).unwrap()));
+        assert_eq!(Glyph::sort_id("priority"), Some(Glyph::Flag));
+    }
+
+    #[test]
+    fn filter_choices_and_folder_actions_are_distinguishable() {
+        distinct(["", "today", "yesterday", "7days", "30days", "90days", "custom"].map(Glyph::date_preset));
+        distinct(["", "<1mb", "1mb..100mb", ">100mb", ">1gb", "custom"].map(Glyph::size_preset));
+        distinct([Glyph::FolderSize, Glyph::FolderChecked, Glyph::FolderStack, Glyph::Stop]);
+        distinct([Glyph::SleepTab, Glyph::ReopenTab, Glyph::History, Glyph::Diagnostics]);
     }
 }

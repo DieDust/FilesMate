@@ -202,11 +202,9 @@ impl Browser {
         }
         extensions.insert(0,b.item(69470,fm_settings::localization::tr("不限扩展名"),Glyph::Filter.into(),true,
             Some(saved.query.conditions.extensions.is_empty()),|browser,cx|browser.edit_main_filter_extensions("",false,cx)));
-        let size_icons: [Glyph; SIZE.len()] = [Glyph::AllValues, Glyph::SizeTiny, Glyph::SizeMedium, Glyph::SizeLarge, Glyph::SizeHuge];
-        let date_icons: [Glyph; DATE.len()] = [Glyph::AllValues, Glyph::Today, Glyph::Week, Glyph::Month];
-        let sizes=SIZE.into_iter().map(|(label, value)| (fm_settings::localization::tr(label), value)).enumerate().map(|(i,(label,value))|b.item(69350+i as u64,label,size_icons[i].into(),true,
+        let sizes=SIZE.into_iter().map(|(label, value)| (fm_settings::localization::tr(label), value)).enumerate().map(|(i,(label,value))|b.item(69350+i as u64,label,Glyph::size_preset(value).into(),true,
             Some(saved.query.conditions.size==value),move|s,cx|s.edit_main_filter(|q|q.query.conditions.size=value.into(),cx)).radio(69202)).collect();
-        let dates=DATE.into_iter().map(|(label, value)| (fm_settings::localization::tr(label), value)).enumerate().map(|(i,(label,value))|b.item(69360+i as u64,label,date_icons[i].into(),true,
+        let dates=DATE.into_iter().map(|(label, value)| (fm_settings::localization::tr(label), value)).enumerate().map(|(i,(label,value))|b.item(69360+i as u64,label,Glyph::date_preset(value).into(),true,
             Some(saved.query.conditions.modified==value),move|s,cx|s.edit_main_filter(|q|q.query.conditions.modified=value.into(),cx)).radio(69203)).collect();
         b.icons.insert(69201,crate::settings_tab::filter_sort_page::category_icon(&saved.category_id).into());b.icons.insert(69202,Icon::FolderSize);b.icons.insert(69203,Glyph::Calendar.into());
         b.icons.insert(69206,Icon::Tag);

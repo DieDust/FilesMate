@@ -66,21 +66,24 @@ pub(in crate::settings_tab) fn six_dots(ink: u32) -> Div {
         )
 }
 pub(super) fn item_icon(id: &str) -> Glyph {
+    if let Some(icon) = Glyph::sort_id(id) { return icon; }
     match id {
         "All" => Glyph::Files,
         "Documents" => Glyph::Document,
-        "Folders" | "location" => Glyph::Folder,
+        "Folders" => Glyph::Folder,
         "Images" => Glyph::Picture,
-        "Media" | "preset-audio" | "preset-video" => Glyph::Media,
-        "Apps" => Glyph::Applications,
+        "Media" => Glyph::Media,
+        "Apps" | "Applications" => Glyph::Applications,
         "Executables" => Glyph::Application,
-        "modified" | "created" => Glyph::Calendar,
-        "accessed" => Glyph::History,
-        "path" => Glyph::Link,
-        "tags" => Glyph::Pin,
-        "attributes" | "size" | "read_only" | "compressed" => Glyph::Info,
-        "type" => Glyph::Document,
-        _ => Glyph::Document,
+        "preset-audio" => Glyph::Volume,
+        "preset-video" => Glyph::Play,
+        "preset-archives" => Glyph::Archive,
+        "preset-code" => Glyph::Terminal,
+        "preset-fonts" => Glyph::Text,
+        "preset-design" => Glyph::Palette,
+        "preset-ebooks" => Glyph::Book,
+        "preset-images" => Glyph::ImageCover,
+        _ => Glyph::Tag,
     }
 }
 impl Browser {

@@ -25,10 +25,14 @@ impl SearchPanel {
         let (items,layout)=match kind{
             Flyout::Scope=>{
                 let mut rows=Vec::new();
-                for (id,key) in [(54300,"directory"),(54301,"subtree"),(54302,"global")]{
+                for (id, key, icon) in [
+                    (54300, "directory", Icon::SearchFolder { filled: false }),
+                    (54301, "subtree", Icon::SearchFolder { filled: true }),
+                    (54302, "global", Icon::Drive),
+                ] {
                     let enabled=key=="global"||!saved.directory.is_empty();
                     rows.push(command(id,layout::scope_label(key),Action::Scope(key),Some(saved.scope_id==key),&mut commands).radio(54300).enabled(enabled));
-                    icons.insert(id,Icon::Shared(if key=="global"{Glyph::Search}else{Glyph::Folder}));
+                    icons.insert(id, icon);
                 }
                 (rows,RootLayout::Commands)
             }
@@ -39,10 +43,11 @@ impl SearchPanel {
                     rows.push(command(id,tr(column.label()),Action::Sort(column),Some(saved.sort.column==column),&mut commands).radio(54500)
                         .enabled(crate::directory_sort::available(column.id()))
                         .disabled_reason(crate::directory_sort::unavailable(column.id()).map(|reason|tr(reason).to_string())));
-                    icons.insert(id,match column.id(){"size"=>Icon::FolderSize,"modified"|"created"|"accessed"=>Glyph::Calendar.into(),_=>Icon::File{name:"",directory:false}});
+                    icons.insert(id, Glyph::sort_id(column.id()).unwrap_or(Glyph::Sort).into());
                 }
                 let (up,down)=crate::chrome_ui::menu::direction_labels(saved.sort.column.id());
                 for (id,label,descending) in [(54520,up,false),(54521,down,true)]{
+                    icons.insert(id, (if descending { Glyph::SortDescending } else { Glyph::SortAscending }).into());
                     rows.push(command(id,tr(label),Action::Direction(descending),Some(saved.sort.descending==descending),&mut commands).radio(54520).enabled(crate::directory_sort::available(saved.sort.column.id()))
                         .disabled_reason(Some(tr(crate::directory_sort::unavailable(saved.sort.column.id()).unwrap_or(if descending{"降序"}else{"升序"})).into())));
                 }
@@ -55,7 +60,7 @@ impl SearchPanel {
                     let id=54450+index as u64;
                     categories.push(command(id,fm_settings::localization::category_name(category),Action::Category(category.id.clone()),
                         Some(saved.category_id==category.id),&mut commands).radio(54141).enabled(category.builtin!=Some(Builtin::Applications)||saved.scope_id=="global"));
-                    icons.insert(id,match category.builtin{Some(Builtin::Images)=>Icon::Picture,Some(Builtin::Media)=>Glyph::Play.into(),Some(Builtin::Folders)=>Glyph::Folder.into(),_=>Icon::File{name:"",directory:false}});
+                    icons.insert(id, crate::settings_tab::filter_sort_page::category_icon(&category.id).into());
                 }
 
                 let category=self.categories.iter().find(|c|c.id==saved.category_id)
@@ -69,6 +74,7 @@ impl SearchPanel {
                         for (id, suffix, selected) in crate::chrome_ui::menu::extension_choices(
                             54600, candidates, &saved.query.conditions.extensions,
                         ) {
+                            icons.insert(id, Icon::Tag);
                             extensions.push(command(id, format!(".{suffix}"),
                                 Action::Extension{value:suffix,toggle:true},Some(selected),&mut commands));
                         }
@@ -76,19 +82,27 @@ impl SearchPanel {
                     }
                     Err(error)=>extensions.push(Item::heading(error)),
                 }
+                icons.insert(54670, Glyph::Filter.into());
                 extensions.push(command(54670,tr("不限扩展名"),Action::Extension{value:String::new(),toggle:false},
                     Some(saved.query.conditions.extensions.is_empty()),&mut commands));
                 let mut sizes=Vec::new();
                 for (i,(name,value)) in [(tr("任意大小"),""),("< 1 MiB","<1mb"),("1–100 MiB","1mb..100mb"),("> 100 MiB",">100mb"),("> 1 GiB",">1gb")].into_iter().enumerate(){
+                    icons.insert(54330+i as u64, Glyph::size_preset(value).into());
                     sizes.push(command(54330+i as u64,name,Action::Size(value),Some(saved.query.conditions.size==value),&mut commands).radio(54142));
                 }
                 commands.insert(54201,Command::Advanced(Flyout::Size));sizes.push(Item::command(54201,tr("自定义大小")));
                 let mut dates=Vec::new();
                 for (i,(name,value)) in [("任意日期",""),("今天","today"),("昨天","yesterday"),("最近7天","7days"),("最近30天","30days"),("最近90天","90days")].into_iter().enumerate(){
+                    icons.insert(54340+i as u64, Glyph::date_preset(value).into());
                     dates.push(command(54340+i as u64,tr(name),Action::Date(value),Some(saved.query.conditions.modified==value),&mut commands).radio(54143));
                 }
                 commands.insert(54204,Command::Advanced(Flyout::Date));dates.push(Item::command(54204,tr("开始日期")));
-                icons.insert(54141,Icon::Picture);icons.insert(54144,Icon::File{name:"",directory:false});icons.insert(54142,Icon::FolderSize);icons.insert(54143,Glyph::Calendar.into());
+                icons.insert(54201, Glyph::Ruler.into());
+                icons.insert(54204, Glyph::Calendar.into());
+                icons.insert(54141, crate::settings_tab::filter_sort_page::category_icon(&saved.category_id).into());
+                icons.insert(54144, Icon::Tag);
+                icons.insert(54142, Icon::FolderSize);
+                icons.insert(54143, Glyph::Calendar.into());
                 let date_label = self.filter_date_label();
                 titles.insert(54141,tr("文件类别").into());titles.insert(54144,tr("扩展名").into());titles.insert(54142,tr("文件大小").into());titles.insert(54143,date_label.into());
                 let mut rows=vec![Item::submenu(54141,category,categories).selected(saved.category_id!="All")];
