@@ -328,12 +328,14 @@ fn tab_face(
     } else {
         let emphasis = ui_style::color_math::readable(t.accent, t.panel, 4.5);
         let rule = ui_style::color_math::mix(t.border, t.muted, 1, 8);
+        let rule_inset = if active { 0. } else { TAB_HOVER_INSET };
         div().min_w_0().flex_1().h_full().flex().items_center()
             .children(group.iter().enumerate().map(|(index, caption)| {
                 let base = div().id(("pane-tab-segment", index as u64)).relative().min_w_0()
                     .w(px(caption.width)).h_full().flex().items_center()
                     .when(index > 0, |d| d.child(
-                        div().absolute().left_0().top_0().h_full().w(px(1.)).bg(rgb(rule))));
+                        div().absolute().left_0().top(px(rule_inset)).bottom(px(rule_inset))
+                            .w(px(1.)).bg(rgb(rule))));
                 if let Some(editor) = edit.take_if(|editor| editor.pane == index) {
                     return base.flex_shrink_0()
                         .px(px(4.)).child(editor.field);
@@ -341,7 +343,7 @@ fn tab_face(
                 let focused = active && caption.selected;
                 let padding = pane_caption_inset(caption.width);
                 let segment = base.px(px(padding))
-                    .text_color(rgb(if focused { emphasis } else { t.muted }))
+                    .when(active, |d| d.text_color(rgb(if focused { emphasis } else { t.muted })))
                     .font_weight(if focused { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .child(div().flex_1().min_w_0()
                         .when(decorate.is_some() && padding < PANE_GUTTER, |label| {
@@ -375,9 +377,9 @@ fn tab_face(
         .when(active && !joined, |d| d.border_t_1().border_l_1().border_r_1())
         .border_color(rgb(if active && !joined { active_tab_border(t) } else { t.border }))
         .when(active && t.explorer && !joined, |d| d.bg(ui_style::surface(t, t.raised)))
-        .when(!active && !grouped, |d| d.bg(transparent_black()))
-        .when(!active && grouped, |d| d.bg(Hsla::from(rgb(t.text)).opacity(0.055 * t.background_alpha.clamp(0., 1.))))
-        .when(!active && !grouped && show_separator, |d| d.child(
+        // The strip paints hover once for the whole tab, including split tabs.
+        .when(!active, |d| d.bg(transparent_black()))
+        .when(!active && show_separator, |d| d.child(
             div().absolute().right(px(0.)).top(relative(0.31)).h(relative(0.38))
                 .w(px(1.3)).rounded_full().bg(rgb(t.border))))
         .children(icon.filter(|_| !grouped))

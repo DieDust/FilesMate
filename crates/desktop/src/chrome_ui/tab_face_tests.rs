@@ -38,6 +38,30 @@ fn preview_root_keeps_face_dimensions_without_padding_or_element_identity() {
 }
 
 #[test]
+fn inactive_split_tabs_share_the_ordinary_transparent_face() {
+    for skin in [fm_contracts::Skin::Light, fm_contracts::Skin::Dark, fm_contracts::Skin::Forest] {
+        let mut theme = ThemeSnapshot::new(skin, 1);
+        for explorer in [false, true] {
+            theme.explorer = explorer;
+            for count in 2..=4 {
+                let group = (0..count).map(|i| PaneTabCaption {
+                    text: format!("Pane {i}"), selected: i == 1, width: 100.,
+                }).collect::<Vec<_>>();
+                let face = |panes: &[PaneTabCaption]| tab_face(
+                    "Tab", None, div().into_any_element(), false, 100. * count as f32,
+                    &theme, Some(TabStripDivider::default()), true, panes, None, None,
+                );
+                let mut ordinary = face(&[]);
+                let mut split = face(&group);
+                let mut clear = div().bg(transparent_black());
+                assert_eq!(split.style().background, ordinary.style().background);
+                assert_eq!(split.style().background, clear.style().background);
+            }
+        }
+    }
+}
+
+#[test]
 fn passive_close_keeps_twenty_four_dip_slot_without_a_second_command_identity() {
     let theme = ThemeSnapshot::new(fm_contracts::Skin::Light, 1);
     let mut close = tab_close_face(&theme);
