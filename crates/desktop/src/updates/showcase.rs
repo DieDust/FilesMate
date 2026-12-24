@@ -60,7 +60,7 @@ impl VisualScene {
             Self::Transfer
         } else if lower.contains("收纳") || lower.contains("收納") || lower.contains("collection") || lower.contains("コレクション") {
             Self::Collection
-        } else if lower.contains("皮肤") || lower.contains("主題") || lower.contains("skin") || lower.contains("theme") || lower.contains("テーマ") {
+        } else if lower.contains("皮肤") || lower.contains("主題") || lower.contains("skin") || lower.contains("theme") || lower.contains("テーマ") || lower.contains("スキン") {
             Self::Themes
         } else {
             Self::General
@@ -478,6 +478,15 @@ pub(crate) fn parse_showcase(section: &str) -> ReleaseShowcase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_skin_opens_appearance_in_each_language() {
+        for title in ["Windows 11 皮肤", "Windows 11 外觀主題", "Windows 11 skin", "Windows 11 スキン"] {
+            let scene = VisualScene::infer(title);
+            assert_eq!(scene, VisualScene::Themes, "{title}");
+            assert_eq!(TryAction::infer(scene), Some(TryAction::SettingsAppearance), "{title}");
+        }
+    }
 
     #[test]
     fn parses_rich_directive_sections_and_more_items() {
