@@ -379,6 +379,11 @@ impl HistoryPanel {
         let detail = record.detail();
         let caption = record.subject().map_or_else(|| format!("{} · {detail}", record.title()),
             |name| format!("{} · {name} · {detail}", record.title()));
+        let caption = match record {
+            Record::Task(task) if expanded && task.remote_destination.is_some() =>
+                format!("{caption} · {}", task.remote_destination.as_deref().unwrap_or_default()),
+            _ => caption,
+        };
         let (state, color) = match record.status() {
             Some(TransferStatus::Completed) =>
                 (Glyph::Check, if t.canvas < 0x808080 { 0xadd4bd } else { 0x008566 }),
@@ -404,19 +409,40 @@ impl HistoryPanel {
         cx: &mut Context<Self>) -> Div {
         let mut details = div().w_full().min_w_0().px(px(10.)).pb(px(8.)).flex().flex_col().gap(px(6.))
             .text_size(px(t.details_font_size)).text_color(rgb(t.muted));
-        let mut actions = div().flex().items_center().justify_end().gap(px(6.));
+        let mut actions = div().w_full().min_w_0().flex().flex_wrap().items_center().justify_end().gap(px(6.));
         match record {
             Record::Task(task) => {
-                if let Some(path) = &task.destination_dir {
-                    details = details.child(div().min_w_0().flex().items_center().gap(px(8.))
-                        .child(l10n("接收目录", "接收目錄", "Receive folder", "受信フォルダー"))
-                        .child(div().min_w_0().flex_1().h(px((t.details_font_size * 1.5).ceil().max(22.))).overflow_hidden()
-                            .child(super::middle_ellipsis::render(path.display().to_string(), t))));
-                    if task.status == TransferStatus::Completed {
-                        actions = actions.child(self.row_action(9_761_000 + index as u64,
-                            l10n("打开接收目录", "開啟接收目錄", "Open receive folder", "受信フォルダーを開く"),
-                            HistoryAction::OpenTransferFolder(path.clone()), true, t, cx));
-                    }
+                let send = task.direction == TransferDirection::Send && task.protocol != ProtocolKind::WebDrop;
+                let local = task.destination_dir.as_ref().filter(|_| task.direction == TransferDirection::Receive);
+                let remote = task.remote_destination.as_ref().filter(|_| send);
+                let folder = local.map(|path| path.display().to_string()).or_else(|| remote.cloned());
+                if let Some(path) = folder {
+                    let label = l10n("接收目录", "接收目錄", "Receive folder", "受信フォルダー");
+                    details = details.child(div().w_full().min_w_0().flex().items_center().gap(px(8.))
+                        .child(div().flex_none().child(label))
+                        .child(div().min_w_0().flex_1().text_color(rgb(t.text))
+                            .child(crate::ui_elided_label::label(path, t.details_font_size,
+                                crate::ui_elided_label::Elide::Middle).with_clipped_tooltip(Some(t)))));
+                } else if send {
+                    let target = if task.target_label.is_empty() || task.target_label == "默认接收目录" {
+                        fm_settings::localization::tr("默认接收目录")
+                    } else { &task.target_label };
+                    let reason = if task.is_active() {
+                        l10n("等待确认", "等候確認", "Awaiting confirmation", "確認待ち")
+                    } else {
+                        l10n("对方未提供路径", "對方未提供路徑", "Path not shared", "パスは非公開です")
+                    };
+                    details = details.child(div().w_full().min_w_0().whitespace_normal()
+                        .child(format!("{target} · {reason}")));
+                }
+                if let Some(path) = remote {
+                    actions = actions.child(self.row_action(9_764_000 + index as u64,
+                        fm_settings::localization::tr("复制路径"),
+                        HistoryAction::CopyTransferPath(path.clone()), true, t, cx));
+                } else if let Some(path) = local && task.status == TransferStatus::Completed {
+                    actions = actions.child(self.row_action(9_761_000 + index as u64,
+                        l10n("打开接收目录", "開啟接收目錄", "Open receive folder", "受信フォルダーを開く"),
+                        HistoryAction::OpenTransferFolder(path.clone()), true, t, cx));
                 }
                 if let Some(error) = &task.error {
                     details = details.child(div().whitespace_normal().text_color(rgb(t.danger)).child(error.clone()));
@@ -446,7 +472,7 @@ mod tests {
     fn task(id: &str, status: TransferStatus, transferred_bytes: u64) -> TransferTaskSnapshot {
         TransferTaskSnapshot {
             id: id.into(), direction: TransferDirection::Send, protocol: ProtocolKind::FilesMateLan,
-            peer_alias: "Peer".into(), target_label: String::new(), destination_dir: None,
+            peer_alias: "Peer".into(), target_label: String::new(), remote_destination: None, destination_dir: None,
             total_files: 1, completed_files: usize::from(status == TransferStatus::Completed),
             current_file: "sample.bin".into(), total_bytes: 100, transferred_bytes, speed_bps: 10,
             status, error: None, started_ms: 1, finished_ms: None,

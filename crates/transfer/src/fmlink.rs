@@ -48,6 +48,7 @@ pub enum RpcRequest {
         requested_permission: RemotePermission,
     },
     ListRoots,
+    ReceiveDirectory { session_id: String },
     ListDir {
         root_id: String,
         rel_path: String,
@@ -104,6 +105,7 @@ pub enum RpcResponse {
         roots: Vec<RemoteRoot>,
         permission: RemotePermission,
     },
+    ReceiveDirectory { path: Option<String> },
     DirListing {
         entries: Vec<RemoteEntry>,
     },
@@ -117,6 +119,8 @@ pub enum RpcResponse {
         resume_offset: u64,
     },
     PushCommitted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
         final_name: String,
         sha256: String,
     },
@@ -161,6 +165,7 @@ pub struct FmLinkServerContext {
     pub identity: DeviceIdentity,
     pub config: Arc<RwLock<TransferConfig>>,
     pub callbacks: Arc<dyn FmLinkCallbacks>,
+    pub sessions: Arc<RwLock<std::collections::BTreeMap<String, crate::localsend::ReceiveSession>>>,
 }
 
 /// Bind QUIC server endpoint for FM-Link v1 (falls back to ephemeral port if occupied).
@@ -318,6 +323,16 @@ async fn handle_authorized_rpc(
 ) -> Result<(), String> {
     let cfg = ctx.config.read().await.clone();
     match req {
+        RpcRequest::ReceiveDirectory { session_id } => {
+            // LocalSend's announcement is not proof of identity. Only release a
+            // path over the paired channel to the actual sender of this upload.
+            let target = ctx.sessions.read().await.get(&session_id)
+                .filter(|s| !s.cancelled && s.sender_fingerprint.eq_ignore_ascii_case(peer_fp))
+                .map(|s| s.target_dir.clone());
+            let path = target.filter(|p| perm.can_browse() && is_path_permitted(&cfg, p))
+                .map(|p| p.display().to_string());
+            write_frame(send, &RpcResponse::ReceiveDirectory { path }).await?;
+        }
         RpcRequest::ListRoots => {
             if !perm.can_browse() {
                 // DropOnly peers only see Inbox as a drop target.
@@ -325,6 +340,7 @@ async fn handle_authorized_rpc(
                     id: "inbox".into(),
                     label: "默认接收目录".into(),
                     kind: RemoteRootKind::Inbox,
+                    display_path: None,
                     total_bytes: None,
                     free_bytes: None,
                 };
@@ -339,7 +355,10 @@ async fn handle_authorized_rpc(
             } else {
                 let roots = resolve_visible_roots(&cfg)
                     .into_iter()
-                    .map(|(r, _)| r)
+                    .map(|(mut root, path)| {
+                        root.display_path = Some(path.display().to_string());
+                        root
+                    })
                     .collect();
                 write_frame(
                     send,
@@ -688,6 +707,7 @@ async fn handle_authorized_rpc(
                             write_frame(
                                 send,
                                 &RpcResponse::PushCommitted {
+                                    directory: perm.can_browse().then(|| dest_dir.display().to_string()),
                                     final_name,
                                     sha256: actual_sha,
                                 },
@@ -910,7 +930,7 @@ impl FmLinkClient {
         remote_file_name: &str,
         cancel: &fm_contracts::Cancel,
         mut on_progress: F,
-    ) -> Result<String, String>
+    ) -> Result<(String, Option<String>), String>
     where
         F: FnMut(u64) + Send,
     {
@@ -970,7 +990,7 @@ impl FmLinkClient {
         let _ = send.finish();
 
         let final_name = match read_frame::<RpcResponse>(&mut recv).await? {
-            RpcResponse::PushCommitted { final_name, .. } => final_name,
+            RpcResponse::PushCommitted { final_name, directory, .. } => (final_name, directory),
             RpcResponse::Error { message, .. } => return Err(message),
             other => return Err(format!("Unexpected commit reply: {other:?}")),
         };

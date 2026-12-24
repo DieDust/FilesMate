@@ -2840,6 +2840,46 @@ fn remote_drive_letter(root: &RemoteRoot) -> Option<u8> {
         })
 }
 
+/// Clipboard paths are rooted at the peer. Keep the share-relative path used
+/// by navigation and file operations untouched, including the original spelling.
+fn remote_copy_path(root: &RemoteRoot, relative: &str) -> String {
+    use fm_transfer::RemoteRootKind;
+    let rel = relative.trim_matches('/');
+    let base = root.display_path.as_deref().filter(|s| !s.is_empty());
+    if let Some(base) = base {
+        if root.kind == RemoteRootKind::WebDav {
+            if let Some(url) = fm_transfer::webdav::display_child(base, rel) { return url; }
+        } else if root.kind == RemoteRootKind::Sftp || base.starts_with('/') {
+            return if rel.is_empty() { base.to_owned() } else { format!("{}/{rel}", base.trim_end_matches('/')) };
+        } else if drive_path_prefix(base).is_some() || base.starts_with(r"\\") {
+            let base = base.trim_end_matches(['\\', '/']).replace('/', "\\");
+            return if rel.is_empty() && !base.ends_with(':') { base }
+                else { format!("{base}\\{}", rel.replace('/', "\\")) };
+        }
+    }
+    // Older peers only reported drive IDs and share aliases.
+    if let Some(letter) = remote_drive_letter(root) {
+        return format!("{}:\\{}", letter as char, rel.replace('/', "\\"));
+    }
+    let label = if root.kind == RemoteRootKind::Inbox && root.label == "默认接收目录" {
+        fm_settings::localization::tr("默认接收目录")
+    } else { &root.label };
+    if rel.is_empty() { label.to_owned() } else { format!("{}/{rel}", label.trim_end_matches('/')) }
+}
+
+impl RemoteDrawerState {
+    fn copy_path(&self, rel: &str) -> Option<String> {
+        self.roots.iter().find(|root| root.id == self.current_root_id)
+            .map(|root| remote_copy_path(root, rel))
+    }
+
+    fn selected_paths(&self) -> Option<String> {
+        let paths = self.entries.iter().filter(|entry| self.selection.contains(&entry.rel_path))
+            .map(|entry| self.copy_path(&entry.rel_path)).collect::<Option<Vec<_>>>()?;
+        (!paths.is_empty() && paths.len() == self.selection.len()).then(|| paths.join("\r\n"))
+    }
+}
+
 /// Compare the complete share-relative path, never the display name or extension.
 /// Only a Windows peer can use a unique case-insensitive fallback.
 fn remote_address_entry<'a>(entries: &'a [RemoteEntry], path: &str, source: &RemoteSource) -> Option<&'a RemoteEntry> {
@@ -2877,6 +2917,21 @@ pub(crate) fn resolve_remote_address_input(
         return Ok((current_root_id.to_owned(), String::new()));
     }
     let normalized = trimmed.replace('\\', "/");
+
+    // A copied absolute path can belong to a shared folder even when
+    // the parent drive isn't shared. Match on a component boundary.
+    let shared = roots.iter().filter_map(|root| {
+        let base = root.display_path.as_ref()?.replace('\\', "/");
+        let prefix = base.trim_end_matches('/');
+        if drive_path_prefix(prefix).is_none() && !prefix.starts_with("//") { return None; }
+        if !normalized.get(..prefix.len())?.eq_ignore_ascii_case(prefix) { return None; }
+        let suffix = &normalized[prefix.len()..];
+        if !suffix.is_empty() && !suffix.starts_with('/') { return None; }
+        Some((root, prefix.len(), suffix))
+    }).max_by_key(|(root, len, _)| (*len, root.id == current_root_id));
+    if let Some((root, _, suffix)) = shared {
+        return Ok((root.id.clone(), normalize_remote_rel(suffix.split('/'))));
+    }
 
     // 1. Windows drive letter prefix: `D:`, `D:/`, `D:/Projects/FilesMate`
     if let Some(drive) = drive_path_prefix(&normalized) {
@@ -2987,6 +3042,7 @@ mod remote_address_tests {
                 id: "inbox".into(),
                 label: "默认接收目录".into(),
                 kind: RemoteRootKind::Inbox,
+                display_path: None,
                 total_bytes: None,
                 free_bytes: None,
             },
@@ -2994,6 +3050,7 @@ mod remote_address_tests {
                 id: "shared-work".into(),
                 label: "工作共享".into(),
                 kind: RemoteRootKind::Folder,
+                display_path: None,
                 total_bytes: None,
                 free_bytes: None,
             },
@@ -3001,10 +3058,32 @@ mod remote_address_tests {
                 id: "drive:D".into(),
                 label: "D:\\".into(),
                 kind: RemoteRootKind::Drive,
+                display_path: None,
                 total_bytes: None,
                 free_bytes: None,
             },
         ]
+    }
+
+    #[::core::prelude::v1::test]
+    fn copied_paths_preserve_drive_share_and_protocol_roots() {
+        let mut roots = sample_roots();
+        assert_eq!(remote_copy_path(&roots[2], "/games/a b/図.zip"), r"D:\games\a b\図.zip");
+        assert_eq!(remote_copy_path(&roots[2], ""), "D:\\");
+        roots[0].display_path = Some(r"C:\Inbox".into());
+        let path = remote_copy_path(&roots[0], "docs/文件.txt");
+        assert_eq!(path, r"C:\Inbox\docs\文件.txt");
+        assert_eq!(resolve_remote_address_input(&path, &roots, "drive:D", "prev"),
+            Ok(("inbox".into(), "docs/文件.txt".into())));
+        assert!(resolve_remote_address_input(r"C:\Inbox2\doc", &roots, "inbox", "").is_err());
+        roots[1].display_path = Some(r"\\server\share".into());
+        assert_eq!(remote_copy_path(&roots[1], "folder/doc"), r"\\server\share\folder\doc");
+        roots[1].kind = RemoteRootKind::Sftp;
+        roots[1].display_path = Some("/srv/home/".into());
+        assert_eq!(remote_copy_path(&roots[1], "docs/file"), "/srv/home/docs/file");
+        roots[1].kind = RemoteRootKind::WebDav;
+        roots[1].display_path = Some("https://host/dav/root".into());
+        assert_eq!(remote_copy_path(&roots[1], "a b#.txt"), "https://host/dav/root/a%20b%23.txt");
     }
 
     #[::core::prelude::v1::test]
@@ -3071,6 +3150,7 @@ mod remote_address_tests {
             id: "sftp-root".into(),
             label: "云端主机".into(),
             kind: RemoteRootKind::Sftp,
+            display_path: None,
             total_bytes: None,
             free_bytes: None,
         }];

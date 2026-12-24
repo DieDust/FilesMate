@@ -74,6 +74,10 @@ pub(super) async fn run(
         direction: TransferDirection::Send,
         protocol,
         peer_alias,
+        remote_destination: match &target {
+            Target::Dav(ep) => webdav::display_url(ep, dest),
+            Target::Sftp(_) => Some(target_label.clone()),
+        },
         target_label,
         destination_dir: None,
         total_files: items.len(),

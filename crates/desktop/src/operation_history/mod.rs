@@ -42,6 +42,7 @@ pub enum HistoryAction {
     SelectTransfer(String),
     HideTransfer(String),
     OpenTransferFolder(PathBuf),
+    CopyTransferPath(String),
     Open(LocatedFile),
     Locate(LocatedFile),
     OpenRecycleBin,

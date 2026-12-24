@@ -63,6 +63,34 @@ fn endpoint_url(endpoint: &WebDavEndpoint, rel_path: &str) -> Result<Url, String
     Ok(base)
 }
 
+/// Build the same URL as a request, without connection credentials or tokens.
+pub(crate) fn display_url(endpoint: &WebDavEndpoint, rel: &str) -> Option<String> {
+    display_child(endpoint_url(endpoint, "").ok()?.as_str(), rel.trim_matches('/'))
+}
+
+pub fn display_child(base: &str, relative: &str) -> Option<String> {
+    let mut url = Url::parse(base).ok()?;
+    if !matches!(url.scheme(), "http" | "https") { return None; }
+    url.set_password(None).ok()?;
+    url.set_username("").ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    if !relative.is_empty() {
+        url.path_segments_mut().ok()?.pop_if_empty().extend(relative.split('/'));
+    }
+    Some(url.into())
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    #[test]
+    fn copy_includes_webdav_base_without_login_query_or_fragment() {
+        let path = display_child("https://user:pass@example.org:8443/dav/My%20Files/?key=test#private", "sub/a #%.txt");
+        assert_eq!(path.as_deref(), Some("https://example.org:8443/dav/My%20Files/sub/a%20%23%25.txt"));
+    }
+}
+
 fn auth_header(endpoint: &WebDavEndpoint) -> Result<Option<String>, String> {
     if endpoint.username.is_empty() && endpoint.encrypted_password.is_empty() {
         return Ok(None);

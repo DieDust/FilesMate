@@ -25,7 +25,7 @@ pub(crate) fn render(panel:Entity<HistoryPanel>,frame:&crate::semantic::Frame,t:
     let paint_handle=handle.clone();let press_handle=handle.clone();let key_handle=handle.clone();
     let paint_panel=panel.downgrade();let press_panel=panel.downgrade();let key_panel=panel.downgrade();let route_panel=panel.downgrade();
     let key_focus=focus.clone();let mouse_focus=focus.clone();let theme=t.clone();
-    let rail=div().id("history-vertical-scrollbar").absolute().right_0().top_0().bottom_0().w(px(10.)).track_focus(&focus).tab_stop(true)
+    let rail=div().id("history-vertical-scrollbar").absolute().right(px(-10.)).top_0().bottom_0().w(px(10.)).track_focus(&focus).tab_stop(true)
         .child(canvas(move|b,_,_|measured.set(b),move|b,_,w,cx|{
             let max=f32::from(paint_handle.max_offset().height).max(0.);
             if (max-maximum).abs()>0.5{let p=paint_panel.clone();cx.defer(move|cx|{let _=p.update(cx,|_,cx|cx.notify());});}

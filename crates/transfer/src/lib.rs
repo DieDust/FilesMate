@@ -142,6 +142,7 @@ mod integration_tests {
             .expect("probe B");
         assert_eq!(discovered.alias, "Peer-B");
         assert!(discovered.supports_fmlink());
+        assert!(discovered.quick_targets.iter().all(|root| root.display_path.is_none()));
 
         // Cancel before approval, then let the peer accept to verify that no payload follows.
         let unapproved = a_src.join("cancel-before-approval.txt");
@@ -200,6 +201,9 @@ mod integration_tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(completed, "LocalSend transfer should complete");
+        let receipt = peer_a.snapshot().tasks.into_iter().find(|t| t.id == _task_id).unwrap();
+        assert_eq!(receipt.remote_destination.as_deref(), b_inbox.to_str());
+        assert!(receipt.destination_dir.is_none());
         assert!(!b_inbox.join("cancel-before-approval.txt").exists());
         assert_eq!(
             fs::read(b_inbox.join("hello.txt")).unwrap(),
@@ -228,7 +232,8 @@ mod integration_tests {
             .unwrap()
             .expect("list roots");
         assert!(perm.can_write());
-        assert!(roots.iter().any(|r| r.id == "inbox"));
+        assert_eq!(roots.iter().find(|r| r.id == "inbox").unwrap().display_path.as_deref(),
+            b_inbox.to_str());
 
         // 5. Peer A lists Peer B's inbox, creates a folder, renames it, pushes a file, reads preview, pulls it back!
         let inbox_items = peer_a
@@ -265,6 +270,9 @@ mod integration_tests {
         });
         peer_a.remote_upload_files(src_b.clone(), "inbox".into(), "RenamedRemote".into(), paths.to_vec())
             .blocking_recv().unwrap().expect("upload batch to remote directory");
+        let pushed = peer_a.snapshot().tasks.into_iter().find(|t| t.direction == TransferDirection::Send).unwrap();
+        assert_eq!(pushed.remote_destination.as_deref(), b_inbox.join("RenamedRemote").to_str());
+        assert!(pushed.destination_dir.is_none());
         let listed = peer_a.remote_list_dir(src_b.clone(), "inbox".into(), "RenamedRemote".into())
             .blocking_recv().unwrap().expect("list completed batch");
         for (name, source) in batch.iter().zip(&paths) {

@@ -87,6 +87,9 @@ pub struct PrepareUploadRequest {
 #[serde(rename_all = "camelCase")]
 pub struct PrepareUploadResponse {
     pub session_id: String,
+    // Capability only. The path itself must not travel over LocalSend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesmate_receipt: Option<bool>,
     pub files: BTreeMap<String, String>,
 }
 
@@ -447,6 +450,7 @@ async fn handle_prepare_upload<S: AsyncRead + AsyncWrite + Unpin>(
         StatusCode::OK,
         &PrepareUploadResponse {
             session_id,
+            filesmate_receipt: (protocol == ProtocolKind::FilesMateLan).then_some(true),
             files: tokens,
         },
     )
@@ -815,16 +819,19 @@ pub fn collect_outbound_files(sources: &[PathBuf]) -> Result<Vec<OutboundFileIte
 }
 
 /// Send files to a LocalSend v2.1 (or FilesMate) peer with live progress & cancel support.
-pub async fn send_files_localsend<F>(
+pub async fn send_files_localsend<F, R, Fut>(
     peer: &PeerDevice,
     items: &[OutboundFileItem],
     pin: Option<&str>,
     identity: &DeviceIdentity,
     local_dto: &AnnouncementDto,
     cancel: fm_contracts::Cancel,
+    on_prepared: R,
     mut on_progress: F,
 ) -> Result<(), String>
 where
+    R: FnOnce(String) -> Fut + Send,
+    Fut: std::future::Future<Output = ()> + Send,
     F: FnMut(&str, u64, usize) + Send,
 {
     let addr = peer
@@ -890,6 +897,9 @@ where
     let prep: PrepareUploadResponse =
         serde_json::from_slice(&resp_bytes).map_err(|e| format!("Invalid prepare response: {e}"))?;
 
+    if !cancel.is_cancelled() && prep.filesmate_receipt == Some(true) {
+        on_prepared(prep.session_id.clone()).await;
+    }
     let result = async {
         let mut completed = 0usize;
         for item in items {

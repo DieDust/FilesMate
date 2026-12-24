@@ -236,7 +236,9 @@ impl Browser {
         if !self.show_history || !self.file_history_visible(cx){return result;}
         let notification=self.operation_notification(cx);let t=self.theme.read(cx).clone();
         let design = crate::chrome_ui::metrics(&t);
-        let padding = crate::chrome_ui::popup_padding(&t);
+        // The rail lives in the outside gutter. Reserve the same inset on
+        // both sides and leave a little paint room below the last border.
+        let padding = crate::chrome_ui::popup_padding(&t).max(10.);
         let geometry=popup_geometry::Geometry::new(f32::from(window.viewport_size().width),f32::from(window.viewport_size().height),true,design.control_height,design.gap,padding);
         let panel = self.history_panel.read(cx);
         let (scroll, count, panel_focus, entry) = (panel.popup_scroll(), panel.record_count(), panel.focus_handle(cx), panel.popup_entry_id());
@@ -298,7 +300,7 @@ impl Browser {
                     .child(count.to_string()))
                 .child(div().flex_1()).child(clear).child(close))
             .child(div().relative().w_full().min_w_0().flex_none()
-              .child(div().id("operation-history-scroll").w_full().pr(px(12.)).flex_none().min_h_0().max_h(px(geometry.body_max_height))
+              .child(div().id("operation-history-scroll").w_full().pb(px(3.)).flex_none().min_h_0().max_h(px(geometry.body_max_height))
                 .overflow_y_scroll().track_scroll(&scroll).flex().flex_col().gap(px(8.))
                 .children(self.render_transfer_requests(cx))
                 .child(self.history_panel.clone()))

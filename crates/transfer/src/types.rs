@@ -230,6 +230,9 @@ pub struct RemoteRoot {
     pub id: String,
     pub label: String,
     pub kind: RemoteRootKind,
+    /// Read-only display metadata. Never sent in discovery or used to resolve I/O.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_path: Option<String>,
     #[serde(default)]
     pub total_bytes: Option<u64>,
     #[serde(default)]
@@ -315,6 +318,9 @@ pub struct TransferTaskSnapshot {
     pub protocol: ProtocolKind,
     pub peer_alias: String,
     pub target_label: String,
+    /// Confirmed remote folder. Never open this path on the sender's machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_destination: Option<String>,
     pub destination_dir: Option<PathBuf>,
     pub total_files: usize,
     pub completed_files: usize,

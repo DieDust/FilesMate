@@ -349,12 +349,13 @@ impl TransferHandle {
                         events_tx: thread_events.clone(),
                     });
 
+                    let sessions = Arc::new(RwLock::new(BTreeMap::new()));
                     let ls_ctx = LocalSendServerContext {
                         identity: thread_identity.clone(),
                         config: thread_config.clone(),
                         actual_port: actual_ls_port,
                         fmlink_port: actual_fm_port,
-                        sessions: Arc::new(RwLock::new(BTreeMap::new())),
+                        sessions: sessions.clone(),
                         callbacks: cb.clone(),
                     };
                     let h_ls = localsend::spawn_server(http_listener, ls_ctx);
@@ -374,6 +375,7 @@ impl TransferHandle {
                     };
 
                     let fm_ctx = FmLinkServerContext {
+                        sessions,
                         identity: thread_identity.clone(),
                         config: thread_config.clone(),
                         callbacks: cb.clone(),
@@ -784,6 +786,7 @@ impl TransferHandle {
                     protocol,
                     peer_alias: peer.alias.clone(),
                     target_label: target_label.clone(),
+                    remote_destination: None,
                     destination_dir: None,
                     total_files,
                     completed_files: 0,
@@ -844,7 +847,10 @@ impl TransferHandle {
                                 )
                                 .await;
                             match push_res {
-                                Ok(_) => {
+                                Ok((_, directory)) => {
+                                    if let Some(path) = directory {
+                                        record_remote_directory(&inner.state, &inner.events_tx, &tid, path);
+                                    }
                                     done_files += 1;
                                     update_task_progress(
                                         &inner.state,
@@ -887,6 +893,20 @@ impl TransferHandle {
                     &inner.identity,
                     &local_dto,
                     cancel.clone(),
+                    |session_id| async {
+                        // The session exists only between approval and the last file.
+                        // Missing metadata must never fail or retry the upload.
+                        if !peer.supports_fmlink() { return; }
+                        let Some(addr) = peer.fmlink_socket() else { return; };
+                        let receipt = inner.fmlink_client.call(
+                            addr, Some(peer.fingerprint.clone()), RpcRequest::ReceiveDirectory { session_id },
+                        );
+                        if let Ok(Ok(RpcResponse::ReceiveDirectory { path: Some(path) })) =
+                            tokio::time::timeout(Duration::from_millis(900), receipt).await
+                        {
+                            record_remote_directory(&inner.state, &inner.events_tx, &tid, path);
+                        }
+                    },
                     move |fname, delta, completed| {
                         update_task_progress(&st, &ev, &tid_c, fname, delta, completed);
                     },
@@ -1248,6 +1268,7 @@ impl TransferHandle {
                                 id: "root".into(),
                                 label: ep.label.clone(),
                                 kind: RemoteRootKind::WebDav,
+                                display_path: webdav::display_url(ep, ""),
                                 total_bytes: None,
                                 free_bytes: None,
                             }],
@@ -1264,6 +1285,7 @@ impl TransferHandle {
                                 id: "root".into(),
                                 label: ep.label.clone(),
                                 kind: RemoteRootKind::Sftp,
+                                display_path: Some(sftp::join_sftp_path(ep, "")),
                                 total_bytes: None,
                                 free_bytes: None,
                             }],
@@ -1678,6 +1700,7 @@ impl TransferHandle {
                         protocol,
                         peer_alias,
                         target_label: local_dest_dir.to_string_lossy().into_owned(),
+                        remote_destination: None,
                         destination_dir: Some(local_dest_dir.clone()),
                         total_files: rel_paths.len(),
                         completed_files: 0,
@@ -2047,6 +2070,22 @@ fn register_discovered_peer(
     peer
 }
 
+fn record_remote_directory(
+    state: &Arc<StdRwLock<SharedState>>,
+    events_tx: &async_channel::Sender<TransferEvent>,
+    task_id: &str,
+    path: String,
+) {
+    if path.trim().is_empty() || path.chars().any(char::is_control) { return; }
+    if let Ok(mut state) = state.write()
+        && let Some(task) = state.snapshot.tasks.iter_mut().find(|task| task.id == task_id)
+        && task.direction == TransferDirection::Send && task.remote_destination.as_ref() != Some(&path)
+    {
+        task.remote_destination = Some(path);
+        let _ = events_tx.try_send(TransferEvent::SnapshotChanged);
+    }
+}
+
 fn update_task_progress(
     state: &Arc<StdRwLock<SharedState>>,
     events_tx: &async_channel::Sender<TransferEvent>,
@@ -2176,6 +2215,7 @@ impl LocalSendCallbacks for ServiceCallbacks {
                     protocol,
                     peer_alias: sender_alias,
                     target_label: target_dir.to_string_lossy().into_owned(),
+                    remote_destination: None,
                     destination_dir: Some(target_dir),
                     total_files,
                     completed_files: 0,
@@ -2293,6 +2333,7 @@ impl FmLinkCallbacks for ServiceCallbacks {
                     protocol: ProtocolKind::FilesMateLan,
                     peer_alias: sender_alias,
                     target_label,
+                    remote_destination: None,
                     destination_dir: Some(target_dir),
                     total_files: 1,
                     completed_files: 0,
@@ -2376,6 +2417,7 @@ impl WebDropCb {
             protocol: ProtocolKind::WebDrop,
             peer_alias: "网页扫码设备".into(),
             target_label: destination.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
+            remote_destination: None,
             destination_dir: destination.map(Path::to_path_buf),
             total_files,
             completed_files: if sent { total_files } else { 0 },
