@@ -6718,6 +6718,7 @@ impl Render for Browser {
             let field_width = (measure(&field.read(cx).buffer.text) + 16.).clamp(100., 180.);
             Some((index, position, field.clone(), field_width))
         });
+        let advanced_tabs = self.top_tabs_enabled(cx);
         let mut presentations = self.tabs.iter().enumerate().map(|(index, tab)| {
             let pane_labels = workspace_host::group_labels(tab, cx);
             let mut label = tab.strip_label(cx);
@@ -6725,28 +6726,43 @@ impl Render for Browser {
             let pane_titles = pane_labels.iter().map(|(name, selected)| {
                 let text = ui_elided_label::limit_tab_title(name, title_limit).into_owned();
                 // The same slot fits the caption, its insets and the hover-close button.
-                let width = (measure(&text) + 28.).max(52.);
+                let width = (ui_elided_label::tab_title_width(&text, chrome_ui::TAB_TITLE_SIZE,
+                    Font { weight: FontWeight::SEMIBOLD, ..tab_font.clone() }, rgb(t.text).into(), w)
+                    .ceil() + 26.).max(46.);
                 chrome_ui::PaneTabCaption { text, selected: *selected, width }
             }).collect::<Vec<_>>();
             let width = if let Some((_, position, _, field_width)) = editing.as_ref().filter(|(at, ..)| *at == index) {
                 let siblings = pane_titles.iter().enumerate().filter(|(pane, _)| pane != position)
                     .map(|(_, caption)| caption.width).sum::<f32>();
-                chrome_ui::tab_caption_width(*field_width, show_tab_icons) + 28. + siblings
+                if pane_titles.is_empty() {
+                    chrome_ui::tab_caption_width(*field_width, show_tab_icons) + 28.
+                } else {
+                    chrome_ui::pane_tab_reserve(true, false) + field_width + siblings
+                }
             } else if pane_titles.is_empty() {
                 chrome_ui::tab_caption_width(measure(&display), show_tab_icons)
             } else {
                 label = pane_labels.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" · ");
                 let segments = pane_titles.iter().map(|caption| caption.width).sum::<f32>();
-                let pin = if tab.top_pinned { chrome_ui::ChromeRoles::TAB_CLOSE_SLOT } else { 0. };
-                segments + 26. + chrome_ui::tab_icon_advance(show_tab_icons) + pin + (pane_titles.len().saturating_sub(1) as f32 * 3.)
+                segments + chrome_ui::pane_tab_reserve(false, advanced_tabs && tab.top_pinned)
             };
             (label, display, pane_labels, pane_titles, width)
         }).collect::<Vec<_>>();
         let editor_index = editing.as_ref().map(|(index, ..)| *index);
         let priority = editor_index.or_else(|| (!presentations[self.active].3.is_empty()).then_some(self.active));
         let fitted = tab_plan.fit_with_priority(presentations.iter().map(|(_, _, _, panes, width)| (*width, panes.len())), priority);
-        for ((_, _, _, _, width), fitted_width) in presentations.iter_mut().zip(fitted) {
+        for (index, ((_, _, _, group, width), fitted_width)) in presentations.iter_mut().zip(fitted).enumerate() {
             *width = fitted_width;
+            if group.is_empty() { continue; }
+            let edit = editing.as_ref().filter(|(at, ..)| *at == index);
+            let room = (fitted_width - chrome_ui::pane_tab_reserve(edit.is_some(),
+                advanced_tabs && self.tabs[index].top_pinned)).max(0.);
+            if let Some((_, position, _, field_width)) = edit {
+                group[*position].width = 0.;
+                chrome_ui::fit_pane_captions(&mut group[..], room - field_width.min(room * 0.7));
+            } else {
+                chrome_ui::fit_pane_captions(group, room);
+            }
         }
         let tab_widths = self.tabs.iter().zip(&presentations)
             .map(|(tab, (_, _, _, _, width))| (tab.session.id, *width))
@@ -6784,7 +6800,6 @@ impl Render for Browser {
                 });
             });
         }
-        let advanced_tabs = self.top_tabs_enabled(cx);
         let tab_items = self.tabs.iter().zip(presentations).enumerate().map(|(i, (tab, presentation))| {
                         let is_directory = tab.kind == TabKind::Directory;
                         let target = tab.session.directory.clone();
@@ -6799,10 +6814,11 @@ impl Render for Browser {
                         // with the same allocation also used by the drag preview.
                         let tab_width = chrome_ui::adaptive_tab_input_width(face_width, active);
                         let drive_letter = is_directory.then(|| chrome_ui::drive_identity::root_letter(&target)).flatten();
+                        let show_icon = show_tab_icons && pane_labels.is_empty();
                         let drag_preview = navigation::TabDragPreview {
                             label: if pane_titles.is_empty() { display.clone() } else {
                                 pane_titles.iter().map(|caption| caption.text.as_str()).collect::<Vec<_>>().join(" · ")
-                            }, kind: tab.kind, drive_letter, show_icon: show_tab_icons, active, width: tab_width,
+                            }, kind: tab.kind, drive_letter, show_icon, active, width: tab_width,
                             show_separator: i + 1 != self.active, theme: t.clone(),pick_x:0.,
                             #[cfg(windows)]
                             pick_y: 0.,
@@ -6819,13 +6835,10 @@ impl Render for Browser {
                         } else {
                             tab_divider.clone().with_lift(self.approved_chrome.tab_turn.lift(tab_session, tab_motion_at))
                         };
-                        let icon = show_tab_icons.then(|| if pane_labels.is_empty() {
+                        let icon = show_icon.then(|| {
                             let folder = (is_directory && ui_icons::locations::enabled(&t))
                                 .then(|| known_folder_labels::known_folder(&target)).flatten();
                             navigation::tab_location_slot(tab.kind, drive_letter, folder, &t)
-                        } else {
-                            chrome_ui::Icon::PaneLayout(tab.panes.model.geometry.layout.diagram())
-                                .render(&t, 14., if active { t.accent } else { t.muted }).into_any_element()
                         });
                         let pinned = advanced_tabs && tab.top_pinned;
                         let close = if pinned {

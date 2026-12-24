@@ -264,6 +264,40 @@ struct TabFaceEditor {
     field: AnyElement,
 }
 
+const PANE_TAB_INSET: f32 = 6.;
+const PANE_EDIT_ACTIONS: f32 = 46.; // two 22 DIP buttons with a 2 DIP gap
+
+pub(crate) fn pane_tab_reserve(editing: bool, pinned: bool) -> f32 {
+    let trailing = if editing { PANE_EDIT_ACTIONS }
+        else if pinned { super::ChromeRoles::TAB_CLOSE_SLOT }
+        else { 0. };
+    PANE_TAB_INSET * 2. + trailing
+}
+
+// Distribute a constrained width without making a short name yield space to a long one.
+// There are at most four panes. No allocation or measurement is needed on selection.
+pub(crate) fn fit_pane_captions(group: &mut [PaneTabCaption], available: f32) {
+    let mut budget = available.max(0.);
+    let mut remaining = group.iter().filter(|c| c.width > 0.).count();
+    let mut floor = 0.;
+    while remaining > 0 {
+        let share = budget / remaining as f32;
+        let mut consumed = 0;
+        for caption in group.iter() {
+            if caption.width > floor && caption.width <= share {
+                budget -= caption.width;
+                consumed += 1;
+            }
+        }
+        if consumed == 0 {
+            for caption in group { caption.width = caption.width.min(share); }
+            break;
+        }
+        remaining -= consumed;
+        floor = share;
+    }
+}
+
 fn tab_face(
     label: impl Into<SharedString>, icon: Option<AnyElement>, close: AnyElement,
     active: bool, width: f32, t: &ThemeSnapshot,
@@ -273,29 +307,34 @@ fn tab_face(
     let m = super::metrics(t);
     let width = tab_face_width(width, active);
     let joined = active && divider.is_some();
+    let grouped = !group.is_empty();
     let label: SharedString = label.into();
     let hover_surface=ui_style::surface(t,t.hover);
     let title = if group.is_empty() {
         div().min_w_0().flex_1().child(edit.take().map(|editor| editor.field).unwrap_or_else(||
             crate::ui_elided_label::label(label, TAB_TITLE_SIZE, crate::ui_elided_label::Elide::Tail).into_any_element()))
     } else {
-        div().min_w_0().flex_1().flex().items_center().gap(px(3.))
-            .children(group.iter().enumerate()
-                .map(|(index, caption)| {
+        let emphasis = ui_style::color_math::readable(t.accent, t.panel, 4.5);
+        let rule = ui_style::color_math::mix(t.border, t.muted, 1, 5);
+        div().min_w_0().flex_1().flex().items_center()
+            .children(group.iter().enumerate().map(|(index, caption)| {
+                let base = div().id(("pane-tab-segment", index as u64)).relative().min_w_0()
+                    .w(px(caption.width)).flex().items_center()
+                    .when(index > 0, |d| d.child(
+                        div().absolute().left_0().top(relative(0.20)).h(relative(0.60))
+                            .w(px(1.)).rounded_full().bg(rgb(rule))));
                 if let Some(editor) = edit.take_if(|editor| editor.pane == index) {
-                    return div().id(("pane-tab-segment", index as u64)).min_w_0()
-                        .w(px(editor.width)).max_w(relative(0.7)).flex_shrink_0().child(editor.field);
+                    return base.w(px(editor.width)).max_w(relative(0.7)).flex_shrink_0()
+                        .px(px(4.)).child(editor.field);
                 }
                 let focused = active && caption.selected;
-                let segment = div().id(("pane-tab-segment", index as u64)).min_w_0()
-                    .w(px(caption.width)).flex().items_center()
-                    .h(px(23.)).px(px(4.)).rounded_md()
-                    .text_color(rgb(if focused { t.text } else { t.muted }))
-                    .font_weight(if focused { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                let segment = base.h(px(23.)).px(px(4.))
+                    .text_color(rgb(if focused { emphasis } else { t.muted }))
+                    .font_weight(if focused { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .child(div().flex_1().min_w_0()
                         .when(decorate.is_some(), |label| label.group_hover("pane-segment", |label| label.pr(px(16.))))
                         .child(crate::ui_elided_label::label(caption.text.clone(), TAB_TITLE_SIZE,
-                            crate::ui_elided_label::Elide::Tail)));
+                            crate::ui_elided_label::Elide::Tail).align_center_ink()));
                 match decorate {
                     Some(decorate) => decorate(index, segment),
                     None => segment,
@@ -308,10 +347,11 @@ fn tab_face(
         .h(px(m.tab_height))
         .min_w(px(76.))
         .flex_shrink_0()
-        .pl(px(TAB_LEFT_INSET)).pr(px(TAB_RIGHT_INSET))
+        .pl(px(if grouped { PANE_TAB_INSET } else { TAB_LEFT_INSET }))
+        .pr(px(if grouped { PANE_TAB_INSET } else { TAB_RIGHT_INSET }))
         .flex()
         .items_center()
-        .gap(px(TAB_FACE_GAP))
+        .gap(px(if grouped { 0. } else { TAB_FACE_GAP }))
         .font(tab_caption_font(t))
         .when(active && !t.explorer, |d| d.font_weight(FontWeight::MEDIUM))
         .text_size(px(super::ChromeRoles::TAB))
@@ -325,7 +365,7 @@ fn tab_face(
         .when(!active && show_separator, |d| d.child(
             div().absolute().right(px(0.)).top(relative(0.31)).h(relative(0.38))
                 .w(px(1.3)).rounded_full().bg(rgb(t.border))))
-        .children(icon)
+        .children(icon.filter(|_| !grouped))
         .child(title)
         .child(close)
         .when_some(divider, |d, divider| d.child(canvas(

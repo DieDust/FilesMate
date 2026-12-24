@@ -54,3 +54,28 @@ fn comfortable_tabs_leave_vertical_breathing_room() {
  assert!(m.title_height-m.tab_height>=6.);
  assert!(m.tab_height>=super::super::ChromeRoles::TAB_CLOSE_SLOT+12.);
 }
+
+#[test]
+fn split_groups_reserve_only_insets_and_real_controls() {
+    assert_eq!(pane_tab_reserve(false, false), 12.);
+    assert_eq!(pane_tab_reserve(false, true), 12. + crate::chrome_ui::ChromeRoles::TAB_CLOSE_SLOT);
+    assert_eq!(pane_tab_reserve(true, true), 12. + 22. + 2. + 22.);
+}
+
+#[test]
+fn two_to_four_pane_titles_share_space_without_squashing_short_names() {
+    let fit = |widths: &[f32], room: f32| {
+        let mut parts = widths.iter().map(|&width| PaneTabCaption {
+            text: String::new(), selected: false, width,
+        }).collect::<Vec<_>>();
+        fit_pane_captions(&mut parts, room);
+        parts.into_iter().map(|c| c.width).collect::<Vec<_>>()
+    };
+    assert_eq!(fit(&[50., 56.], 180.), vec![50., 56.]);
+    assert_eq!(fit(&[50., 600.], 160.), vec![50., 110.]);
+    assert_eq!(fit(&[240., 52., 430.], 232.), vec![90., 52., 90.]);
+    assert_eq!(fit(&[80., 120., 46., 200.], 144.), vec![36.; 4]);
+    // An inline editor has its own width. The other three share the remainder.
+    assert_eq!(fit(&[50., 0., 75., 400.], 205.), vec![50., 0., 75., 80.]);
+    assert_eq!(fit(&[55., 0., 300.], 0.), vec![0.; 3]);
+}
