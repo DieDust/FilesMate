@@ -322,7 +322,8 @@ pub(crate) fn segment_handle(tab: &Tab, position: usize, label: String, segment:
         Some(semantic::Route::Button { key: "close-pane-segment", run: close_action }), None, frame,
     );
     let segment = base.relative().group("pane-segment")
-        .child(div().absolute().right(px(3.)).top(px(3.5)).size(px(16.)).child(close))
+        .child(div().absolute().right(px(3.)).top_0().h_full().w(px(16.))
+            .flex().items_center().child(close))
         .on_mouse_down(MouseButton::Middle, cx.listener(move |s, _, _, cx| {
             close_segment(s, group, pane, cx);
             cx.stop_propagation();

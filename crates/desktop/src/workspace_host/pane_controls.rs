@@ -390,7 +390,7 @@ pub(crate) fn sidebar(
     frame: &semantic::Frame,
     cx: &mut Context<Browser>,
 ) -> AnyElement {
-    if s.main_sidebar_retracted(cx) {
+    if s.main_sidebar_retracted(cx) || width < f32::from(fm_settings::sidebar::MIN_WIDTH) {
         return sidebar;
     }
     let session = s.tabs[s.active].session.id;

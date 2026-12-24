@@ -40,10 +40,11 @@ impl Browser {
     }
 
     pub(crate) fn main_sidebar_expanded_width(&self,width:f32,density:chrome::Density,cx:&App)->f32 {
+        // A saved (or in-progress) expanded width should not stretch the icon rail.
+        if !density.sidebar_labels() { return chrome::sidebar_width(width, density); }
         let sidebar=&self.preferences.read(cx).prefs.sidebar;
         let normal=sidebar.width.map(f32::from).unwrap_or_else(|| {
             let base = chrome::sidebar_width(width, density);
-            if !density.sidebar_labels() { return base; }
             // Only grow the automatic rail. A dragged width remains the user's choice.
             let extra = (self.theme.read(cx).details_font_size - 14.).max(0.) * 15.;
             base.max((f32::from(fm_settings::sidebar::MIN_WIDTH) + extra).min(260.))

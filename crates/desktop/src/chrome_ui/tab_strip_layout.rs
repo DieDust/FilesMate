@@ -16,9 +16,11 @@ impl TabStripPlan {
 
     pub fn fit_with_priority(self, captions: impl IntoIterator<Item = (f32, usize)>, priority: Option<usize>) -> Vec<f32> {
         let viewport = self.scroll_width.max(MIN_TAB_WIDTH);
-        let widths = captions.into_iter().enumerate().map(|(index, (natural, panes))| {
+        let mut priority_panes = 0;
+        let mut widths: Vec<_> = captions.into_iter().enumerate().map(|(index, (natural, panes))| {
             let preferred = nonnegative(natural).clamp(MIN_TAB_WIDTH, viewport);
             let compact = if priority == Some(index) {
+                priority_panes = panes;
                 preferred
             } else if panes > 1 {
                 64. + 26. * panes as f32
@@ -26,7 +28,16 @@ impl TabStripPlan {
                 SHORT_TAB_WIDTH
             };
             (preferred.min(compact), preferred)
-        });
+        }).collect();
+        // Keep neighboring tabs reachable when a group contains several long
+        // names. With a very crowded strip, scroll before losing short names.
+        if let Some(index) = priority.filter(|_| priority_panes > 1) {
+            let other_width = widths.iter().enumerate().filter(|(i, _)| *i != index)
+                .map(|(_, (compact, _))| *compact).sum::<f32>();
+            let readable = (100. * priority_panes as f32).max(280.);
+            let room = (viewport - other_width).max(readable);
+            widths[index].0 = widths[index].0.min(room);
+        }
         fit_tab_widths(widths, self.scroll_width)
     }
 }
@@ -124,6 +135,13 @@ mod live_viewport_tests {
      assert!((widths.iter().sum::<f32>() - 520.).abs() < 0.01);
      let narrow = TabStripPlan { scroll_width: 200. };
      assert_eq!(narrow.fit_with_priority([(160., 0), (300., 3)], Some(1)), vec![108., 200.]);
+ }
+ #[test] fn long_group_can_share_a_narrow_strip_with_a_short_neighbor() {
+     for panes in 2..=4 {
+         let plan = TabStripPlan { scroll_width: 660. };
+         assert_eq!(plan.fit_with_priority([(1340., panes), (102., 0)], Some(0)), vec![558., 102.]);
+         assert_eq!(plan.fit_with_priority([(1340., panes)], Some(0)), vec![660.]);
+     }
  }
  #[test] fn active_group_keeps_each_caption_readable_with_nine_tabs() {
      let mut tabs = vec![(150., 0); 8];

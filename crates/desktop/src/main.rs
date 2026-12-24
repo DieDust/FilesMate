@@ -6723,8 +6723,8 @@ impl Render for Browser {
             let pane_labels = workspace_host::group_labels(tab, cx);
             let mut label = tab.strip_label(cx);
             let display = ui_elided_label::limit_tab_title(&label, title_limit).into_owned();
-            let pane_titles = pane_labels.iter().map(|(name, selected)| {
-                let text = ui_elided_label::limit_tab_title(name, title_limit).into_owned();
+            let pane_titles = pane_labels.iter().enumerate().map(|(position, (name, selected))| {
+                let text = ui_elided_label::split_tab_title(name, title_limit, position, pane_labels.len()).into_owned();
                 // The same slot fits the caption, its insets and the hover-close button.
                 let width = (ui_elided_label::tab_title_width(&text, chrome_ui::TAB_TITLE_SIZE,
                     Font { weight: FontWeight::SEMIBOLD, ..tab_font.clone() }, rgb(t.text).into(), w)

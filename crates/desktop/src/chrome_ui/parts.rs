@@ -315,20 +315,19 @@ fn tab_face(
             crate::ui_elided_label::label(label, TAB_TITLE_SIZE, crate::ui_elided_label::Elide::Tail).into_any_element()))
     } else {
         let emphasis = ui_style::color_math::readable(t.accent, t.panel, 4.5);
-        let rule = ui_style::color_math::mix(t.border, t.muted, 1, 5);
-        div().min_w_0().flex_1().flex().items_center()
+        let rule = ui_style::color_math::mix(t.border, t.muted, 1, 8);
+        div().min_w_0().flex_1().h_full().flex().items_center()
             .children(group.iter().enumerate().map(|(index, caption)| {
                 let base = div().id(("pane-tab-segment", index as u64)).relative().min_w_0()
-                    .w(px(caption.width)).flex().items_center()
+                    .w(px(caption.width)).h_full().flex().items_center()
                     .when(index > 0, |d| d.child(
-                        div().absolute().left_0().top(relative(0.20)).h(relative(0.60))
-                            .w(px(1.)).rounded_full().bg(rgb(rule))));
+                        div().absolute().left_0().top_0().h_full().w(px(1.)).bg(rgb(rule))));
                 if let Some(editor) = edit.take_if(|editor| editor.pane == index) {
                     return base.w(px(editor.width)).max_w(relative(0.7)).flex_shrink_0()
                         .px(px(4.)).child(editor.field);
                 }
                 let focused = active && caption.selected;
-                let segment = base.h(px(23.)).px(px(4.))
+                let segment = base.px(px(4.))
                     .text_color(rgb(if focused { emphasis } else { t.muted }))
                     .font_weight(if focused { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .child(div().flex_1().min_w_0()
@@ -361,8 +360,9 @@ fn tab_face(
         .when(active && !joined, |d| d.border_t_1().border_l_1().border_r_1())
         .border_color(rgb(if active && !joined { active_tab_border(t) } else { t.border }))
         .when(active && t.explorer && !joined, |d| d.bg(ui_style::surface(t, t.raised)))
-        .when(!active, |d| d.bg(transparent_black()))
-        .when(!active && show_separator, |d| d.child(
+        .when(!active && !grouped, |d| d.bg(transparent_black()))
+        .when(!active && grouped, |d| d.bg(Hsla::from(rgb(t.text)).opacity(0.055 * t.background_alpha.clamp(0., 1.))))
+        .when(!active && !grouped && show_separator, |d| d.child(
             div().absolute().right(px(0.)).top(relative(0.31)).h(relative(0.38))
                 .w(px(1.3)).rounded_full().bg(rgb(t.border))))
         .children(icon.filter(|_| !grouped))

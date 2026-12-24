@@ -13,9 +13,41 @@ pub(crate) fn limit_tab_title(caption: &str, limit: Option<u8>) -> std::borrow::
     }
 }
 
+/// A split view occupies one top tab. Divide its character limit in visual
+/// order, independently of focus, and preserve the ordinary ellipsis convention.
+pub(crate) fn split_tab_title(name: &str, limit: Option<u8>, index: usize, count: usize) -> std::borrow::Cow<'_, str> {
+    let Some(total) = limit.filter(|&v| v > 0).map(usize::from) else { return name.into() };
+    if count < 2 { return limit_tab_title(name, limit); }
+    let share = total / count + usize::from(index < total % count);
+    // Zero here is an exhausted share, distinct from the automatic setting.
+    if share == 0 && !name.is_empty() { return "…".into(); }
+    limit_tab_title(name, Some(share as u8))
+}
+
 #[cfg(test)]
 mod tab_title_tests {
-    use super::limit_tab_title;
+    use super::{limit_tab_title, split_tab_title};
+
+    #[test]
+    fn a_split_tab_shares_one_limit_in_stable_visual_order() {
+        for count in 2..=4 {
+            for limit in 1..=64 {
+                let original = "設".repeat(70);
+                let lengths: Vec<_> = (0..count).map(|index| {
+                    let text = split_tab_title(&original, Some(limit), index, count);
+                    text.strip_suffix('…').unwrap().chars().count()
+                }).collect();
+                assert_eq!(lengths.iter().sum::<usize>(), usize::from(limit));
+                assert!(lengths.windows(2).all(|pair| pair[0] >= pair[1] && pair[0] - pair[1] <= 1));
+            }
+        }
+        assert_eq!(split_tab_title("资料与图标", Some(10), 0, 3), "资料与图…");
+        assert_eq!(split_tab_title("Library", Some(10), 1, 3), "Lib…");
+        assert_eq!(split_tab_title("短", Some(10), 2, 3), "短");
+        assert_eq!(split_tab_title("Library", Some(1), 1, 2), "…");
+        assert_eq!(split_tab_title("Library", Some(0), 1, 2), "Library");
+        assert_eq!(split_tab_title("Library", None, 3, 4), "Library");
+    }
 
     #[test]
     fn automatic_and_explicit_limits_keep_whole_chinese_characters() {

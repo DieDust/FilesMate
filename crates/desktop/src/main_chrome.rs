@@ -653,8 +653,12 @@ impl Browser {
         }
         let home=self.main_sidebar_link(62000,fm_settings::localization::tr("主页"),chrome::Icon::Home,self.tabs[self.active].kind==TabKind::Home,compact,None,
             None,std::rc::Rc::new(|s,cx|s.open_home_page(cx)),frame,cx);
-        let home = div().w_full().flex().items_center().gap(px(3.))
-            .child(div().flex_1().min_w_0().child(home)).child(toggle).into_any_element();
+        let home = if compact {
+            div().w_full().flex().flex_col().items_center().child(toggle).child(home)
+        } else {
+            div().w_full().flex().items_center().gap(px(3.))
+                .child(div().flex_1().min_w_0().child(home)).child(toggle)
+        }.into_any_element();
         let expanded=self.main_sidebar_expanded_width(viewport_width,density,cx);
         let mut groups=vec![home];
         for group in self.sidebar_group_order(cx) {
