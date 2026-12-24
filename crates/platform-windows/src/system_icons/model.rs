@@ -119,6 +119,18 @@ impl IconKey {
     }
 }
 
+/// Windows sometimes upscales a 16px entry even if a 256px entry is present.
+/// Request the smallest square frame that covers the output, then downsample.
+/// When all frames are smaller, let Windows fit the largest to the output.
+pub(super) fn ico_load_edge(entries: &[u8], edge: u16) -> u16 {
+    entries.chunks_exact(16)
+        .filter(|entry| entry[0] == entry[1])
+        .map(|entry| if entry[0] == 0 { 256 } else { u16::from(entry[0]) })
+        .filter(|size| *size >= edge)
+        .min()
+        .unwrap_or(edge)
+}
+
 /// Straight-alpha BGRA, matching GPUI's image decoder (which unpremultiplies SVGs).
 pub struct Pixels {
     pub edge: u16,

@@ -602,11 +602,19 @@ fn icon_file_frame(file: &super::model::IconFile, edge: u16) -> io::Result<Pixel
         return Err(io::Error::other("Invalid icon directory"));
     }
     let path: Vec<u16> = file.path.as_os_str().encode_wide().chain([0]).collect();
-    let size = i32::from(edge);
-    // Load the best matching BMP or PNG frame for the physical display size.
-    let raw = unsafe { LoadImageW(ptr::null_mut(), path.as_ptr(), IMAGE_ICON, size, size, LR_LOADFROMFILE) };
-    if raw.is_null() { return Err(io::Error::last_os_error()); }
-    icon_pixels(Icon(raw), edge)
+    let mut entries = vec![0; usize::from(frames) * 16];
+    lease.read_exact(&mut entries)?;
+    let preferred = super::model::ico_load_edge(&entries, edge);
+    let load = |size: u16| {
+        let size = i32::from(size);
+        let raw = unsafe { LoadImageW(ptr::null_mut(), path.as_ptr(), IMAGE_ICON, size, size, LR_LOADFROMFILE) };
+        if raw.is_null() { return Err(io::Error::last_os_error()); }
+        icon_pixels(Icon(raw), edge)
+    };
+    match load(preferred) {
+        Err(_) if preferred != edge => load(edge),
+        result => result,
+    }
 }
 
 fn embedded_frame(path: &std::path::Path,edge:u16)->io::Result<Pixels> {

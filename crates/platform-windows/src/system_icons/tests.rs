@@ -28,6 +28,21 @@ fn fixtures_key_by_type_and_physical_size_without_accepting_paths() {
 }
 
 #[test]
+fn ico_prefers_an_exact_or_larger_frame_in_any_order() {
+    let directory = |sizes: &[u8]| sizes.iter().flat_map(|size| {
+        let mut row = [0u8; 16];
+        row[..2].fill(*size);
+        row
+    }).collect::<Vec<_>>();
+    let classic = directory(&[48, 32, 16]);
+    for (edge, expected) in [(16, 16), (24, 32), (32, 32), (40, 48), (96, 96)] {
+        assert_eq!(ico_load_edge(&classic, edge), expected);
+    }
+    assert_eq!(ico_load_edge(&directory(&[16, 0]), 96), 256);
+    assert_eq!(ico_load_edge(&directory(&[0, 16, 128]), 96), 128);
+}
+
+#[test]
 fn ico_is_keyed_by_source_version_and_display_size() {
     let id = fm_contracts::FileId { volume: 3, object: 45 };
     let key = |name: &str, stamp, scale| IconKey::for_icon_file(name.into(), id, stamp, 16., scale);
