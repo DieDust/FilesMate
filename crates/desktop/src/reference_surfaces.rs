@@ -99,45 +99,105 @@ impl Browser {
             }))
     }
 
+    fn reference_drop_preview(
+        &self, surface: Surface, before: Option<u64>, directory_item: bool,
+        value: &dyn std::any::Any, cx: &App,
+    ) -> ReferenceDropPreview {
+        let state = self.preferences.read(cx);
+        if directory_item && (value.is::<FileDrag>() || value.is::<ExternalPaths>()) {
+            return if before.and_then(|id| self.reference_drop_directory(surface, id, cx)).is_some()
+                && self.session_closing.is_none() && !self.collection_busy(cx) {
+                ReferenceDropPreview::Ready
+            } else { ReferenceDropPreview::Rejected };
+        }
+        if let Some(d) = value.downcast_ref::<navigation::PinDrag>() {
+            return if state.sidebar_writable() && self.session_closing.is_none()
+                && fm_settings::bookmarks::reorder_allowed(surface, d.surface, &d.original,
+                    state.prefs.navigation.references(surface), d.id, before)
+            { ReferenceDropPreview::Ready } else { ReferenceDropPreview::Rejected };
+        }
+        if surface == Surface::Bar || !reference_target_open(&state.prefs,surface,before,state.sidebar_writable(),
+            self.session_closing.is_some() || self.collection_busy(cx) || self.pending_operations.len()>=4) {
+            return ReferenceDropPreview::Rejected;
+        }
+        if let Some(d)=value.downcast_ref::<FileDrag>() {
+            return match &d.source {
+                FileDragSource::Collection(reference)=>reference.preview_references(&self.preferences,surface,cx),
+                FileDragSource::Space(_)|FileDragSource::Directory{..}=>reference_incoming_preview(&state.prefs,surface,before,d.count,None),
+            };
+        }
+        if let Some(d)=value.downcast_ref::<ExternalPaths>() {
+            if d.move_transfer().is_some() {return ReferenceDropPreview::Rejected;}
+            return reference_incoming_preview(&state.prefs,surface,before,d.paths().len(),None);
+        }
+        ReferenceDropPreview::Rejected
+    }
+
+    /// Placed above the grid only during compatible drags. The gap and its
+    /// two neighbouring edges are a single hitbox with a single drop route.
+    pub(crate) fn pin_grid_insert_overlay(
+        &self, remaining: &[u64], columns: usize, cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let value = cx.active_drag_value()?;
+        let reordering = value.is::<navigation::PinDrag>();
+        if !reordering && !value.is::<FileDrag>() && !value.is::<ExternalPaths>() {
+            return None;
+        }
+        let t = self.theme.read(cx);
+        let color = if reordering { t.accent } else { t.muted };
+        let half_gap = crate::sidebar::presentation::PIN_GRID_GAP * 0.5;
+        let mut overlay = div().absolute().top_0().bottom_0().left(px(-half_gap)).right(px(-half_gap));
+        let surface = Surface::Sidebar;
+        for slot in crate::navigation_drop::pin_grid_slots(remaining, columns, reordering) {
+            let before = slot.before;
+            let owner = cx.weak_entity();
+            let marker = div().absolute().left(relative(slot.line)).ml(px(-1.25))
+                .top(px(crate::navigation_drop::PIN_ROW_GAP + 2.)).bottom(px(2.))
+                .w(px(2.5)).rounded(px(1.25)).bg(rgb(color));
+            // A declined insertion must never fall through to the folder
+            // behind it and accidentally initiate a filesystem transfer.
+            let zone = div().absolute().top_0().bottom_0()
+                .left(relative(slot.left)).right(relative(slot.right))
+                .block_mouse_except_scroll().opacity(0.)
+                .can_drop(move |value, _, cx| owner.upgrade().is_some_and(|host| {
+                    host.read(cx).reference_drop_preview(surface, before, false, value, cx)
+                        != ReferenceDropPreview::Rejected
+                }))
+                .drag_over::<navigation::PinDrag>(|s, _, _, _| s.opacity(1.))
+                .drag_over::<FileDrag>(|s, _, _, _| s.opacity(1.))
+                .drag_over::<ExternalPaths>(|s, _, _, _| s.opacity(1.))
+                .on_drop(cx.listener(move |host, drag: &navigation::PinDrag, _, cx| {
+                    cx.stop_propagation();
+                    host.functionality.insertion.borrow_mut().commit(1);
+                    host.drop_reference_pin(surface, drag, before, cx);
+                }))
+                .on_drop(cx.listener(move |host, files: &FileDrag, _, cx| {
+                    cx.stop_propagation();
+                    host.functionality.insertion.borrow_mut().commit(1);
+                    host.drop_reference_internal(surface, files, before, cx);
+                }))
+                .on_drop(cx.listener(move |host, paths: &ExternalPaths, _, cx| {
+                    cx.stop_propagation();
+                    host.functionality.insertion.borrow_mut().commit(1);
+                    host.drop_reference_external(surface, paths, before, cx);
+                }))
+                .child(marker);
+            overlay = overlay.child(zone);
+        }
+        Some(overlay)
+    }
+
     fn reference_drop_zone(&self, surface: Surface, before: Option<u64>, item: Option<AnyElement>,
         cx: &mut Context<Self>) -> AnyElement {
         let t=self.theme.read(cx).clone();
         let horizontal = surface == Surface::Bar;
         let grid = surface == Surface::Sidebar && self.preferences.read(cx).prefs.workspace.pinned_grid;
         let directory_item = !horizontal && item.is_some() && before.is_some();
-        let prefs=self.preferences.clone();
-        let owner=cx.entity().downgrade();
-        let valid=move |value:&dyn std::any::Any,cx:&App| {
-            let state=prefs.read(cx);
-            let Some(browser)=owner.upgrade() else {return ReferenceDropPreview::Rejected;};
-            let browser=browser.read(cx);
-            if directory_item && (value.is::<FileDrag>() || value.is::<ExternalPaths>()) {
-                return if before.and_then(|id| browser.reference_drop_directory(surface, id, cx)).is_some()
-                    && browser.session_closing.is_none() && !browser.collection_busy(cx) {
-                    ReferenceDropPreview::Ready
-                } else { ReferenceDropPreview::Rejected };
-            }
-            if let Some(d) = value.downcast_ref::<navigation::PinDrag>() {
-                return if state.sidebar_writable() && browser.session_closing.is_none()
-                    && fm_settings::bookmarks::reorder_allowed(surface, d.surface, &d.original,
-                        state.prefs.navigation.references(surface), d.id, before)
-                { ReferenceDropPreview::Ready } else { ReferenceDropPreview::Rejected };
-            }
-            if horizontal || !reference_target_open(&state.prefs,surface,before,state.sidebar_writable(),
-                browser.session_closing.is_some() || browser.collection_busy(cx) || browser.pending_operations.len()>=4) {
-                return ReferenceDropPreview::Rejected;
-            }
-            if let Some(d)=value.downcast_ref::<FileDrag>() {
-                return match &d.source {
-                    FileDragSource::Collection(reference)=>reference.preview_references(&prefs,surface,cx),
-                    FileDragSource::Space(_)|FileDragSource::Directory{..}=>reference_incoming_preview(&state.prefs,surface,before,d.count,None),
-                };
-            }
-            if let Some(d)=value.downcast_ref::<ExternalPaths>() {
-                if d.move_transfer().is_some() {return ReferenceDropPreview::Rejected;}
-                return reference_incoming_preview(&state.prefs,surface,before,d.paths().len(),None);
-            }
-            ReferenceDropPreview::Rejected
+        let owner = cx.weak_entity();
+        let valid = move |value: &dyn std::any::Any, cx: &App| {
+            owner.upgrade().map_or(ReferenceDropPreview::Rejected, |host| {
+                host.read(cx).reference_drop_preview(surface, before, directory_item, value, cx)
+            })
         };
         let valid:std::rc::Rc<dyn Fn(&dyn std::any::Any,&App)->ReferenceDropPreview>=std::rc::Rc::new(valid);
         let can=valid.clone();let pin=valid.clone();let file=valid.clone();let external=valid.clone();

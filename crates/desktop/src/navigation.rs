@@ -1337,13 +1337,10 @@ impl Browser {
                     for _ in used..columns {
                         grid_row = grid_row.child(div().flex_1().min_w_0());
                     }
-                    // Use the tiles' bottom padding for the final insertion line.
-                    // It must not move the next group or intercept ordinary clicks.
-                    if index + 1 == pins.len() && cx.has_active_drag() {
-                        grid_row = grid_row.relative().child(
-                            div().absolute().left_0().right_0().bottom_0()
-                                .child(self.reference_drop_slot(surface, None, cx)),
-                        );
+                    // Leave widths and click targets unchanged during a drag.
+                    let first = index + 1 - used;
+                    if let Some(overlay) = self.pin_grid_insert_overlay(&order[first..], columns, cx) {
+                        grid_row = grid_row.relative().child(overlay);
                     }
                     list = list.child(grid_row);
                     grid_row = make_row();

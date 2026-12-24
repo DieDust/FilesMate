@@ -220,3 +220,50 @@ fn both_surfaces_reject_invalid_sources_anchors_and_closed_targets() {
     }
 }
 
+#[test]
+fn grid_gap_pins_between_adjacent_tiles_without_changing_the_source() {
+    let original = preferences(&[1, 2, 3, 4, 5, 6]);
+    let ids: Vec<_> = original.navigation.pins.iter().map(|p| p.id).collect();
+    let seam = pin_grid_slots(&ids, 3, false).nth(1).unwrap();
+    assert_eq!(seam.before, Some(ids[1]));
+    let target = ReferenceDropTarget::Sidebar(seam.before);
+    let (next, _) = prepare_reference_drop(&original, target, &[folder(7), folder(8)]).unwrap();
+    let order = |p: &fm_settings::Preferences| p.navigation.pins.iter()
+        .map(|pin| pin.location().unwrap().id.object).collect::<Vec<_>>();
+    assert_eq!(order(&next), [1, 7, 8, 2, 3, 4, 5, 6]);
+    let moved = pin_reorder(&original, &original.navigation.pins, ids[4], seam.before).unwrap();
+    assert_eq!(order(&moved), [1, 5, 2, 3, 4, 6]);
+    assert_eq!(order(&original), [1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn grid_boundaries_follow_row_wrap_and_include_unfilled_cells() {
+    let order = [12, 42, 9, 71, 27];
+    let first = pin_grid_slots(&order, 3, false).last().unwrap();
+    let next = pin_grid_slots(&order[3..], 3, false).next().unwrap();
+    assert_eq!(first.before, Some(71));
+    assert_eq!(next.before, first.before);
+    let tail = pin_grid_slots(&order[3..], 3, false).last().unwrap();
+    assert!(tail.before.is_none() && tail.right == 0.);
+    let line = tail.left + tail.line * (1. - tail.left - tail.right);
+    assert!((line - 2. / 3.).abs() < 0.001);
+    for columns in 1..=5 {
+        let row = &order[..columns];
+        for reordering in [true, false] {
+            let slots = pin_grid_slots(row, columns, reordering).collect::<Vec<_>>();
+            assert_eq!(slots.len(), columns + 1);
+            for i in 0..columns {
+                let (before, after) = (slots[i], slots[i + 1]);
+                let center = (i as f32 + 0.5) / columns as f32;
+                if reordering {
+                    assert!((1. - before.right - center).abs() < 0.001);
+                    assert!((after.left - center).abs() < 0.001);
+                } else {
+                    assert!(1. - before.right < center && center < after.left);
+                }
+                assert_eq!(before.before, Some(row[i]));
+            }
+            assert_eq!(slots.last().unwrap().before, None);
+        }
+    }
+}

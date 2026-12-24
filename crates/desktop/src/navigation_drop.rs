@@ -163,6 +163,39 @@ pub(crate) fn drop_reply_current(pending:Option<u64>,drop_pending:bool,request:u
 }
 // Layout spacing and motion must share the actual sidebar item's row metrics.
 pub(crate) const PIN_ROW_GAP: f32 = 7.;
+
+/// Fractions of one row, including half a gap beyond each outermost tile.
+/// The end of a full row and the start of the next share a stable pin ID.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PinGridSlot {
+    pub before: Option<u64>,
+    pub left: f32,
+    pub right: f32,
+    pub line: f32,
+}
+
+pub(crate) fn pin_grid_slots(
+    remaining: &[u64], columns: usize, reordering: bool,
+) -> impl Iterator<Item = PinGridSlot> + '_ {
+    let columns = columns.max(1);
+    let used = remaining.len().min(columns);
+    // A pin never drops *into* another pin. Files keep the middle half of
+    // each tile as a normal directory destination.
+    let reach = if reordering { 0.5 } else { 0.25 };
+    let tracks = columns as f32;
+    (0..=used).map(move |index| {
+        let at = index as f32;
+        let start = (at - reach).max(0.);
+        // Blank cells in a short last row are all a single append target.
+        let end = if index == used { tracks } else { at + reach };
+        PinGridSlot {
+            before: remaining.get(index).copied(),
+            left: start / tracks,
+            right: (tracks - end) / tracks,
+            line: (at - start) / (end - start),
+        }
+    })
+}
 pub(crate) fn pin_row_pitch(t:&ThemeSnapshot)->f32 {
     crate::sidebar::presentation::metrics(t).row+PIN_ROW_GAP
 }
