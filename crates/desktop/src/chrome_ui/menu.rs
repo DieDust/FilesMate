@@ -70,6 +70,10 @@ pub struct MenuView {
     pub anchor: Point<Pixels>,
     pub opener_bounds:Option<Bounds<Pixels>>,
     pub center_anchor:bool,
+    /// Align a dropdown to the measured trigger's right edge and keep the trigger clear.
+    pub(crate) end_dropdown: bool,
+    /// Independent toggles use the trailing check for state, leaving row fill for navigation.
+    pub(crate) checkmarks_only: bool,
     /// Size plain commands to their content and align the popup to the end of its trigger.
     pub(crate) pdf_overflow:bool,
     /// Search's filter fields and their selectable values have persistent card outlines.
@@ -200,6 +204,8 @@ impl MenuView {
             anchor,
             opener_bounds:None,
             center_anchor:false,
+            end_dropdown: false,
+            checkmarks_only: false,
             pdf_overflow:false,
             search_filter_cards:false,
             stable_root_position:false,
@@ -931,14 +937,17 @@ impl MenuView {
                     let mut heading = item.clone(); heading.id = 79000 + (panel_index * 1024 + index) as u64;
                     return self.decorate(row, &heading, show_tooltips, cx);
                 }
-                let selected = item.selected
-                    || (((self.heading.is_none() && !self.pointer_tracking) || self.navigation_active) && self.navigation.quick_cursor.is_none()
-                        && ((self.navigation.branch == path
-                            && self.navigation.cursor == Some(index))
-                            || (self.navigation.branch.starts_with(&path)
-                                && self.navigation.branch.get(path.len()) == Some(&index))));
-                let selected=selected || (self.navigation.branch.starts_with(&path)
-                    && self.navigation.branch.get(path.len())==Some(&index));
+                let marked = item.selected && !self.checkmarks_only;
+                let show_cursor = self.navigation_active || if self.checkmarks_only {
+                    self.focused_item == Some(item.id)
+                } else {
+                    self.heading.is_none() && !self.pointer_tracking
+                };
+                let selected = marked
+                    || (show_cursor && self.navigation.quick_cursor.is_none()
+                        && self.navigation.branch == path && self.navigation.cursor == Some(index))
+                    || (self.navigation.branch.starts_with(&path)
+                        && self.navigation.branch.get(path.len()) == Some(&index));
                 let animated=item.enabled&&radio_groups.iter().any(|(members,_)|members.contains(&item.id));
                 let mut row_path = path.clone();
                 row_path.push(index);
@@ -992,17 +1001,12 @@ impl MenuView {
                         .when(!animated && !selected, |d| d.bg(ui_style::surface(t, t.raised))))
                     .when(field_label.is_some()&&!filter_field&&!selected,|d|d.bg(ui_style::role_surface(t,ui_style::SurfaceRole::SettingsControl)))
                     .when(
-                        if card.is_some() {
-                            item.selected && !animated
+                        (marked && !animated) || (card.is_none() && selected && !marked),
+                        |d| d.bg(ui_style::role_surface(t, if marked {
+                            ui_style::SurfaceRole::FileSelected
                         } else {
-                            (item.selected && !animated) || (selected && !item.selected)
-                        },
-                        |d| {
-                            d.bg(ui_style::role_surface(
-                                t,
-                                if item.selected{ui_style::SurfaceRole::FileSelected}else{ui_style::SurfaceRole::ControlHover},
-                            ))
-                        },
+                            ui_style::SurfaceRole::ControlHover
+                        })),
                     )
                     .when(card.is_some(), |d| {
                         d.border_1()
@@ -1307,12 +1311,21 @@ impl Render for MenuView {
         }
         let (width,height)=self.panel_size(&self.model.items,true,window);
         let desired=(width+delta,height+delta+heading);
-        let root = place_menu_inset(
-            (if self.pdf_overflow {self.opener_bounds.map_or(f32::from(self.anchor.x),|b|f32::from(b.right())-desired.0)} else {f32::from(self.anchor.x)-if self.center_anchor {desired.0/2.}else{0.}},self.anchor.y.into()),
-            desired,
-            viewport,
-            8.,
-        );
+        let root = if let Some(trigger) = self.opener_bounds.filter(|_| self.end_dropdown) {
+            super::layout::place_end_dropdown(
+                trigger.right().into(), trigger.top().into(), trigger.bottom().into(), desired, viewport,
+            )
+        } else {
+            let x = f32::from(self.anchor.x);
+            let left = if self.pdf_overflow {
+                self.opener_bounds.map_or(x, |b| f32::from(b.right()) - desired.0)
+            } else if self.center_anchor {
+                x - desired.0 / 2.
+            } else {
+                x
+            };
+            place_menu_inset((left, self.anchor.y.into()), desired, viewport, 8.)
+        };
         let root = if self.stable_root_position {
             let placed = match self.stable_root {
                 Some((anchor, previous_viewport, initial))

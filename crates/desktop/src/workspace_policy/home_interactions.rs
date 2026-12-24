@@ -3,6 +3,20 @@ use super::*;
 use fm_settings::workspace_policy::WorkspaceCommand;
 pub(super) const HOME_ACTION_BASE: u64 = (1 << 43) + 62500;
 
+const HOME_MENU: &str = "home-components";
+
+fn component_icon(component: Component) -> ui_catalog::Glyph {
+    use ui_catalog::Glyph;
+    match component {
+        Component::QuickAccess => Glyph::Pin,
+        Component::Drives => Glyph::Drive,
+        Component::RecentUsed => Glyph::Clock,
+        Component::RecentClosed => Glyph::Undo,
+        Component::Bookmarks => Glyph::Bookmark,
+        Component::FrequentFolders => Glyph::Folder,
+    }
+}
+
 impl Browser {
     pub(crate) fn set_home_component(&mut self, component: Component, visible: bool, cx: &mut Context<Self>) {
         if !self.preferences.read(cx).sidebar_writable() { return; }
@@ -51,15 +65,23 @@ impl Browser {
             fm_settings::localization::placeholder(label), Some(semantic::Route::Button {key: "home-action", run}), Some(focus), frame)
             .when(recent_segment, |control| control.selected(selected).checked(selected))
             .disabled(!enabled).into_any_element();
-        if node==HOME_ACTION_BASE+12 {
-            let weak=cx.entity().downgrade();
-            div().relative().flex_none().flex().items_center().child(control).child(canvas(move|bounds,_,cx|{
-                let weak=weak.clone();cx.defer(move|cx|{let _=weak.update(cx,|s,_|{
-                    s.approved_chrome.anchors.insert("bookmark-menu",bounds.bottom_left());
-                    s.approved_chrome.trigger_bounds.insert("bookmark-menu",bounds);
-                });});
-            },|_,_,_,_|{}).absolute().top_0().left_0().size_full()).into_any_element()
-        } else {control}
+        let key = match node {
+            HOME_ACTION_BASE => HOME_MENU,
+            id if id == HOME_ACTION_BASE + 12 => "bookmark-menu",
+            _ => return control,
+        };
+        let weak = cx.entity().downgrade();
+        let measured_popup = self.current_chrome_menu().map(|popup| popup.entity_id());
+        div().relative().flex_none().flex().items_center().child(control)
+            .child(canvas(move |bounds, _, cx| {
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |s, cx| {
+                        s.update_main_popup_trigger(key, bounds, bounds.bottom_left(), measured_popup, cx);
+                    });
+                });
+            }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+            .into_any_element()
     }
     pub(super) fn render_home_header(&self, owner: u64, generation: u64,
         frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
@@ -78,13 +100,16 @@ impl Browser {
         if !self.home_current(owner, generation) { return; }
         use crate::chrome_ui::model::{Item, Model};
         use std::collections::BTreeMap;
-        let writable = self.preferences.read(cx).sidebar_writable();
-        let prefs = self.preferences.read(cx).prefs.workspace.home.clone();
+        let preferences = self.preferences.read(cx);
+        let writable = preferences.sidebar_writable();
+        let prefs = &preferences.prefs.workspace.home;
         let mut items = vec![Item::heading(fm_settings::localization::tr("显示主页组件"))];
+        let mut icons = BTreeMap::new();
         let mut commands = BTreeMap::<u64, semantic::Command>::new();
         for (index, component) in home_components() {
             let id = HOME_ACTION_BASE + 50 + index as u64;
             let visible = prefs.visible(component);
+            icons.insert(id, component_icon(component).into());
             items.push(Item::command(id, fm_settings::localization::tr(component.label())).selected(visible).enabled(writable));
             commands.insert(id, std::rc::Rc::new(move |s, cx| {
                 if s.home_current(owner, generation) && s.preferences.read(cx).prefs.workspace.home.visible(component) == visible {
@@ -92,8 +117,26 @@ impl Browser {
                 }
             }));
         }
-        // Use the approved popup's viewport fitting, scrolling, edge padding and focus restoration.
-        self.open_chrome_menu(Model::plain(items), BTreeMap::new(), commands,
-            point(w.viewport_size().width - px(280.), px(crate::chrome_ui::metrics(self.theme.read(cx)).title_height + 64.)), w, cx);
+        let anchor = self.main_menu_anchor(HOME_MENU, cx);
+        self.open_chrome_menu(Model::plain(items), icons, commands, anchor, w, cx);
+        self.approved_chrome.current_main = Some(HOME_MENU);
+        if let Some(popup) = self.current_chrome_menu() {
+            popup.update(cx, |menu, _| {
+                self.bind_main_menu_trigger(HOME_MENU, menu);
+                menu.end_dropdown = true;
+                menu.checkmarks_only = true;
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn home_components_have_distinct_menu_icons() {
+    let mut paths = std::collections::BTreeSet::new();
+    for component in Component::ALL {
+        let path = component_icon(component).path();
+        assert!(paths.insert(path), "duplicate Home icon for {component:?}");
+        assert!(ui_catalog::Glyph::asset(path).is_some(), "{path}");
     }
 }

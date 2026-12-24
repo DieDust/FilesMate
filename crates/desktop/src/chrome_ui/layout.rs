@@ -47,6 +47,22 @@ pub fn place_menu_inset(
     rect
 }
 
+/// Align to the trigger even when translation or zoom changes the menu width.
+/// Scroll on the roomier side when neither side can take the complete list.
+pub(super) fn place_end_dropdown(
+    right: f32, top: f32, bottom: f32, desired: (f32, f32), viewport: (f32, f32),
+) -> Rect {
+    const MARGIN: f32 = 8.;
+    const GAP: f32 = 4.;
+    let below = viewport.1 - MARGIN - bottom - GAP;
+    let above = top - GAP - MARGIN;
+    let flip = desired.1 > below && above > below;
+    let room = if flip { above } else { below };
+    let height = desired.1.min(room.max(1.));
+    let y = if flip { top - GAP - height } else { bottom + GAP };
+    place_menu_inset((right - desired.0, y), (desired.0, height), viewport, MARGIN)
+}
+
 /// A natural second-level popup sits 4 DIP beside its owning row. The menu keeps
 /// the branch open while the pointer crosses this gap.
 /// Prefer the right side, then the left, then clamp the side with more free room.
@@ -142,6 +158,19 @@ mod tests {
         assert_eq!(capacity_fraction(0, 0), None);
         assert_eq!(capacity_fraction(500, 100), Some(1.));
         assert_eq!(capacity_fraction(25, 100), Some(0.25));
+    }
+    #[test]
+    fn end_dropdown_follows_the_button_and_keeps_it_clear() {
+        for width in [154., 208., 260.5] {
+            let r = place_end_dropdown(620.5, 114., 146., (width, 224.), (960., 540.));
+            assert_eq!((r.x + r.width, r.y, r.height), (620.5, 150., 224.));
+        }
+        let short = place_end_dropdown(420., 120., 152., (180., 224.), (480., 300.));
+        assert_eq!((short.y, short.height), (156., 136.));
+        let above = place_end_dropdown(300., 380., 412., (220., 224.), (400., 440.));
+        assert_eq!((above.x, above.y + above.height), (80., 376.));
+        let narrow = place_end_dropdown(104., 20., 52., (260., 224.), (175., 380.));
+        assert_eq!((narrow.x, narrow.width), (8., 159.));
     }
     #[test]
     fn popup_margin_preserves_nonoverflowing_cursor_position() {
