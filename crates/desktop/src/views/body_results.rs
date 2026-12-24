@@ -244,7 +244,7 @@ impl Browser {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(move|s,e:&KeyDownEvent,_,cx|{if matches!(e.keystroke.key.as_str(),"enter"|"space"){keyboard(s,cx);cx.stop_propagation();}}))
                 .on_click(cx.listener(move|s,_,_,cx|{action(s,cx);cx.stop_propagation();}));
-            actions=actions.child(semantic::element(el,aid,node,fm_platform_windows::accessibility::Role::Button,label,
+            actions=actions.child(semantic::element(el,aid,node,fm_platform_windows::accessibility::Role::Button,fm_settings::localization::tr(label),
                 Some(semantic::Route::Button{key:"body-result-action",run}),Some(control),frame));
         }
         let regular=presentation::row_frame(base,layout).w_full().child(regular);

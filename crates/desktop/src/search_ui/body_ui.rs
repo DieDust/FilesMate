@@ -568,7 +568,7 @@ impl ContentView {
         let label = fm_settings::localization::tr(query_label(self.is_indexed(), self.mode));
         let description = match &self.scope {
             Scope::Folder { root, .. } => Some(root.display().to_string()),
-            Scope::Indexed { .. } => None,
+            Scope::Indexed { .. } => Some(fm_settings::localization::tr("索引位置").to_owned()),
         };
         let input=semantic::element(query.clone(),54102,54100,fm_platform_windows::accessibility::Role::TextInput,
             label,Some(semantic::Route::InputEntity(query.clone())),
@@ -594,7 +594,25 @@ fn query_label(indexed: bool, mode: Mode) -> &'static str {
     match (indexed, mode) {
         (true, Mode::Text) => "搜索已索引磁盘的正文",
         (false, Mode::Text) => "在所选目录中搜索正文",
-        (true, _) => "搜索已索引磁盘的文件名或正文",
-        (false, _) => "在所选目录中搜索文件名或正文",
+        // The input description supplies the scope separately from the search mode.
+        (_, _) => "搜索文件名与正文",
+    }
+}
+
+#[cfg(test)]
+mod query_label_tests {
+    use super::{Mode, query_label};
+    use fm_settings::localization::{Language, lookup};
+
+    #[test]
+    fn search_query_labels_have_translations_in_every_locale() {
+        for language in Language::ALL {
+            for indexed in [false, true] {
+                for mode in [Mode::Text, Mode::Both] {
+                    let key = query_label(indexed, mode);
+                    assert!(lookup(language, key).is_some_and(|s| !s.is_empty()), "{language:?} {key}");
+                }
+            }
+        }
     }
 }
