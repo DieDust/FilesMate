@@ -42,7 +42,7 @@ pub(crate) mod markdown_view;
 #[path = "preview_ui/pdf_reader_host.rs"] pub(crate) mod pdf_reader_host;
 #[path = "preview_ui/pdf_text_host.rs"] pub(crate) mod pdf_text_host;
 #[path = "preview_ui/pdf_text_controls.rs"] pub(crate) mod pdf_text_controls;
-#[path = "preview_ui/window_placement.rs"] mod window_placement;
+#[path = "preview_ui/window_placement.rs"] pub(crate) mod window_placement;
 #[path = "preview_ui/native_visibility_trace.rs"] mod native_visibility_trace;
 #[path = "preview_ui/content_layout.rs"] mod content_layout;
 #[path = "preview_ui/common_header.rs"] pub(crate) mod common_header;

@@ -5,6 +5,7 @@
 //!    and drag-and-drop instant copy sending.
 //! 2. Compact "扫码" tab: Mobile browser QR Web Drop with live in-place file updates (URL/QR never changes when adding files).
 
+mod placement;
 mod staging;
 use super::{device_glyph, endpoint::Endpoint, l10n, shared_transfer_handle};
 use staging::append_unique;
@@ -201,6 +202,7 @@ pub(crate) fn open_or_focus_hub(
         && let Some(existing) = *guard
     {
         let updated = existing.update(cx, |view, window, cx| {
+            view.owner = owner.clone();
             if initial_tab == HubTab::QrDrop {
                 view.open_qr_selection(initial_paths.clone(), cx);
             }
@@ -209,6 +211,14 @@ pub(crate) fn open_or_focus_hub(
                 view.stage_for_review(initial_paths.clone(), cx);
             }
             window.activate_window();
+            // GPUI queues resize on Windows. Position once it has applied the tab's size.
+            let owner = owner.clone();
+            window.on_next_frame(move |window, cx| {
+                if let Some(browser) = owner.upgrade() {
+                    let hwnd = crate::host_search::native_window_handle(window);
+                    let _ = placement::position(hwnd, browser.read(cx).native_handle, false);
+                }
+            });
             cx.notify();
         });
         if updated.is_ok() {
@@ -222,12 +232,26 @@ pub(crate) fn open_or_focus_hub(
     } else {
         HUB_SEND_HEIGHT
     };
+    let (owner_hwnd, owner_window) = owner
+        .upgrade()
+        .map(|browser| {
+            let browser = browser.read(cx);
+            (browser.native_handle, browser.session_window)
+        })
+        .unwrap_or_default();
+    let display = owner_window.and_then(|handle| {
+        handle
+            .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
+            .ok()
+            .flatten()
+    });
     let handle_res = cx.open_window(
         WindowOptions {
             #[cfg(windows)]
             clip_composition_corners: true,
+            display_id: display,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
+                display,
                 size(px(HUB_WIDTH), px(initial_height)),
                 cx,
             ))),
@@ -236,8 +260,8 @@ pub(crate) fn open_or_focus_hub(
                 appears_transparent: true,
                 ..Default::default()
             }),
-            show: true,
-            focus: true,
+            show: false,
+            focus: false,
             is_minimizable: true,
             window_min_size: Some(size(px(372.), px(340.))),
             ..Default::default()
@@ -258,10 +282,18 @@ pub(crate) fn open_or_focus_hub(
         },
     );
 
-    if let Ok(handle) = handle_res
-        && let Ok(mut guard) = lock.lock()
-    {
-        *guard = Some(handle);
+    if let Ok(handle) = handle_res {
+        let _ = handle.update(cx, |view, window, _| {
+            let hwnd = crate::host_search::native_window_handle(window);
+            if placement::position(hwnd, owner_hwnd, true).is_none() {
+                fm_platform_windows::show_without_activation(hwnd);
+            }
+            window.activate_window();
+            window.focus(&view.focus);
+        });
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(handle);
+        }
     }
 }
 
@@ -1708,7 +1740,7 @@ fn header_icon_button(
     };
     div()
         .id(id)
-        .size(px(26.))
+        .size(px(if danger { 32. } else { 26. }))
         .flex_none()
         .rounded(px((radii.control - 1.5).max(4.)))
         .flex()
@@ -1773,12 +1805,13 @@ impl Render for TransferHubView {
             }
         };
 
+        let compact = window.viewport_size().width < px(390.);
         let seg_pill = |id: &'static str, kind: HubTab, label: &'static str, cx: &mut Context<Self>| {
             let active = self.tab == kind;
             div()
                 .id(id)
                 .h(px(22.))
-                .px(px(11.))
+                .px(px(if compact { 6. } else { 11. }))
                 .rounded_full()
                 .cursor_pointer()
                 .flex()
@@ -1808,24 +1841,29 @@ impl Render for TransferHubView {
         };
 
         let t_tip = t.clone();
+        // Keep native caption hit testing outside all buttons, including the QR tab.
+        let drag_space = || {
+            div().flex_1().h_full().window_control_area(WindowControlArea::Drag)
+        };
         let header = div()
             .w_full()
             .h(px(42.))
             .flex_none()
-            .px(px(12.))
+            .px(px(if compact { 6. } else { 12. }))
             .rounded_t(px(frame_radius))
             .bg(ui_style::surface(&t, common_header::chrome_color(&t)))
             .border_b_1()
             .border_color(divider_rgba)
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .window_control_area(WindowControlArea::Drag)
+            .gap(px(3.))
             // Left: Minimal title + live status dot (hover shows local IP:port)
             .child(
                 div()
                     .id("hub-title-identity")
+                    .h_full()
+                    .flex_none()
+                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
                     .gap(px(7.))
@@ -1842,14 +1880,15 @@ impl Render for TransferHubView {
                             .rounded_full()
                             .bg(rgb(status_dot_color)),
                     )
-                    .child(
+                    .when(!compact, |d| d.child(
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(t.text))
                             .child(l10n("快传", "快傳", "Transfer", "転送")),
-                    ),
+                    )),
             )
+            .child(drag_space())
             // Center: Sleek Quick-Preview 2-tab pill switcher ("快传" | "扫码")
             .child(
                 common_header::segmented_track(&t)
@@ -1857,9 +1896,11 @@ impl Render for TransferHubView {
                     .child(seg_pill("hub-tab-send", HubTab::Send, l10n("快传", "快傳", "Devices", "デバイス"), cx))
                     .child(seg_pill("hub-tab-qr", HubTab::QrDrop, l10n("扫码", "掃碼", "QR", "QR"), cx)),
             )
+            .child(drag_space())
             // Right: Quick-Preview icon-only controls with hover tooltips
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(2.))
@@ -1947,14 +1988,17 @@ impl Render for TransferHubView {
                     .child(
                         header_icon_button(
                             "hub-btn-close",
-                            ui_style::glyph(Glyph::Close, 11.5, t.muted).into_any_element(),
+                            ui_style::glyph(Glyph::Close, 13., t.muted).into_any_element(),
                             l10n("关闭", "關閉", "Close", "閉じる"),
                             false,
                             true,
                             &t,
                             radii,
                         )
-                        .on_click(|_, window, _| window.remove_window()),
+                        .on_click(|_, window, cx| {
+                            cx.stop_propagation();
+                            window.remove_window();
+                        }),
                     ),
             );
 
