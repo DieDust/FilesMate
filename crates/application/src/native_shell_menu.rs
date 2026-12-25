@@ -187,7 +187,7 @@ impl Controller {
             .as_ref()
             .is_some_and(|session| !session.is_stopped())
         {
-            return Err("Previous menu cleanup is still pending".into());
+            return Err(shell_menu::CLEANUP_PENDING.into());
         }
         let token = NEXT_TOKEN
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))

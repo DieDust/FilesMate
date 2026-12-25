@@ -47,6 +47,31 @@ const EXTENSION_WAIT: Duration = Duration::from_secs(6);
 const FULL_MENU_WAIT: Duration = Duration::from_secs(10);
 const NATIVE_ITEM_LIMIT: usize = 64;
 
+const MENU_CLOSING: &str = "上一个系统菜单正在关闭，请稍后重开";
+
+fn menu_is_closing(error: &str) -> bool {
+    matches!(error, shell_menu::CLEANUP_PENDING | shell_menu::MENU_BUSY)
+}
+
+// Keep diagnostics in the trace. Raw helper errors are not translated menu text.
+fn full_menu_failure_key(error: &str) -> &'static str {
+    if menu_is_closing(error) {
+        MENU_CLOSING
+    } else if error.contains("Reparse") || error.contains("重解析") || error.contains("链接") {
+        "无法打开 Windows 完整菜单（目标位于链接目录）"
+    } else if error.contains("Mixed-parent") {
+        "无法打开 Windows 完整菜单（跨目录多选不支持）"
+    } else if error.contains("timeout") || error.contains("timed out") || error.contains("超时")
+        || error == fm_settings::localization::tr("context.reason.windows_timeout")
+    {
+        "无法打开 Windows 完整菜单（系统响应超时）"
+    } else if error.contains("Access") || error.contains("拒绝访问") || error.contains("os error 5") {
+        "无法打开 Windows 完整菜单（权限受限）"
+    } else {
+        "context.compact.full_menu_failed"
+    }
+}
+
 /// Fill user groups and commands discovered after shell enumeration. The
 /// renderer always prefers a real extension icon over this fallback.
 fn fill_dynamic_icons(model: &Model, icons: &mut BTreeMap<u64, chrome_ui::Icon>) {
@@ -604,7 +629,7 @@ impl Browser {
         let owner = cx.weak_entity();
         self.operations.update(cx, |hub, cx| {
             if !hub.shell.controller.is_stopped() || hub.shell.reservation.is_some() {
-                return Err(fm_settings::localization::tr("上一个系统菜单正在关闭，请稍后重开").into());
+                return Err(shell_menu::CLEANUP_PENDING.into());
             }
             hub.shell = Hub::default();
             let wake = hub.runtime.wake_handle();
@@ -1195,7 +1220,8 @@ impl Browser {
             && self.file_context_selection_matches(cx));
         if restore_compact && (captured.is_none() || self.file_context.location_menu.is_some()) {
             self.close_file_context(cx);
-            self.operation_error(error, cx);
+            let message = if menu_is_closing(&error) { fm_settings::localization::tr(MENU_CLOSING).into() } else { error };
+            self.operation_error(message, cx);
             return;
         }
         self.file_context.full_menu = None;
@@ -1719,7 +1745,11 @@ impl Browser {
             }
             if row.spec.command==MenuCommand::MoreOptions && reason.is_some() {
                 if let Some(error)=&shell_failure {
-                    reason=Some(fm_settings::localization::format("context.reason.windows_denied",&[("reason",error.clone())]));
+                    reason=Some(if menu_is_closing(error) {
+                        fm_settings::localization::tr(MENU_CLOSING).into()
+                    } else {
+                        fm_settings::localization::format("context.reason.windows_denied",&[("reason",error.clone())])
+                    });
                 }
             }
             let label = if row.spec.command == MenuCommand::Rename && current.selected > 1 {
@@ -1786,10 +1816,12 @@ impl Browser {
             .map(|(index, entry)| (7_970_000 + index as u64, format!("shell:{}", entry.label))).collect())
             .unwrap_or_default();
         let registered_verbs = shell_snapshot.as_ref().map(|snapshot| &snapshot.registered_verbs);
-        let failure = shell_failure.as_ref().map(|_| fm_settings::localization::tr(
-            extension_policy::failure_label(&self.file_context.files,
-                self.file_context.extension_timed_out,
-                had_inventory)
+        let failure = shell_failure.as_ref().map(|error| fm_settings::localization::tr(
+            if menu_is_closing(error) { MENU_CLOSING } else {
+                extension_policy::failure_label(&self.file_context.files,
+                    self.file_context.extension_timed_out,
+                    had_inventory)
+            }
         ));
         self.file_context.pinned.settled = !extensions_pending;
         self.file_context.pinned.project(&mut shell_rows, &mut native_keys, registered_verbs);
@@ -1881,26 +1913,8 @@ impl Browser {
         let mut view_model = customization::apply_layout(captured_model, layout, current.selected > 1,
             &native_keys, Some(&prefs.prefs), extensions_pending.then_some(&status));
         if self.file_context.full_menu_failed && let Some(last) = view_model.items.len().checked_sub(1) {
-            let reason_heading = match self.file_context.native_error.as_deref() {
-                Some(err) if err.contains("Reparse") || err.contains("重解析") || err.contains("链接") => {
-                    fm_settings::localization::tr("无法打开 Windows 完整菜单（目标位于链接目录）").to_string()
-                }
-                Some(err) if err.contains("Mixed-parent") => {
-                    fm_settings::localization::tr("无法打开 Windows 完整菜单（跨目录多选不支持）").to_string()
-                }
-                Some(err) if err.contains("timeout") || err.contains("timed out") || err.contains("超时") => {
-                    fm_settings::localization::tr("无法打开 Windows 完整菜单（系统响应超时）").to_string()
-                }
-                Some(err) if err.contains("Access") || err.contains("拒绝访问") || err.contains("os error 5") => {
-                    fm_settings::localization::tr("无法打开 Windows 完整菜单（权限受限）").to_string()
-                }
-                Some(err) if !err.trim().is_empty() => {
-                    let short: String = err.trim().chars().take(28).collect();
-                    format!("{}（{short}）", fm_settings::localization::tr("context.compact.full_menu_failed"))
-                }
-                _ => fm_settings::localization::tr("context.compact.full_menu_failed").to_string(),
-            };
-            view_model.items.insert(last, Item::heading(reason_heading));
+            let key = full_menu_failure_key(self.file_context.native_error.as_deref().unwrap_or_default());
+            view_model.items.insert(last, Item::heading(fm_settings::localization::tr(key)));
         }
         let mut icons = BTreeMap::from([
             (SEARCH_MENU_ID, Glyph::Search.into()),
@@ -2206,6 +2220,20 @@ impl Browser {
 #[cfg(test)]
 mod context_selection_tests {
     use super::*;
+
+    #[test]
+    fn full_menu_failure_headings_do_not_expose_helper_diagnostics() {
+        for message in [shell_menu::CLEANUP_PENDING, shell_menu::MENU_BUSY] {
+            assert_eq!(full_menu_failure_key(message), MENU_CLOSING);
+        }
+        for message in ["", "Previous owned helper could not be reaped", "Pipe closed (os error 109)"] {
+            assert_eq!(full_menu_failure_key(message), "context.compact.full_menu_failed");
+        }
+        assert_eq!(full_menu_failure_key("Native Shell menu timed out"), "无法打开 Windows 完整菜单（系统响应超时）");
+        assert_eq!(full_menu_failure_key("Access denied"), "无法打开 Windows 完整菜单（权限受限）");
+        assert_eq!(full_menu_failure_key("Mixed-parent"), "无法打开 Windows 完整菜单（跨目录多选不支持）");
+        assert_eq!(full_menu_failure_key("Reparse point"), "无法打开 Windows 完整菜单（目标位于链接目录）");
+    }
 
     fn pending_and_view(row: RowId) -> (PendingSelection, DisplayedTarget, ViewSummary) {
         let ticket = Ticket { session: 1, lane: Lane::Directory, generation: 2 };

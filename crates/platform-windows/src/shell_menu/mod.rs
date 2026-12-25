@@ -1,5 +1,8 @@
 //! Real Shell COM menus run only in fm-shell-menu-host.exe, never in the GPUI process.
 //! Process isolation contains crashes/hangs; it is not a security sandbox for extensions.
+/// A new menu can be requested after the previous worker finishes closing.
+pub const CLEANUP_PENDING: &str = "Previous menu cleanup is still pending";
+pub const MENU_BUSY: &str = "Another native Shell menu is still active";
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
