@@ -7,7 +7,6 @@ struct ReleaseWitness {
     vtable: *const IUnknown_Vtbl,
     refs: AtomicU32,
     global: Raw,
-    stream: Option<IStream>,
     releases: Arc<AtomicU32>,
 }
 unsafe extern "system" fn query(this: Raw, iid: *const GUID, out: *mut Raw) -> HRESULT {
@@ -25,7 +24,9 @@ unsafe extern "system" fn release(this: Raw) -> u32 {
     let left = witness.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
         let witness = unsafe { Box::from_raw(this as *mut ReleaseWitness) };
-        unsafe { GlobalFree(witness.global); }
+        if !witness.global.is_null() {
+            unsafe { GlobalFree(witness.global); }
+        }
         witness.releases.fetch_add(1, Ordering::SeqCst);
     }
     left
@@ -41,7 +42,7 @@ fn medium(bytes: &[u8]) -> (STGMEDIUM, Arc<AtomicU32>) {
         GlobalUnlock(global);
         let releases = Arc::new(AtomicU32::new(0));
         let witness = Box::new(ReleaseWitness { vtable: &WITNESS_VTABLE,
-            refs: AtomicU32::new(1), global, stream:None, releases: releases.clone() });
+            refs: AtomicU32::new(1), global, releases: releases.clone() });
         let unknown = IUnknown::from_raw(Box::into_raw(witness) as Raw);
         (STGMEDIUM { tymed: 1, u: STGMEDIUM_0 { hGlobal: HGLOBAL(global) },
             pUnkForRelease: std::mem::ManuallyDrop::new(Some(unknown)) }, releases)
@@ -137,12 +138,11 @@ fn r30_private_copy_out_zeroes_all_hglobal_rounding_bytes() {
 
 fn stream_medium(stream:IStream)->(STGMEDIUM,Arc<AtomicU32>){
     let releases=Arc::new(AtomicU32::new(0));
-    // pUnkForRelease owns the sole transferred stream reference. The union is
-    // a borrowed alias, deliberately ManuallyDrop, as required by STGMEDIUM.
-    let alias=unsafe {IStream::from_raw(stream.as_raw())};
-    let witness=Box::new(ReleaseWitness{vtable:&WITNESS_VTABLE,refs:AtomicU32::new(1),global:std::ptr::null_mut(),stream:Some(stream),releases:releases.clone()});
+    // ReleaseStgMedium releases TYMED_ISTREAM's pstm even when it also calls
+    // pUnkForRelease. The witness must not release that same reference again.
+    let witness=Box::new(ReleaseWitness{vtable:&WITNESS_VTABLE,refs:AtomicU32::new(1),global:std::ptr::null_mut(),releases:releases.clone()});
     let unknown=unsafe {IUnknown::from_raw(Box::into_raw(witness).cast())};
-    (STGMEDIUM{tymed:4,u:STGMEDIUM_0{pstm:std::mem::ManuallyDrop::new(Some(alias))},pUnkForRelease:std::mem::ManuallyDrop::new(Some(unknown))},releases)
+    (STGMEDIUM{tymed:4,u:STGMEDIUM_0{pstm:std::mem::ManuallyDrop::new(Some(stream))},pUnkForRelease:std::mem::ManuallyDrop::new(Some(unknown))},releases)
 }
 #[test]
 fn helper_stream_ownership_copy_and_readback_are_exact(){
