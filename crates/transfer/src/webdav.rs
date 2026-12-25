@@ -11,6 +11,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
+use fm_settings::localization::tr;
 use hyper_util::rt::TokioIo;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use std::{
@@ -115,12 +116,50 @@ async fn webdav_request(
 }
 
 async fn send_request<B>(
-    endpoint:&WebDavEndpoint, method:Method,url:&Url, extra_headers:&[(&str,&str)],body:B,
-    identity:&DeviceIdentity,
-)->Result<(StatusCode,Bytes),String>
-where B:http_body::Body<Data=Bytes>+Send+Unpin+'static, B::Error:Into<Box<dyn std::error::Error+Send+Sync>> {
-    let length = body.size_hint().exact().ok_or_else(||"Content-Length".to_string())?;
-    let timeout = if method==Method::PUT {60+length/65536}else{20};
+    endpoint: &WebDavEndpoint,
+    method: Method,
+    url: &Url,
+    extra_headers: &[(&str, &str)],
+    body: B,
+    identity: &DeviceIdentity,
+) -> Result<(StatusCode, Bytes), String>
+where
+    B: http_body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let timeout = if method == Method::PUT {
+        60 + body.size_hint().exact().ok_or("Content-Length")? / 65536
+    } else {
+        20
+    };
+    tokio::time::timeout(Duration::from_secs(timeout), async {
+        let resp = open_response(endpoint, method, url, extra_headers, body, identity).await?;
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?
+            .to_bytes();
+        Ok((status, bytes))
+    })
+    .await
+    .map_err(|_| tr("目标响应超时，请重试").to_owned())?
+}
+
+async fn open_response<B>(
+    endpoint: &WebDavEndpoint,
+    method: Method,
+    url: &Url,
+    extra_headers: &[(&str, &str)],
+    body: B,
+    identity: &DeviceIdentity,
+) -> Result<http::Response<hyper::body::Incoming>, String>
+where
+    B: http_body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let length = body.size_hint().exact().ok_or("Content-Length")?;
     let host = url
         .host_str()
         .ok_or_else(|| "WebDAV URL 缺少主机名".to_owned())?
@@ -151,60 +190,40 @@ where B:http_body::Body<Data=Bytes>+Send+Unpin+'static, B::Error:Into<Box<dyn st
     }
     let req = req_b.body(body).map_err(|e| e.to_string())?;
 
-    tokio::time::timeout(Duration::from_secs(timeout), async move {
-        let tcp = TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|e| format!("连接 WebDAV {host}:{port} 失败: {e}"))?;
-        let _ = tcp.set_nodelay(true);
+    let tcp = TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|e| format!("连接 WebDAV {host}:{port} 失败: {e}"))?;
+    let _ = tcp.set_nodelay(true);
 
-        if https {
-            let tls_cfg = if endpoint.allow_self_signed_tls {
-                identity.rustls_client_config_capturing(vec![b"http/1.1".to_vec()], None, None)?
-            } else {
-                standard_tls_client_config()?
-            };
-            let connector = TlsConnector::from(Arc::new(tls_cfg));
-            let sni = rustls_pki_types::ServerName::try_from(host.clone())
-                .map_err(|e| format!("无效 TLS 主机名: {e}"))?;
-            let tls = connector
-                .connect(sni, tcp)
-                .await
-                .map_err(|e| format!("WebDAV TLS 握手失败: {e}"))?;
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-                .await
-                .map_err(|e| e.to_string())?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
-            let status = resp.status();
-            let bytes = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| e.to_string())?
-                .to_bytes();
-            Ok((status, bytes))
+    if https {
+        let tls_cfg = if endpoint.allow_self_signed_tls {
+            identity.rustls_client_config_capturing(vec![b"http/1.1".to_vec()], None, None)?
         } else {
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|e| e.to_string())?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
-            let status = resp.status();
-            let bytes = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| e.to_string())?
-                .to_bytes();
-            Ok((status, bytes))
-        }
-    })
-    .await
-    .map_err(|_| "WebDAV 请求超时".to_owned())?
+            standard_tls_client_config()?
+        };
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let sni = rustls_pki_types::ServerName::try_from(host.clone())
+            .map_err(|e| format!("无效 TLS 主机名: {e}"))?;
+        let tls = connector
+            .connect(sni, tcp)
+            .await
+            .map_err(|e| format!("WebDAV TLS 握手失败: {e}"))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await.map_err(|e| e.to_string())
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await.map_err(|e| e.to_string())
+    }
 }
 
 fn standard_tls_client_config() -> Result<rustls::ClientConfig, String> {
@@ -361,10 +380,27 @@ where
     F: FnMut(u64, u64),
 {
     let url = endpoint_url(endpoint, rel_path)?;
-    let (status, bytes) =
-        webdav_request(endpoint, Method::GET, &url, &[], Bytes::new(), identity).await?;
-    if !status.is_success() {
-        return Err(format!("WebDAV 下载失败 (HTTP {status})"));
+    // Waiting for headers and waiting for the next block have separate budgets.
+    // A healthy stream can run for hours. Disk writes do not spend network time.
+    let response = tokio::time::timeout(
+        DOWNLOAD_IDLE,
+        open_response(
+            endpoint,
+            Method::GET,
+            &url,
+            &[],
+            Full::new(Bytes::new()),
+            identity,
+        ),
+    )
+    .await
+    .map_err(|_| tr("目标响应超时，请重试").to_owned())??;
+    if response.status() != StatusCode::OK {
+        return Err(format!(
+            "{} (HTTP {})",
+            tr("下载中断，请重试"),
+            response.status()
+        ));
     }
     let name = rel_path
         .trim_matches('/')
@@ -372,15 +408,68 @@ where
         .next()
         .unwrap_or("download");
     let clean = validate_single_name(name)?;
+    save_download(
+        response.into_body(),
+        dest_dir,
+        &clean,
+        DOWNLOAD_IDLE,
+        &mut on_progress,
+    )
+    .await
+}
+
+const DOWNLOAD_IDLE: Duration = Duration::from_secs(60);
+
+async fn save_download<B: http_body::Body<Data = Bytes> + Unpin>(
+    mut body: B,
+    dest_dir: &Path,
+    name: &str,
+    idle: Duration,
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
     tokio::fs::create_dir_all(dest_dir)
         .await
         .map_err(|e| e.to_string())?;
-    let final_path = unique_destination_path(dest_dir, Path::new(&clean))?;
-    let mut f = File::create(&final_path).await.map_err(|e| e.to_string())?;
-    f.write_all(&bytes).await.map_err(|e| e.to_string())?;
-    f.flush().await.map_err(|e| e.to_string())?;
-    on_progress(bytes.len() as u64, bytes.len() as u64);
-    Ok(final_path)
+    // Publish only complete files. An interrupted request drops its own staging
+    // path and a concurrent file with the same name cannot be overwritten.
+    let (file, staged) = tempfile::Builder::new()
+        .prefix(".filesmate-")
+        .suffix(".part")
+        .tempfile_in(dest_dir)
+        .map_err(|e| e.to_string())?
+        .into_parts();
+    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, File::from_std(file));
+    let expected = body.size_hint().exact();
+    let mut received = 0u64;
+    let mut reported = 0u64;
+    let mut last = std::time::Instant::now();
+    let interrupted = || tr("下载中断，请重试").to_owned();
+    while let Some(frame) = tokio::time::timeout(idle, body.frame())
+        .await
+        .map_err(|_| tr("目标响应超时，请重试").to_owned())?
+    {
+        let Ok(data) = frame.map_err(|_| interrupted())?.into_data() else {
+            continue;
+        };
+        file.write_all(&data).await.map_err(|e| e.to_string())?;
+        received += data.len() as u64;
+        if last.elapsed() >= Duration::from_millis(200) {
+            on_progress(received - reported, expected.unwrap_or(0));
+            reported = received;
+            last = std::time::Instant::now();
+        }
+    }
+    if expected.is_some_and(|size| size != received) {
+        return Err(interrupted());
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    let path = unique_destination_path(dest_dir, Path::new(name))?;
+    staged
+        .persist_noclobber(&path)
+        .map_err(|e| e.error.to_string())?;
+    on_progress(received - reported, received);
+    Ok(path)
 }
 
 pub async fn read_preview_bytes(
@@ -536,6 +625,90 @@ fn decode_xml_entities(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn download_continues_while_chunks_arrive_and_preserves_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("report.txt");
+        std::fs::write(&original, b"original").unwrap();
+        let stream = futures_util::stream::unfold(0, |i| async move {
+            if i == 8 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Some((
+                Ok::<_, ()>(http_body::Frame::data(Bytes::from(vec![i]))),
+                i + 1,
+            ))
+        });
+        let mut progress = Vec::new();
+        let path = save_download(
+            http_body_util::StreamBody::new(Box::pin(stream)),
+            dir.path(),
+            "report.txt",
+            Duration::from_millis(300),
+            &mut |delta, total| progress.push((delta, total)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(path, dir.path().join("report (1).txt"));
+        assert_eq!(std::fs::read(original).unwrap(), b"original");
+        assert_eq!(std::fs::read(path).unwrap(), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(progress.iter().map(|p| p.0).sum::<u64>(), 8);
+        assert_eq!(progress.last().unwrap().1, 8);
+        assert!(progress.len() >= 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn interrupted_and_stalled_downloads_remove_only_their_partial_files() {
+        use futures_util::{StreamExt, stream};
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("existing.part");
+        std::fs::write(&original, b"keep").unwrap();
+        for stall in [false, true] {
+            let start = stream::iter([Ok(http_body::Frame::data(Bytes::from_static(b"partial")))]);
+            let tail = if stall {
+                stream::pending().boxed()
+            } else {
+                stream::iter([Err(())]).boxed()
+            };
+            let body = http_body_util::StreamBody::new(start.chain(tail));
+            let result = save_download(
+                body,
+                dir.path(),
+                "report.txt",
+                Duration::from_millis(50),
+                &mut |_, _| {},
+            )
+            .await;
+            assert_eq!(
+                result.unwrap_err(),
+                tr(if stall {
+                    "目标响应超时，请重试"
+                } else {
+                    "下载中断，请重试"
+                })
+            );
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert_eq!(std::fs::read(&original).unwrap(), b"keep");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_keeps_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = save_download(
+            Full::new(Bytes::new()),
+            dir.path(),
+            "empty",
+            DOWNLOAD_IDLE,
+            &mut |delta, total| assert_eq!((delta, total), (0, 0)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+    }
 
     #[test]
     fn parses_standard_dav_propfind_xml() {
