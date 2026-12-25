@@ -445,13 +445,23 @@ impl OperationHub {
         self.delete_feedback.finish(&report, submitted_request.as_ref(),
             operation_preferences_host::snapshot(cx).operations.notify);
         self.history = Some(history);
-        if self.settings_delete_available()
+        // Only a local interactive request can offer a separate irreversible action.
+        // A recycle approval (especially one from MCP) never authorizes deletion.
+        if !from_mcp && attachment_staging.is_none() && self.pending_elevation.is_none()
+            && self.settings_delete_available()
             && self.operation_policy.pending_delete_operation().is_none()
             && let Some(request) = &submitted_request
-            && let Some(mut alternative) = operation_feedback_model::permanent_delete_alternative(request, &report)
+            && let Some((mut alternative, reason)) = operation_feedback_model::permanent_delete_alternative(request, &report)
         {
             alternative.captured.id = next();
-            self.request(alternative, cx);
+            let gate = &mut self.operation_policy;
+            if let Err(error) = gate.apply(operation_preferences_host::snapshot(cx))
+                .and_then(|()| gate.offer_permanent_delete(alternative, reason))
+            {
+                record(serde_json::json!({"event":"permanent_delete_offer_rejected","error":error}));
+            }
+            self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+            cx.notify();
         }
     }
 

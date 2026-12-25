@@ -22,12 +22,20 @@ pub(super) struct ConflictReply {
     pub apply_to_remaining: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecycleFailure {
+    TooLarge,
+    InsufficientSpace,
+    Unavailable,
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingDelete {
     pub operation: u64,
     pub files: Vec<LocatedFile>,
     pub network_count: usize,
     pub permanent: bool,
+    pub recycle_failure: Option<RecycleFailure>,
 }
 pub struct Admitted {
     pub request: FileRequest,
@@ -38,6 +46,7 @@ struct Pending {
     request: FileRequest,
     preferences: Preferences,
     prompt: DeletionPrompt,
+    recycle_failure: Option<RecycleFailure>,
 }
 #[derive(Default)]
 pub struct Gate {
@@ -82,6 +91,7 @@ impl Gate {
                 request,
                 preferences: self.preferences.clone(),
                 prompt,
+                recycle_failure: None,
             });
             return Ok(None);
         }
@@ -90,6 +100,22 @@ impl Gate {
             preferences: self.preferences.clone(),
             approval: None,
         }))
+    }
+    /// A failed recycle never inherits unattended deletion, even if the
+    /// preference changed while the original request was running.
+    pub fn offer_permanent_delete(
+        &mut self,
+        request: FileRequest,
+        reason: RecycleFailure,
+    ) -> Result<(), String> {
+        if self.pending.is_some() || !matches!(request.command, FileCommand::DeletePermanent) {
+            return Err("Invalid permanent deletion alternative".into());
+        }
+        let mut preferences = self.preferences.clone();
+        preferences.operations.confirm_permanent_delete = true;
+        let prompt = preferences.deletion_prompt(&request)?.ok_or("Missing deletion prompt")?;
+        self.pending = Some(Pending { request, preferences, prompt, recycle_failure: Some(reason) });
+        Ok(())
     }
     pub fn pending_delete(&self) -> Option<PendingDelete> {
         self.pending.as_ref().map(|p| PendingDelete {
@@ -100,6 +126,7 @@ impl Gate {
                 _ => 0,
             },
             permanent: matches!(p.request.command, FileCommand::DeletePermanent),
+            recycle_failure: p.recycle_failure,
         })
     }
     pub fn pending_delete_operation(&self) -> Option<u64> {
@@ -175,6 +202,35 @@ mod tests {
         gate.apply(prefs).unwrap();
         assert!(gate.prepare(request(53)).unwrap().is_none());
         assert!(!gate.pending_delete().unwrap().permanent);
+    }
+
+    #[test]
+    fn recycle_fallback_always_waits_for_its_own_explicit_approval() {
+        let mut gate = Gate::default();
+        let mut prefs = Preferences::default();
+        prefs.operations.permanent_delete = true;
+        prefs.operations.confirm_permanent_delete = false;
+        gate.apply(prefs.clone()).unwrap();
+        let mut retry = request(54);
+        assert!(gate.offer_permanent_delete(retry.clone(), RecycleFailure::TooLarge).is_err());
+        retry.command = FileCommand::DeletePermanent;
+        gate.offer_permanent_delete(retry.clone(), RecycleFailure::TooLarge).unwrap();
+        assert_eq!(gate.pending_delete().unwrap().recycle_failure, Some(RecycleFailure::TooLarge));
+        assert_eq!(gate.preferences(), &prefs);
+        assert!(gate.confirm_delete(53).is_err());
+        gate.cancel_delete();
+        assert!(gate.confirm_delete(54).is_err());
+        retry.captured.id = 55;
+        gate.offer_permanent_delete(retry.clone(), RecycleFailure::InsufficientSpace).unwrap();
+        let admitted = gate.confirm_delete(55).unwrap();
+        assert!(gate.confirm_delete(55).is_err());
+        assert!(admitted.preferences.admit(&retry, None).is_err());
+        assert!(admitted.preferences.admit(&retry, admitted.approval.as_ref()).is_ok());
+        retry.captured.sources[0].id.object += 1;
+        assert!(admitted.preferences.admit(&retry, admitted.approval.as_ref()).is_err());
+        gate.offer_permanent_delete(retry, RecycleFailure::TooLarge).unwrap();
+        gate.apply(Preferences::default()).unwrap();
+        assert!(gate.confirm_delete(55).is_err());
     }
 
     fn request(id: u64) -> FileRequest {

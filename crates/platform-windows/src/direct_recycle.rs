@@ -38,8 +38,10 @@ use windows::{
     core::{HSTRING, Owned, PWSTR},
 };
 
-/// A known per-volume limit, not a refusal from Shell or permission to delete.
+/// Measured capacity failures leave the original in place and grant no delete authority.
 pub const OVER_CAPACITY: &str = "item exceeds configured Recycle Bin capacity; original retained";
+
+pub const INSUFFICIENT_SPACE: &str = "insufficient remaining Recycle Bin space; original retained";
 
 const FORMAT_VERSION: u64 = 2;
 const EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
@@ -107,9 +109,14 @@ impl Drop for CreatedRecord {
 impl Candidate {
     /// All probes before this returns are read-only. A declined item may use the Shell.
     pub fn prepare(source: &LocatedFile, cancel: &Cancel) -> io::Result<Option<Self>> {
-        // Only a measured excess over the whole bin is conclusive. A full bin,
-        // an unknown limit or an unsupported probe still belongs to Shell.
-        let prepared = (|| -> io::Result<Option<Self>> {
+        // Unknown limits and unsupported probes can still use Shell. A known
+        // shortfall must return to the user before any irreversible operation.
+        enum Probe {
+            Ready(Candidate),
+            TooLarge,
+            NoRoom,
+        }
+        let prepared = (|| -> io::Result<Probe> {
             cancelled(cancel)?;
             let path = dos(&source.path).ok_or_else(unsupported)?;
             if in_bin(&path) {
@@ -142,18 +149,17 @@ impl Candidate {
                 within_capacity(0, facts.bytes, max)
             };
             cancelled(cancel)?;
-            let Some(size) = size else { return Ok(None) };
+            let Some(size) = size else { return Ok(Probe::TooLarge) };
             let bin = Bin::open(&root)?;
             if bin.file.id.volume != source.id.volume {
                 return Err(unsupported());
             }
-            let remaining = max
-                .checked_sub(usage::bytes(&bin, cancel)?)
-                .ok_or_else(unsupported)?;
-            if size > remaining {
-                return Err(unsupported());
+            let used = usage::bytes(&bin, cancel)?;
+            cancelled(cancel)?;
+            if within_capacity(used, size, max).is_none() {
+                return Ok(Probe::NoRoom);
             }
-            Ok(Some(Self {
+            Ok(Probe::Ready(Self {
                 source: source.clone(),
                 lease,
                 bin,
@@ -162,9 +168,9 @@ impl Candidate {
             }))
         })();
         match prepared {
-            Ok(Some(value)) => Ok(Some(value)),
-            // Stop before the fallback builds a content proof for every byte.
-            Ok(None) => Err(io::Error::new(io::ErrorKind::FileTooLarge, OVER_CAPACITY)),
+            Ok(Probe::Ready(value)) => Ok(Some(value)),
+            Ok(Probe::TooLarge) => Err(io::Error::new(io::ErrorKind::FileTooLarge, OVER_CAPACITY)),
+            Ok(Probe::NoRoom) => Err(io::Error::new(io::ErrorKind::StorageFull, INSUFFICIENT_SPACE)),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
             Err(_) => Ok(None),
         }
@@ -483,6 +489,9 @@ mod capacity_tests {
         assert_eq!(within_capacity(30 * gib, 70 * gib + 1, 100 * gib), None);
         assert_eq!(within_capacity(0, 128 * gib, 100 * gib), None);
         assert_eq!(within_capacity(u64::MAX, 1, u64::MAX), None);
+        assert_eq!(within_capacity(101, 1, 100), None);
+        assert_eq!(within_capacity(100, 1, 100), None);
+        assert_eq!(within_capacity(99, 1, 100), Some(100));
     }
 
     #[test]

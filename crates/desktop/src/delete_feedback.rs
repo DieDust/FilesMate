@@ -341,7 +341,8 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
         card.retry = retry.then(|| request.clone());
         if matches_selection {
             let files: Vec<_> = r.items.iter()
-                .filter(|item| crate::operation_feedback_model::recycle_native_refusal(item))
+                .filter(|item| crate::operation_feedback_model::recycle_native_refusal(item)
+                    || crate::operation_feedback_model::recycle_failure(item).is_some())
                 .filter_map(|item| item.source.as_ref().filter(|file| confirmed_identity(file)).cloned())
                 .collect();
             if !files.is_empty() {
