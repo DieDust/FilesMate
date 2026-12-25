@@ -1268,7 +1268,7 @@ impl Browser {
         let Some((binding, waiting)) = self.folder_size_display_binding() else { return Some("—".into()); };
         let sizes = &self.functionality.sizes;
         if !waiting && !entry.is_link && sizes.display_pending(binding, &entry.file) {
-            return Some(fm_settings::localization::tr("读取中…").into());
+            return Some(fm_settings::localization::tr("folder_size.cell.reading").into());
         }
         let displayed = sizes.display_measurement(binding, &entry.file).map(|(value, _)| value);
         if displayed.is_none() && self.folder_size_queued(binding, entry, waiting) {

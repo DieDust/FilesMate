@@ -150,6 +150,18 @@ mod tests {
         assert_eq!(direct_target(1, 0, false), DirectTarget::Current);
     }
     #[test]
+    fn default_size_column_uses_compact_progress_labels() {
+        use fm_settings::localization::{Language, lookup};
+        // The default cell fits four full-width characters at normal UI scale.
+        for lang in Language::ALL {
+            for key in ["folder_size.cell.reading", "排队中", "失败"] {
+                let label = lookup(lang, key).unwrap();
+                let units: usize = label.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 }).sum();
+                assert!((1..=8).contains(&units), "{lang:?} {key}: {label}");
+            }
+        }
+    }
+    #[test]
     fn folder_size_messages_cover_all_languages_and_preserve_paths() {
         use fm_settings::localization::{Language, lookup, format_at};
         let path = r"C:\owned\测试 {code}\42";
@@ -160,7 +172,7 @@ mod tests {
             {
                 assert!(lookup(lang, stage.label()).is_some());
             }
-            for key in ["排队中", "读取中…", "失败", "正在等待文件操作完成", "正在统计 {name}",
+            for key in ["排队中", "folder_size.cell.reading", "失败", "正在等待文件操作完成", "正在统计 {name}",
                 "Windows 读取失败（错误 {code}）", "Windows 拒绝访问（错误 5）", "Windows 共享冲突（错误 32）",
                 "约 {secs} 秒后自动重试，也可立即手动重试", "已保留上次结果，请手动重试", "上次结果仅供参考，正在等待重新统计"]
             {

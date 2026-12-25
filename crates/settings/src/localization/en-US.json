@@ -2823,6 +2823,7 @@
   "扫描回报时间未知": "Scan update time unavailable",
   "找不到磁盘 {path}。": "Drive {path} not found.",
   "拖入操作建立二级菜单": "Drop to create a submenu",
+  "folder_size.cell.reading": "Reading",
   "排队中": "Queued",
   "搜索路径": "Search paths",
   "收起日志": "Hide logs",
