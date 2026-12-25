@@ -137,6 +137,7 @@ mod settings_tab;
 mod shortcuts;
 mod shared_preferences;
 mod pane_commands;
+mod pending_captures;
 #[cfg(feature="experimental-compact-index")]
 mod pane_dispatch;
 #[cfg(feature="experimental-compact-index")]
@@ -1307,7 +1308,7 @@ struct Browser {
     drop_notice: external_drag::DropNotice,
     directory_marquee: directory_marquee::State,
     recycle_input: host_recycle_page::interaction::State,
-    pending_operations: std::collections::HashMap<u64, CapturedAction>,
+    pending_operations: pending_captures::PendingCaptures,
     waiting_file_paste: Option<clipboard_transfer::WaitingPaste>,
     pending_drag_claims: std::collections::HashMap<u64,host_collection::bridge::DropClaim>,
     pending_folder_drop: Option<folder_drop_selection::Pending>,
@@ -3343,6 +3344,7 @@ impl Browser {
     }
 
     fn drain(&mut self, cx: &mut Context<Self>) {
+        self.expire_pending_captures(cx);
         let opening_directory = self.tabs.get(self.active)
             .is_some_and(|tab| tab.navigation_frame.is_some());
         self.poll_directory_startup(cx);
@@ -3672,7 +3674,11 @@ impl Browser {
             {
                 if fm_contracts::directory_timing::enabled() {fm_contracts::directory_timing::emit("ui_capture_received",std::path::Path::new(""),serde_json::json!({"ticket":ticket,"request":request,"ok":result.is_ok()}));}
                 let source_claim=self.pending_drag_claims.remove(&request);
-                if let Some(action) = self.pending_operations.remove(&request) {
+                if let Some((action, expired)) = self.pending_operations.take_at(request, Instant::now()) {
+                    if expired {
+                        self.capture_timed_out(request, action, cx);
+                        continue;
+                    }
                     if source_claim.is_some_and(|claim|!claim.valid()) {
                         self.operation_error("Selection changed before drag handoff; no operation was started".into(),cx);continue;
                     }
@@ -3730,26 +3736,7 @@ impl Browser {
                             CapturedAction::ClipboardCapture(capture) => self.finish_file_clipboard(capture, Ok(files), cx),
                             CapturedAction::Clipboard(_) => {}
                         },
-                        Err(e) => {
-                            match action {
-                                CapturedAction::ClipboardCapture(capture) => self.finish_file_clipboard(capture, Err(e), cx),
-                                CapturedAction::System(request,_,_)=>{
-                                    self.operations.update(cx,|hub,_|hub.navigation_intents.failed_new_tab(request.session,request.id));
-                                    if !self.is_primary && request.command == SystemCommand::Open {
-                                        host_search::report_quick_open_result(request.session, request.id, Err(e.clone()), cx);
-                                    }
-                                    self.operation_error(e,cx);
-                                },
-                                CapturedAction::NativeDrag(binding) => self.native_drag_capture_failed(binding, e, cx),
-                                CapturedAction::Execute(r) if matches!(r.command,FileCommand::Recycle) => {
-                                    self.operations.update(cx,|hub,cx|{hub.delete_feedback.error(r.captured.id,e.clone());hub.message=e;cx.notify();});
-                                }
-                                CapturedAction::Properties(capture)=>self.failed_properties(capture,e,cx),
-                                CapturedAction::ContextMenu(binding)=>self.failed_file_context_capture(binding,e,cx),
-                                CapturedAction::ContextMenuAuthorize{..}=>{self.close_file_context(cx);self.operation_error(e,cx);},
-                                _=>self.operation_error(e,cx),
-                            }
-                        },
+                        Err(e) => self.capture_failed(action, e, cx),
                     }
                 }
                 continue;
@@ -8051,7 +8038,8 @@ impl Render for Browser {
                         s.new_item(true, cx);
                     }
                 }))
-                .capture_any_mouse_down(cx.listener(|s, event: &MouseDownEvent, _, _| {
+                .capture_any_mouse_down(cx.listener(|s, event: &MouseDownEvent, _, cx| {
+                    s.dismiss_pending_shell_menu(cx);
                     if let Some(paste) = &mut s.workspace_policy.pasted { paste.cancel_rename(); }
                     s.item_interaction.pointer_down();
                     if event.button != MouseButton::Left { s.item_interaction.pointer_up(); }
@@ -8064,6 +8052,10 @@ impl Render for Browser {
                     }
                 }))
                 .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "escape" && s.dismiss_pending_shell_menu(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if e.keystroke.key == "escape" && !e.is_held && s.dismiss_transfer_popups(cx) {
                         cx.stop_propagation();
                         return;

@@ -19,7 +19,7 @@ pub(crate) struct SystemCapture{capture:Capture,generation:u64,expected:Vec<Loca
 struct Loaded{entries:Vec<Entry>,size:Option<Job>,size_error:Option<String>}
 pub struct State{
  generation:u64,context:Option<MenuContext>,claim:Option<crate::host_collection::bridge::DropClaim>,reference:Option<crate::main_menu::reference_context::Capture>,focus_pending:bool,files:Vec<LocatedFile>,cancel:Cancel,
- reply:Option<Receiver<Result<Loaded,String>>>,entries:Vec<Entry>,size:Option<Job>,
+ reply:Option<Receiver<Result<Loaded,String>>>,metadata_deadline:Instant,entries:Vec<Entry>,size:Option<Job>,
  shared:Option<size_link::Shared>,size_label:String,error:Option<String>,
 }
 impl Drop for State{fn drop(&mut self){self.cancel.cancel();if let Some(job)=&self.size{job.cancel();}}}
@@ -136,6 +136,7 @@ impl Browser{
    selected:view.selected,selected_directories:usize::from(view.selected==1&&view.primary.as_ref().is_some_and(|(_,entry)|entry.is_dir)),
    selected_unavailable:false,selection_pending:false,destination_ready:view.root_file.is_some(),clipboard_available:false,mutation_blocked:false,
   };
+  self.pending_operations.retain(|_,action| !matches!(action,CapturedAction::Properties(_)));
   let Some(generation)=self.properties_requests.issue()else{
    self.operation_error(fm_settings::localization::tr("属性请求编号已耗尽，请重新打开窗口").into(),cx);return;
   };
@@ -157,6 +158,7 @@ impl Browser{
  }
  pub(crate) fn close_properties(&mut self,cx:&mut Context<Self>){
   let pending=self.properties_requests.revoke();
+  self.pending_operations.retain(|_,action| !matches!(action,CapturedAction::Properties(_)|CapturedAction::PropertiesSystem(_)));
   if self.properties.take().is_some()||pending{self.properties_focus_return=true;cx.notify();}
  }
  pub(crate) fn captured_properties_system(&mut self,capture:SystemCapture,files:Vec<LocatedFile>,cx:&mut Context<Self>){
@@ -231,6 +233,7 @@ impl Browser{
   });
   if spawned.is_err(){return Err(Disabled::HostRejected)}
   self.properties=Some(State{generation,shared,context:current,claim,reference,focus_pending:true,files,cancel,reply:Some(rx),entries:vec![],size:None,
+   metadata_deadline:Instant::now()+Duration::from_secs(5),
    size_label:fm_settings::localization::tr("正在读取属性…").into(),error:None});
   cx.spawn(async move|host,cx|{loop{
    Timer::after(Duration::from_millis(100)).await;
@@ -262,6 +265,14 @@ impl Browser{
     },
     Ok(Err(error))=>{state.reply=None;state.error=Some(fm_settings::localization::format("无法读取属性：{error}", &[("error", error.to_string())]));state.size_label=fm_settings::localization::tr("未知").into();},
     Err(TryRecvError::Disconnected)=>{state.reply=None;state.error=Some(fm_settings::localization::tr("属性工作线程已停止，请关闭后重试").into());state.size_label=fm_settings::localization::tr("未知").into();},
+    Err(TryRecvError::Empty) if Instant::now() >= state.metadata_deadline => {
+     // Only initial identity/metadata reads have this budget. A folder-size
+     // job with progress may legitimately take much longer.
+     state.cancel.cancel();
+     state.reply = None;
+     state.error = Some(fm_settings::localization::tr("目标响应超时，请重试").into());
+     state.size_label = fm_settings::localization::tr("未知").into();
+    }
     Err(TryRecvError::Empty)=>{},
    }
   }

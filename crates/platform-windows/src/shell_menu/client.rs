@@ -144,6 +144,11 @@ pub enum InvocationOutcome {
 }
 
 impl InvocationOutcome {
+    // Dispatch, not the later InvokeStarted acknowledgement, is the boundary.
+    fn can_abandon_menu(self) -> bool {
+        self == Self::NotSent
+    }
+
     fn note_dispatch(&mut self) {
         if *self == Self::NotSent {
             *self = Self::MayHaveRun;
@@ -209,6 +214,18 @@ mod invocation_tests {
         for (private, free, load) in [(97, 4096, 30), (8, 1023, 65), (24, 4096, 90)] {
             assert!(idle_budget(true, Some((private * mib, free * mib as u64, load))).is_zero());
         }
+    }
+
+    #[test]
+    fn dismissal_and_popup_timeout_stop_at_dispatch_even_before_the_first_receipt() {
+        let mut outcome = InvocationOutcome::NotSent;
+        assert!(outcome.can_abandon_menu());
+        outcome.note_dispatch();
+        assert!(!outcome.can_abandon_menu());
+        outcome.note_event(&Event::InvokeStarted { token: 1 });
+        assert!(!outcome.can_abandon_menu());
+        outcome.note_event(&Event::Submitted { token: 1 });
+        assert!(!outcome.can_abandon_menu());
     }
 
     #[test]
@@ -410,17 +427,43 @@ pub fn start_notifying(
     })
 }
 
-fn stop(child: &mut Child) -> bool {
-    if child.try_wait().ok().flatten().is_some() {
-        return true;
+// A user may read a popup for minutes. Only a stalled menu thread, before
+// selection/authorization, should expire. Never ping from the UI thread.
+struct PopupWatch {
+    next: Instant,
+    misses: u8,
+}
+
+impl PopupWatch {
+    const INTERVAL: Duration = Duration::from_millis(320);
+
+    fn new(now: Instant) -> Self {
+        Self { next: now + Self::INTERVAL, misses: 0 }
     }
-    let _ = child.kill();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if child.try_wait().ok().flatten().is_some() {
-            return true;
+
+    fn stalled(&mut self, now: Instant, responds: impl FnOnce() -> bool) -> bool {
+        if now < self.next { return false; }
+        self.next = now + Self::INTERVAL;
+        self.misses = if responds() { 0 } else { self.misses.saturating_add(1) };
+        self.misses >= 6
+    }
+}
+
+fn popup_responds(pid: u32) -> bool {
+    use windows::Win32::{Foundation::{LPARAM, WPARAM}, UI::WindowsAndMessaging::*};
+    let mut after = None;
+    // Filter by class only (never ask an extension for its window text).
+    // The child handle stays live for the entire transaction.
+    while let Ok(window) = unsafe { FindWindowExW(None, after, super::native::OWNER_CLASS, None) } {
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)); }
+        if owner == pid {
+            return unsafe {
+                SendMessageTimeoutW(window, WM_NULL, WPARAM(0), LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 32, None).0 != 0
+            };
         }
-        std::thread::sleep(Duration::from_millis(10));
+        after = Some(window);
     }
     false
 }
@@ -535,16 +578,19 @@ impl Worker {
         let mut terminal = false;
         let mut popup_requested = false;
         let mut choosing = false;
+        let mut popup_watch = None;
         loop {
             if let Ok(error) = self.write_error.try_recv() {
                 return Err(format!("Helper input failed: {error}"));
             }
-            if (cancel.load(Ordering::Acquire) || validate_owner(request).is_err())
-                && closing.is_none()
+            // Once Invoke is on the pipe the verb owns its lifetime. Dismissing
+            // the menu or losing its panel must not cut a write short.
+            if invocation.can_abandon_menu() && closing.is_none()
+                && (cancel.load(Ordering::Acquire) || validate_owner(request).is_err())
             {
                 // A query still inside third-party discovery cannot process Close.
                 // No user verb has been admitted, so release the isolated worker slot now.
-                if request.mode == Mode::Interactive && (!ready || package_preview.is_some()) {
+                if (!ready || package_preview.is_some()) && !popup_requested && !choosing {
                     let _ = work.publish(Event::Closed { token });
                     return Ok(false);
                 }
@@ -618,7 +664,9 @@ impl Worker {
                         Event::ClassicReady(_) if (!ready || after_preview) && request.mode == Mode::Interactive => {
                             classic_only = true;
                             ready = true;
-                            deadline = Instant::now() + Duration::from_secs(120);
+                            if !choosing && !popup_requested {
+                                deadline = Instant::now() + Duration::from_secs(120);
+                            }
                         }
                         Event::Ready(_) if !ready => {
                             ready = true;
@@ -632,9 +680,12 @@ impl Worker {
                         }
                         Event::PackagedReady(..) | Event::ClassicReady(_) | Event::Ready(_) => return Err("Unexpected inventory response".into()),
                         Event::Expanded {..} | Event::ExpansionFailed {..} => {
-                            deadline = Instant::now() + Duration::from_secs(120);
+                            if !choosing && !popup_requested {
+                                deadline = Instant::now() + Duration::from_secs(120);
+                            }
                         }
                         Event::HostSelected { .. } => {
+                            popup_watch = None;
                             if !popup_requested || selected.is_some() {
                                 return Err("Unexpected native host action".into());
                             }
@@ -643,6 +694,7 @@ impl Worker {
                             deadline = Instant::now() + Duration::from_secs(30);
                         }
                         Event::Selected { offset, .. } => {
+                            popup_watch = None;
                             selected = Some(*offset);
                             deadline = Instant::now() + Duration::from_secs(30);
                         }
@@ -661,7 +713,11 @@ impl Worker {
                         return Ok(normal_close && ready && !classic_only && *invocation == InvocationOutcome::NotSent
                             && selected.is_none() && buffer.is_empty());
                     }
-                    work.publish(event).map_err(|_| "Native menu result queue is full/closed")?;
+                    // The controller can disappear after authorizing a verb.
+                    // Still drain its terminal receipt even without a listener.
+                    if work.publish(event).is_err() && invocation.can_abandon_menu() {
+                        return Err("Native menu result queue is full/closed".into());
+                    }
                 }
             }
             if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
@@ -682,7 +738,7 @@ impl Worker {
                     "Native menu helper exited without a terminal receipt ({status})"
                 ));
             }
-            if closing.is_none() && !terminal {
+            if closing.is_none() && !terminal && invocation.can_abandon_menu() {
                 while let Ok(command) = commands.try_recv() {
                     match command {
                         Command::Show { .. } | Command::Choose { .. } | Command::Expand { .. } | Command::ChooseNode { .. } if !ready || selected.is_some() || request.mode == Mode::Audit => {
@@ -696,11 +752,18 @@ impl Worker {
                         }
                         Command::Show { .. } => {
                             popup_requested = true;
+                            popup_watch = Some(PopupWatch::new(Instant::now()));
                             deadline = Instant::now() + Duration::from_secs(600);
                         }
-                        Command::Choose { .. } | Command::ChooseNode { .. } => {
+                        Command::Choose { .. } => {
                             choosing = true;
+                            popup_watch = Some(PopupWatch::new(Instant::now()));
                             deadline = Instant::now() + Duration::from_secs(600)
+                        }
+                        Command::ChooseNode { .. } => {
+                            // Projected leaves have no popup or user think time.
+                            choosing = true;
+                            deadline = Instant::now() + Duration::from_secs(3);
                         }
                         Command::Invoke { offset, .. }
                             if selected != Some(offset) || request.mode == Mode::Audit =>
@@ -719,26 +782,27 @@ impl Worker {
                     if dispatch {
                         invocation.note_dispatch();
                         deadline = Instant::now() + Duration::from_secs(600);
+                        break;
                     }
                 }
             }
-            if closing
+            if invocation.can_abandon_menu() && closing
                 .is_some_and(|started: Instant| started.elapsed() >= Duration::from_millis(300))
             {
-                if *invocation == InvocationOutcome::NotSent {
-                    let _ = work.publish(Event::Closed { token });
-                    return Ok(false);
-                }
-                return Err(
-                    "Menu closed after invocation authorization; external outcome is unknown"
-                        .into(),
-                );
+                let _ = work.publish(Event::Closed { token });
+                return Ok(false);
+            }
+            if closing.is_none() && !terminal && invocation.can_abandon_menu()
+                && popup_watch.as_mut().is_some_and(|watch|
+                    watch.stalled(Instant::now(), || popup_responds(self.child.id())))
+            {
+                return Err(super::MENU_TIMEOUT.into());
             }
             if Instant::now() >= deadline {
                 return Err(if *invocation == InvocationOutcome::MayHaveRun {
                     "Shell invocation timed out; external outcome is unknown"
                 } else {
-                    "Native Shell menu timed out"
+                    super::MENU_TIMEOUT
                 }
                 .into());
             }
@@ -765,14 +829,17 @@ struct Cleanup {
 impl Cleanup {
     fn retire(&mut self, mut child: Child, threads: [Option<JoinHandle<()>>; 2]) {
         debug_assert!(self.child.is_none() && self.threads.iter().all(Option::is_none));
-        if !stop(&mut child) {
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
             self.child = Some(child);
         }
         self.threads = threads;
         for thread in self.threads.iter().flatten() {
             let _ = crate::cancel_thread_io(thread);
         }
-        let deadline = Instant::now() + Duration::from_secs(1);
+        // Share one short grace period. Late exits remain fenced by their
+        // handles and are rechecked on the next request.
+        let deadline = Instant::now() + Duration::from_millis(120);
         while !self.try_finish() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -833,6 +900,22 @@ impl Drop for WorkerSlot {
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[test]
+    fn popup_watch_checks_responsiveness_not_how_long_the_menu_has_been_open() {
+        let now = Instant::now();
+        let mut watch = PopupWatch::new(now);
+        assert!(!watch.stalled(now, || panic!("no probe on open")));
+        for i in 1..=300 {
+            assert!(!watch.stalled(now + PopupWatch::INTERVAL * i, || i % 6 == 0));
+        }
+        // The system sleeping or the supervisor being descheduled isn't a hang.
+        let later = now + Duration::from_secs(500);
+        for i in 0..5 {
+            assert!(!watch.stalled(later + PopupWatch::INTERVAL * i, || false));
+        }
+        assert!(watch.stalled(later + PopupWatch::INTERVAL * 5, || false));
+    }
 
     fn release_thread(tx: mpsc::Sender<()>, thread: &JoinHandle<()>) {
         tx.send(()).unwrap();

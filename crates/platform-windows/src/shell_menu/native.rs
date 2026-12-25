@@ -29,11 +29,9 @@ pub(super) const CLOSE: u32 = WM_APP + 32;
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetCurrentThreadId() -> u32;
     fn GetUserDefaultUILanguage() -> u16;
 }
 pub(super) struct Apartment {
@@ -247,11 +245,13 @@ unsafe extern "system" fn window_proc(
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
     }
 }
+pub(super) const OWNER_CLASS: PCWSTR = w!("FilesMateIsolatedShellMenuV1");
+
 fn owner_window(request: &Request) -> Result<Window, String> {
     validate_owner(request)?;
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
-        lpszClassName: w!("FilesMateIsolatedShellMenuV1"),
+        lpszClassName: OWNER_CLASS,
         ..Default::default()
     };
     let atom = unsafe { RegisterClassW(&class) };
@@ -268,11 +268,10 @@ fn owner_window(request: &Request) -> Result<Window, String> {
             0,
             1,
             1,
-            if request.owner == 0 {
-                None
-            } else {
-                Some(HWND(request.owner as *mut _))
-            },
+            // A cross-thread owner joins the two input queues even for a
+            // hidden window. Keep the STA independent while loading handlers.
+            // validate_owner still ties this request to the live browser.
+            None,
             None,
             None,
             None,
@@ -708,27 +707,9 @@ impl NativeMenu {
             )
             .map_err(|e| e.to_string())?;
             let _ = ShowWindow(self.window.0, SW_SHOWNOACTIVATE);
-            if !SetForegroundWindow(self.window.0).as_bool() {
-                // Retry foreground activation by briefly joining the originating
-                // FilesMate window's input queue (or the current foreground thread).
-                // Never abort early before TrackPopupMenuEx; let TrackPopupMenuEx
-                // itself report any genuine Win32 popup failure.
-                let me = GetCurrentThreadId();
-                let owner_tid = GetWindowThreadProcessId(HWND(self.request.owner as *mut _), None);
-                let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
-                let attach_tid = if owner_tid != 0 && owner_tid != me {
-                    owner_tid
-                } else if fg_tid != 0 && fg_tid != me {
-                    fg_tid
-                } else {
-                    0
-                };
-                if attach_tid != 0 && AttachThreadInput(me, attach_tid, 1) != 0 {
-                    let _ = BringWindowToTop(self.window.0);
-                    let _ = SetForegroundWindow(self.window.0);
-                    let _ = AttachThreadInput(me, attach_tid, 0);
-                }
-            }
+            // The input handler grants this helper foreground permission.
+            // Attaching to the browser here would defeat process isolation.
+            let _ = SetForegroundWindow(self.window.0);
         }
         POPUP_NEW_SUBMENU_LABELS.with(|map| map.borrow_mut().clear());
         POPUP_ROOT_MENU.with(|slot| slot.set(self.menu.0.0 as usize));

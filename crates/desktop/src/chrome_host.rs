@@ -76,7 +76,7 @@ impl Browser {
     /// Browser Escape bindings must not cancel a directory behind an active menu.
     pub(crate) fn dismiss_context_popup(&mut self,cx:&mut Context<Self>)->bool {
         let popup=self.approved_chrome.popup.clone().or_else(||self.file_context.menu.clone());
-        if let Some(popup)=popup {popup.update(cx,|menu,cx|menu.escape(cx));true}else{false}
+        if let Some(popup)=popup {popup.update(cx,|menu,cx|menu.escape(cx));true}else{self.dismiss_pending_shell_menu(cx)}
     }
     pub(crate) fn set_chrome_menu_layout(&mut self, layout: crate::chrome_ui::model::RootLayout, cx: &mut Context<Self>) {
         if let Some(popup) = &self.approved_chrome.popup {

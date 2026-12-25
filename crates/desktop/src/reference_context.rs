@@ -91,6 +91,15 @@ impl Browser {
         policy::capture_valid(capture.session,self.tabs[self.active].session.id,
             capture.generation,self.functionality.reference_menu_generation,member)
     }
+    pub(crate) fn restore_reference_menu(&mut self, capture: Capture, cx: &mut Context<Self>) {
+        if !self.reference_capture_matches(&capture, cx) { return; }
+        let key = match capture.surface {
+            Surface::Sidebar if self.selected_pin == Some(capture.pin.id) => "pin-tools-menu",
+            Surface::Bar if self.functionality.bookmark_context == Some(capture.pin.id) => "bookmark-item-menu",
+            _ => return,
+        };
+        self.refresh_main_menu(key, cx);
+    }
     pub(super) fn consume_reference_context(&mut self,key:&'static str,w:&mut Window,cx:&mut Context<Self>)->bool {
         let (surface,id)=match key {
             "pin-tools-menu"=>(Surface::Sidebar,self.selected_pin),

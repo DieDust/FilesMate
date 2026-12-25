@@ -31,6 +31,7 @@ const EXTRACT_SUBFOLDER_ID: u64 = 56808;
 const EXTRACT_CURRENT_ID: u64 = 56809;
 const FILE_HASH_ID: u64 = 56810;
 const SPACE_MAP_ID: u64 = 56811;
+const CANCEL_WINDOWS_MENU_ID: u64 = 56812;
 const SEND_TARGET_SLOTS: u64 = 4; // +0 default inbox, +1 recent[0], +2 recent[1], +3 open Hub folder picker
 const SEND_TARGET_MAX: u64 = 16;
 const SEND_PEER_BASE_ID: u64 = 56820; // 56820..56884
@@ -43,14 +44,27 @@ const SEND_MENU_ID_END: u64 = 57060;
 const WINDOWS_EXTENSIONS_ID: u64 = 73203;
 const RETRY_EXTENSIONS_ID: u64 = 73204;
 const CATALOG_ROW_UNAVAILABLE:&str="selected entry unavailable; refresh required";
-const EXTENSION_WAIT: Duration = Duration::from_secs(6);
-const FULL_MENU_WAIT: Duration = Duration::from_secs(10);
+const EXTENSION_WAIT: Duration = Duration::from_secs(3);
+const FULL_MENU_WAIT: Duration = Duration::from_millis(2500);
+const LOCAL_HANDOFF_WAIT: Duration = Duration::from_millis(750);
 const NATIVE_ITEM_LIMIT: usize = 64;
 
 const MENU_CLOSING: &str = "上一个系统菜单正在关闭，请稍后重开";
 
 fn menu_is_closing(error: &str) -> bool {
     matches!(error, shell_menu::CLEANUP_PENDING | shell_menu::MENU_BUSY)
+}
+
+// Use a different command ID so a late click on Cancel cannot reopen a menu.
+fn offer_cancel(items: &mut [Item], full_menu_id: u64) {
+    for item in items {
+        if item.id == full_menu_id {
+            *item = Item::command(CANCEL_WINDOWS_MENU_ID,
+                fm_settings::localization::tr("context.cancel_windows_menu"));
+        } else if let crate::chrome_ui::model::Kind::Submenu(children) = &mut item.kind {
+            offer_cancel(children, full_menu_id);
+        }
+    }
 }
 
 // Keep diagnostics in the trace. Raw helper errors are not translated menu text.
@@ -154,6 +168,7 @@ struct LocationMenu {
     target: LocationMenuTarget,
     screen: (i32, i32),
     deadline: Instant,
+    shown: bool,
 }
 impl FullMenuRequest {
     fn new() -> Self {
@@ -284,9 +299,11 @@ pub struct State {
     extension_deadline: Option<Instant>,
     extension_timed_out: bool,
     full_menu: Option<FullMenuRequest>,
-    native_popup_visible: bool,
+    native_choice_pending: bool,
     full_menu_failed: bool,
     properties_pending:Option<mpsc::Receiver<Result<(),String>>>,
+    probe_deadline: Option<Instant>,
+    properties_cancel: Option<Cancel>,
     compression_probe: Option<mpsc::Receiver<bool>>,
     compression_supported: bool,
     compression_slot: bool,
@@ -298,6 +315,7 @@ pub struct State {
     pending_command:Option<(Binding,MenuCommand)>,
     pending_target:Option<PendingTarget>,
     pending_compression:Option<Binding>,
+    handoff_deadline: Option<Instant>,
     presentation_stamp: Option<PresentationStamp>,
     transfer_menu: Option<transfer::TransferMenu>,
     anchor:Point<Pixels>,
@@ -306,11 +324,28 @@ pub struct State {
     recursive_folder:Option<(RowId,FileId)>,
 }
 impl State {
-    fn begin_extension_retry(&mut self, generation: u64) {
+    fn cancel_roots(&mut self) {
         if let Some(cancel) = self.roots_cancel.take() {
             cancel.cancel();
         }
         self.roots = None;
+    }
+
+    fn awaiting_handoff(&self) -> bool {
+        self.full_menu.is_some() || self.handoff_deadline.is_some()
+            || self.location_menu.as_ref().is_some_and(|request| !request.shown)
+    }
+
+    fn native_choice_started(&mut self) {
+        self.full_menu = None;
+        self.menu = None;
+        self.model = None;
+        self.opened_at = None;
+        self.native_choice_pending = true;
+    }
+
+    fn begin_extension_retry(&mut self, generation: u64) {
+        self.cancel_roots();
         self.generation = generation;
         if let Some(binding) = self.binding.as_mut() {
             binding.menu_generation = generation;
@@ -338,6 +373,29 @@ pub(crate) fn physical_point(hwnd:isize,p:Point<Pixels>,scale:f32)->Option<(i32,
 }
 impl Browser {
     pub(crate) fn file_context_requested(&self)->bool { self.file_context.generation!=0 }
+    // The native-only path has no MenuView to receive Escape/outside clicks.
+    pub(crate) fn dismiss_pending_shell_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.file_context.menu.is_some() || !self.file_context.awaiting_handoff() { return false; }
+        self.close_file_context(cx);
+        true
+    }
+
+    // Idle windows may have no more input or helper replies to drive a timeout.
+    fn wake_file_menu_at(&self, deadline: Instant, cx: &mut Context<Self>) {
+        let generation = self.file_context.generation;
+        cx.spawn(async move |owner, cx| {
+            Timer::after(deadline.saturating_duration_since(Instant::now())).await;
+            let _ = owner.update(cx, |s, cx| {
+                if s.file_context.generation == generation { s.poll_file_context(cx); }
+            });
+        }).detach();
+    }
+
+    fn begin_full_menu(&mut self, cx: &mut Context<Self>) {
+        let request = FullMenuRequest::new();
+        self.wake_file_menu_at(request.deadline, cx);
+        self.file_context.full_menu = Some(request);
+    }
     pub(crate) fn toggle_windows_native_menu(&mut self, cx: &mut Context<Self>) {
         self.close_file_context(cx);
         self.file_context_warm.clear();
@@ -443,7 +501,7 @@ impl Browser {
                 window.activate_window();
             }
             self.file_context_warm.clear();
-            self.file_context.full_menu = Some(FullMenuRequest::new());
+            self.begin_full_menu(cx);
         } else {
             self.file_context_warm.cancel_hover();
             self.poll_file_context_warmth(cx);
@@ -576,9 +634,14 @@ impl Browser {
         let files = self.file_context.files.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let wake = self.directories.wake_handle();
+        let cancel = Cancel::default();
+        self.file_context.properties_cancel = Some(cancel.clone());
+        let deadline = Instant::now() + EXTENSION_WAIT;
+        self.file_context.probe_deadline = Some(deadline);
+        self.wake_file_menu_at(deadline, cx);
         match std::thread::Builder::new().name("fm-menu-properties".into()).spawn(move || {
             let result = fm_platform_windows::shell_commands::properties_available_scoped(
-                &files, &scope, &Cancel::default());
+                &files, &scope, &cancel);
             if tx.send(result).is_ok() { wake.notify(); }
         }) {
             Ok(_) => self.file_context.properties_pending = Some(rx),
@@ -689,6 +752,13 @@ impl Browser {
         }
         self.file_context_capture_failed(error, cx);
     }
+    pub(crate) fn file_context_capture_timed_out(&mut self, binding: Option<Binding>, cx: &mut Context<Self>) {
+        if let Some(binding) = binding && self.file_context.binding != Some(binding) { return; }
+        // A missing selection receipt leaves no commands to offer. Revoke the
+        // old click so the next right-click starts with a fresh selection.
+        self.close_file_context(cx);
+        self.operation_error(fm_settings::localization::tr("目标核验超时，操作未执行").into(), cx);
+    }
     fn file_context_capture_failed(&mut self, error: String, cx: &mut Context<Self>) {
         if self.file_context.full_menu.is_some() && self.file_context.menu.is_none() {
             self.close_file_context(cx);
@@ -713,10 +783,7 @@ impl Browser {
             self.file_context.selection = None;
             self.file_context.selection_failed = Some(stamp);
             self.file_context.files.clear();
-            self.file_context.roots = None;
-            if let Some(cancel) = self.file_context.roots_cancel.take() {
-                cancel.cancel();
-            }
+            self.file_context.cancel_roots();
             self.refresh_file_context(cx);
         } else {
             self.close_file_context(cx);
@@ -753,7 +820,7 @@ impl Browser {
         self.file_context.copy_only = Some(CopyOnly{target,stamp});
         self.file_context.model=None; // never publish mutation-capable state
         self.file_context.files.clear();
-        self.file_context.roots=None;
+        self.file_context.cancel_roots();
         let model=Model::plain(vec![
             Item::heading(fm_settings::localization::tr("context.reason.unavailable")),
             Item::command(COPY_UNAVAILABLE_PATH_ID,fm_settings::localization::tr("复制路径")),
@@ -822,7 +889,7 @@ impl Browser {
         }
         let retained = self.operations.update(cx, |hub, cx| {
             if !hub.shell_available() || hub.shell.reservation.is_some()
-                || hub.shell.files != self.file_context.files
+                || hub.shell.files != self.file_context.files || hub.shell.controller.inventory_pending()
             {
                 return None;
             }
@@ -843,7 +910,8 @@ impl Browser {
         let owner=cx.entity_id().as_u64();
         self.operations.update(cx,|h,cx|h.close_shell_owner(owner,cx));
         self.pending_operations.retain(|_,a|!matches!(a,CapturedAction::ContextMenu(_)|CapturedAction::ContextMenuAuthorize{..}));
-        if let Some(cancel) = self.file_context.roots_cancel.take() { cancel.cancel(); }
+        self.file_context.cancel_roots();
+        if let Some(cancel) = self.file_context.properties_cancel.take() { cancel.cancel(); }
         self.file_context=State::default();
         self.accessibility_epoch=self.accessibility_epoch.wrapping_add(1);
         self.restore_list_focus=true;
@@ -877,6 +945,7 @@ impl Browser {
         self.menu = false;
         self.directory_marquee_cancel(cx);
         self.open_location_shell(target, screen, cx);
+        self.file_context.anchor = anchor;
         true
     }
 
@@ -884,7 +953,9 @@ impl Browser {
         self.close_file_context(cx);
         self.file_context.generation = next();
         self.file_context.files.push(target.file().clone());
-        self.file_context.location_menu = Some(LocationMenu { target, screen, deadline: Instant::now() + FULL_MENU_WAIT });
+        let deadline = Instant::now() + FULL_MENU_WAIT;
+        self.file_context.location_menu = Some(LocationMenu { target, screen, deadline, shown: false });
+        self.wake_file_menu_at(deadline, cx);
         self.start_file_context_native_probe(cx);
         cx.notify();
     }
@@ -900,9 +971,13 @@ impl Browser {
         self.operations.update(cx, |hub, cx| hub.system(request, owner, cx));
     }
     fn poll_location_shell(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(LocationMenu { target, screen, deadline }) = self.file_context.location_menu.clone() else { return false; };
+        let Some(LocationMenu { target, screen, deadline, shown }) = self.file_context.location_menu.clone() else { return false; };
         if !target.is_current(self, cx) {
             self.close_file_context(cx);
+            return true;
+        }
+        if !shown && Instant::now() >= deadline {
+            self.fail_full_file_menu(shell_menu::MENU_TIMEOUT.into(), cx);
             return true;
         }
         let Some(binding) = self.file_context.binding else {
@@ -926,8 +1001,6 @@ impl Browser {
                 }
             } else if let Some(error) = self.file_context.native_error.clone() {
                 self.fail_full_file_menu(error, cx);
-            } else if Instant::now() >= deadline {
-                self.fail_full_file_menu(fm_settings::localization::tr("context.reason.windows_timeout").into(), cx);
             }
             return true;
         };
@@ -986,7 +1059,7 @@ impl Browser {
             return true;
         }
         let result=match phase {
-            Phase::Ready=>self.operations.update(cx,|hub,cx|{
+            Phase::Ready if !shown =>self.operations.update(cx,|hub,cx|{
                 if !hub.shell_available(){return Err(fm_settings::localization::tr("文件操作正在进行，未打开系统菜单。").into());}
                 let label = matches!(target, LocationMenuTarget::Background { .. })
                     .then(|| fm_settings::localization::tr("粘贴").to_owned());
@@ -1001,13 +1074,19 @@ impl Browser {
                 }),
                 _=>Ok(()),
             },
-            Phase::Failed(message)=>Err(message),
+            Phase::Failed(ref message)=>Err(message.clone()),
             Phase::Closed|Phase::Submitted=>{self.close_file_context(cx);Ok(())},
             _=>Ok(()),
         };
         if let Err(error)=result {
-            self.close_file_context(cx);
-            self.operation_error(error,cx);
+            if !shown || error == shell_menu::MENU_TIMEOUT {
+                self.fail_full_file_menu(error, cx);
+            } else {
+                self.close_file_context(cx);
+                self.operation_error(error,cx);
+            }
+        } else if phase == Phase::Ready && let Some(request) = &mut self.file_context.location_menu {
+            request.shown = true;
         }
         true
     }
@@ -1043,7 +1122,8 @@ impl Browser {
         let pinned = self.file_context_layout.get(&self.preferences.read(cx).prefs.context_menu).pinned();
         let state = &mut self.file_context;
         state.files.clear();
-        state.roots = None;
+        state.cancel_roots();
+        if let Some(cancel) = state.properties_cancel.take() { cancel.cancel(); }
         state.native_probe_started = false;
         state.properties_pending = None;
         state.properties = None;
@@ -1072,18 +1152,17 @@ impl Browser {
 
     fn poll_file_context_extension(&mut self, current: MenuContext, cx: &mut Context<Self>) {
         if self.file_context.native_error.is_some() || self.file_context.menu.is_none() { return; }
-        let hub = self.operations.read(cx);
-        let controller = &hub.shell.controller;
+        let controller = &self.operations.read(cx).shell.controller;
         let bound = self.file_context.binding.is_some() && self.file_context.binding == controller.binding();
         let inventory_pending = self.file_context.pinned.requested && !self.file_context.pinned.settled;
         let expansion_pending = bound && controller.expansion_pending();
         let now = Instant::now();
         if inventory_pending || expansion_pending {
-            let deadline = *self.file_context.extension_deadline.get_or_insert(now + EXTENSION_WAIT);
+            let deadline = self.arm_extension_deadline(now, cx);
             if now >= deadline {
                 self.file_context.extension_timed_out = true;
                 self.file_context.native_error = Some(fm_settings::localization::tr("context.compact.extensions_timeout").into());
-                self.file_context.roots = None;
+                self.file_context.cancel_roots();
                 if bound {
                     self.operations.update(cx, |hub, cx| hub.close_shell_owner(current.binding.owner, cx));
                 }
@@ -1109,15 +1188,26 @@ impl Browser {
             _ => branch,
         };
         let Some(node) = extension_policy::native_node(id) else { return; };
-        if !bound || controller.phase() != &Phase::Ready || controller.branches().contains_key(&node)
+        let hub = self.operations.read(cx);
+        let controller = &hub.shell.controller;
+        if !bound || expansion_pending || controller.phase() != &Phase::Ready || controller.branches().contains_key(&node)
             || current.selection_pending || current.selected_unavailable || !hub.shell_available()
             || !self.file_context_selection_matches(cx)
             || !controller.projected_item(node).is_some_and(|entry| entry.enabled && entry.submenu && !entry.owner_drawn)
         {
             return;
         }
-        self.file_context.extension_deadline = Some(now + EXTENSION_WAIT);
+        self.arm_extension_deadline(now, cx);
         self.invoke_file_context(id, cx);
+    }
+
+    fn arm_extension_deadline(&mut self, now: Instant, cx: &mut Context<Self>) -> Instant {
+        // Polling an open branch must never renew a stalled expansion.
+        if let Some(deadline) = self.file_context.extension_deadline { return deadline; }
+        let deadline = now + EXTENSION_WAIT;
+        self.file_context.extension_deadline = Some(deadline);
+        self.wake_file_menu_at(deadline, cx);
+        deadline
     }
 
     // A retry only re-reads the current, verified selection. Never replay a
@@ -1131,7 +1221,7 @@ impl Browser {
             || !state.pinned.settled
             || state.full_menu.is_some()
             || state.full_menu_failed
-            || state.native_popup_visible
+            || state.native_choice_pending
             || state
                 .presentation_stamp
                 .as_ref()
@@ -1197,7 +1287,8 @@ impl Browser {
     fn request_full_file_menu(&mut self, cx: &mut Context<Self>) {
         let Some(current) = self.file_context(cx) else { return; };
         if self.file_context.full_menu.is_some() || !self.can_request_full_menu(current, cx) { return; }
-        self.file_context.full_menu = Some(FullMenuRequest::new());
+        self.begin_full_menu(cx);
+        self.file_context.native_error = None;
         self.file_context.full_menu_failed = false;
         self.file_context.presentation_stamp = None;
         self.file_context.extension_deadline = None;
@@ -1205,29 +1296,45 @@ impl Browser {
         // Cancel the projection helper before opening a dedicated native popup.
         self.file_context.native_probe_started = self.file_context.roots.is_some();
         self.operations.update(cx, |hub, cx| hub.close_shell_owner(current.binding.owner, cx));
-        if let Some(menu) = &self.file_context.menu {
-            menu.update(cx, |menu, cx| menu.suspend_context_commands(
-                fm_settings::localization::tr("context.reason.windows_checking"), cx));
-        }
+        // The selection is already verified. Only the old Shell rows lose
+        // authority while their replacement is being built.
+        self.refresh_file_context(cx);
         record(serde_json::json!({"event":"file_context_full_menu_requested",
             "menu_generation":self.file_context.generation}));
         self.poll_file_context(cx);
     }
 
     fn fail_full_file_menu(&mut self, error: String, cx: &mut Context<Self>) {
+        if let Some(location) = self.file_context.location_menu.take() {
+            let anchor = self.file_context.anchor;
+            self.close_file_context(cx);
+            record(serde_json::json!({"event":"location_menu_failed","error":error}));
+            if location.target.is_current(self, cx) {
+                match location.target {
+                    LocationMenuTarget::Background { .. } if self.is_primary => {
+                        self.approved_chrome.anchors.insert("directory-blank-menu", anchor);
+                        self.refresh_main_menu("directory-blank-menu", cx);
+                    }
+                    LocationMenuTarget::Background { .. } => self.open_view_menu_at(anchor, cx),
+                    LocationMenuTarget::Reference(capture) => self.restore_reference_menu(capture, cx),
+                }
+            }
+            return;
+        }
         let restore_compact = self.file_context.menu.is_none();
         let captured = self.file_context.binding.filter(|_| !self.file_context.files.is_empty()
             && self.file_context_selection_matches(cx));
-        if restore_compact && (captured.is_none() || self.file_context.location_menu.is_some()) {
+        if restore_compact && captured.is_none() {
             self.close_file_context(cx);
-            let message = if menu_is_closing(&error) { fm_settings::localization::tr(MENU_CLOSING).into() } else { error };
+            let message = fm_settings::localization::tr(full_menu_failure_key(&error)).into();
             self.operation_error(message, cx);
             return;
         }
+        self.file_context.native_choice_pending = false;
         self.file_context.full_menu = None;
         self.file_context.full_menu_failed = true;
         self.file_context.native_error = Some(error.clone());
-        self.file_context.roots = None;
+        self.file_context.cancel_roots();
         if let Some(binding) = self.file_context.binding {
             self.operations.update(cx, |hub, cx| hub.close_shell_owner(binding.owner, cx));
         }
@@ -1243,6 +1350,10 @@ impl Browser {
 
     fn poll_full_file_menu(&mut self, current: MenuContext, cx: &mut Context<Self>) {
         let Some(request) = &self.file_context.full_menu else { return; };
+        if Instant::now() >= request.deadline {
+            self.fail_full_file_menu(shell_menu::MENU_TIMEOUT.into(), cx);
+            return;
+        }
         let controller = &self.operations.read(cx).shell.controller;
         if request.started && controller.binding() == self.file_context.binding {
             match controller.phase() {
@@ -1259,11 +1370,7 @@ impl Browser {
                         "accepted":result.is_ok(),"error":result.as_ref().err()}));
                     match result {
                         Ok(()) => {
-                            self.file_context.full_menu = None;
-                            self.file_context.menu = None;
-                            self.file_context.model = None;
-                            self.file_context.opened_at = None;
-                            self.file_context.native_popup_visible = true;
+                            self.file_context.native_choice_started();
                             cx.notify();
                         }
                         Err(error) => self.fail_full_file_menu(error, cx),
@@ -1277,9 +1384,11 @@ impl Browser {
                 _ => {}
             }
         }
-        if self.file_context.full_menu.as_ref().is_some_and(|request| Instant::now() >= request.deadline) {
-            self.fail_full_file_menu(fm_settings::localization::tr("context.reason.windows_timeout").into(), cx);
+        if !request.started && let Some(error) = self.file_context.native_error.clone() {
+            self.fail_full_file_menu(error, cx);
+            return;
         }
+        self.refresh_file_context(cx);
     }
 
     pub(crate) fn poll_file_context(&mut self,cx:&mut Context<Self>) {
@@ -1293,7 +1402,14 @@ impl Browser {
         {
             fm_platform_windows::shell_menu::restore_query_cursor(self.native_handle);
         }
-        if self.file_context.native_popup_visible
+        if self.file_context.native_choice_pending && controller.binding() == self.file_context.binding
+            && matches!(controller.phase(), Phase::Failed(e) if e == shell_menu::MENU_TIMEOUT)
+            && !controller.effects().files_may_have_changed
+        {
+            self.fail_full_file_menu(shell_menu::MENU_TIMEOUT.into(), cx);
+            return;
+        }
+        if self.file_context.native_choice_pending
             && (controller.binding() != self.file_context.binding
                 || matches!(controller.phase(), Phase::Closed | Phase::Submitted | Phase::Failed(_)))
         {
@@ -1319,10 +1435,8 @@ impl Browser {
                 return;
             };
             let next = pending.next(view, target, self.selection_intent_pending());
-            if next != ContextSelection::Capture && next != ContextSelection::Cancel
-                && Instant::now() > pending.deadline
-            {
-                self.file_context_capture_failed(fm_settings::localization::tr("选择确认超时，菜单未执行命令").into(), cx);
+            if next != ContextSelection::Cancel && Instant::now() >= pending.deadline {
+                self.file_context_capture_timed_out(None, cx);
                 return;
             }
             match next {
@@ -1359,7 +1473,7 @@ impl Browser {
         };
         if self.file_context.capture_pending {
             if self.file_context.capture_deadline.is_some_and(|until| Instant::now() > until) {
-                self.file_context_capture_failed(fm_settings::localization::tr("选择确认超时，菜单未执行命令").into(), cx);
+                self.file_context_capture_timed_out(self.file_context.binding, cx);
                 return;
             }
             if self.file_context.capture_retry.is_some_and(|retry| Instant::now() >= retry)
@@ -1384,6 +1498,13 @@ impl Browser {
                 }
                 return;
             }
+        }
+        if self.file_context.handoff_deadline.is_some_and(|end| Instant::now() >= end) {
+            // Never leave a user's click queued behind an unrelated or stuck
+            // helper. Dropping this context also revokes the delayed action.
+            self.close_file_context(cx);
+            self.operation_error(fm_settings::localization::tr(MENU_CLOSING).into(), cx);
+            return;
         }
         if self.file_context.pending_target.is_some() {
             if self.operations.read(cx).shell.controller.is_stopped() {
@@ -1439,6 +1560,7 @@ impl Browser {
         });
         if let Some(properties)=properties {
             self.file_context.properties_pending=None;
+            self.file_context.properties_cancel=None;
             self.file_context.properties=Some(properties);
         }
         if let Some(applicable) = self.file_context.compression_probe.as_ref().and_then(|probe| match probe.try_recv() {
@@ -1448,6 +1570,14 @@ impl Browser {
         }) {
             self.file_context.compression_probe = None;
             self.file_context.compression_supported = applicable;
+        }
+        if self.file_context.probe_deadline.is_some_and(|d| Instant::now() >= d) {
+            self.file_context.probe_deadline = None;
+            self.file_context.compression_probe = None;
+            if self.file_context.properties_pending.take().is_some() {
+                if let Some(cancel) = self.file_context.properties_cancel.take() { cancel.cancel(); }
+                self.file_context.properties = Some(Err(fm_settings::localization::tr("目标响应超时，请重试").into()));
+            }
         }
         let popup_only = self.file_context.full_menu.is_some();
         let preparing = self.file_context.full_menu.as_ref().map_or(
@@ -1591,7 +1721,8 @@ impl Browser {
             && (current.selected != 1 || self.context_single_target(cx).is_some())
     }
     fn refresh_file_context(&mut self,cx:&mut Context<Self>) {
-        if self.file_context.copy_only.is_some() || self.file_context.full_menu.is_some() { return; }
+        let opening = self.file_context.full_menu.is_some();
+        if self.file_context.copy_only.is_some() || (opening && self.file_context.menu.is_none()) { return; }
         let Some(mut current)=self.file_context(cx) else{return;};
         let selection_failed = self.file_context.selection_failed.is_some();
         if (current.selection_pending || selection_failed)
@@ -1603,7 +1734,7 @@ impl Browser {
         let shell_block = h.shell_block_reason();
         current.mutation_blocked = shell_block.is_some();
         let controller = &h.shell.controller;
-        let native_matches = controller.binding() == self.file_context.binding && self.file_context_selection_matches(cx);
+        let native_matches = !opening && controller.binding() == self.file_context.binding && self.file_context_selection_matches(cx);
         let bridge = if native_matches { controller.capability() } else { ShellBridge::default() };
         let shell_failure = if native_matches {
             match controller.phase() {
@@ -1792,6 +1923,7 @@ impl Browser {
         };
         let properties=extra(MenuCommand::Properties);
         let mut more=extra(MenuCommand::MoreOptions);
+        let full_menu_id = more.id;
         let mut shell_lazy=std::collections::BTreeSet::new();
         let mut shell_seen=std::collections::BTreeSet::new();
         let mut shell_rows = shell_snapshot.as_ref().map(|snapshot| {
@@ -1912,11 +2044,18 @@ impl Browser {
         let layout = self.file_context_layout.get(presentation);
         let mut view_model = customization::apply_layout(captured_model, layout, current.selected > 1,
             &native_keys, Some(&prefs.prefs), extensions_pending.then_some(&status));
+        if opening {
+            offer_cancel(&mut view_model.items, full_menu_id);
+            if let Some(quick) = &mut view_model.quick { offer_cancel(quick, full_menu_id); }
+            shell_lazy.remove(&full_menu_id);
+            shell_lazy.insert(CANCEL_WINDOWS_MENU_ID);
+        }
         if self.file_context.full_menu_failed && let Some(last) = view_model.items.len().checked_sub(1) {
             let key = full_menu_failure_key(self.file_context.native_error.as_deref().unwrap_or_default());
             view_model.items.insert(last, Item::heading(fm_settings::localization::tr(key)));
         }
         let mut icons = BTreeMap::from([
+            (CANCEL_WINDOWS_MENU_ID, Glyph::Close.into()),
             (SEARCH_MENU_ID, Glyph::Search.into()),
             (COMPRESS_ID, Glyph::Compress.into()),
             (EXTRACT_SUBFOLDER_ID, Glyph::ExtractFolder.into()),
@@ -1979,7 +2118,38 @@ impl Browser {
         }
         cx.notify();
     }
+    fn begin_local_handoff(&mut self, owner: u64, cx: &mut Context<Self>) {
+        self.file_context.menu = None;
+        self.file_context.model = None;
+        self.file_context.cancel_roots();
+        self.operations.update(cx, |hub, cx| hub.close_shell_owner(owner, cx));
+        if self.operations.read(cx).shell.controller.is_stopped() {
+            self.poll_file_context(cx);
+        } else {
+            let end = Instant::now() + LOCAL_HANDOFF_WAIT;
+            self.file_context.handoff_deadline = Some(end);
+            self.wake_file_menu_at(end, cx);
+        }
+        cx.notify();
+    }
+
     fn invoke_file_context(&mut self,id:u64,cx:&mut Context<Self>) {
+        if self.file_context.full_menu.is_some() {
+            if self.file_context.menu.is_none() { return; }
+            // A local choice supersedes the pending popup. Invalidate the
+            // request before dispatch so a late Ready can never steal focus.
+            let owner = cx.entity_id().as_u64();
+            self.operations.update(cx, |hub, cx| hub.close_shell_owner(owner, cx));
+            self.file_context.full_menu = None;
+            self.file_context.cancel_roots();
+            self.file_context.presentation_stamp = None;
+            if matches!(id, CANCEL_WINDOWS_MENU_ID | SEARCH_MENU_ID) {
+                self.file_context.begin_extension_retry(next());
+                self.accessibility_epoch = self.accessibility_epoch.wrapping_add(1);
+                self.poll_file_context(cx);
+            }
+        }
+        if id == CANCEL_WINDOWS_MENU_ID { return; }
         if id == RETRY_EXTENSIONS_ID {
             self.retry_file_context_extensions(cx);
             return;
@@ -2043,11 +2213,7 @@ impl Browser {
             let Some(current) = self.file_context(cx) else { return; };
             if !self.context_compression_ready(current, cx) { return; }
             self.file_context.pending_compression = Some(current.binding);
-            self.file_context.menu = None;
-            self.file_context.model = None;
-            self.file_context.roots = None;
-            self.operations.update(cx, |hub, cx| hub.close_shell_owner(current.binding.owner, cx));
-            cx.notify();
+            self.begin_local_handoff(current.binding.owner, cx);
             return;
         }
         if matches!(id,REVEAL_ID|PREVIEW_ID) {
@@ -2055,8 +2221,8 @@ impl Browser {
             let Some(current)=self.file_context(cx)else{return;};
             let action=if id == REVEAL_ID { TargetAction::Reveal } else { TargetAction::Preview };
             self.file_context.pending_target=Some(PendingTarget{binding:current.binding,row,file,action});
-            self.file_context.menu=None;self.file_context.model=None;self.file_context.roots=None;
-            self.operations.update(cx,|h,cx|h.close_shell_owner(current.binding.owner,cx));cx.notify();return;
+            self.begin_local_handoff(current.binding.owner,cx);
+            return;
         }
         if extension_policy::is_native_menu_fallback(id) {
             if !self.file_context.menu.as_ref().is_some_and(|menu|
@@ -2095,7 +2261,7 @@ impl Browser {
             record(serde_json::json!({"event":"file_context_projected_choice","node":node,"submenu":submenu,"accepted":result.is_ok(),"error":result.as_ref().err()}));
             match result {
                 Ok(()) => {
-                    if !submenu { self.file_context.menu = None; self.file_context.model = None; }
+                    if !submenu { self.file_context.native_choice_started(); }
                     cx.notify();
                 }
                 Err(error) if submenu => {
@@ -2118,7 +2284,7 @@ impl Browser {
             if !allowed {self.close_file_context(cx);return}
             let result=self.operations.update(cx,|h,cx|{let result=h.shell.controller.choose(self.file_context.binding.unwrap(),index,x,y);if result.is_ok(){h.shell.requested();h.message=fm_settings::localization::tr("正在打开 Windows 菜单扩展…").into();}cx.notify();result});
             record(serde_json::json!({"event":"file_context_native_choice","index":index,"accepted":result.is_ok()}));
-            match result {Ok(())=>{self.file_context.menu=None;self.file_context.model=None;cx.notify();},Err(e)=>{self.close_file_context(cx);self.operation_error(e,cx);}}
+            match result {Ok(())=>{self.file_context.native_choice_started();cx.notify();},Err(e)=>{self.close_file_context(cx);self.operation_error(e,cx);}}
             return;
         }
         if matches!(id,56700|56701|56710..=56715) {
@@ -2140,12 +2306,8 @@ impl Browser {
         let (Some(model),Some(current))=(self.file_context.model.clone(),self.file_context(cx)) else{return;};
         if !model.rows.iter().any(|row|row.spec.command==spec.command && row.disabled.is_none()) {return;}
         if spec.command==MenuCommand::Properties && !matches!(self.file_context.properties,Some(Ok(()))) {return;}
-        self.file_context.menu = None;
-        self.file_context.model = None;
-        self.file_context.roots = None;
         self.file_context.pending_command = Some((current.binding, spec.command));
-        self.operations.update(cx, |hub, cx| hub.close_shell_owner(current.binding.owner, cx));
-        cx.notify();
+        self.begin_local_handoff(current.binding.owner, cx);
     }
     pub(crate) fn file_menu_accessibility_current(&self, generation: u64) -> bool {
         self.file_context.generation == generation && self.file_context.menu.is_some()
@@ -2187,7 +2349,7 @@ impl Browser {
             m.decorator=Some(Rc::new(move |row,a|{
                 let command = a.id;
                 let built_in = (ID_BASE..ID_BASE + MENU_COMMANDS.len() as u64).contains(&command)
-                    || matches!(command, RETRY_EXTENSIONS_ID | REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID | SPACE_MAP_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
+                    || matches!(command, CANCEL_WINDOWS_MENU_ID | RETRY_EXTENSIONS_ID | REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID | SPACE_MAP_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
                     || (SEND_PEER_BASE_ID..SEND_MENU_ID_END).contains(&command);
                 let (node, route) = if built_in {
                     // Directory publications can advance the accessibility epoch while the popup
@@ -2220,6 +2382,33 @@ impl Browser {
 #[cfg(test)]
 mod context_selection_tests {
     use super::*;
+
+    #[test]
+    fn opening_windows_menu_preserves_local_commands_and_changes_cancel_identity() {
+        let enabled = Item::command(1, "Copy");
+        let disabled = Item::command(2, "Paste").enabled(false);
+        let mut rows = [enabled.clone(), Item::submenu(3, "Custom", vec![disabled.clone(), Item::command(4, "More")])];
+        offer_cancel(&mut rows, 4);
+        assert_eq!(rows[0], enabled);
+        let crate::chrome_ui::model::Kind::Submenu(children) = &rows[1].kind else { panic!() };
+        assert_eq!(children[0], disabled);
+        assert_eq!(children[1].id, CANCEL_WINDOWS_MENU_ID);
+        assert!(children[1].enabled);
+    }
+
+    #[test]
+    fn a_pending_popup_can_be_dismissed_without_a_visible_menu() {
+        let mut state = State::default();
+        assert!(!state.awaiting_handoff());
+        let mut request = FullMenuRequest::new();
+        request.started = true;
+        state.full_menu = Some(request);
+        assert!(state.awaiting_handoff());
+        state.native_choice_started();
+        assert!(state.native_choice_pending && !state.awaiting_handoff());
+        let pending = State { handoff_deadline: Some(Instant::now()), ..State::default() };
+        assert!(pending.awaiting_handoff());
+    }
 
     #[test]
     fn full_menu_failure_headings_do_not_expose_helper_diagnostics() {

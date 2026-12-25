@@ -3,6 +3,7 @@
 /// A new menu can be requested after the previous worker finishes closing.
 pub const CLEANUP_PENDING: &str = "Previous menu cleanup is still pending";
 pub const MENU_BUSY: &str = "Another native Shell menu is still active";
+pub const MENU_TIMEOUT: &str = "Native Shell menu timed out";
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
