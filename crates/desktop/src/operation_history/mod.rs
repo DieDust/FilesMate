@@ -669,8 +669,11 @@ impl HistoryPanel {
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .when_some(percent, |row, value| row.child(div().text_size(px(t.details_font_size)).child(format!("{value}%"))))
                 .child(self.row_action(9_200_050, tr("取消操作"), HistoryAction::Cancel, cancellable, t, cx)))
-            .when_some(source, |row, source| row.child(div().w_full().min_w_0().truncate().text_size(px(t.details_font_size))
-                .text_color(rgb(t.muted)).child(source)))
+            // Measure after the deferred popup has its width, as in completed cards.
+            .when_some(source, |row, source| row.child(div().w_full().min_w_0().overflow_hidden()
+                .text_color(rgb(t.muted)).child(crate::ui_elided_label::label(
+                    source, t.details_font_size, crate::ui_elided_label::Elide::Middle,
+                ).with_clipped_tooltip(Some(t)))))
             .when_some(percent, |row, value| row.child(div().w_full().h(px(3.)).rounded_full().bg(rgb(t.border))
                 .child(div().w(relative(f32::from(value) / 100.)).h_full().rounded_full().bg(rgb(t.accent)))))
     }
