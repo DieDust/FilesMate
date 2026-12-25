@@ -4,7 +4,9 @@ pub(crate) enum Kind {Idle,Active,Completion,Prepared,Notice}
 pub(crate) struct Feedback {pub kind:Kind,pub label:String,pub details:Option<String>}
 pub(crate) fn feedback(message:&str,terminal:Option<&str>,active:bool,show_progress:bool,recent:&str)->Feedback {
     let kind=if active {Kind::Active} else if message.is_empty()||fm_settings::localization::has_prefix("专用样本", message)||fm_settings::localization::has_prefix("已就绪", message)||fm_settings::localization::has_prefix("隔离测试", message) {Kind::Idle}
-        else if is_clipboard_prepared(message) || fm_settings::localization::is_text("正在核对选择，尚未移到回收站", message) {Kind::Prepared}
+        else if is_clipboard_prepared(message)
+            || fm_settings::localization::is_text("正在核对选择，尚未移到回收站", message)
+            || fm_settings::localization::is_text("operation.permanent_delete_cancelled", message) {Kind::Prepared}
         else if terminal==Some(message) {Kind::Completion} else {Kind::Notice};
     let label=match kind {
         Kind::Idle|Kind::Completion=>recent.to_owned(),
@@ -33,6 +35,17 @@ pub(crate) fn display_file_errors(errors: &str) -> std::borrow::Cow<'_, str> {
         assert_eq!(result.kind,Kind::Completion);assert_eq!(result.label,"最近操作：复制 2 项 · 已完成");
         assert!(result.details.is_none());assert!(!result.label.contains("跳过 0"));
     }
+    #[test]
+    fn cancelling_permanent_delete_is_not_an_error_notice() {
+        for lang in fm_settings::localization::Language::ALL {
+            let text = fm_settings::localization::lookup(lang, "operation.permanent_delete_cancelled").unwrap();
+            let result = feedback(text, None, false, true, "older result");
+            assert_eq!(result.kind, Kind::Prepared);
+            assert_eq!(result.label, text);
+            assert!(result.details.is_none());
+        }
+    }
+
     #[test] fn new_failure_after_completion_keeps_exact_full_details() {
         let error=r"目标身份已变化
 E:\目标\报告.txt";
@@ -241,6 +254,11 @@ pub(crate) fn recycle_failure(
     }
 }
 
+pub(crate) fn capacity_check(item: &fm_contracts::ItemReceipt) -> bool {
+    use fm_application::operation_policy::RecycleFailure;
+    matches!(recycle_failure(item), Some(RecycleFailure::TooLarge | RecycleFailure::InsufficientSpace))
+}
+
 pub(crate) fn permanent_delete_alternative(
     request: &fm_contracts::FileRequest,
     report: &fm_contracts::FileReport,
@@ -279,8 +297,20 @@ pub(crate) fn permanent_delete_alternative(
     Some((retry, reason?))
 }
 
+pub(crate) fn recycle_cancelled_cleanly(report: &fm_contracts::FileReport) -> bool {
+    use fm_contracts::{FileCommand, ItemState};
+    matches!(report.command, FileCommand::Recycle)
+        && report.items.iter().any(|item| matches!(item.state, ItemState::Cancelled))
+        && report.items.iter().all(|item| match item.state {
+            ItemState::Complete => item.source_removed,
+            ItemState::Cancelled | ItemState::Skipped => !item.source_removed && item.destination.is_none(),
+            _ => capacity_check(item),
+        })
+}
+
 pub(crate) fn recycle_error_details(report: &fm_contracts::FileReport) -> Vec<String> {
     use fm_contracts::ItemState;
+    if recycle_cancelled_cleanly(report) { return Vec::new(); }
     let mut details = Vec::new();
     let mut streams = 0usize;
     for item in &report.items {
@@ -436,8 +466,11 @@ mod recycle_feedback_tests {
         assert_eq!(failure, RecycleFailure::Unavailable);
         result.items[2].state = ItemState::Cancelled;
         assert!(alternative(&result).is_none());
+        assert!(recycle_cancelled_cleanly(&result));
+        assert!(recycle_error_details(&result).is_empty());
         result.items[2].state = ItemState::OutcomeUnknown(OVER_CAPACITY.into());
         assert!(alternative(&result).is_none());
+        assert!(!recycle_cancelled_cleanly(&result));
         result.items[2].state = ItemState::Failed(fm_platform_windows::mutations::RECYCLE_ABORTED.into());
         result.items[1].destination = Some(source(5));
         assert!(alternative(&result).is_none());

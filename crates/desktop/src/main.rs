@@ -453,12 +453,21 @@ impl OperationHub {
             && let Some(request) = &submitted_request
             && let Some((mut alternative, reason)) = operation_feedback_model::permanent_delete_alternative(request, &report)
         {
-            alternative.captured.id = next();
+            let confirmation = next();
+            alternative.captured.id = confirmation;
             let gate = &mut self.operation_policy;
             if let Err(error) = gate.apply(operation_preferences_host::snapshot(cx))
                 .and_then(|()| gate.offer_permanent_delete(alternative, reason))
             {
                 record(serde_json::json!({"event":"permanent_delete_offer_rejected","error":error}));
+            } else if let Some(history) = &self.history
+                && self.delete_feedback.offered_delete(&report, confirmation, &history.recent)
+            {
+                self.message.clear();
+                self.terminal_message = None;
+                if self.operation_effects.as_ref().is_some_and(|effects| effects.operation == report.operation) {
+                    self.take_operation_notification();
+                }
             }
             self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
             cx.notify();

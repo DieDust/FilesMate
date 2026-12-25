@@ -103,6 +103,9 @@ impl<'a> ReceiptView<'a> {
     }
 
     pub(super) fn result(item: &ItemReceipt) -> String {
+        if crate::operation_feedback_model::capacity_check(item) {
+            return tr("未移到回收站").into();
+        }
         if crate::operation_feedback_model::recycle_native_refusal(item) {
             return tr("operation.recycle.native_refusal").into();
         }

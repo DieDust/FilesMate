@@ -276,7 +276,8 @@ impl Browser {
             return;
         }
         self.seen_history_revision = hub.history_ui_revision;
-        let raw = hub.history.clone().unwrap_or_else(empty_history);
+        let mut raw = hub.history.clone().unwrap_or_else(empty_history);
+        hub.delete_feedback.present_choices(&mut raw.recent);
         let prefs = operation_preferences_host::snapshot(cx);
         let snapshot = fm_operations::preferences::history_for_display(raw.clone(), &prefs.operations).unwrap_or(raw);
         let busy = !hub.settings_delete_available() || hub.operation_policy.pending_delete().is_some();

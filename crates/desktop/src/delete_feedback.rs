@@ -109,9 +109,63 @@ pub(super) struct State {
     temporary: Option<Notice>,
     cards: Vec<Notice>,
     active: Option<u64>,
+    // Map the initial recycle check to its confirmation. None means the
+    // user cancelled. Only the UI copy of history uses this association.
+    choices: std::collections::HashMap<u64, Option<u64>>,
 }
 
 impl State {
+    pub(super) fn offered_delete(
+        &mut self,
+        report: &FileReport,
+        confirmation: u64,
+        recent: &[fm_operations::coordinator::history::HistoryEntry],
+    ) -> bool {
+        use crate::operation_feedback_model::recycle_failure;
+        self.choices.retain(|id, _| recent.iter().any(|entry| entry.report.operation == *id));
+        self.choices.insert(report.operation, Some(confirmation));
+        // A real failure in another item must remain visible.
+        if report.items.iter().any(|item| {
+            !matches!(item.state, ItemState::Complete) && recycle_failure(item).is_none()
+        }) {
+            return false;
+        }
+        self.cards.retain(|card| card.id != report.operation);
+        true
+    }
+
+    pub(super) fn cancel_choice(&mut self, confirmation: u64) {
+        for choice in self.choices.values_mut() {
+            if *choice == Some(confirmation) {
+                *choice = None;
+            }
+        }
+    }
+
+    /// The journal retains both receipts. A capacity check is not a second
+    /// failed user operation. Never drop successful, undoable batch members.
+    pub(super) fn present_choices(&self, recent: &mut Vec<fm_operations::coordinator::history::HistoryEntry>) {
+        use crate::operation_feedback_model::recycle_failure;
+        recent.retain_mut(|entry| {
+            let report = &mut entry.report;
+            if entry.direction.is_some() || !matches!(report.command, FileCommand::Recycle) {
+                return true;
+            }
+            let Some(decision) = self.choices.get(&report.operation) else { return true };
+            if decision.is_some() && !report.items.is_empty()
+                && report.items.iter().all(|item| recycle_failure(item).is_some())
+            {
+                return false;
+            }
+            for item in &mut report.items {
+                if recycle_failure(item).is_some() {
+                    item.state = if decision.is_none() { ItemState::Cancelled } else { ItemState::Skipped };
+                }
+            }
+            true
+        });
+    }
+
     pub(super) fn started(&mut self, request: &FileRequest) {
         self.start(request.captured.id, &request.command, Some(request.captured.sources.len() as u64),
             request.captured.sources.first().map(target));
@@ -303,6 +357,13 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
             card.complete = true;
             card.recycled_batch = recycled_batch;
             card.path = (total == 1).then(|| target(&request.captured.sources[0]));
+            return;
+        }
+        if matches_selection && crate::operation_feedback_model::recycle_cancelled_cleanly(r) {
+            let title = if done == 0 { tr("已取消").into() }
+                else { format!("{} {done}/{total}", successful()) };
+            card.result(title, String::new(), false);
+            card.path = None;
             return;
         }
         let uncertain=r.items.is_empty() || r.items.len()!=total || r.items.iter().any(|i|matches!(i.state,ItemState::OutcomeUnknown(_)) || (matches!(i.state,ItemState::Complete)!=i.source_removed));
@@ -591,6 +652,61 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_check_yields_one_visible_outcome_without_editing_the_receipt() {
+        use fm_contracts::ItemReceipt;
+        use fm_operations::coordinator::history::HistoryEntry;
+        use fm_platform_windows::direct_recycle::OVER_CAPACITY;
+        let file = LocatedFile {
+            id: fm_contracts::FileId { volume: 2, object: 6 },
+            path: PathBuf::from("C:/temporary/example"),
+        };
+        let receipt = ItemReceipt {
+            item: 0, source: Some(file), destination: None,
+            state: ItemState::Failed(OVER_CAPACITY.into()), source_removed: false, undoable: false,
+        };
+        let mut original = vec![HistoryEntry {
+            direction: None, relocations: vec![], recorded_at_ms: None,
+            report: FileReport {
+                operation: 100, command: FileCommand::Recycle, items: vec![receipt.clone()],
+                undo_depth: 0, changed: vec![],
+            },
+        }];
+        let mut state = State::default();
+        state.start(100, &FileCommand::Recycle, Some(1), None);
+        state.finish_unknown(100, "intermediate".into());
+        assert!(state.offered_delete(&original[0].report, 101, &original));
+        assert!(state.cards.is_empty());
+        let mut shown = original.clone();
+        state.present_choices(&mut shown);
+        assert!(shown.is_empty());
+        state.cancel_choice(999);
+        shown = original.clone();
+        state.present_choices(&mut shown);
+        assert!(shown.is_empty());
+        state.cancel_choice(101);
+        shown = original.clone();
+        state.present_choices(&mut shown);
+        assert!(matches!(shown[0].report.items[0].state, ItemState::Cancelled));
+        assert!(matches!(original[0].report.items[0].state, ItemState::Failed(_)));
+
+        original[0].report.items.push(ItemReceipt {
+            item: 1, state: ItemState::Complete, source_removed: true, undoable: true, ..receipt.clone()
+        });
+        assert!(state.offered_delete(&original[0].report, 102, &original));
+        shown = original.clone();
+        state.present_choices(&mut shown);
+        assert!(matches!(shown[0].report.items[0].state, ItemState::Skipped));
+        assert!(shown[0].report.items[1].undoable);
+        original[0].report.items.push(ItemReceipt {
+            item: 2, state: ItemState::Failed("access denied".into()), ..receipt
+        });
+        assert!(!state.offered_delete(&original[0].report, 103, &original));
+        shown = original.clone();
+        state.present_choices(&mut shown);
+        assert!(matches!(&shown[0].report.items[2].state, ItemState::Failed(e) if e == "access denied"));
+    }
 
     #[test]
     fn a_new_operation_does_not_replace_finished_cards() {

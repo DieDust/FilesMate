@@ -121,6 +121,16 @@ impl Browser {
         self.operations.update(cx, |hub, cx| {
             if let Some(pending) = hub.operation_policy.pending_delete() {
                 hub.operation_policy.cancel_delete();
+                if pending.recycle_failure.is_some() {
+                    hub.delete_feedback.cancel_choice(pending.operation);
+                    hub.history_ui_revision = hub.history_ui_revision.wrapping_add(1);
+                    if self.preferences.read(cx).prefs.operations.notify {
+                        hub.delete_feedback.settings_result(
+                            fm_settings::localization::tr("operation.permanent_delete_cancelled").into(),
+                            String::new(), false,
+                        );
+                    }
+                }
                 hub.message = fm_settings::localization::tr(if pending.permanent { "operation.permanent_delete_cancelled" }
                     else if pending.network_count > 0 { "operation.network_delete_cancelled" }
                     else { "已取消待确认的回收操作。" }).into();

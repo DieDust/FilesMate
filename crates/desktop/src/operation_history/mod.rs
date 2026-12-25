@@ -527,7 +527,7 @@ impl HistoryPanel {
             .when(!self.compact,|d|d.child(self.row_action(9_200_300+index as u64,
                 fm_settings::localization::tr("history.card.inspect"),HistoryAction::SelectOperation(id),self.selected!=Some(id),t,cx)))
             .when_some(undo_reason,|d,key|d.child(div().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(fm_settings::localization::tr(key))))
-            .when(!details.is_empty(),|d|d.child(div().text_color(rgb(t.danger)).text_size(px(t.details_font_size)).child(details)));
+            .when(!details.is_empty(),|d|d.child(div().text_color(rgb(if danger {t.danger} else {t.muted})).text_size(px(t.details_font_size)).child(details)));
 
         if let Some(frame)=&self.semantic_frame {
             crate::semantic::element(card,9_200_100+index as u64,1,fm_platform_windows::accessibility::Role::Group,
@@ -599,16 +599,24 @@ fn state_label(entry: &HistoryEntry) -> (&'static str, bool) {
     {
         return (fm_settings::localization::tr("结果不明 · 已暂停"), true);
     }
+    // Older journals and interrupted prompts can contain the capacity check
+    // without a later deletion. It never implies that deletion failed.
+    if matches!(entry.report.command, FileCommand::Recycle)
+        && items.iter().all(crate::operation_feedback_model::capacity_check)
+    {
+        return (fm_settings::localization::tr("未移到回收站"), false);
+    }
     if items.iter().any(|i| matches!(i.state, ItemState::Complete))
         && items
             .iter()
             .any(|i| !matches!(i.state, ItemState::Complete))
     {
-        return (fm_settings::localization::tr("部分完成"), true);
+        let danger = items.iter().any(|i| matches!(i.state, ItemState::Failed(_))
+            && !crate::operation_feedback_model::capacity_check(i));
+        return (fm_settings::localization::tr("部分完成"), danger);
     }
-    if items
-        .iter()
-        .any(|i| matches!(i.state, ItemState::Failed(_)))
+    if items.iter().any(|i| matches!(i.state, ItemState::Failed(_))
+        && !crate::operation_feedback_model::capacity_check(i))
     {
         return (fm_settings::localization::tr("未执行 / 失败"), true);
     }
@@ -618,7 +626,8 @@ fn state_label(entry: &HistoryEntry) -> (&'static str, bool) {
     {
         return (fm_settings::localization::tr("已取消"), false);
     }
-    if !items.is_empty() && items.iter().all(|i| matches!(i.state, ItemState::Skipped)) {
+    if items.iter().all(|i| matches!(i.state, ItemState::Skipped)
+        || crate::operation_feedback_model::capacity_check(i)) {
         return (fm_settings::localization::tr("已跳过"), false);
     }
     (fm_settings::localization::tr("已完成"), false)
