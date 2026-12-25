@@ -322,7 +322,11 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
                         retry=total==1&&r.items.len()==1&&i.item==0&&i.source.is_some()&&i.source.as_ref()==request.captured.sources.first() && i.source.as_ref().is_some_and(|f|f.id.volume!=0&&f.id.object!=0);
                     } else if denied(e) {details.push_str(access_hint());details.push('\n');}
                     let friendly=crate::operation_feedback_model::recycle_error_details(r);
-                    details.push_str(if friendly.len()==1{friendly[0].as_str()}else{e.as_str()});
+                    if let Some(reason) = crate::operation_feedback_model::retained_message(i) {
+                        details.push_str(reason);
+                    } else {
+                        details.push_str(if friendly.len() == 1 { &friendly[0] } else { e });
+                    }
                 }
                 ItemState::OutcomeUnknown(_)=>details.push_str(unknown_hint()),
                 ItemState::Cancelled=>details.push_str(tr("已取消")),
@@ -455,7 +459,7 @@ impl Browser {
             Some(FileProgressStatus::Paused) => tr("已暂停").into(),
             Some(FileProgressStatus::CancelRequested) => tr("history.card.cancelling").into(),
             _ if finishing => tr("正在校验并保存…").into(),
-            _ => n.title,
+            _ => live.and_then(crate::operation_feedback_model::recycle_stage).map(String::from).unwrap_or(n.title),
         };
         let counts = if let Some(OperationProgressDetail::Steps { completed, total, .. }) =
             legacy.and_then(|progress| progress.detail.as_ref()) {

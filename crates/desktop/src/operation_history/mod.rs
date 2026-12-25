@@ -641,16 +641,25 @@ impl HistoryPanel {
     fn running_row(&self, t: &ThemeSnapshot, cx: &mut Context<Self>) -> Div {
         use fm_settings::localization::tr;
         let progress = self.live_progress.as_ref();
-        let title = tr(match progress.map(|progress| progress.status) {
+        let recycle_stage = progress.and_then(crate::operation_feedback_model::recycle_stage);
+        let title = recycle_stage.unwrap_or_else(|| tr(match progress.map(|progress| progress.status) {
             Some(FileProgressStatus::Paused) => "已暂停",
             Some(FileProgressStatus::WaitingForConflict) => "history.card.waiting_conflict",
             Some(FileProgressStatus::CancelRequested) => "history.card.cancelling",
             _ => "操作进行中…",
-        });
-        let percent = progress.and_then(|progress| progress.percentage).map(|percent| percent.value.min(100));
+        }));
+        // The item fraction is not the progress of the current tree scan.
+        let percent = progress.filter(|_| recycle_stage.is_none())
+            .and_then(|progress| progress.percentage).map(|percent| percent.value.min(100));
         let icon = progress.map_or(crate::ui_catalog::Glyph::History, |progress| operation_glyph(progress.kind));
-        let source = progress.and_then(|progress| progress.source.as_ref())
-            .and_then(|source| source.path.file_name()).map(|name| name.to_string_lossy().into_owned());
+        let source = progress.and_then(|p| {
+            let name = p.source.as_ref()?.path.file_name()?.to_string_lossy();
+            if recycle_stage.is_some() && p.source_count > 1 && let Some(index) = p.current_index {
+                Some(format!("{}/{} · {name}", index + 1, p.source_count))
+            } else {
+                Some(name.into_owned())
+            }
+        });
         let cancellable = progress.is_none_or(|progress| progress.controls.cancel.supported);
         div().w_full().min_w_0().flex().flex_col().gap(px(5.)).p(px(t.gap))
             .rounded(px(crate::ui_style::Metrics::new(t).row_radius))
@@ -660,7 +669,7 @@ impl HistoryPanel {
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .when_some(percent, |row, value| row.child(div().text_size(px(t.details_font_size)).child(format!("{value}%"))))
                 .child(self.row_action(9_200_050, tr("取消操作"), HistoryAction::Cancel, cancellable, t, cx)))
-            .when_some(source, |row, source| row.child(div().min_w_0().truncate().text_size(px(t.details_font_size))
+            .when_some(source, |row, source| row.child(div().w_full().min_w_0().truncate().text_size(px(t.details_font_size))
                 .text_color(rgb(t.muted)).child(source)))
             .when_some(percent, |row, value| row.child(div().w_full().h(px(3.)).rounded_full().bg(rgb(t.border))
                 .child(div().w(relative(f32::from(value) / 100.)).h_full().rounded_full().bg(rgb(t.accent)))))

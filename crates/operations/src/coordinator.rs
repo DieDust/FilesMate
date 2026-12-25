@@ -12,6 +12,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub const RECYCLE_CHECK: &str = "recycle-check";
+pub const RECYCLE_VERIFY: &str = "recycle-verify";
+
 pub mod authorization;
 pub mod native_move;
 mod retirement;
@@ -877,7 +880,11 @@ impl Coordinator {
                 total: if matches!(request.command, FileCommand::Create { .. } | FileCommand::CreateFromTemplate { .. }) { 1 } else { intent.sources.len() } }),
             completed_bytes: 0,
             total_bytes: 0,
-            phase: format!("preflight item {}", item + 1),
+            phase: if matches!(request.command, FileCommand::Recycle) {
+                RECYCLE_CHECK.into()
+            } else {
+                format!("preflight item {}", item + 1)
+            },
         });
         check(cancel)?;
         match &request.command {
@@ -954,6 +961,15 @@ impl Coordinator {
                     tx.retained += retired.record.size;
                     tx.inverse.push(Inverse::RestoreDirect { record: retired.record, parent: retired.parent });
                     return Ok((Some(destination), true, ItemState::Complete));
+                }
+                if matches!(request.command, FileCommand::Recycle) {
+                    progress(OperationProgress {
+                        operation: intent.id,
+                        detail: None,
+                        completed_bytes: 0,
+                        total_bytes: 0,
+                        phase: RECYCLE_VERIFY.into(),
+                    });
                 }
                 let pinned = if self.user_captured {
                     pinned_file::PinnedFile::for_recycle(source)?

@@ -182,11 +182,26 @@ const TREE_LIMIT: &str = "tree exceeds 65536-entry safety budget; nothing silent
 const TREE_PATH_LIMIT: &str = "tree path/metadata budget reached; original retained, no truncation";
 const TREE_RECEIPT_LIMIT: &str = "tree receipt exceeds 2 MiB metadata budget; original retained";
 
+pub(crate) fn recycle_stage(progress: &fm_contracts::FileOperationProgress) -> Option<&'static str> {
+    use fm_operations::coordinator::{RECYCLE_CHECK, RECYCLE_VERIFY};
+    if progress.kind != fm_contracts::FileOperationKind::Recycle
+        || progress.status != fm_contracts::FileProgressStatus::Running
+    {
+        return None;
+    }
+    Some(fm_settings::localization::tr(match progress.phase.as_str() {
+        RECYCLE_CHECK => "operation.recycle.checking",
+        RECYCLE_VERIFY => "operation.recycle.verifying",
+        _ => return None,
+    }))
+}
+
 fn retained_key(error: &str) -> Option<&'static str> {
     Some(match error {
         TREE_LIMIT => "operation.history.tree_limit",
         TREE_PATH_LIMIT | TREE_RECEIPT_LIMIT => "operation.history.tree_size",
         RECYCLE_HISTORY_REFUSAL => "operation.recycle.history_capacity",
+        fm_platform_windows::direct_recycle::OVER_CAPACITY => "operation.recycle.too_large",
         "encrypted files need security-preserving transfer receipts; original retained" => "operation.history.encrypted",
         "Reparse paths and ancestors require a separate transfer policy" | "Captured ancestor became a reparse point"
             | "reparse source/target rejected" => "operation.history.link_path",
@@ -334,6 +349,25 @@ mod recycle_feedback_tests {
         assert!(recycle_attention_is_localized(&report, TREE_LIMIT));
         assert!(retained_message(&item(ItemState::Failed(TREE_LIMIT.into()), true)).is_none());
         assert!(retained_message(&item(ItemState::OutcomeUnknown(TREE_LIMIT.into()), false)).is_none());
+    }
+    #[test]
+    fn oversized_recycle_is_localized_without_enabling_a_permanent_retry() {
+        use fm_platform_windows::direct_recycle::OVER_CAPACITY;
+        use fm_settings::localization::{Language, lookup};
+        for lang in Language::ALL {
+            for key in ["operation.recycle.too_large", "operation.recycle.checking", "operation.recycle.verifying"] {
+                assert!(lookup(lang, key).is_some(), "{lang:?} {key}");
+            }
+        }
+        let failed = item(ItemState::Failed(OVER_CAPACITY.into()), false);
+        assert!(!recycle_native_refusal(&failed));
+        let detail = retained_message(&failed).unwrap();
+        assert_eq!(detail, fm_settings::localization::tr("operation.recycle.too_large"));
+        let report = report(vec![failed]);
+        assert_eq!(recycle_error_details(&report), vec![detail]);
+        assert!(recycle_attention_is_localized(&report, OVER_CAPACITY));
+        assert!(retained_message(&item(ItemState::Failed(OVER_CAPACITY.into()), true)).is_none());
+        assert!(retained_message(&item(ItemState::OutcomeUnknown(OVER_CAPACITY.into()), false)).is_none());
     }
     #[test]
     fn stream_failure_collapses_noisy_native_repetitions() {
