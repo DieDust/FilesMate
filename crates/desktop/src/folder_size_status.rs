@@ -1,5 +1,5 @@
 //! Pure presentation of explicit measurements. A failed/unfinished zero is unknown.
-use fm_application::folder_sizes::{Measurement, Status};
+use fm_application::folder_sizes::{Failure, FailureKind, Measurement, Status};
 use fm_settings::localization::tr;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -22,13 +22,35 @@ pub(super) fn manual_rebind_kind(previous:fm_application::folder_sizes::Binding,
     Some(next.is_some_and(|n|n.revision==previous.revision && n.ticket.generation>=previous.ticket.generation))
 }
 
+// Keep diagnostics intact in logs. Localize the app-owned part of each
+// failure at display time, never a path or the OS's native-language text.
+fn reason(error: &Failure) -> String {
+    use fm_settings::localization::{current, format, lookup};
+    match (error.kind, error.os_code) {
+        (FailureKind::NativeIo, Some(5)) => tr("Windows 拒绝访问（错误 5）").to_owned(),
+        (FailureKind::NativeIo, Some(32)) => tr("Windows 共享冲突（错误 32）").to_owned(),
+        (FailureKind::NativeIo, Some(code)) =>
+            format("Windows 读取失败（错误 {code}）", &[("code", code.to_string())]),
+        (FailureKind::NativeIo, None) => tr("读取失败").to_owned(),
+        (FailureKind::Product, _) => {
+            lookup(current(), &error.message).unwrap_or(tr("未完成")).to_owned()
+        }
+    }
+}
+
+pub(super) fn failure(error: &Failure) -> String {
+    let mut text = format!("{} · {}", reason(error), tr(error.stage.label()));
+    if let Some(path) = &error.path { text.push_str(" · "); text.push_str(&path.to_string_lossy()); }
+    text
+}
+
 pub(super) fn measurement(value: &Measurement, format: impl Fn(u64) -> String) -> String {
     match &value.status {
         Status::Complete => format(value.bytes),
         Status::Partial if value.bytes > 0 => fm_settings::localization::format("已知 {}（未完整）", &[("0", (format(value.bytes)).to_string())]),
         Status::Partial => tr("大小未知（未完整）").into(),
         Status::Cancelled => tr("已取消统计").into(),
-        Status::Failed(error) => fm_settings::localization::format("统计失败 · {error}", &[("error", error.to_string())]),
+        Status::Failed(error) => fm_settings::localization::format("统计失败 · {error}", &[("error", failure(error))]),
     }
 }
 
@@ -38,9 +60,24 @@ pub(super) fn cell(value: Option<&Measurement>, format: impl Fn(u64)->String) ->
         Some((Status::Complete,bytes))=>format(bytes),
         Some((Status::Partial,bytes)) if bytes>0=>format!("{} · {}",tr("部分"),format(bytes)),
         Some((Status::Partial,_))=>tr("未完成").into(),
-        Some((Status::Failed(_),_))=>tr("无法统计").into(),
+        Some((Status::Failed(_),_))=>tr("失败").into(),
         Some((Status::Cancelled,_))=>tr("已取消").into(),
         None=>"—".into(),
+    }
+}
+// The footer has one short line. Counts, paths and stages remain available
+// in the history tooltip and details panel.
+pub(super) fn compact(values: &[Measurement], format: impl Fn(u64) -> String) -> String {
+    match values {
+        [] => tr("未统计").into(),
+        [value] => match &value.status {
+            Status::Failed(error) if error.kind == FailureKind::NativeIo => reason(error),
+            Status::Failed(_) => tr("统计失败").into(),
+            Status::Partial => tr("大小未完整统计").into(),
+            _ => measurement(value, format),
+        },
+        _ if values.iter().all(|v| v.status == Status::Complete) => tr("统计完成").into(),
+        _ => tr("大小未完整统计").into(),
     }
 }
 pub(super) fn summary(values: &[Measurement], format: impl Fn(u64) -> String) -> String {
@@ -61,14 +98,14 @@ pub(super) fn summary(values: &[Measurement], format: impl Fn(u64) -> String) ->
     if skipped > 0 { parts.push(fm_settings::localization::format("已跳过 {skipped} 个链接", &[("skipped", skipped.to_string())])); }
     if let Some(problem) = values.iter().find_map(|value| match &value.status {
         Status::Failed(error) => Some(error), _ => value.problems.first(),
-    }) { parts.push(problem.to_string()); }
+    }) { parts.push(failure(problem)); }
     parts.join(" · ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fm_application::folder_sizes::{Failure, Stage};
+    use fm_application::folder_sizes::Stage;
     use fm_contracts::{FileId, LocatedFile};
     fn measured(status: Status, bytes: u64) -> Measurement {
         Measurement { directory: LocatedFile { path: r"C:\owned\folder".into(),
@@ -102,7 +139,7 @@ mod tests {
         assert_eq!(cell(Some(&measured(Status::Partial,7)),size),format!("{} · 7 B",tr("部分")));
         assert_eq!(cell(Some(&measured(Status::Partial,0)),size),tr("未完成"));
         assert_eq!(cell(Some(&measured(Status::Cancelled,7)),size),tr("已取消"));
-        assert_eq!(cell(Some(&measured(Status::Failed(Failure::product(Stage::Request,None,"fixture")),7)),size),tr("无法统计"));
+        assert_eq!(cell(Some(&measured(Status::Failed(Failure::product(Stage::Request,None,"fixture")),7)),size),tr("失败"));
     }
     #[test]
     fn main_click_routes_selected_folders_or_the_current_directory() {
@@ -111,6 +148,35 @@ mod tests {
         assert_eq!(direct_target(4, 4, true), DirectTarget::Selected);
         assert_eq!(direct_target(4, 1, true), DirectTarget::Current);
         assert_eq!(direct_target(1, 0, false), DirectTarget::Current);
+    }
+    #[test]
+    fn folder_size_messages_cover_all_languages_and_preserve_paths() {
+        use fm_settings::localization::{Language, lookup, format_at};
+        let path = r"C:\owned\测试 {code}\42";
+        for lang in Language::ALL {
+            for stage in [Stage::Request, Stage::Session, Stage::Queue, Stage::Worker,
+                Stage::DirectoryLease, Stage::Identity, Stage::Inspect, Stage::Enumerate,
+                Stage::EntryBudget, Stage::TimeBudget, Stage::DepthBudget, Stage::ByteOverflow, Stage::Response]
+            {
+                assert!(lookup(lang, stage.label()).is_some());
+            }
+            for key in ["排队中", "读取中…", "失败", "正在等待文件操作完成", "正在统计 {name}",
+                "Windows 读取失败（错误 {code}）", "Windows 拒绝访问（错误 5）", "Windows 共享冲突（错误 32）",
+                "约 {secs} 秒后自动重试，也可立即手动重试", "已保留上次结果，请手动重试", "上次结果仅供参考，正在等待重新统计"]
+            {
+                assert!(lookup(lang, key).is_some(), "{lang:?} {key}");
+            }
+            assert!(format_at(lang, "正在统计 {name}", &[("name", path.to_owned())]).contains(path));
+        }
+        let error = Failure::native(Stage::Enumerate, Some(path.as_ref()), std::io::Error::from_raw_os_error(123));
+        let text = failure(&error);
+        assert!(text.contains("123") && text.contains(path));
+        let values = [measured(Status::Failed(error), 0)];
+        let label = compact(&values, size);
+        assert!(label.contains("123") && !label.contains(path));
+        assert!(summary(&values, size).contains(path));
+        assert_eq!(compact(&[measured(Status::Complete, 42)], size), "42 B");
+        assert_eq!(compact(&[measured(Status::Partial, 42)], size), tr("大小未完整统计"));
     }
     #[test]
     fn completed_empty_directory_is_the_only_unqualified_zero() {

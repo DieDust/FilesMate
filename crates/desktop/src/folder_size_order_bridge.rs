@@ -2,11 +2,15 @@
 use super::*;
 use fm_application::folder_sizes::{OrderPublication as Publication,OrderValue as Value};
 use crate::sort_viewport_intent::{SharedReceipt,ReceiptState};
+// The numbers can repaint as soon as they arrive. Rebuilding the ordered
+// directory projection is structural and invalidates positional gestures.
+const BATCH_INTERVAL: Duration = Duration::from_secs(2);
 const RECEIPT_WAIT:Duration=Duration::from_secs(5);
 type Signature=(SizeBinding,u64,LocatedFile,bool,fm_contracts::EntryGrouping,Vec<(LocatedFile,i64,Instant)>);
 #[derive(Default)]
 pub(super) struct Bridge {
     wake:Option<u64>,
+    batch_until:Option<Instant>,
     failed:u8,
     desired:Option<Signature>,
     refused:Option<Signature>,
@@ -18,6 +22,21 @@ pub(super) struct Bridge {
 impl Bridge {
     #[cfg(test)]
     pub(super) fn test_confirmed_count(&self,binding:SizeBinding,query:u64)->Option<usize>{self.confirmed.as_ref().filter(|s|s.0==binding&&s.1==query&&self.desired.as_ref()==Some(*s)).map(|s|s.5.len())}
+    fn defer_order(&mut self, now: Instant, scanning: bool, interacting: bool) -> bool {
+        if !scanning { self.batch_until = None; }
+        if interacting {
+            // Waiting for input to finish isn't a failed actor submission.
+            if self.pending.is_none() && self.deadline.is_some() {
+                self.deadline = Some(now + RECEIPT_WAIT);
+            }
+            return true;
+        }
+        if !scanning { return false; }
+        let until = self.batch_until.get_or_insert(now + BATCH_INTERVAL);
+        if now < *until { return true; }
+        *until = now + BATCH_INTERVAL;
+        false
+    }
     fn desire(&mut self,signature:&Signature,now:Instant){
         if self.desired.as_ref()!=Some(signature){self.desired=Some(signature.clone());self.failed=0;self.refused=None;self.deadline=Some(now+RECEIPT_WAIT);}
     }
@@ -69,7 +88,7 @@ impl Browser {
             bridge.desire(&signature,Instant::now());
             let receipt=ReceiptState::new(rx,bridge.deadline.expect("desired publication deadline"));
             bridge.enqueued(signature,sequence,receipt);
-            order_wake(bridge,ticket.session,binding,cx);
+            order_wake(bridge,ticket.session,cx);
         }
         Some(sent)
     }
@@ -80,19 +99,33 @@ impl Browser {
         let query=tab.query_generation;
         if tab.view.as_ref().is_none_or(|v|v.query_generation!=query){return;}
         let Some(root)=tab.view.as_ref().and_then(|v|v.root_file.clone())else{return;};
+        let scanning = self.functionality.size_pumps.get(&session).is_some_and(|(b, _)| *b == binding);
+        let now = Instant::now();
+        let interacting = self.tabs[self.active].session.id == session
+            && (self.directory_marquee.defer_size_order(now, tab.click_intent.is_some())
+                || fm_platform_windows::native_drag::left_button_down() || cx.has_active_drag());
+        let bridge = self.functionality.size_order_bridge.entry(session).or_default();
+        if bridge.poll_receipt(now) {
+            order_wake(bridge, session, cx);
+            return;
+        }
+        // Coalesce before cloning every path and proof. Never queue a delayed
+        // snapshot: the wake re-reads the current epoch and the live proofs.
+        if bridge.defer_order(now, scanning, interacting) {
+            order_wake(bridge, session, cx);
+            return;
+        }
         let values:Vec<Value>=self.functionality.sizes.ordering_values(binding,&root);
         let signature=(binding,query,root.clone(),tab.options.descending,tab.options.grouping,values.iter().map(Value::signature).collect());
-        let bridge=self.functionality.size_order_bridge.entry(session).or_default();
         bridge.desire(&signature,Instant::now());
         if bridge.refused.as_ref()==Some(&signature){return;}
-        if bridge.poll_receipt(Instant::now()){order_wake(bridge,session,binding,cx);return;}
         if bridge.confirmed_current(&signature){return;}
         if bridge.failed>=3 || bridge.deadline.is_some_and(|d|Instant::now()>=d) {
             bridge.refused=Some(signature);record(serde_json::json!({"event":"folder_size_order_publication_refused","ticket":binding.ticket,"revision":binding.revision,"query_generation":query,"attempts":bridge.failed}));
             self.functionality.size_auto_status.insert(session,format!("{} · {}",fm_settings::localization::tr("排序"),fm_settings::localization::tr("未完成")));
             return;
         }
-        if bridge.retry_at.is_some_and(|t|Instant::now()<t){order_wake(bridge,session,binding,cx);return;}
+        if bridge.retry_at.is_some_and(|t|Instant::now()<t){order_wake(bridge,session,cx);return;}
         let(reply,rx)=std::sync::mpsc::sync_channel(1);
         let sequence=next();
         let publication=Publication{binding,query_generation:query,root,sequence,values};
@@ -108,23 +141,47 @@ impl Browser {
         }
         // Receipt polling is finite and only exists while this exact publication
         // is pending/retrying; it is not an idle worker keepalive.
-        order_wake(bridge,session,binding,cx);
+        order_wake(bridge,session,cx);
     }
 }
 
-fn order_wake(bridge:&mut Bridge,session:u64,binding:SizeBinding,cx:&mut Context<Browser>){
+fn order_wake(bridge:&mut Bridge,session:u64,cx:&mut Context<Browser>){
     if bridge.wake.is_some(){return;}
     let nonce=next();bridge.wake=Some(nonce);
     cx.spawn(async move|owner,cx|{Timer::after(Duration::from_millis(250)).await;let _=owner.update(cx,|s,cx|{
         if let Some(bridge)=s.functionality.size_order_bridge.get_mut(&session) {
             if bridge.wake!=Some(nonce){return;}bridge.wake=None;
         }else{return;}
-        if s.size_binding(session)==Some(binding){cx.notify();}
+        // A sibling change may advance the epoch with this wake still armed.
+        // Notify only a live session, never publish the captured old binding.
+        if s.size_binding(session).is_some(){cx.notify();}
     });}).detach();
 }
 
 #[cfg(test)] mod tests {
     use super::*;
+    #[test]
+    fn live_scan_batches_without_starving_or_delaying_the_final_order() {
+        let mut b = Bridge::default();
+        let start = Instant::now();
+        for i in 0..20 { assert!(b.defer_order(start + Duration::from_millis(i*100), true, false)); }
+        assert!(!b.defer_order(start + BATCH_INTERVAL, true, false));
+        assert!(b.defer_order(start + BATCH_INTERVAL, true, false));
+        assert!(!b.defer_order(start + BATCH_INTERVAL, false, false));
+        assert!(b.batch_until.is_none());
+    }
+    #[test]
+    fn input_outlasting_a_receipt_budget_releases_the_latest_order() {
+        let mut b = Bridge::default();
+        let now = Instant::now();
+        b.desire(&signature(1), now);
+        assert!(b.defer_order(now, true, false));
+        let later = now + RECEIPT_WAIT + BATCH_INTERVAL;
+        assert!(b.defer_order(later, true, true));
+        assert!(b.defer_order(later, false, true));
+        assert!(!b.defer_order(later, false, false));
+        assert!(b.deadline.unwrap() > later && b.failed == 0);
+    }
     fn signature(query:u64)->Signature{(SizeBinding{ticket:fm_contracts::Ticket{session:1,lane:fm_contracts::Lane::Directory,generation:1},revision:7},query,LocatedFile{id:fm_contracts::FileId{volume:1,object:2},path:"owned/root".into()},false,fm_contracts::EntryGrouping::Mixed,vec![])}
     #[test] fn confirmed_signature_remains_terminal_after_original_deadline(){
         let s=signature(1);let mut b=Bridge{desired:Some(s.clone()),confirmed:Some(s.clone()),deadline:Some(Instant::now()),failed:3,retry_at:Some(Instant::now()),..Default::default()};

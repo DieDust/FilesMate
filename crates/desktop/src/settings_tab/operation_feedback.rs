@@ -20,10 +20,11 @@ impl Browser {
         let mut feedback=operation_feedback_model::feedback(&hub.message,hub.terminal_message.as_deref(),hub.busy,
             self.preferences.read(cx).prefs.operations.show_progress,&recent);
         if matches!(feedback.kind, operation_feedback_model::Kind::Idle | operation_feedback_model::Kind::Completion)
-            && let Some(text) = self.tabs.get(self.active).and_then(|tab| tab.session_limit_notice())
-                .or_else(|| self.current_folder_size_notice(hub))
+            && let Some((text, details)) = self.tabs.get(self.active).and_then(|tab| tab.session_limit_notice())
+                .map(|label| (label, None)).or_else(|| self.current_folder_size_notice(hub))
         {
             feedback = operation_feedback_model::feedback(text, None, false, false, &recent);
+            if let Some(details) = details { feedback.details = Some(details.to_owned()); }
         }
         if self.drop_notice.visible && !self.native_drags.dragging()
             && self.preferences.read(cx).prefs.operations.show_progress

@@ -16,9 +16,13 @@ impl Controller{
 
     pub fn terminal_retry_hint(&self,b:Binding,file:&LocatedFile)->Option<String>{
         let r=self.terminal_history.get(&(b.ticket.session,key(file))).filter(|r|r.binding.ticket==b.ticket&&r.value.directory==*file)?;
-        if r.retry_reset{return Some("上次结果已保留，等待重新统计；当前数值不作为准确大小".into());}
-        Some(if !r.retryable || r.failures>=MAX_AUTOMATIC_FAILURES {"上次结果已保留，待手动重试；不会反复自动扫描".into()}
-            else {let secs=COOLDOWN.saturating_sub(r.at.elapsed()).as_secs();format!("上次结果已保留，自动重试冷却中（约 {secs} 秒）；可立即手动重试")})
+        if r.retry_reset { return Some(fm_settings::localization::tr("上次结果仅供参考，正在等待重新统计").into()); }
+        Some(if !r.retryable || r.failures>=MAX_AUTOMATIC_FAILURES {
+            fm_settings::localization::tr("已保留上次结果，请手动重试").into()
+        } else {
+            let secs = COOLDOWN.saturating_sub(r.at.elapsed()).as_secs();
+            fm_settings::localization::format("约 {secs} 秒后自动重试，也可立即手动重试", &[("secs", secs.to_string())])
+        })
     }
 
     pub fn reset_terminal_backoff(&mut self,session:u64){

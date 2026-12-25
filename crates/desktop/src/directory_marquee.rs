@@ -31,7 +31,34 @@ impl Binding {
     }
 }
 
+// A size pass can overlap a real file change as well as its own resort.
+// Freeze only the painted identities. A new projection must prove each hit
+// again before we can submit indices against its revision.
+struct PressRows {
+    root: LocatedFile,
+    items: BTreeMap<usize, (RowId, LocatedFile)>,
+    changed: bool,
+}
+impl PressRows {
+    fn resolve<'a>(&self, hits: &[usize], rows: impl Iterator<Item=(usize, RowId, &'a LocatedFile)>) -> Option<Vec<usize>> {
+        let mut wanted = std::collections::HashMap::with_capacity(hits.len());
+        for index in hits {
+            let (row, file) = self.items.get(index)?;
+            if wanted.insert(*row, file).is_some() { return None; }
+        }
+        let mut indices = Vec::with_capacity(hits.len());
+        for (index, row, file) in rows {
+            if let Some(original) = wanted.remove(&row) {
+                if file != original { return None; }
+                indices.push(index);
+            }
+        }
+        wanted.is_empty().then_some(indices)
+    }
+}
+
 struct Gesture {
+    press_rows: Option<PressRows>,
     binding: Binding,
     start: (f32, f32),
     pointer: (f32, f32),
@@ -51,9 +78,19 @@ impl Gesture {
 #[derive(Clone)]
 struct PaintedRow {key:fm_contracts::item_interaction::ItemKey,name:crate::item_interaction::NameHit,item:crate::item_interaction::NameHit}
 #[derive(Default)]
-pub(crate) struct State {pub viewport:Cell<Option<Bounds<Pixels>>>,gesture:Option<Gesture>,pending:Option<feedback::Pending<Binding,fm_contracts::item_interaction::ItemKey>>,painted:std::collections::BTreeMap<usize,PaintedRow>,pointer:input::Pointer<fm_contracts::item_interaction::ItemKey>,previous_blank_click:Option<Ticket>}
+pub(crate) struct State {pub viewport:Cell<Option<Bounds<Pixels>>>,last_press:Option<Instant>,gesture:Option<Gesture>,pending:Option<feedback::Pending<Binding,fm_contracts::item_interaction::ItemKey>>,painted:std::collections::BTreeMap<usize,PaintedRow>,pointer:input::Pointer<fm_contracts::item_interaction::ItemKey>,previous_blank_click:Option<Ticket>}
 impl State {
  pub fn active(&self)->bool{self.gesture.is_some()}
+ // Keep size-driven row movement away from click, double-click and marquee
+ // handling. A lost capture or missing selection acknowledgement must not
+ // leave the list permanently unsorted.
+ pub(crate) fn defer_size_order(&self, now: Instant, awaiting_click: bool) -> bool {
+  self.active() || self.last_press.is_some_and(|at| {
+   let elapsed = now.saturating_duration_since(at);
+   elapsed < Duration::from_millis(450)
+    || ((self.selection_pending() || awaiting_click) && elapsed < Duration::from_secs(2))
+  })
+ }
  pub(crate) fn selection_pending(&self)->bool{self.pending.is_some()}
  pub(crate) fn cancel_gesture_only(&mut self)->bool{self.gesture.take().is_some()}
  pub(crate) fn selection_intent(&mut self){self.gesture=None;self.pending=None;}
@@ -85,6 +122,7 @@ impl Browser {
   // A new press alone does not replace selection. Preserve the admitted
   // selection's ack barrier so it cannot arm a drag from stale one/group bits.
   if self.directory_marquee.cancel_gesture_only(){record(serde_json::json!({"event":"directory_marquee_cancelled"}));cx.notify();}
+  self.directory_marquee.last_press=Some(Instant::now());
   self.directory_marquee.pointer.reset();
   if e.click_count != 2 || e.modifiers.modified() {
    self.directory_marquee.previous_blank_click = None;
@@ -100,6 +138,7 @@ impl Browser {
  }
  pub(crate) fn directory_pointer_up(&mut self,e:&MouseUpEvent,w:&mut Window,cx:&mut Context<Self>){
   if e.button!=MouseButton::Left||!self.directory_pointer_scoped(){return;}
+  self.directory_marquee.last_press=Some(Instant::now());
   if self.directory_marquee.pointer.release(){self.directory_marquee_finish(e,w,cx);}
   // Let GPUI clear every row's pending press during Capture. Row click handlers
   // only accept a release owned by that row, so a blank release cannot open it.
@@ -110,11 +149,22 @@ impl Browser {
   if tab.sleeping||tab.unavailable||view.ticket.lane!=Lane::Directory||tab.directory_ticket!=Some(view.ticket)||view.query_generation!=tab.query_generation||self.naming.is_some()||self.batch_rename.is_some()||self.session_closing.is_some(){return None;}
   Some(Binding{ticket:view.ticket,revision:view.revision,query_generation:view.query_generation,selection_revision:view.selection_revision,session:tab.session.id,viewport:self.directory_marquee.viewport.get()?,geometry:tab.geometry,horizontal:-f32::from(tab.horizontal.offset().x),vertical:-f32::from(tab.scroll.0.borrow().base_handle.offset().y),rows:view.rows,active:w.is_window_active()})
  }
+ fn marquee_can_continue(&self, binding: Binding) -> bool {
+  let Some(g) = self.directory_marquee.gesture.as_ref() else { return false; };
+  let Some(press) = &g.press_rows else { return g.binding.same_gesture(binding); };
+  let previous = g.binding;
+  if !press.changed && previous.same_gesture(binding) { return true; }
+  // A scrolled range can contain evicted rows. Never infer their identities.
+  // Also reject changed selection, layout, navigation, query or scroll.
+  !g.scrolled && binding.revision >= previous.revision
+   && (Binding { revision: binding.revision, rows: binding.rows, ..previous }) == binding
+   && self.tabs[self.active].view.as_ref().and_then(|v| v.root_file.as_ref()) == Some(&press.root)
+ }
  pub(crate) fn cancel_stale_marquee(&mut self,w:&Window,cx:&mut Context<Self>){
   let current=self.marquee_binding(w,cx);
   if self.directory_marquee.active() {
    if let Some(binding) = current.filter(|b| b.active) {
-    if self.directory_marquee.gesture.as_ref().is_some_and(|g| g.binding.same_gesture(binding)) {
+    if self.marquee_can_continue(binding) {
      self.refresh_marquee(binding, None, cx);
     } else {
      self.directory_marquee_cancel(cx);
@@ -178,8 +228,22 @@ impl Browser {
   self.selection_intent_started();
   let parent_click_count = (matches!(e.click_count, 1 | 2) && !e.modifiers.modified()
       && self.blank_parent_available(cx)).then_some(e.click_count);
+  let tab = &self.tabs[self.active];
+  let press_rows = if self.functionality.auto_sizes && tab.kind == TabKind::Directory
+      && tab.options.query.is_none() && tab.options.search.is_none() {
+   tab.view.as_ref().and_then(|v| v.root_file.clone()).map(|root| {
+    let mut items = BTreeMap::new();
+    for hit in cells.iter().filter(|hit| hit.available) {
+     if let Some(row) = tab.cache.get(&hit.index).filter(|r| r.available && r.id.0 > 0
+         && r.entry.file.id.volume != 0 && r.entry.file.id.object != 0) {
+      items.entry(hit.index).or_insert_with(|| (row.id, row.entry.file.clone()));
+     }
+    }
+    PressRows { root, items, changed: false }
+   })
+  } else { None };
   self.directory_marquee.gesture=Some(Gesture {
-   binding, start: binding.content_point(point), pointer: point, scrolled: false, dragged: false,
+   press_rows, binding, start: binding.content_point(point), pointer: point, scrolled: false, dragged: false,
    parent_click_count,
    depths: BTreeMap::new(), mode: if e.modifiers.control { SelectionMode::Toggle }
     else if e.modifiers.shift { SelectionMode::Add } else { SelectionMode::Replace },
@@ -191,6 +255,10 @@ impl Browser {
  fn refresh_marquee(&mut self, binding: Binding, position: Option<Point<Pixels>>, cx: &App) {
   let Some(mut gesture) = self.directory_marquee.gesture.take() else { return; };
   gesture.scrolled |= gesture.binding.horizontal != binding.horizontal || gesture.binding.vertical != binding.vertical;
+  if !gesture.binding.same_gesture(binding) && let Some(press) = &mut gesture.press_rows {
+   press.changed = true;
+   gesture.parent_click_count = None;
+  }
   gesture.binding = binding;
   if let Some(position) = position { gesture.pointer = binding.pointer(position); }
 
@@ -217,7 +285,15 @@ impl Browser {
   if !gesture.scrolled {
    rect.x += f32::from(b.viewport.left()) - b.horizontal;
    rect.y += f32::from(b.viewport.top()) - b.vertical;
-   return hits(&gesture.cells, rect);
+   let indices = hits(&gesture.cells, rect)?;
+   if let Some(press) = gesture.press_rows.as_ref().filter(|p| p.changed) {
+    let rows = self.tabs[self.active].cache.iter()
+     .filter(|(_, row)| row.available)
+     .map(|(&index, row)| (index, row.id, &row.entry.file));
+    return press.resolve(&indices, rows)
+     .ok_or_else(|| fm_settings::localization::tr("框选区域仍有未读取的项目，请等待后重新选择。"));
+   }
+   return Ok(indices);
   }
   self.scrolled_marquee_hits(b.geometry, b.rows, rect, &gesture.depths, cx)
  }
@@ -229,8 +305,7 @@ impl Browser {
    return true;
   }
   let current = self.marquee_binding(w,cx).filter(|binding| binding.active);
-  if let Some(binding) = current.filter(|binding| self.directory_marquee.gesture.as_ref()
-      .is_some_and(|gesture| gesture.binding.same_gesture(*binding))) {
+  if let Some(binding) = current.filter(|binding| self.marquee_can_continue(*binding)) {
    self.refresh_marquee(binding, Some(e.position), cx);
    cx.notify();
   } else {
@@ -320,4 +395,32 @@ impl Browser {
  #[::core::prelude::v1::test] fn non_contiguous_grid_hits_do_not_select_the_enclosing_range(){let cells=(0..6).map(|i|CellHit{index:i,available:true,rect:Rect{x:(i%3)as f32*20.,y:(i/3)as f32*20.,w:10.,h:10.}}).collect::<Vec<_>>();assert_eq!(hits(&cells,Rect{x:0.,y:0.,w:9.,h:40.}).unwrap(),vec![0,3]);}
  #[::core::prelude::v1::test] fn a_cache_gap_rejects_the_whole_rectangle(){let cells=vec![CellHit{index:1,available:true,rect:Rect{x:0.,y:0.,w:10.,h:10.}},CellHit{index:2,available:false,rect:Rect{x:20.,y:0.,w:10.,h:10.}}];assert!(hits(&cells,Rect{x:0.,y:0.,w:40.,h:10.}).is_err());}
  #[::core::prelude::v1::test] fn reversed_rectangle_and_boundary_gap_are_precise(){assert_eq!(Rect::between((20.,30.),(5.,4.)),Rect{x:5.,y:4.,w:15.,h:26.});let a=Rect{x:0.,y:0.,w:10.,h:10.};assert!(!a.contains(10.,5.));assert!(!a.intersects(Rect{x:10.,y:0.,w:3.,h:3.}));}
+
+ #[::core::prelude::v1::test]
+ fn refresh_maps_only_surviving_exact_members_never_their_old_positions() {
+    let file = |object, name: &str| LocatedFile { id: fm_contracts::FileId { volume: 1, object }, path: name.into() };
+    let a = file(11, "a");
+    let b = file(12, "b");
+    let press = PressRows { root: file(1, "root"), changed: true,
+        items: BTreeMap::from([(2, (RowId(3), a.clone())), (3, (RowId(4), b.clone()))]) };
+    let moved = [(1, RowId(4), &b), (2, RowId(3), &a)];
+    assert_eq!(press.resolve(&[2,3], moved.into_iter()), Some(vec![1,2]));
+    assert_eq!(press.resolve(&[3], moved.into_iter()), Some(vec![1]));
+    assert_eq!(press.resolve(&[2,3], moved[..1].iter().copied()), None);
+    assert_eq!(press.resolve(&[2], [(2, RowId(3), &file(13, "a"))].into_iter()), None);
+    assert_eq!(press.resolve(&[2], [(2, RowId(3), &file(11, "other"))].into_iter()), None);
+    assert_eq!(press.resolve(&[2], [(2, RowId(4), &a)].into_iter()), None);
+    assert_eq!(press.resolve(&[1], moved.into_iter()), None);
+ }
+ #[::core::prelude::v1::test]
+ fn folder_size_order_waits_for_click_feedback_with_a_bounded_grace_period() {
+    let start = Instant::now();
+    let mut state = State::default();
+    assert!(!state.defer_size_order(start, false));
+    state.last_press = Some(start);
+    assert!(state.defer_size_order(start + Duration::from_millis(200), false));
+    assert!(!state.defer_size_order(start + Duration::from_millis(500), false));
+    assert!(state.defer_size_order(start + Duration::from_millis(500), true));
+    assert!(!state.defer_size_order(start + Duration::from_secs(2), true));
+}
 }

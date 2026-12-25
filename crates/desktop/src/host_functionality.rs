@@ -51,7 +51,7 @@ pub(crate) struct State {
     pub modified_depth_input: RefCell<Option<Entity<input::Input>>>,
     pub modified_depth_seen: std::cell::Cell<Option<u16>>,
     pub size_intents: std::collections::BTreeMap<u64, u64>,
-    size_notice: Option<(folder_size_status::NoticeOwner, String)>,
+    size_notice: Option<(folder_size_status::NoticeOwner, String, Option<String>)>,
     pub pin_picker: bool,
     pub bookmark_save_revision: Option<u64>,
     pub bookmark_context: Option<u64>,
@@ -908,7 +908,7 @@ impl Browser {
         self.functionality.size_intents.insert(session, next());
         let Some(binding) = self.size_binding(session) else {
             self.folder_size_failure(SizeFailure::product(SizeStage::Session,
-                Some(&self.tabs[self.active].session.directory), fm_settings::localization::tr("目录会话尚未就绪，请等待目录读取完成后重试")), cx);
+                Some(&self.tabs[self.active].session.directory), "目录会话尚未就绪，请等待目录读取完成后重试"), cx);
             return;
         };
         let Some(directory) = self.tabs[self.active]
@@ -917,7 +917,7 @@ impl Browser {
             .and_then(|view| view.root_file.clone())
         else {
             self.folder_size_failure(SizeFailure::product(SizeStage::Identity,
-                Some(&self.tabs[self.active].session.directory), fm_settings::localization::tr("尚未取得当前目录身份，请刷新后重新统计")), cx);
+                Some(&self.tabs[self.active].session.directory), "尚未取得当前目录身份，请刷新后重新统计"), cx);
             return;
         };
         self.begin_folder_sizes(binding, Mode::Single, vec![directory], cx);
@@ -930,7 +930,7 @@ impl Browser {
         let session = self.tabs[self.active].session.id;
         let Some(binding) = self.size_binding(session) else {
             self.folder_size_failure(SizeFailure::product(SizeStage::Session,
-                Some(&self.tabs[self.active].session.directory), fm_settings::localization::tr("目录会话尚未就绪，请等待目录读取完成后重试")), cx);
+                Some(&self.tabs[self.active].session.directory), "目录会话尚未就绪，请等待目录读取完成后重试"), cx);
             return;
         };
         let Some(directory) = self.tabs[self.active]
@@ -941,7 +941,7 @@ impl Browser {
             .map(|(_, entry)| entry.file.clone())
         else {
             self.folder_size_failure(SizeFailure::product(SizeStage::Request, None,
-                fm_settings::localization::tr("请选择一个普通文件夹；链接不跟随统计")), cx);
+                "请选择一个普通文件夹；链接不跟随统计"), cx);
             return;
         };
         self.functionality.size_intents.insert(session, next());
@@ -955,7 +955,7 @@ impl Browser {
         let session = self.tabs[self.active].session.id;
         let Some(binding) = self.size_binding(session) else {
             self.folder_size_failure(SizeFailure::product(SizeStage::Session,
-                Some(&self.tabs[self.active].session.directory), fm_settings::localization::tr("目录会话尚未就绪，请等待目录读取完成后重试")), cx);
+                Some(&self.tabs[self.active].session.directory), "目录会话尚未就绪，请等待目录读取完成后重试"), cx);
             return;
         };
         if self.tabs[self.active]
@@ -1039,6 +1039,9 @@ impl Browser {
         else {let session=self.tabs[self.active].session.id;self.functionality.size_intents.insert(session,next());self.functionality.sizes.cancel(session);self.await_folder_size_cancel(session,cx);cx.notify();}
     }
     fn folder_size_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        self.folder_size_feedback(message, None, cx);
+    }
+    fn folder_size_feedback(&mut self, message: String, details: Option<String>, cx: &mut Context<Self>) {
         let hub = self.operations.read(cx);
         if hub.busy || hub.system_pending != 0 || hub.conflict.is_some()
             || hub.operation_policy.pending_delete().is_some() || hub.history_pending.is_some()
@@ -1050,14 +1053,14 @@ impl Browser {
         let Some(tab) = self.tabs.get(self.active).filter(|t| t.kind == TabKind::Directory) else { return; };
         let owner = folder_size_status::NoticeOwner::new(tab, hub);
         let text = fm_settings::localization::format("文件夹大小 · {message}", &[("message", message)]);
-        self.functionality.size_notice = Some((owner, text));
+        self.functionality.size_notice = Some((owner, text, details));
         cx.notify();
     }
-    pub(crate) fn current_folder_size_notice(&self, hub: &OperationHub) -> Option<&str> {
-        let (owner, text) = self.functionality.size_notice.as_ref()?;
+    pub(crate) fn current_folder_size_notice(&self, hub: &OperationHub) -> Option<(&str, Option<&str>)> {
+        let (owner, text, details) = self.functionality.size_notice.as_ref()?;
         let tab = self.tabs.get(self.active)?;
         (tab.kind == TabKind::Directory && !tab.unavailable && !tab.sleeping && !tab.relocating
-            && owner.matches(tab, hub)).then_some(text.as_str())
+            && owner.matches(tab, hub)).then_some((text.as_str(), details.as_deref()))
     }
     fn folder_size_failure(&mut self, error: SizeFailure, cx: &mut Context<Self>) {
         self.folder_size_job_failure(self.tabs[self.active].session.id, error, cx);
@@ -1070,7 +1073,7 @@ impl Browser {
                 "os_code":error.os_code,"message":error.message}));
         }
         if self.tabs.get(self.active).is_some_and(|t| t.session.id == session) {
-            self.folder_size_notice(error.to_string(), cx);
+            self.folder_size_feedback(fm_settings::localization::tr("统计失败").into(), Some(folder_size_status::failure(&error)), cx);
         }
     }
     fn publish_folder_size_result(&mut self, binding: SizeBinding, cx: &mut Context<Self>) {
@@ -1078,7 +1081,7 @@ impl Browser {
         let visible = self.tabs.get(self.active).is_some_and(|t|
             t.session.id == binding.ticket.session && t.directory_ticket == Some(binding.ticket));
         if !visible && !crate::record_enabled() { return; }
-        let message = match snapshot {
+        let (message, details) = match snapshot {
             Snapshot::Ready { measurements, .. } => {
                 if crate::record_enabled() {
                     record(serde_json::json!({"event":"folder_size_terminal","ticket":binding.ticket,
@@ -1095,13 +1098,14 @@ impl Browser {
                                     "os_code":error.os_code,"message":error.message})).collect::<Vec<_>>()})
                         }).collect::<Vec<_>>()}));
                 }
-                folder_size_status::summary(measurements, columns::format_size)
+                (folder_size_status::compact(measurements, columns::format_size),
+                 folder_size_status::summary(measurements, columns::format_size))
             }
             Snapshot::Failed(error) if visible => { self.folder_size_failure(error.clone(), cx); return; }
             _ => return,
         };
         if visible {
-            self.folder_size_notice(message, cx);
+            self.folder_size_feedback(message, Some(details), cx);
         }
     }
     pub(super) fn begin_folder_sizes(
@@ -1122,7 +1126,7 @@ impl Browser {
         }
         let recovery_root=self.tabs.iter().find(|t|t.session.id==binding.ticket.session)
             .and_then(|t|t.view.as_ref()).and_then(|v|v.root_file.clone());
-        let Some(manual_root)=recovery_root.clone() else {self.folder_size_failure(SizeFailure::product(SizeStage::Identity,None,fm_settings::localization::tr("当前目录身份尚未就绪，请刷新后重试")),cx);return;};
+        let Some(manual_root)=recovery_root.clone() else {self.folder_size_failure(SizeFailure::product(SizeStage::Identity,None,"当前目录身份尚未就绪，请刷新后重试"),cx);return;};
         if let Some(root)=recovery_root.as_ref() {
             // Register recursive invalidation for retained explicit values as well.
             let _=self.directories.client.size_candidates(binding,root.clone(),0);
@@ -1182,12 +1186,12 @@ impl Browser {
                                         let since=awaiting_view_since.get_or_insert_with(Instant::now);
                                         if since.elapsed()<Duration::from_secs(5) {return true;}
                                         s.folder_size_job_failure(binding.ticket.session, SizeFailure::product(SizeStage::Session,None,
-                                            fm_settings::localization::tr("目录视图尚未就绪，请稍后重试统计")),cx);return false;
+                                            "目录视图尚未就绪，请稍后重试统计"),cx);return false;
                                     }
                                     awaiting_view_since=None;
                                     if !presentation_only && (restarts>=2 || Instant::now()>=recovery_deadline) {
                                         s.folder_size_job_failure(binding.ticket.session, SizeFailure::product(SizeStage::Session,None,
-                                            fm_settings::localization::tr("目录内容持续变化，统计未完成；请在目录稳定后重试")),cx);
+                                            "目录内容持续变化，统计未完成；请在目录稳定后重试"),cx);
                                         
                                         return false;
                                     }
@@ -1261,9 +1265,21 @@ impl Browser {
     }
     pub(super) fn folder_size_label(&self, entry: &Entry) -> Option<String> {
         if !entry.is_dir {return None;}
-        let displayed = self.folder_size_display_binding().and_then(|(binding, _)|
-            self.functionality.sizes.display_measurement(binding, &entry.file).map(|(value, _)| value));
+        let Some((binding, waiting)) = self.folder_size_display_binding() else { return Some("—".into()); };
+        let sizes = &self.functionality.sizes;
+        if !waiting && !entry.is_link && sizes.display_pending(binding, &entry.file) {
+            return Some(fm_settings::localization::tr("读取中…").into());
+        }
+        let displayed = sizes.display_measurement(binding, &entry.file).map(|(value, _)| value);
+        if displayed.is_none() && self.folder_size_queued(binding, entry, waiting) {
+            return Some(fm_settings::localization::tr("排队中").into());
+        }
         Some(folder_size_status::cell(displayed, columns::format_size))
+    }
+    fn folder_size_queued(&self, binding: SizeBinding, entry: &Entry, waiting: bool) -> bool {
+        !waiting && !entry.is_link && self.functionality.auto_sizes
+            && self.functionality.size_pumps.get(&binding.ticket.session).is_some_and(|(b, _)| *b == binding)
+            && entry.file.path.parent() == Some(self.tabs[self.active].session.directory.as_path())
     }
     pub(super) fn folder_size_hint(&self,entry:&Entry)->Option<String> {
         if !entry.is_dir||entry.is_link{return None;}
@@ -1273,8 +1289,17 @@ impl Browser {
             let value=folder_size_status::measurement(m,columns::format_size);
             if stale {fm_settings::localization::format("上次统计 {}", &[("0",value)])} else {value}
         }).unwrap_or_else(||fm_settings::localization::tr("尚未统计").into());
-        if let Some(retry)=self.functionality.sizes.terminal_retry_hint(binding,&entry.file){text.push_str(" · ");text.push_str(&retry);}
-        if !waiting && self.functionality.sizes.display_pending(binding,&entry.file){text.push_str(fm_settings::localization::tr(" · 统计中"));}
+        if !waiting && self.functionality.sizes.display_pending(binding, &entry.file) {
+            if displayed.is_some() { text.push_str(fm_settings::localization::tr(" · 统计中")); }
+            else { text = fm_settings::localization::tr("统计中…").into(); }
+        } else if displayed.is_none() && self.folder_size_queued(binding, entry, waiting) {
+            text = fm_settings::localization::tr("排队中").into();
+        } else if self.functionality.auto_sizes
+            && let Some(retry) = self.functionality.sizes.terminal_retry_hint(binding, &entry.file)
+        {
+            text.push_str(" · ");
+            text.push_str(&retry);
+        }
         if waiting {text.push_str(fm_settings::localization::tr(" · 正在刷新列表，完成后可重新统计"));}
         else {text.push_str(fm_settings::localization::tr(" · 点击统计此文件夹大小"));}Some(text)
     }
@@ -1299,7 +1324,7 @@ impl Browser {
             Snapshot::Ready { measurements, .. } => folder_size_status::summary(measurements, columns::format_size),
             Snapshot::Measuring { .. } if bound.is_some_and(|b|self.functionality.sizes.cancellation_requested(b)) => fm_settings::localization::tr("正在停止统计，等待当前读取结束…").into(),
             Snapshot::Measuring { .. } => fm_settings::localization::tr("\u{7edf}\u{8ba1}\u{4e2d}\u{2026}").into(),
-            Snapshot::Failed(error) => error.to_string(), Snapshot::Idle => String::new(),
+            Snapshot::Failed(error) => folder_size_status::failure(error), Snapshot::Idle => String::new(),
         }).unwrap_or_default();
         div()
             .flex()

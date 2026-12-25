@@ -480,6 +480,33 @@ mod native_cancel_tests {
         assert_eq!(d.state.sizes.measurement(d.binding,&d.file).map(|m|&m.status),Some(&Status::Cancelled));
     }
     #[test]
+    fn retained_interrupt_rechecks_membership_and_never_marks_a_newer_job_cancelled() {
+        let mut d=Drive::new("retained-interruption");
+        d.start_and_wait_for_native_walk();
+        d.copy_through_real_policy_and_coordinator();
+        d.publish_native_cancelled();
+        let id=d.request.unwrap();
+        let session=d.binding.ticket.session;
+        d.state.auto_sizes=false;
+        assert!(!d.state.settle_retained_auto(d.binding,id));
+        d.state.auto_sizes=true;
+        d.state.settle_retained_auto(d.binding,id+1);
+        assert_eq!(d.state.size_scanned.get(&session),Some(&d.binding));
+        assert_eq!(d.state.sizes.measurement(d.binding,&d.file).unwrap().status,Status::Cancelled);
+        assert!(d.state.settle_retained_auto(d.binding,id));
+        assert!(!d.state.size_scanned.contains_key(&session));
+        assert!(d.state.sizes.measurement(d.binding,&d.file).is_none());
+        assert!(d.state.finish_folder_size_pump(d.binding,1,Some(d.binding),1,None));
+        assert!(d.state.start_folder_size_pump(d.binding,2));
+        let new_id=d.state.sizes.begin_automatic(d.binding,d.file.clone(),d.root.clone(),Limits::default()).unwrap();
+        d.state.settle_retained_auto(d.binding,id);
+        assert_eq!(d.state.sizes.automatic_request_id(d.binding),Some(new_id));
+        assert_eq!(d.state.size_scanned.get(&session),Some(&d.binding));
+        let end=Instant::now()+Duration::from_secs(8);
+        while !d.state.sizes.poll(d.binding).unwrap() {assert!(Instant::now()<end);std::thread::sleep(Duration::from_millis(1));}
+        assert_eq!(d.state.sizes.measurement(d.binding,&d.file).unwrap().known_bytes(),Some(8192*3));
+    }
+    #[test]
     fn auto_off_after_native_terminal_does_not_resume() {
         let mut d=Drive::new("off-after-native");
         d.start_and_wait_for_native_walk();d.copy_through_real_policy_and_coordinator();d.publish_native_cancelled();
@@ -607,7 +634,24 @@ impl super::State {
     fn folder_size_operations_paused(&mut self, binding: SizeBinding, request: Option<u64>, paused: bool) -> bool {
         if !paused { return false; }
         if let Some(id)=request {self.sizes.pause_request(binding,id);}
-        self.size_auto_status.insert(binding.ticket.session,fm_settings::localization::tr("等待文件操作释放读能力").into());
+        self.size_auto_status.insert(binding.ticket.session,fm_settings::localization::tr("正在等待文件操作完成").into());
+        true
+    }
+    // A request retained across a directory change has no original candidate
+    // loop left to consume its interruption. Only retire that exact automatic
+    // reply. A fresh cursor will recheck membership before retrying it.
+    fn settle_retained_auto(&mut self, binding: SizeBinding, id: u64) -> bool {
+        use fm_application::folder_sizes::{Snapshot, Status};
+        if !self.auto_sizes { return false; }
+        if let Some(Snapshot::Ready { id: ready, measurements }) = self.sizes.snapshot(binding)
+            && *ready == id && let [value] = measurements.as_slice()
+            && value.status == Status::Cancelled
+        {
+            let target = value.directory.clone();
+            if self.sizes.retire_interrupted(binding, id, &target, true) {
+                self.size_scanned.remove(&binding.ticket.session);
+            }
+        }
         true
     }
     fn folder_size_pump_current(&self, binding: SizeBinding, nonce: u64, current: Option<SizeBinding>) -> bool {
@@ -859,7 +903,9 @@ impl Browser {
                     match s.functionality.sizes.poll(binding){
                         Ok(false)=>true,
                         result=>{s.functionality.size_auto_revision_waits.remove(&session);
-                            if let Err(error)=result{s.folder_size_job_failure(binding.ticket.session, error,cx);}else{s.publish_folder_size_result(binding,cx);}
+                            if let Err(error)=result { s.folder_size_job_failure(session,error,cx); }
+                            else if !s.functionality.settle_retained_auto(binding,id) { s.publish_folder_size_result(binding,cx); }
+                            s.accessibility_epoch=s.accessibility_epoch.wrapping_add(1);
                             s.schedule_folder_size_expiry(binding,cx);cx.notify();false}
                     }
                 }).unwrap_or(false);
@@ -886,15 +932,14 @@ impl Browser {
                     let same=s.size_binding(session)==Some(binding) && matches!(s.functionality.sizes.snapshot(binding),
                         Some(fm_application::folder_sizes::Snapshot::Measuring{id:current,..}) if *current==id);
                     if !same {s.functionality.size_cancel_waits.remove(&session);return false;}
+                    let automatic = s.functionality.sizes.automatic_request_id(binding) == Some(id);
                     match s.functionality.sizes.poll(binding) {
                         Ok(false)=>{cx.notify();true}
                         result=>{
                             s.functionality.size_cancel_waits.remove(&session);
                             if let Err(error)=result {s.folder_size_job_failure(binding.ticket.session, error,cx);}
-                            else {s.publish_folder_size_result(binding,cx);}
-                            if s.functionality.auto_sizes {
-                                s.functionality.sizes.retry_cancelled(session);
-                                s.functionality.size_scanned.remove(&session);
+                            else if !automatic || !s.functionality.settle_retained_auto(binding,id) {
+                                s.publish_folder_size_result(binding,cx);
                             }
                             s.accessibility_epoch=s.accessibility_epoch.wrapping_add(1);cx.notify();false
                         }
@@ -905,16 +950,23 @@ impl Browser {
         }).detach();
     }
     pub(crate) fn folder_size_toggle_label(&self) -> String {
-        let stopping=self.size_binding(self.tabs[self.active].session.id)
-            .is_some_and(|b|self.functionality.sizes.cancellation_requested(b));
-        if self.size_binding(self.tabs[self.active].session.id).is_some_and(|b|self.functionality.sizes.terminal_overflow_paused(b)){return fm_settings::localization::tr("大量项目未能完整统计，自动统计已暂停。可手动重试或重新开启。").into();}
-        if !stopping && self.size_binding(self.tabs[self.active].session.id).is_some_and(|b|self.functionality.sizes.catalog_validation_request(b).is_some()) {return fm_settings::localization::tr("正在核对目录变化，统计结果待确认…").into();}
+        let session = self.tabs[self.active].session.id;
+        let binding = self.size_binding(session);
+        let stopping = binding.is_some_and(|b|self.functionality.sizes.cancellation_requested(b));
+        if binding.is_some_and(|b|self.functionality.sizes.terminal_overflow_paused(b)){return fm_settings::localization::tr("大量项目未能完整统计，自动统计已暂停。可手动重试或重新开启。").into();}
+        if !stopping && binding.is_some_and(|b|self.functionality.sizes.catalog_validation_request(b).is_some()) {return fm_settings::localization::tr("正在核对目录变化，统计结果待确认…").into();}
         if stopping {return fm_settings::localization::tr("正在停止统计，等待当前读取结束…").into();}
         if !self.functionality.auto_sizes {return fm_settings::localization::tr("自动统计文件夹大小：关").into();}
-        let session = self.tabs[self.active].session.id;
-        let bound=self.size_binding(session).is_some();
+        let bound = binding.is_some();
         let settled=self.tabs[self.active].view.as_ref().is_some_and(|v|
             matches!(v.state,LoadState::Complete|LoadState::Empty|LoadState::Partial(_)));
+        if settled && let Some(binding) = binding
+            && self.functionality.sizes.automatic_request_id(binding).is_some()
+            && let Some(fm_application::folder_sizes::Snapshot::Measuring { directories, .. }) = self.functionality.sizes.snapshot(binding)
+            && let Some(name) = directories.first().and_then(|d| d.path.file_name())
+        {
+            return fm_settings::localization::format("正在统计 {name}", &[("name", name.to_string_lossy().into_owned())]);
+        }
         let status=request_feedback::automatic_status(bound,settled,
             self.functionality.size_auto_status.get(&session).map(String::as_str));
         fm_settings::localization::format("自动统计文件夹大小：开 · {status}", &[("status", status.to_string())])
@@ -1037,7 +1089,16 @@ impl Browser {
                                     }
                                 });break;
                             }
-                            Some(Ok((false,started))) => {if let Some(id)=started {request=Some(id);attempted+=1;}Timer::after(Duration::from_millis(100)).await;},
+                            Some(Ok((false,started))) => {
+                                // Small folders usually finish before the next frame. Long
+                                // reads and operation pauses keep the low-frequency poll.
+                                let delay = if let Some(id) = started {
+                                    request = Some(id);
+                                    attempted += 1;
+                                    24
+                                } else { 100 };
+                                Timer::after(Duration::from_millis(delay)).await;
+                            },
                         }
                     }
                 }
