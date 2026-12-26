@@ -27,6 +27,7 @@ struct Coordinator {
     review_deadline: Option<Instant>,
     memory_release_at: Option<Instant>,
     next_memory_check: Instant,
+    heap_idle: background_memory::HeapIdle,
     was_actively_shown: bool,
     last_visible_trim: Option<Instant>,
     last: Option<isize>,
@@ -63,6 +64,7 @@ pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<f
         registered_window: review_only, last: None, exit_started: None, restart_after_import: false,
         observed: None, last_tray_config: None, memory_release_at: None,
         next_memory_check: Instant::now() + Duration::from_secs(2),
+        heap_idle: background_memory::HeapIdle::startup(Instant::now()),
         was_actively_shown: true,
         last_visible_trim: None,
         drives: None, next_drive_check: Instant::now(),
@@ -637,7 +639,16 @@ pub(super) fn after_window_closed(cx: &mut App) {
     }
 }
 
+// Keep directory and preview caches hot while the allocator can already
+// return freed scan buffers, closed windows and discarded frame storage.
+pub(crate) fn schedule_heap_release(cx: &mut App) {
+    if !exiting() && cx.has_global::<Coordinator>() {
+        cx.global_mut::<Coordinator>().heap_idle.request(Instant::now());
+    }
+}
+
 pub(crate) fn schedule_memory_release(cx: &mut App) {
+    schedule_heap_release(cx);
     if !exiting() && cx.has_global::<Coordinator>() {
         cx.global_mut::<Coordinator>().memory_release_at = Some(Instant::now() + background_memory::GRACE);
     }

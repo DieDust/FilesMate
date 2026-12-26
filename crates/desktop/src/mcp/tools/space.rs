@@ -275,7 +275,7 @@ impl Snapshot {
             };
             let utf16: Vec<_> = name.encode_wide().collect();
             dir = tree
-                .get(dir)
+                .counts(dir)
                 .children()
                 .find(|&child| tree.get(child).folder() && tree.name(child) == utf16)?;
         }
@@ -361,10 +361,10 @@ impl Summary {
             if let Some(&(l, e)) = audit.skipped.get(&i) {
                 out.links += l;
                 out.unreadable += e;
-            } else if i != scope && tree.get(i).children().is_empty() && out.empty.len() < 50 {
+            } else if i != scope && tree.counts(i).children().is_empty() && out.empty.len() < 50 {
                 out.empty.push(i);
             }
-            for id in tree.get(i).children() {
+            for id in tree.counts(i).children() {
                 if id & 4095 == 0 && cancel.is_cancelled() {
                     return Err("Cancelled".into());
                 }
@@ -397,7 +397,7 @@ impl Summary {
                 out.largest.add(b, id);
             }
         }
-        for id in tree.get(scope).children() {
+        for id in tree.counts(scope).children() {
             out.children.add(
                 tree.get(id)
                     .bytes(use_disk)
@@ -470,10 +470,10 @@ impl Candidates {
             if let Some(&(l, e)) = audit.skipped.get(&i) {
                 out.links += l;
                 out.unreadable += e;
-            } else if i != scope && tree.get(i).children().is_empty() {
+            } else if i != scope && tree.counts(i).children().is_empty() {
                 out.empty.add(0, i);
             }
-            for id in tree.get(i).children() {
+            for id in tree.counts(i).children() {
                 if id & 4095 == 0 && cancel.is_cancelled() {
                     return Err("Cancelled".into());
                 }
@@ -603,8 +603,8 @@ impl Snapshot {
                 let mut entry = item((b, id));
                 let n = tree.get(id);
                 entry["kind"] = json!(if n.folder() { "dir" } else { "file" });
-                entry["files"] = json!(n.files);
-                entry["folders"] = json!(n.folders);
+                entry["files"] = json!(tree.counts(id).files);
+                entry["folders"] = json!(tree.counts(id).folders);
                 entry
             })
             .collect();
@@ -632,8 +632,8 @@ impl Snapshot {
             "logical_human": format_size(root_node.size),
             "disk_bytes": disk,
             "disk_human": format_size(disk),
-            "files": root_node.files,
-            "folders": root_node.folders,
+            "files": tree.counts(scope).files,
+            "folders": tree.counts(scope).folders,
             "hard_links_deduplicated": data.shared,
             "skipped_links": data.links,
             "unreadable_entries": data.unreadable,

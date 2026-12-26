@@ -11,6 +11,12 @@ impl Raw {pub fn sz(s:&str)->Self{Self{kind:1,bytes:s.encode_utf16().chain(Some(
 pub const DIRECTORY:&str=r"Software\Classes\Directory\shell";
 pub const DIRECTORY_OPEN:&str=r"Software\Classes\Directory\shell\open";
 pub const DIRECTORY_OPEN_COMMAND:&str=r"Software\Classes\Directory\shell\open\command";
+// "explore" on a filesystem Directory is distinct from the system Folder
+// class used by PIDLs, This PC and Control Panel. Never register the latter.
+pub const DIRECTORY_EXPLORE:&str=r"Software\Classes\Directory\shell\explore";
+pub const DIRECTORY_EXPLORE_COMMAND:&str=r"Software\Classes\Directory\shell\explore\command";
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ExploreKeys { Absent, Verb, Command }
 pub const FOLDER:&str=r"Software\Classes\Folder\shell";
 pub(super) const RECYCLE_BIN: &str = r"Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell";
 pub const RUN:&str=r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -28,6 +34,9 @@ pub trait Backend {
  fn folder_contract(&mut self,verb_name:&str)->Result<bool,String>;
  /// A Windows delegate may own the literal open verb without preventing a separate default verb.
  fn explicit_open_contract(&mut self)->Result<bool,String> { Ok(true) }
+ // None means the merged verb is not an empty slot. Do not take it over.
+ fn explore_slot(&mut self)->Result<Option<ExploreKeys>,String> { Ok(None) }
+ fn restore_explore_keys(&mut self,_keys:ExploreKeys)->Result<(),String> { Ok(()) }
  fn recycle_contract(&mut self)->Result<bool,String> { Ok(true) }
  fn verified_install(&mut self, _exe: &Path) -> Result<bool, String> { Ok(false) }
  fn installed_target_missing(&mut self, _exe: &Path) -> Result<bool, String> { Ok(false) }
@@ -44,6 +53,7 @@ pub trait Backend {
 struct Journal<'a> {
     raw: Raw,
     before: Vec<Option<Raw>>,
+    explore: Option<ExploreKeys>,
     registered: Cow<'a, Plan>,
 }
 
@@ -86,7 +96,8 @@ impl Plan {
    // The original receipt is a prefix. Apps can request the literal `open`
    // verb even when they detect a different default verb on Directory.
    if verb==DEFAULT_VERB {
-    entries.push(Entry{key:DIRECTORY_OPEN_COMMAND.into(),name:String::new(),value:command,replaceable:true});
+    entries.push(Entry{key:DIRECTORY_OPEN_COMMAND.into(),name:String::new(),value:command.clone(),replaceable:true});
+    entries.push(Entry{key:DIRECTORY_EXPLORE_COMMAND.into(),name:String::new(),value:command,replaceable:true});
    }
   }
   if exe.len()>65536||entries.iter().any(|entry|entry.value.bytes.len()>65536){return Err("登记命令超过可恢复的长度限制".into());}
@@ -118,7 +129,7 @@ impl Plan {
     } else {
         return Err("恢复记录属于另一安装路径".into());
     };
-    let before = registered.decode_targets(targets)?;
+    let (before, explore) = registered.decode_targets(targets)?;
     if registered.owner != self.owner {
         let previous = Path::new(&registered.owner);
         match self.launch {
@@ -130,7 +141,7 @@ impl Plan {
             _ => {}
         }
     }
-    Ok(Some(Journal { raw, before, registered }))
+    Ok(Some(Journal { raw, before, explore, registered }))
  }
  // Only an owned receipt gives the switch a meaningful restore action.
  pub(super) fn control_status(&self,b:&mut impl Backend)->Result<State,String>{
@@ -156,7 +167,7 @@ impl Plan {
    return Ok(State::MovedInstalled);
   }
   if current.iter().zip(&self.entries).take(before.len()).all(|(v,e)|v.as_ref()==Some(&e.value)) {
-   if self.toggle==Toggle::DefaultFolders && (self.verb==SECONDARY_VERB || before.len()!=self.entries.len() || !b.explicit_open_contract()?) {
+   if self.toggle==Toggle::DefaultFolders && (self.verb==SECONDARY_VERB || self.entries.get(before.len()).is_some_and(|e|e.key==DIRECTORY_OPEN_COMMAND) || !b.explicit_open_contract()?) {
     return Ok(State::DefaultOnly);
    }
    return Ok(if self.toggle==Toggle::Startup {match b.startup_gate()?{Gate::Enabled=>State::On,Gate::Disabled=>State::Disabled,Gate::Unknown=>State::WindowsUnknown}}else{State::On});
@@ -176,11 +187,18 @@ impl Plan {
   if self.toggle==Toggle::Startup && b.startup_gate()?==Gate::Disabled{return Err("Windows 策略已禁用自启".into());}
   let mut before=self.values(b)?;
   if before.iter().zip(&self.entries).any(|(v,e)|v.is_some()&&(!e.replaceable||self.toggle!=Toggle::RecycleBin&&v.as_ref()==Some(&e.value))){return Err("登记读取期间已变化，未接管".into());}
-  // Keep a foreign handler intact. The reversible default-verb receipt is the
-  // original eight-value prefix, without the optional Directory open command.
-  let explicit=self.entries.last().is_some_and(|e|e.key==DIRECTORY_OPEN_COMMAND);
-  if explicit && !b.explicit_open_contract()? {before.pop();}
-  let record=self.encode(&before);
+  // Old receipts are the eight-value selector plan or its nine-value open extension.
+  // Only append explore to a complete plan, never to an unowned handler.
+  let mut explore = None;
+  if let Some(i)=self.entries.iter().position(|e|e.key==DIRECTORY_OPEN_COMMAND) {
+    if !b.explicit_open_contract()? {
+        before.truncate(i);
+    } else if self.entries.len()>i+1 {
+        if before[i+1].is_none() { explore=b.explore_slot()?; }
+        if explore.is_none() {before.truncate(i+1);}
+    }
+  }
+  let record=self.encode(&before,explore);
   b.checked_write(JOURNAL,self.journal_name(),None,Some(&record))?;
   // The durable record must exist before touching a target, including write-after-error recovery.
   if b.read(JOURNAL,self.journal_name())?.as_ref()!=Some(&record){return Err("恢复记录回读失败".into());}
@@ -188,6 +206,9 @@ impl Plan {
    for (e,old) in self.entries.iter().zip(&before){
     if e.key==DIRECTORY_OPEN_COMMAND && !b.explicit_open_contract()? {
      return Err("文件夹打开方式已由其他程序配置".into());
+    }
+    if e.key==DIRECTORY_EXPLORE_COMMAND && b.explore_slot()?!=explore {
+        return Err("文件夹打开方式已由其他程序配置".into());
     }
     b.checked_write(&e.key,&e.name,old.as_ref(),Some(&e.value))?;
    }
@@ -202,25 +223,58 @@ impl Plan {
  /// Extend an existing opt-in after an upgrade, keeping the original undo data.
  pub(super) fn upgrade_default_folders(&self,b:&mut impl Backend)->Result<bool,String>{
   debug_assert_eq!(self.toggle,Toggle::DefaultFolders);
-  let Some(Journal { raw: old_receipt, mut before, registered })=self.journal(b)? else{return Ok(false)};
-  if registered.owner != self.owner {return Ok(false);}
-  let Some(open)=self.entries.get(before.len()) else{return Ok(false)};
+  // Do not parse a different installation's receipt using this copy's launch flags.
+  let Some(raw)=b.read(JOURNAL,self.journal_name())? else {return Ok(false)};
+  if receipt_header(&raw)?.0!=self.owner {return Ok(false);}
+  let Some(Journal { raw: old_receipt, mut before, registered, .. })=self.journal(b)? else{return Ok(false)};
+  if registered.owner != self.owner || before.len()==self.entries.len() {return Ok(false);}
   if !b.explicit_open_contract()? {return Ok(false);}
   let current=self.values(b)?;
-  if !current.iter().zip(&self.entries).take(before.len()).all(|(v,e)|v.as_ref()==Some(&e.value)){
+  let start=before.len();
+  if !current.iter().zip(&self.entries).take(start).all(|(v,e)|v.as_ref()==Some(&e.value)){
    return Ok(false);
   }
   if !b.folder_contract(self.verb)?{return Err("文件夹打开方式已由其他程序配置".into());}
-  let prior_open=current[before.len()].as_ref();
-  if prior_open==Some(&open.value){return Err("文件夹打开方式缺少归属记录".into());}
-  before.push(prior_open.cloned());
-  let new_receipt=self.encode(&before);
-  b.checked_write(JOURNAL,self.journal_name(),Some(&old_receipt),Some(&new_receipt))?;
-  if let Err(error)=b.checked_write(&open.key,&open.name,prior_open,Some(&open.value)){
-   if b.read(&open.key,&open.name)?.as_ref()==prior_open{
-    b.checked_write(JOURNAL,self.journal_name(),Some(&new_receipt),Some(&old_receipt))?;
-   }
-   return Err(error);
+  let mut explore=None;
+  for (e,prior) in self.entries[start..].iter().zip(&current[start..]) {
+    if e.key==DIRECTORY_EXPLORE_COMMAND {
+        if prior.is_some() {break;}
+        explore=b.explore_slot()?;
+        if explore.is_none() {break;}
+    } else if prior.as_ref()==Some(&e.value) {
+        return Err("文件夹打开方式缺少归属记录".into());
+    }
+    before.push(prior.clone());
+  }
+  if start==before.len(){return Ok(false);}
+  let new_receipt=self.encode(&before,explore);
+  // Keep the original journal until every new target has a recoverable before-image.
+  let extension=&self.entries[start..before.len()];
+  let apply=(||{
+    b.checked_write(JOURNAL,self.journal_name(),Some(&old_receipt),Some(&new_receipt))?;
+    if b.read(JOURNAL,self.journal_name())?.as_ref()!=Some(&new_receipt) {
+        return Err("恢复记录回读失败".into());
+    }
+    for (e,prior) in extension.iter().zip(&before[start..]) {
+        let safe=if e.key==DIRECTORY_EXPLORE_COMMAND { b.explore_slot()?==explore }
+                 else { b.explicit_open_contract()? };
+        if !safe {return Err("文件夹打开方式已由其他程序配置".into());}
+        b.checked_write(&e.key,&e.name,prior.as_ref(),Some(&e.value))?;
+    }
+    Ok(())
+  })();
+  if let Err(error)=apply {
+    if b.read(JOURNAL,self.journal_name())?.as_ref()==Some(&new_receipt) {
+        for (e,prior) in extension.iter().zip(&before[start..]).rev() {
+            let now=b.read(&e.key,&e.name)?;
+            if now==*prior {continue;}
+            if now.as_ref()!=Some(&e.value) {return Err(error);}
+            b.checked_write(&e.key,&e.name,Some(&e.value),prior.as_ref())?;
+        }
+        if let Some(shape)=explore { b.restore_explore_keys(shape)?; }
+        b.checked_write(JOURNAL,self.journal_name(),Some(&new_receipt),Some(&old_receipt))?;
+    }
+    return Err(error);
   }
   Ok(true)
  }
@@ -254,7 +308,7 @@ impl Plan {
   Ok(())
  }
  fn restore(&self,b:&mut impl Backend)->Result<State,String>{
-  let Some(Journal { raw: record, before, registered })=self.journal(b)? else {return if self.status(b)?==State::Off{Ok(State::Off)}else{Err("登记不属于本安装路径".into())};};
+  let Some(Journal { raw: record, before, explore, registered })=self.journal(b)? else {return if self.status(b)?==State::Off{Ok(State::Off)}else{Err("登记不属于本安装路径".into())};};
   let entries=&registered.entries[..before.len()];let mut errors=Vec::new();
   for (e,old) in entries.iter().zip(&before).rev(){
    let result=(||{
@@ -269,26 +323,44 @@ impl Plan {
   for (entry,old) in entries.iter().zip(&before){
    if b.read(&entry.key,&entry.name)?!=*old{return Err("恢复后回读不一致".into());}
   }
+  if let Some(shape)=explore {b.restore_explore_keys(shape)?;}
   b.checked_write(JOURNAL,self.journal_name(),Some(&record),None)?;
   Ok(State::Off)
  }
- fn encode(&self,before:&[Option<Raw>])->Raw {
+ fn encode(&self,before:&[Option<Raw>],explore:Option<ExploreKeys>)->Raw {
   fn blob(out:&mut Vec<u8>,data:&[u8]){out.extend_from_slice(&(data.len() as u32).to_le_bytes());out.extend_from_slice(data);}
   let mut bytes=b"FM-TGL02".to_vec();blob(&mut bytes,self.owner.as_bytes());
   for (e,old) in self.entries.iter().zip(before){
    blob(&mut bytes,e.key.as_bytes());blob(&mut bytes,e.name.as_bytes());bytes.extend_from_slice(&e.value.kind.to_le_bytes());blob(&mut bytes,&e.value.bytes);
+   // A vacant key is different from an absent key. Only this optional entry
+   // uses the three shape tags. It never carries a replaceable prior command.
+   if e.key==DIRECTORY_EXPLORE_COMMAND {
+      bytes.push(match explore.expect("checked empty explore slot") {
+          ExploreKeys::Absent=>2, ExploreKeys::Verb=>3, ExploreKeys::Command=>4,
+      });
+      continue;
+   }
    bytes.push(u8::from(old.is_some()));if let Some(old)=old{bytes.extend_from_slice(&old.kind.to_le_bytes());blob(&mut bytes,&old.bytes);}
   }
   Raw{kind:3,bytes}
  }
- fn decode_targets(&self, mut p: &[u8]) -> Result<Vec<Option<Raw>>, String> {
+ fn decode_targets(&self, mut p: &[u8]) -> Result<(Vec<Option<Raw>>,Option<ExploreKeys>), String> {
+  let mut explore=None;
   let mut before=Vec::new();
   for e in &self.entries {
-   if p.is_empty() && e.key==DIRECTORY_OPEN_COMMAND { break; }
+   if p.is_empty() && matches!(e.key.as_str(), DIRECTORY_OPEN_COMMAND|DIRECTORY_EXPLORE_COMMAND) { break; }
    if blob(&mut p)?!=e.key.as_bytes()||blob(&mut p)?!=e.name.as_bytes()||number(&mut p)?!=e.value.kind||blob(&mut p)?!=e.value.bytes{return Err("恢复记录目标不匹配".into());}
+   if e.key==DIRECTORY_EXPLORE_COMMAND {
+      explore=Some(match take(&mut p,1)?[0] {
+          2=>ExploreKeys::Absent, 3=>ExploreKeys::Verb, 4=>ExploreKeys::Command,
+          _=>return Err("恢复记录标记错误".into()),
+      });
+      before.push(None);
+      continue;
+   }
    before.push(match take(&mut p,1)?[0]{0=>None,1=>Some(Raw{kind:number(&mut p)?,bytes:blob(&mut p)?.to_vec()}),_=>return Err("恢复记录标记错误".into())});
   }
-  if !p.is_empty(){return Err("恢复记录尾部无效".into());}Ok(before)
+  if !p.is_empty(){return Err("恢复记录尾部无效".into());}Ok((before,explore))
  }
 }
 

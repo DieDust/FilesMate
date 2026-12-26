@@ -11,6 +11,9 @@ impl Backend for Fixture {
   if let Some(v)=new{self.values.insert((k.into(),n.into()),v.clone());}else{self.values.remove(&(k.into(),n.into()));}
   if self.fail==Some((self.writes,true)){return Err("primary after write".into());}Ok(())
  }
+ fn explore_slot(&mut self)->Result<Option<ExploreKeys>,String>{
+   Ok((!self.values.keys().any(|(k,_)| k.starts_with(DIRECTORY_EXPLORE))).then_some(ExploreKeys::Absent))
+ }
  fn startup_gate(&mut self)->Result<Gate,String>{Ok(self.gate)}
  fn installed_target_missing(&mut self, exe: &Path) -> Result<bool,String> { self.portable_target_missing(exe) }
  fn portable_target_missing(&mut self, exe: &Path) -> Result<bool,String> {
@@ -166,6 +169,7 @@ impl Backend for Racing {
 fn upgrade_existing_default_also_handles_explicit_open_and_restores_old_handler() {
  let p=plan(Toggle::DefaultFolders);
  let mut old=p.clone();
+ assert_eq!(old.entries.pop().unwrap().key,DIRECTORY_EXPLORE_COMMAND);
  assert_eq!(old.entries.pop().unwrap().key,DIRECTORY_OPEN_COMMAND);
  let mut b=Fixture::default();
  b.values.insert((DIRECTORY_OPEN_COMMAND.into(),String::new()),Raw::sz("old-manager.exe \"%1\""));
@@ -184,7 +188,7 @@ fn upgrade_existing_default_also_handles_explicit_open_and_restores_old_handler(
 #[test]
 fn failed_legacy_upgrade_preserves_before_image_and_can_retry() {
  let p=plan(Toggle::DefaultFolders);
- let mut old=p.clone();old.entries.pop();
+ let mut old=p.clone();old.entries.truncate(8);
  let mut b=Fixture::default();
  old.set(&mut b,true).unwrap();
  let legacy=b.values.clone();
@@ -301,4 +305,85 @@ fn a_removed_install_can_be_relinked_only_on_explicit_request_with_intact_receip
     assert_eq!(b.read(DIRECTORY_OPEN_COMMAND,"").unwrap(),Some(new.entries[8].value.clone()));
     new.restore_owned_folders(&mut b).unwrap();
     assert_eq!(b.values,initial);
+}
+
+#[test]
+fn upgrade_444_adds_only_the_free_explore_command_and_undoes_it() {
+    let p=plan(Toggle::DefaultFolders);
+    let mut old=p.clone();
+    old.entries.truncate(9);
+    for n in [8,9] {
+        let mut previous=old.clone();
+        previous.entries.truncate(n);
+        let mut b=Fixture::default();
+        let initial=b.values.clone();
+        previous.set(&mut b,true).unwrap();
+        assert!(p.upgrade_default_folders(&mut b).unwrap());
+        assert_eq!(b.read(DIRECTORY_EXPLORE_COMMAND,"").unwrap(),Some(p.entries[8].value.clone()));
+        assert!(!p.upgrade_default_folders(&mut b).unwrap());
+        p.set(&mut b,false).unwrap();
+        assert_eq!(b.values,initial);
+    }
+}
+
+#[test]
+fn explore_upgrade_preserves_foreign_commands_and_never_takes_the_virtual_class() {
+    let p=plan(Toggle::DefaultFolders);
+    let mut old=p.clone();
+    old.entries.truncate(9);
+    for name in ["","DelegateExecute","DropTarget"] {
+        let mut b=Fixture::default();
+        b.values.insert((DIRECTORY_EXPLORE_COMMAND.into(),name.into()),Raw::sz("foreign"));
+        b.values.insert((format!(r"{FOLDER}\explore\command"),"DelegateExecute".into()),Raw::sz("native"));
+        let initial=b.values.clone();
+        old.set(&mut b,true).unwrap();
+        let written=b.values.clone();
+        assert!(!p.upgrade_default_folders(&mut b).unwrap());
+        assert_eq!(b.values,written);
+        assert_eq!(p.status(&mut b),Ok(State::On));
+        p.set(&mut b,false).unwrap();
+        assert_eq!(b.values,initial);
+        p.set(&mut b,true).unwrap();
+        p.set(&mut b,false).unwrap();
+        assert_eq!(b.values,initial);
+    }
+}
+
+#[test]
+fn explore_upgrade_failure_preserves_the_entire_prior_receipt() {
+    let p=plan(Toggle::DefaultFolders);
+    for n in [8,9] {
+        let mut old=p.clone();
+        old.entries.truncate(n);
+        for after in [false,true] {
+            for step in 1..=1+p.entries.len()-n {
+                let mut b=Fixture::default();
+                old.set(&mut b,true).unwrap();
+                let saved=b.values.clone();
+                b.fail=Some((b.writes+step,after));
+                assert!(p.upgrade_default_folders(&mut b).is_err());
+                assert_eq!(b.values,saved);
+                b.fail=None;
+                assert!(p.upgrade_default_folders(&mut b).unwrap());
+                p.set(&mut b,false).unwrap();
+                assert!(b.values.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn explore_changed_after_enable_is_preserved_and_undo_remains_available() {
+    let p=plan(Toggle::DefaultFolders);
+    let mut b=Fixture::default();
+    p.set(&mut b,true).unwrap();
+    let replacement=Raw::sz("external");
+    b.values.insert((DIRECTORY_EXPLORE_COMMAND.into(),String::new()),replacement.clone());
+    assert_eq!(p.status(&mut b),Ok(State::Conflict));
+    assert!(p.set(&mut b,false).is_err());
+    assert_eq!(b.read(DIRECTORY_EXPLORE_COMMAND,"").unwrap(),Some(replacement));
+    assert!(b.read(JOURNAL,"DefaultFolders").unwrap().is_some());
+    b.values.remove(&(DIRECTORY_EXPLORE_COMMAND.into(),String::new()));
+    assert_eq!(p.set(&mut b,false),Ok(State::Off));
+    assert!(b.values.is_empty());
 }

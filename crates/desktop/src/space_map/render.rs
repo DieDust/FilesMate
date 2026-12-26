@@ -774,7 +774,7 @@ impl Analyzer {
                             div().flex_none().w(px(count_w)).text_right().whitespace_nowrap()
                                 .text_size(px(t.details_font_size)).text_color(rgb(t.muted))
                                 .child(id.filter(|&n| tree.get(n).folder())
-                                    .map(|n| tree.get(n).folders.to_string()).unwrap_or_default())
+                                    .map(|n| tree.counts(n).folders.to_string()).unwrap_or_default())
                         ))
                         .when(show_shares, |d| {
                             d.child(
@@ -1143,7 +1143,7 @@ impl Analyzer {
         let mut steppers = div().flex().flex_col().gap(px(4.));
         let mut has_steppers = false;
         for (i, title, value, unit) in [
-            (0usize, "列表比例", layout.portion(), "%"),
+            (0usize, "列表比例", layout.displayed_portion(self.region), "%"),
             (1, "显示层数", layout.depth, ""),
             (2, "色块间距", layout.gap, ""),
             (3, "字号", layout.scale, "%"),
@@ -1206,7 +1206,7 @@ impl Analyzer {
                             } else { format!("{value}{unit}") }),
                     );
                 }
-                let enabled = next != layout;
+                let enabled = next != layout && (i != 0 || next.displayed_portion(self.region) != value);
                 let theme = t.clone();
                 let tip = format!("{} · {}", tr(title), tr(if increment { "增大" } else { "减小" }));
                 let btn_side = (t.font_size + 11.).clamp(24., 32.);
@@ -1994,7 +1994,6 @@ impl Analyzer {
 
     fn divider(
         &self,
-        span: f32,
         available: f32,
         t: &ThemeSnapshot,
         cx: &mut Context<Self>,
@@ -2018,35 +2017,29 @@ impl Analyzer {
             .items_center()
             .justify_center()
             .rounded(px(4.))
-            .when(stack, |d| d.w_full().h(px(8.)).cursor(CursorStyle::ResizeUpDown))
-            .when(!stack, |d| d.h_full().w(px(8.)).cursor(CursorStyle::ResizeLeftRight))
+            .when(stack, |d| d.w_full().h(px(layout::DIVIDER_WIDTH)).cursor(CursorStyle::ResizeUpDown))
+            .when(!stack, |d| d.h_full().w(px(layout::DIVIDER_WIDTH)).cursor(CursorStyle::ResizeLeftRight))
+            .when(active, |d| d.bg(rgba((t.accent << 8) | 0x24)))
             .hover(|d| d.bg(rgb(ui_style::blend(t.accent, t.panel, 0.14))))
-            .tooltip(move |_, cx| {
+            .when(!active, |d| d.tooltip(move |_, cx| {
                 cx.new(|_| ui_style::Hint {
                     text: tr("拖动调整大小，双击重置").into(),
                     theme: theme.clone(),
                 })
                 .into()
-            })
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    w.focus(&s.focus);
                     if e.click_count == 2 {
                         let mut next = s.layout;
-                        next.set_portion(if stack { 33 } else { 25 });
+                        next.set_portion(Layout { kind: next.kind, ..Layout::default() }.portion());
                         s.use_layout(next, cx)
                     } else {
-                        let origin = if stack {
-                            e.position.y.into()
-                        } else {
-                            e.position.x.into()
-                        };
-                        s.drag = Some(Divider {
-                            span,
-                            origin,
-                            available,
-                            start: s.layout,
-                        });
+                        s.hovered = None;
+                        s.peek = None;
+                        s.drag = Some(Divider::new(s.layout, available, e.position));
                         s.motion.borrow_mut().snap();
                         cx.notify()
                     }
@@ -2244,7 +2237,7 @@ impl Analyzer {
         let main = (t.font_size * scale).max(10.);
         let small = (t.details_font_size * scale).max(9.);
         let gap = self.layout.gap as f32 * if depth > 2 { 0.68 } else { 1. };
-        let show_tile_tip = !self.settings_open && !self.owner.upgrade()
+        let show_tile_tip = self.drag.is_none() && !self.settings_open && !self.owner.upgrade()
             .is_some_and(|h| h.read(cx).current_chrome_menu().is_some());
 
         for (j, (tile, rect)) in visible.zip(rects).enumerate() {
@@ -2322,16 +2315,6 @@ impl Analyzer {
             let rounded = map_radius(t, self.layout.gap, w, h);
             let frame = if inner_heading { 0. } else { 1. };
 
-            let tip_theme = t.clone();
-            let tip_tree = self.tree.clone();
-            let tip_bytes = tile.bytes;
-            let tip_total = rows.total;
-            let tip_kind_name = if node.is_none() && !rest {
-                Some((rows.name(tree, i), rows.files(tree, i)))
-            } else {
-                None
-            };
-
             let norm_origin = [
                 tx / geom.map_w,
                 ty / geom.map_h,
@@ -2354,6 +2337,12 @@ impl Analyzer {
                 .text_color(rgb(fg))
                 .cursor_pointer()
                 .when(show_tile_tip, |d| {
+                    let tip_theme = t.clone();
+                    let tip_tree = self.tree.clone();
+                    let tip_bytes = tile.bytes;
+                    let tip_total = rows.total;
+                    let tip_kind_name = (node.is_none() && !rest)
+                        .then(|| (rows.name(tree, i), rows.files(tree, i)));
                     d.tooltip(move |_, cx| {
                         let amount_s = format_size(tip_bytes);
                         let pct_s = percent(tip_bytes, tip_total);
@@ -2366,9 +2355,9 @@ impl Analyzer {
                                 format!(
                                     "{path_s}\n{amount_s} · {pct_s} · {} {} · {} {}",
                                     tr("文件数"),
-                                    nd.files,
+                                    tr_ref.counts(n).files,
                                     tr("文件夹数"),
-                                    nd.folders
+                                    tr_ref.counts(n).folders
                                 )
                             } else {
                                 format!("{path_s}\n{amount_s} · {pct_s}")
@@ -2410,7 +2399,7 @@ impl Analyzer {
                     if rest && up.is_none() {
                         let cw = s
                             .region
-                            .map(|sz| (f32::from(sz.width) - 12.).max(60.))
+                            .map(|sz| (f32::from(sz.width) - layout::HORIZONTAL_PADDING).max(60.))
                             .unwrap_or(600.);
                         let (_, narrow) = layout::effective_arrangement(
                             s.layout.kind,
@@ -2805,8 +2794,8 @@ impl Analyzer {
 
         let center_w = self
             .region
-            .map(|sz| (f32::from(sz.width) - 12.).max(60.))
-            .unwrap_or((width - 12.).max(60.));
+            .map(|sz| (f32::from(sz.width) - layout::HORIZONTAL_PADDING).max(60.))
+            .unwrap_or((width - layout::HORIZONTAL_PADDING).max(60.));
         let (_, narrow_auto) =
             layout::effective_arrangement(self.layout.kind, center_w, t.font_size, self.compact_list);
         let show_view_toggle =
@@ -3150,7 +3139,7 @@ impl Analyzer {
                 summary_tip.push_str(&format!(
                     " · {} {}",
                     tr("文件夹数"),
-                    tree.get(self.scope.dir).folders
+                    tree.counts(self.scope.dir).folders
                 ));
             }
             if tree.unreadable > 0 {
@@ -3181,7 +3170,7 @@ impl Analyzer {
                     counts.push_str(&format!(
                         " · {} {}",
                         tr("文件夹数"),
-                        tree.get(self.scope.dir).folders
+                        tree.counts(self.scope.dir).folders
                     ));
                 }
                 let counts_w = crate::ui_elided_label::tab_title_width(
@@ -3350,7 +3339,7 @@ impl Analyzer {
             .flex()
             .items_center()
             .justify_center()
-            .px(px(10.))
+            .px(px(layout::HORIZONTAL_PADDING * 0.5))
             .py(px(8.))
             .overflow_hidden();
 
@@ -3512,7 +3501,7 @@ impl Analyzer {
 
         if rows.len() == 0 {
             let can_up = self.scope.up(tree).is_some();
-            let cur_dir = tree.get(self.scope.dir);
+            let cur_dir = tree.counts(self.scope.dir);
             let cur_name = if self.scope.dir == 0 {
                 root_label(&tree.root.path)
             } else {
@@ -3629,7 +3618,7 @@ impl Analyzer {
         let (raw_w, raw_h) = known
             .map(|s| (f32::from(s.width), f32::from(s.height)))
             .unwrap_or((width, (height - 84.).max(120.)));
-        let (w, h) = ((raw_w - 20.).max(60.), (raw_h - 16.).max(50.));
+        let (w, h) = ((raw_w - layout::HORIZONTAL_PADDING).max(60.), (raw_h - 16.).max(50.));
         let (kind, _) =
             layout::effective_arrangement(self.layout.kind, w, t.font_size, self.compact_list);
 
@@ -3640,22 +3629,22 @@ impl Analyzer {
         let (mut map_w, mut map_h) = (w, h);
         if kind != Arrangement::Map {
             let stack = kind == Arrangement::Stack;
-            let avail = ((if stack { h } else { w }) - 8.).max(1.);
-            let span = self.layout.span(avail);
+            let avail = ((if stack { h } else { w }) - layout::DIVIDER_WIDTH).max(1.);
+            let span = self.drag.map_or_else(|| self.layout.span(avail), |d| d.span);
             let list = self
                 .list(rows.len(), if stack { w } else { span }, t, cx)
                 .flex_none();
             if stack {
                 area = area.flex_col().child(list.w_full().h(px(span)));
-                map_h = (avail - span).max(40.);
+                map_h = (avail - span).max(1.);
             } else {
                 area = area.child(list.w(px(span)).h_full());
-                map_w = (avail - span).max(40.);
+                map_w = (avail - span).max(1.);
             }
-            area = area.child(self.divider(span, avail, t, cx));
+            area = area.child(self.divider(avail, t, cx));
         }
 
-        area.child(
+        area = area.child(
             div()
                 .flex_1()
                 .min_w_0()
@@ -3664,7 +3653,20 @@ impl Analyzer {
                 .when(kind == Arrangement::Stack, |d| d.w_full())
                 .when(kind != Arrangement::Stack, |d| d.h_full())
                 .child(self.mosaic(tree, rows, map_w, map_h, t, window, cx)),
-        )
+        );
+        // Keep the resize cursor and the readout above both panes, even if
+        // a frame lags behind the pointer. The label stays inside the list.
+        area.when_some(self.drag, |area, drag| {
+            let stack = kind == Arrangement::Stack;
+            area.child(div().absolute().inset_0().occlude()
+                .cursor(if stack { CursorStyle::ResizeUpDown } else { CursorStyle::ResizeLeftRight })
+                .child(div().absolute().right(px(if stack { 22. } else { map_w + 36. }))
+                    .bottom(px(if stack { map_h + 30. } else { 18. }))
+                    .rounded_full().px(px(10.)).py(px(3.))
+                    .bg(rgb(t.accent)).text_color(rgb(t.on_accent))
+                    .font_weight(FontWeight::SEMIBOLD).text_size(px(t.details_font_size))
+                    .child(format!("{}  {}%", tr("列表比例"), drag.percent()))))
+        })
     }
 
     fn bottom(&self, t: &ThemeSnapshot, width: f32, cx: &mut Context<Self>) -> Div {
@@ -3890,6 +3892,7 @@ impl Render for Analyzer {
         let t = self.theme.read(cx).clone();
         let known = self.viewport;
         let weak = cx.weak_entity();
+        let divider_page = weak.clone();
         let viewport = known.unwrap_or(w.viewport_size());
         let width = f32::from(viewport.width);
         let height = f32::from(viewport.height);
@@ -3912,7 +3915,7 @@ impl Render for Analyzer {
                             });
                         }
                     },
-                    |_, _, _, _| {},
+                    move |_, _, window, _| Self::track_divider(divider_page, window),
                 )
                 .absolute()
                 .top_0()
@@ -3928,9 +3931,6 @@ impl Render for Analyzer {
             .font(ui_style::font(&t))
             .text_size(px(t.font_size))
             .track_focus(&self.focus)
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| s.slide(e, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.finish_drag(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.finish_drag(cx)))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 match e.keystroke.key.as_str() {
                     "escape" if !s.dismiss_transient(w, cx) => return,
@@ -3953,7 +3953,7 @@ impl Render for Analyzer {
                     "m" if e.keystroke.modifiers.control => {
                         let cw = s
                             .region
-                            .map(|sz| (f32::from(sz.width) - 12.).max(60.))
+                            .map(|sz| (f32::from(sz.width) - layout::HORIZONTAL_PADDING).max(60.))
                             .unwrap_or(600.);
                         let (_, narrow) = layout::effective_arrangement(
                             s.layout.kind,

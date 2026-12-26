@@ -2,6 +2,10 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 pub(super) const KEY: &str = "disk_space_layout_v1";
+pub(super) const DIVIDER_WIDTH: f32 = 12.;
+pub(super) const HORIZONTAL_PADDING: f32 = 20.;
+const MIN_PERCENT: u8 = 10;
+const MAX_PERCENT: u8 = 90;
 #[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Debug)]
 pub(super) enum Arrangement {
     #[default]
@@ -45,8 +49,8 @@ impl Layout {
     }
 
     pub fn bounded(mut self) -> Self {
-        self.side = self.side.clamp(15, 75);
-        self.stack = self.stack.clamp(15, 75);
+        self.side = self.side.clamp(MIN_PERCENT, MAX_PERCENT);
+        self.stack = self.stack.clamp(MIN_PERCENT, MAX_PERCENT);
         if self.depth != Self::AUTO {
             self.depth = self.depth.clamp(1, view::MAX_DEPTH);
         }
@@ -68,9 +72,28 @@ impl Layout {
             self.side = p
         }
     }
+    fn constrain(self, span: f32, available: f32) -> f32 {
+        let (list, map): (f32, f32) = if self.kind == Arrangement::Stack {
+            (94., 90.)
+        } else {
+            (180., 160.)
+        };
+        let min = list.min(available * 0.45).max(available * MIN_PERCENT as f32 / 100.);
+        let max = (available - map.min(available * 0.45)).min(available * MAX_PERCENT as f32 / 100.);
+        span.clamp(min, max)
+    }
     pub fn span(self, available: f32) -> f32 {
-        let min: f32 = if self.kind == Arrangement::Stack { 94. } else { 180. };
-        (available * self.portion() as f32 / 100.).clamp(min.min(available * 0.45), available * 0.75)
+        self.constrain(available * self.portion() as f32 / 100., available)
+    }
+    pub fn displayed_portion(self, region: Option<Size<Pixels>>) -> u8 {
+        let Some(region) = region else { return self.portion() };
+        let extent = if self.kind == Arrangement::Stack {
+            f32::from(region.height) - 16.
+        } else {
+            f32::from(region.width) - HORIZONTAL_PADDING
+        };
+        let available = (extent - DIVIDER_WIDTH).max(1.);
+        (self.span(available) * 100. / available).round() as u8
     }
 }
 
@@ -97,16 +120,37 @@ pub(super) fn effective_arrangement(
 
 #[derive(Clone, Copy)]
 pub(super) struct Divider {
-    pub origin: f32,
+    origin: f32,
+    initial_span: f32,
+    available: f32,
     pub span: f32,
-    pub available: f32,
     pub start: Layout,
 }
 impl Divider {
-    fn slide(self, at: f32) -> Layout {
+    pub fn new(start: Layout, available: f32, at: Point<Pixels>) -> Self {
+        let span = start.span(available);
+        Self { origin: Self::axis(start.kind, at), initial_span: span, span, available, start }
+    }
+    fn axis(kind: Arrangement, at: Point<Pixels>) -> f32 {
+        if kind == Arrangement::Stack { at.y.into() } else { at.x.into() }
+    }
+    fn slide(&mut self, at: Point<Pixels>) -> bool {
+        let delta = Self::axis(self.start.kind, at) - self.origin;
+        let next = self.start.constrain(self.initial_span + delta, self.available);
+        let moved = next != self.span;
+        self.span = next;
+        moved
+    }
+    pub fn percent(self) -> u8 {
+        (self.span * 100. / self.available).round() as u8
+    }
+    fn committed(self) -> Layout {
         let mut layout = self.start;
-        layout.set_portion(((self.span + at - self.origin) * 100. / self.available.max(1.)).round() as u8);
-        layout.bounded()
+        // A click on a minimum-sized pane must not change its saved wide-window ratio.
+        if self.span != self.initial_span {
+            layout.set_portion(self.percent());
+        }
+        layout
     }
 }
 impl Analyzer {
@@ -134,7 +178,8 @@ impl Analyzer {
     }
     pub(super) fn use_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
         let layout = layout.bounded();
-        if self.layout == layout {
+        let dragging = self.drag.take().is_some();
+        if self.layout == layout && !dragging {
             return;
         }
         self.layout = layout;
@@ -143,35 +188,50 @@ impl Analyzer {
         self.motion.borrow_mut().snap();
         self.remember(cx)
     }
-    pub(super) fn finish_drag(&mut self, cx: &mut Context<Self>) {
-        if let Some(divider) = self.drag.take() {
-            if divider.start != self.layout {
-                self.remember(cx)
-            }
+    fn finish_drag(&mut self, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let Some(mut divider) = self.drag.take() else { return };
+        if let Some(at) = at {
+            // The last move may have been coalesced with the button release.
+            divider.slide(at);
+        }
+        self.layout = divider.committed();
+        if self.layout != divider.start {
+            self.remember(cx)
+        } else {
             cx.notify()
         }
     }
-    pub(super) fn slide(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(divider) = self.drag else { return };
-        if e.pressed_button != Some(MouseButton::Left) {
-            self.finish_drag(cx);
-            return;
-        }
-        let next = divider.slide(if divider.start.kind == Arrangement::Stack {
-            e.position.y.into()
-        } else {
-            e.position.x.into()
+    // Treemap cells consume bubbling moves. Register in paint, before the press,
+    // so even a fast first move over another cell or pane reaches the divider.
+    pub(super) fn track_divider(page: WeakEntity<Self>, window: &mut Window) {
+        let moving = page.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+            if phase != DispatchPhase::Capture { return; }
+            let Some(page) = moving.upgrade() else { return };
+            if page.read(cx).drag.is_none() { return; }
+            page.update(cx, |s, cx| {
+                if e.pressed_button != Some(MouseButton::Left) {
+                    s.finish_drag(None, cx);
+                } else if s.drag.as_mut().is_some_and(|d| d.slide(e.position)) {
+                    cx.notify();
+                }
+            });
+            cx.stop_propagation();
         });
-        if next != self.layout {
-            self.layout = next;
-            cx.notify()
-        }
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+            if phase != DispatchPhase::Capture || e.button != MouseButton::Left { return; }
+            let Some(page) = page.upgrade() else { return };
+            if page.read(cx).drag.is_some() {
+                page.update(cx, |s, cx| s.finish_drag(Some(e.position), cx));
+                cx.stop_propagation();
+            }
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Arrangement, Divider, Layout, effective_arrangement};
+    use super::{Arrangement, Divider, Layout, effective_arrangement, point, px, size};
     #[test]
     fn temporary_narrow_pane_does_not_mutate_saved_wide_side_ratio() {
         let saved = Layout {
@@ -207,23 +267,47 @@ mod tests {
             ..Default::default()
         }
         .bounded();
-        assert_eq!((l.side, l.stack, l.depth, l.gap, l.scale), (15, 75, 1, 10, 75));
+        assert_eq!((l.side, l.stack, l.depth, l.gap, l.scale), (10, 90, 1, 10, 75));
         assert_eq!(serde_json::from_value::<Layout>(serde_json::json!(l)).unwrap(), l);
         assert_eq!(serde_json::from_str::<Layout>("{}").unwrap(), Layout::default());
     }
     #[test]
     fn divider_tracks_each_axis_without_collapsing_either_pane() {
-        let mut d = Divider {
-            origin: 200.,
-            span: 300.,
-            available: 1000.,
-            start: Layout::default(),
-        };
-        assert_eq!(d.slide(400.).side, 50);
-        d.start.kind = Arrangement::Stack;
-        assert_eq!(d.slide(250.).stack, 35);
-        assert_eq!(d.slide(250.).side, 25);
-        assert!(d.slide(-500.).span(300.) >= 94.);
-        assert!(d.slide(2000.).span(300.) < 300.);
+        let origin = point(px(330.), px(420.));
+        let mut d = Divider::new(Layout::default(), 1200., origin);
+        assert!(d.slide(point(px(779.), px(36.))));
+        assert_eq!((d.span, d.committed().side), (749., 62));
+        assert!(d.slide(point(px(780.), px(36.))));
+        assert_eq!(d.span, 750.);
+        d.slide(point(px(2200.), px(-1.)));
+        assert_eq!(d.span, 1040.);
+        d.slide(point(px(-50.), px(300.)));
+        assert_eq!(d.span, 180.);
+        d.slide(origin);
+        assert_eq!(d.committed(), d.start);
+        let stacked = Layout { kind: Arrangement::Stack, ..Layout::default() };
+        let mut d = Divider::new(stacked, 500., origin);
+        d.slide(point(px(80.), px(655.)));
+        assert_eq!((d.committed().stack, d.committed().side), (80, 25));
+        d.slide(point(px(0.), px(0.)));
+        assert_eq!(d.span, 94.);
+    }
+    #[test]
+    fn a_click_or_drag_against_a_clamp_keeps_the_users_ratio() {
+        let layout = Layout { side: 12, ..Layout::default() };
+        let mut d = Divider::new(layout, 610., point(px(190.), px(30.)));
+        assert!(!d.slide(point(px(165.), px(300.))));
+        assert_eq!(d.committed(), layout);
+        assert_eq!(d.committed().span(2000.), 240.);
+        assert_eq!(layout.displayed_portion(Some(size(px(642.), px(600.)))), 30);
+        assert_eq!(layout.displayed_portion(Some(size(px(2032.), px(600.)))), 12);
+        let stacked = Layout { kind: Arrangement::Stack, stack: 90, ..layout };
+        assert_eq!(stacked.displayed_portion(Some(size(px(642.), px(328.)))), 70);
+        for width in [1., 80., 128., 459., 800., 4000.] {
+            for p in [10, 50, 90] {
+                let span = Layout { side: p, ..layout }.span(width);
+                assert!(span > 0. && span < width);
+            }
+        }
     }
 }

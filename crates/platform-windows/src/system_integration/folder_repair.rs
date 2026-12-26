@@ -21,6 +21,7 @@ struct Change {
 pub struct Repair {
     changes: Vec<Change>,
     receipt: bool,
+    explore: Option<ExploreKeys>,
     context: Context,
 }
 
@@ -140,7 +141,10 @@ impl Repair {
             return Err(Failure::Review);
         }
         for (i, entry) in self.changes.iter().enumerate() {
-            if b.checked_write(
+            let clean = if entry.key == JOURNAL {
+                self.explore.map_or(Ok(()), |keys| b.restore_explore_keys(keys))
+            } else { Ok(()) };
+            if clean.is_err() || b.checked_write(
                 &entry.key,
                 &entry.name,
                 Some(&entry.current),
@@ -159,6 +163,9 @@ impl Repair {
                 }
                 return Err(Failure::Write(path));
             }
+        }
+        if !self.receipt && let Some(keys) = self.explore {
+            b.restore_explore_keys(keys).map_err(|_| Failure::Write(path.clone()))?;
         }
         for e in &self.changes {
             if !matches!(b.read(&e.key, &e.name), Ok(value) if value == e.previous) {
@@ -250,6 +257,7 @@ fn scan(b: &mut impl Backend, context: &Context) -> Result<Option<Repair>, Strin
             return Err("changed receipt".into());
         }
         repair.receipt = true;
+        repair.explore = journal.explore;
         for (entry, prior) in plan.entries.iter().zip(journal.before).rev() {
             let current = b.read(&entry.key, &entry.name)?;
             if current == prior {
@@ -312,6 +320,9 @@ fn collect_orphans(
     let mut command_seen = false;
     let mut owner_seen = false;
     for (e, v) in shape.entries.iter().zip(&values) {
+        // A bare explore command, even one pointing at this image, is not
+        // proof that the user opted into this handler.
+        if e.key == DIRECTORY_EXPLORE_COMMAND { continue; }
         let Some(v) = v else { continue };
         if !e.key.ends_with(r"\command") && e.name != "FilesMate.Owner" {
             continue;
@@ -379,7 +390,15 @@ fn collect_orphans(
         if entry.key == RECYCLE_BIN {
             continue;
         }
+        // A stripped receipt must not strand a dead handler on uninstall.
+        // Require both product-specific fingerprints and an exact command.
+        if entry.key == DIRECTORY_EXPLORE_COMMAND && !(owner_seen && command_seen) {
+            continue;
+        }
         if value == entry.value {
+            if entry.key == DIRECTORY_EXPLORE_COMMAND {
+                repair.explore = Some(ExploreKeys::Absent);
+            }
             repair.changes.push(Change {
                 key: entry.key,
                 name: entry.name,
@@ -425,6 +444,12 @@ impl Plan {
         };
         if let Some(repair) = scan(b, &ctx)? {
             repair.finish_repair(b)?;
+        }
+        if self.toggle == Toggle::DefaultFolders
+            && let Some(receipt) = b.read(JOURNAL, self.journal_name())?
+            && receipt_header(&receipt)?.0 == self.owner
+        {
+            self.clone().resolve_folder(b)?.upgrade_default_folders(b)?;
         }
         Ok(())
     }

@@ -31,7 +31,6 @@ struct EndRequest {
     owners: BTreeSet<ProcessKey>,
 }
 
-#[derive(Clone)]
 pub struct State {
     expanded: BTreeSet<ProcessKey>,
     unselected: BTreeSet<ProcessKey>,
@@ -42,7 +41,9 @@ pub struct State {
     generation: u64,
     files: Vec<LocatedFile>,
     drive: Option<PathBuf>,
+    first_is_folder: Option<bool>,
     report: Option<native::Report>,
+    resources: Vec<Vec<row236::Resource>>,
     busy: bool,
     error: String,
     lifetime: Rc<QueryLifetime>,
@@ -62,7 +63,9 @@ impl State {
             generation: 0,
             files,
             drive,
+            first_is_folder: None,
             report: None,
+            resources: Vec::new(),
             busy: false,
             error: String::new(),
             lifetime: Rc::new(QueryLifetime(Cancel::default())),
@@ -72,6 +75,7 @@ impl State {
     }
 
     fn owners(&self) -> &[native::Owner] {
+        if !self.error.is_empty() { return &[]; }
         self.report.as_ref().map_or(&[], |report| report.owners.as_slice())
     }
 
@@ -82,6 +86,15 @@ impl State {
 
     fn selected(&self) -> impl Iterator<Item = &native::Owner> {
         self.owners().iter().filter(|owner| owner.can_end && !self.unselected.contains(&owner.key()))
+    }
+
+    fn fail_query(&mut self, error: String) {
+        // A later retry clears the error before it starts. Never show stale
+        // processes during that retry, and free any cached paths immediately.
+        self.report = None;
+        self.resources.clear();
+        self.confirm_end = None;
+        self.error = error;
     }
 
     fn set_report(&mut self, report: native::Report) {
@@ -103,6 +116,7 @@ impl State {
             "unresolved_handles": report.coverage.unresolved_handles,
             "pids": report.owners.iter().map(|owner| owner.pid).collect::<Vec<_>>(),
         }));
+        self.resources = report.owners.iter().map(row236::resources).collect();
         self.report = Some(report);
     }
 }
@@ -231,7 +245,17 @@ impl Browser {
         if files.is_empty() || files.len() > 64 {
             return;
         }
-        self.lock_owners = Some(State::new(files, None));
+        // Resolve the first icon from the captured row without touching the filesystem.
+        let mut state = State::new(files, None);
+        let first = &state.files[0];
+        state.first_is_folder = self.tabs.get(self.active).and_then(|tab| {
+            if tab.session.directory == first.path {
+                return Some(true);
+            }
+            tab.cache.values().find(|row| row.available && &row.entry.file == first)
+                .map(|row| row.entry.is_dir)
+        });
+        self.lock_owners = Some(state);
         self.refresh_lock_owners(cx);
     }
 
@@ -266,7 +290,7 @@ impl Browser {
                         Ok(report) => state.set_report(report),
                         Err(error) => {
                             record(serde_json::json!({"event":"lock_owner_query_error","generation":generation,"error":error}));
-                            state.error = error;
+                            state.fail_query(error);
                         }
                     }
                 }
@@ -337,11 +361,11 @@ impl Browser {
                         state.action_note = result.describe();
                         match result.after {
                             Ok(report) => state.set_report(report),
-                            Err(error) => state.error = error,
+                            Err(error) => state.fail_query(error),
                         }
                     }
                     Err(error) => {
-                        state.error = error;
+                        state.fail_query(error);
                         state.action_note = fm_settings::localization::tr("lock.owner.action_recheck_failed").to_owned();
                     }
                 }

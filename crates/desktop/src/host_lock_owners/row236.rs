@@ -22,20 +22,41 @@ impl ResourceKind {
     }
 }
 
-fn resources(owner: &native::Owner) -> Vec<(String, ResourceKind)> {
-    let mut paths = std::collections::BTreeMap::new();
-    for path in owner.files.iter().map(|file| file.path.to_string_lossy().into_owned())
-        .chain(owner.references.iter().cloned())
-    {
-        let kind = if volume236_native::same_path(Path::new(&path), Path::new(&owner.image)) {
+// The immutable report owns the paths. Store only their positions, in display
+// order, so scrolling or expanding one process never sorts all of them again.
+#[derive(Clone, Copy)]
+pub(super) enum Resource {
+    File(usize),
+    Reference(usize),
+    Module(usize),
+}
+
+impl Resource {
+    fn path(self, owner: &native::Owner) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::File(i) => owner.files[i].path.to_string_lossy(),
+            Self::Reference(i) => owner.references[i].as_str().into(),
+            Self::Module(i) => owner.modules[i].as_str().into(),
+        }
+    }
+    fn kind(self, path: &str, owner: &native::Owner) -> ResourceKind {
+        if matches!(self, Self::Module(_)) {
+            ResourceKind::Module
+        } else if volume236_native::same_path(Path::new(path), Path::new(&owner.image)) {
             ResourceKind::Image
         } else {
             ResourceKind::Open
-        };
-        paths.insert(path.clone(), (path, kind));
+        }
     }
-    for path in &owner.modules {
-        paths.entry(path.clone()).or_insert_with(|| (path.clone(), ResourceKind::Module));
+}
+
+pub(super) fn resources(owner: &native::Owner) -> Vec<Resource> {
+    let mut paths = std::collections::BTreeMap::new();
+    for item in (0..owner.files.len()).map(Resource::File)
+        .chain((0..owner.references.len()).map(Resource::Reference))
+        .chain((0..owner.modules.len()).map(Resource::Module))
+    {
+        paths.entry(item.path(owner)).or_insert(item);
     }
     paths.into_values().collect()
 }
@@ -73,7 +94,7 @@ impl Browser {
         let expanded = state.expanded.contains(&key);
         let id = 71650 + index as u64;
         let name = owner.name();
-        let paths = resources(owner);
+        let paths = &state.resources[index];
         let count = fm_settings::localization::format("lock.owner.resource_count", &[("count", paths.len().to_string())]);
         let label = format!("{name} · PID {} · {count} · {}", owner.pid,
             tr(if expanded { "lock.owner.collapse" } else { "lock.owner.details" }));
@@ -175,10 +196,11 @@ impl Browser {
         let mut tree = div().ml(px(44.)).mt(px(2.)).mb(px(5.)).pl(px(8.))
             .min_w_0().border_l_1().border_color(rgb(theme.border))
             .flex().flex_col();
-        for (offset, (path, kind)) in paths.into_iter().enumerate() {
+        for (offset, &item) in paths.iter().enumerate() {
+            let path = item.path(owner).into_owned();
+            let kind = item.kind(&path, owner);
             let shown = display_resource(&path, &state.files);
-            let hint = path.clone();
-            let tooltip = theme.clone();
+            let hint = fm_settings::localization::format("lock.owner.copy_resource", &[("path", path.clone())]);
             let is_folder = state.files.iter().any(|file| file.path == Path::new(&path))
                 && state.report.as_ref().is_some_and(|report| report.coverage.processes_seen > 0);
             let leaf = div().id(("lock-owner-resource", index * 256 + offset))
@@ -188,13 +210,50 @@ impl Browser {
                 .child(div().flex_1().min_w_0().h(px(line)).overflow_hidden().child(middle_ellipsis::render(shown, theme)))
                 .child(div().flex_none().w(px(theme.details_font_size * 7.5)).text_right().truncate()
                     .text_size(px(theme.details_font_size)).text_color(rgb(theme.muted)).child(kind.label()))
-                .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
-                    text: format!("{}\n{}", hint, kind.label()), theme: tooltip.clone(),
-                }).into());
-            tree = tree.child(semantic::element(leaf, 73000 + index as u64 * 256 + offset as u64,
-                1, Role::Label, format!("{} · {}", path, kind.label()), None, None, &frame));
+                .child(ui_style::glyph(Glyph::Copy, theme.details_font_size, theme.muted).flex_none());
+            let id = 73000 + index as u64 * 256 + offset as u64;
+            let label = format!("{} · {}", kind.label(), hint);
+            tree = tree.child(self.lock_owner_control(id, id, &label, Some(&hint), true, None, leaf,
+                move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())), cx));
         }
         row.child(tree).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_paths_deduplicate_and_keep_full_names_for_copy() {
+        let path = r"C:\demo\部件\文档.txt";
+        let target = LocatedFile { path: r"C:\demo".into(), id: fm_contracts::FileId { volume: 1, object: 2 } };
+        let owner = native::Owner {
+            pid: 7, created: 100, image: r"C:\demo\app.exe".into(), image_file: None, can_end: true,
+            files: vec![LocatedFile { path: path.into(), id: fm_contracts::FileId { volume: 1, object: 3 } }],
+            references: vec![path.into(), r"C:\demo\app.exe".into()],
+            modules: vec![path.into(), r"C:\demo\lib.dll".into()],
+        };
+        let mut state = State::new(vec![target], None);
+        state.set_report(native::Report { owners: vec![owner], ..Default::default() });
+        let owner = &state.owners()[0];
+        let paths = &state.resources[0];
+        assert_eq!(paths.len(), 3);
+        assert!(matches!(paths[0].kind(&paths[0].path(owner), owner), ResourceKind::Image));
+        assert!(matches!(paths[1], Resource::Module(_)));
+        assert!(matches!(paths[2], Resource::File(_)));
+        assert_eq!(paths[2].path(owner), path);
+        assert_eq!(display_resource(path, &state.files), r"部件\文档.txt");
+        state.fail_query("failed recheck".to_owned());
+        assert_eq!(state.selected().count(), 0);
+        assert!(!state.ready(state.generation));
+        assert!(state.resources.is_empty());
+        state.error.clear();
+        assert!(state.owners().is_empty());
+        assert!(!state.ready(state.generation));
+        state.set_report(native::Report::default());
+        assert!(state.resources.is_empty());
+        assert!(state.expanded.is_empty());
     }
 }
 

@@ -144,11 +144,14 @@ pub fn sync_recycle_bin(_: Option<bool>) -> Result<(), String> {
     Err("仅 Windows 支持".into())
 }
 
-/// Add the explicit folder-open verb only to an already enabled registration.
+/// Extend a previously verified opt-in for explicit Directory open/explore requests only.
 #[cfg(windows)] pub fn upgrade_default_folder_integration()->Result<(),String>{
  let _guard=SERIAL.lock().map_err(|_|"系统集成状态锁不可用")?;
  let _folder = toggle_native::FolderRegistrationLock::acquire()?;
- if toggle_plan(toggle_policy::Toggle::DefaultFolders)?.upgrade_default_folders(&mut toggle_native::CurrentUser)?{
+ use toggle_policy::{Backend, JOURNAL, Toggle};
+ let mut user=toggle_native::CurrentUser;
+ if user.read(JOURNAL,"DefaultFolders")?.is_none() { return Ok(()); }
+ if toggle_plan(Toggle::DefaultFolders)?.upgrade_default_folders(&mut user)?{
   toggle_native::notify_folder_associations();
  }
  Ok(())

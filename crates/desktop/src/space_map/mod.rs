@@ -562,6 +562,9 @@ impl Analyzer {
                 }
                 match result {
                     Ok((tree, scope, rows)) => {
+                        if tree.nodes.len() >= 4096 {
+                            crate::app_lifecycle::schedule_heap_release(cx);
+                        }
                         s.tree = Some(tree);
                         s.scope = scope;
                         s.rows = Some(rows);
@@ -617,9 +620,9 @@ impl Analyzer {
         self.motion.borrow_mut().begin_scope(direction, Instant::now());
         let epoch = self.epoch;
         if scope.mode == Mode::Folders
-            && tree.get(scope.dir).children().len() < 2048
-            && tree.get(scope.dir).files < 10000
-            && tree.get(scope.dir).folders < 4096
+            && tree.counts(scope.dir).children().len() < 2048
+            && tree.counts(scope.dir).files < 10000
+            && tree.counts(scope.dir).folders < 4096
         {
             self.rows = Some(Rows::query(&tree, &scope, &self.cancel));
         } else {

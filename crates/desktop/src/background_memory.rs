@@ -9,7 +9,44 @@ const VISIBILITY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const VISIBLE_IDLE: Duration = Duration::from_secs(45);
 const VISIBLE_TRIM_INTERVAL: Duration = Duration::from_secs(60);
 
+// Use the existing visibility poll, not an extra timer or a per-frame heap
+// query. Return unused D3D allocations alongside free heap pages without
+// evicting the working set, active textures or directory/preview caches.
+const HEAP_QUIET: Duration = Duration::from_secs(2);
+const HEAP_INTERVAL: Duration = Duration::from_secs(6);
+
+pub(super) struct HeapIdle {
+    pending: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl HeapIdle {
+    pub(super) fn startup(now: Instant) -> Self {
+        Self { pending: Some(now), last: None }
+    }
+
+    pub(super) fn request(&mut self, now: Instant) {
+        self.pending = Some(now);
+    }
+
+    fn released(&mut self, now: Instant) {
+        self.pending = None;
+        self.last = Some(now);
+    }
+
+    fn take_if_due(&mut self, now: Instant, quiet: bool) -> bool {
+        if !quiet || self.pending.is_none_or(|at| now.saturating_duration_since(at) < HEAP_QUIET)
+            || self.last.is_some_and(|at| now.saturating_duration_since(at) < HEAP_INTERVAL)
+        {
+            return false;
+        }
+        self.released(now);
+        true
+    }
+}
+
 struct WindowActivity {
+    heap_quiet: bool,
     any_visible: bool,
     recent_input: bool,
     visible_idle: bool,
@@ -19,8 +56,9 @@ fn inspect_windows(cx: &mut App) -> WindowActivity {
     let mut any_visible = false;
     let mut recent_input = false;
     let mut visible_idle = true;
+    let mut heap_quiet = true;
     for handle in cx.windows() {
-        let (visible, active, idle_long) = handle.update(cx, |_, window, _| {
+        let (visible, active, idle_long, quiet) = handle.update(cx, |_, window, _| {
             let hwnd = host_search::native_window_handle(window);
             #[cfg(windows)]
             let shown = hwnd == 0 || fm_platform_windows::tray::actively_shown_owned_window(hwnd);
@@ -28,10 +66,11 @@ fn inspect_windows(cx: &mut App) -> WindowActivity {
             let shown = true;
             if shown {
                 let since = window.time_since_last_input();
-                return (true, since < GRACE, since >= VISIBLE_IDLE);
+                return (true, since < GRACE, since >= VISIBLE_IDLE, since >= HEAP_QUIET);
             }
-            (false, false, true)
-        }).unwrap_or((true, true, false));
+            (false, false, true, true)
+        }).unwrap_or((true, true, false, false));
+        heap_quiet &= quiet;
         any_visible |= visible;
         recent_input |= active;
         if visible {
@@ -39,6 +78,7 @@ fn inspect_windows(cx: &mut App) -> WindowActivity {
         }
     }
     WindowActivity {
+        heap_quiet,
         any_visible,
         recent_input,
         visible_idle: any_visible && visible_idle,
@@ -74,6 +114,17 @@ pub(super) fn poll(cx: &mut App) {
         {
             coordinator.memory_release_at = Some(now);
         }
+        // A hidden window or a full cache release already has its own heap pass.
+        #[cfg(windows)]
+        if activity.any_visible
+            && coordinator.memory_release_at.is_none_or(|at| at > now)
+            && coordinator.heap_idle.take_if_due(now, activity.heap_quiet)
+        {
+            // With a visible window the Windows backend only asks DXGI to
+            // trim unused driver resources. Keep the device and swap chain.
+            cx.trim_graphics_memory();
+            cx.background_executor().spawn(async { release_idle_heap_pages() }).detach();
+        }
     }
 
     if cx.global::<Coordinator>().memory_release_at.is_none_or(|at| now < at) {
@@ -93,6 +144,7 @@ pub(super) fn poll(cx: &mut App) {
         super::schedule_memory_release(cx);
         return;
     }
+    cx.global_mut::<Coordinator>().heap_idle.released(now);
     if any_visible {
         cx.global_mut::<Coordinator>().last_visible_trim = Some(now);
         crate::views::thumbnails::flush_idle_caches(false, cx);
@@ -155,5 +207,34 @@ fn release_idle_heap_pages() {
             Some(std::ptr::from_ref(&options).cast()),
             std::mem::size_of_val(&options),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_pass_is_quiet_coalesced_and_never_periodic() {
+        let t = Instant::now();
+        let mut heap = HeapIdle::startup(t);
+        assert!(!heap.take_if_due(t, true));
+        assert!(!heap.take_if_due(t + HEAP_QUIET, false));
+        assert!(heap.take_if_due(t + HEAP_QUIET, true));
+        heap.request(t + HEAP_QUIET);
+        assert!(!heap.take_if_due(t + HEAP_QUIET * 2, true));
+        let next = t + HEAP_QUIET + HEAP_INTERVAL;
+        heap.request(next);
+        assert!(!heap.take_if_due(next, true));
+        assert!(heap.take_if_due(next + HEAP_QUIET, true));
+        assert!(!heap.take_if_due(next + VISIBLE_IDLE, true));
+    }
+
+    #[test]
+    fn full_release_consumes_pending_work() {
+        let t = Instant::now();
+        let mut heap = HeapIdle::startup(t);
+        heap.released(t);
+        assert!(!heap.take_if_due(t + HEAP_INTERVAL, true));
     }
 }

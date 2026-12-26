@@ -41,6 +41,7 @@ fn intact_journal_and_stripped_journal_keep_other_handlers() {
             for (key, name) in [
                 (DIRECTORY, ""),
                 (DIRECTORY_OPEN_COMMAND, ""),
+                (DIRECTORY_EXPLORE_COMMAND, ""),
                 (RECYCLE_BIN, ""),
                 (RUN, "FilesMate"),
             ] {
@@ -123,7 +124,7 @@ fn changed_selection_or_extended_contract_invalidates_approval() {
 fn write_failures_rollback_in_both_modes() {
     for receipt in [true, false] {
         for after in [false, true] {
-            for step in 1..=(9 + usize::from(receipt)) {
+            for step in 1..=(10 + usize::from(receipt)) {
                 let mut b = installed(DEFAULT_VERB, receipt);
                 let before = b.values.clone();
                 b.fail = Some((b.writes + step, after));
@@ -132,4 +133,28 @@ fn write_failures_rollback_in_both_modes() {
             }
         }
     }
+}
+
+#[test]
+fn orphan_explore_alone_is_never_owned() {
+    let mut b=installed(DEFAULT_VERB,false);
+    b.values.retain(|(key, _),_| key==DIRECTORY_EXPLORE_COMMAND);
+    assert_eq!(b.values.len(),1);
+    assert!(inspect(&mut b).unwrap().is_none());
+    assert_eq!(b.values.len(),1);
+}
+
+#[test]
+fn installing_over_an_enabled_444_upgrades_but_does_not_opt_in_again() {
+    let p=Plan::new(EXE,Toggle::DefaultFolders).unwrap();
+    let mut legacy=p.clone();
+    legacy.entries.truncate(9);
+    let mut b=Fixture::default();
+    legacy.set(&mut b,true).unwrap();
+    p.repair_after_install(&mut b).unwrap();
+    assert_eq!(b.read(DIRECTORY_EXPLORE_COMMAND,"").unwrap(),Some(p.entries[8].value.clone()));
+    p.clone().restore_for_removal(&mut b).unwrap();
+    assert!(b.values.is_empty());
+    p.repair_after_install(&mut b).unwrap();
+    assert!(b.values.is_empty());
 }

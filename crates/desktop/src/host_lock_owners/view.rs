@@ -33,6 +33,38 @@ fn control_height(t: &ThemeSnapshot) -> f32 {
     ui_style::Metrics::new(t).control_height
 }
 
+fn query_error_key(error: &str) -> &'static str {
+    if error.contains("timed out") || error.contains("deadline") {
+        "lock.owner.timeout"
+    } else if error.contains("still ending") {
+        "lock.owner.retry_later"
+    } else if error.contains("local drive") || error.contains("Reparse paths") {
+        "lock.owner.unsupported"
+    } else {
+        "lock.owner.unavailable"
+    }
+}
+
+fn report_details(report: &native::Report) -> String {
+    let tr = fm_settings::localization::tr;
+    let fmt = fm_settings::localization::format;
+    let c = &report.coverage;
+    let mut parts = vec![if c.processes_seen > 0 {
+        fmt("lock.owner.scan_summary", &[("processes", c.processes_checked.to_string()), ("owners", report.owners.len().to_string())])
+    } else {
+        fmt("lock.owner.files_checked", &[("count", report.scanned.to_string())])
+    }];
+    for (key, n) in [("lock.owner.restricted_count", c.processes_restricted), ("lock.owner.unresolved", c.unresolved_handles)] {
+        if n != 0 { parts.push(fmt(key, &[("count", n.to_string())])); }
+    }
+    if c.references_limited { parts.push(tr("lock.owner.paths_limited").to_owned()); }
+    if c.truncated || c.processes_unavailable > 0 || !report.notices.is_empty()
+        || report.partial && c.processes_restricted == 0 && c.unresolved_handles == 0 {
+        parts.push(tr("lock.owner.limited").to_owned());
+    }
+    parts.join(" · ")
+}
+
 impl Browser {
     fn restore_lock_owner_focus(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = &self.lock_owners else {
@@ -47,7 +79,7 @@ impl Browser {
         window.focus(&self.semantic_focus(next, cx));
     }
 
-    fn lock_owner_control(
+    pub(super) fn lock_owner_control(
         &self,
         id: u64,
         runtime_id: u64,
@@ -156,8 +188,8 @@ impl Browser {
         self.lock_owner_control(id, runtime_id, label, help.or(icon_only.then_some(label)), enabled, None, body, action, cx)
     }
 
-    pub(crate) fn render_lock_owners(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let state = self.lock_owners.clone()?;
+    pub(crate) fn render_lock_owners(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.lock_owners.as_ref()?;
         let t = self.theme.read(cx).clone();
         let tr = fm_settings::localization::tr;
         let fmt = fm_settings::localization::format;
@@ -180,14 +212,16 @@ impl Browser {
         let selected = state.selected().count();
         let eligible = state.owners().iter().filter(|owner| owner.can_end).count();
         let end_all = selected > 1 && selected == state.owners().len();
-        let report = state.report.as_ref();
+        let report = state.report.as_ref().filter(|_| state.error.is_empty());
         let count = state.owners().len();
+        let partial = report.is_some_and(|r| r.partial || r.coverage.references_limited);
+        let can_show_details = !state.busy && report.is_some_and(|r| !r.cancelled);
         // Reserve space for both the visible rows and confirmation controls
         // in a short window. The suspended controls return on cancellation.
         let show_toolbar = state.confirm_end.is_none() || available_height >= 320. * scale;
         let show_pathbar = state.confirm_end.is_none() || available_height >= 225. * scale;
-        let resource_count: usize = state.owners().iter().filter(|owner| state.expanded.contains(&owner.key()))
-            .map(|owner| owner.files.len() + owner.references.len() + owner.modules.len()).sum();
+        let resource_count: usize = state.owners().iter().zip(&state.resources)
+            .filter(|(owner, _)| state.expanded.contains(&owner.key())).map(|(_, paths)| paths.len()).sum();
         let rows_height = if count == 0 { 68. * scale } else {
             count as f32 * (process_row_height(&t) + 2.) + resource_count.min(32) as f32 * resource_row_height(&t)
                 + if resource_count > 0 { 7. } else { 0. }
@@ -195,7 +229,7 @@ impl Browser {
         let footer_height = if let Some(confirm) = &state.confirm_end {
             let lines = if confirm.owners.len() == 1 { 3. } else { 2. };
             control + line * lines + padding * 2. + gap * 3.
-        } else if state.show_diagnostics || !state.action_note.is_empty() || !state.error.is_empty() || state.busy {
+        } else if state.show_diagnostics && can_show_details || !state.action_note.is_empty() || state.busy && count > 0 {
             line * 2. + gap * 2.
         } else { 0. };
         let toolbar_height = if !show_toolbar { 0. }
@@ -223,7 +257,8 @@ impl Browser {
         };
         let for_tooltip = full.clone();
         let tooltip = t.clone();
-        let is_folder = state.drive.is_some() || report.is_none_or(|report| report.coverage.processes_seen > 0);
+        let is_folder = state.drive.is_some() || state.first_is_folder
+            .unwrap_or_else(|| report.is_some_and(|report| report.coverage.processes_seen > 0));
         let path = div().id("lock-owner-path").flex_1().min_w_0().flex().items_center().gap(px(7.))
             .pl(px(padding))
             .child(crate::ui_icons::bundled_file_icon(&location, is_folder, (t.font_size * 1.30).max(17.)))
@@ -254,7 +289,15 @@ impl Browser {
                 self.lock_owner_button(71601, 71601, tr("刷新"), None, Some(Glyph::Refresh), true, !state.acting, Tone::Ghost,
                     |host, cx| host.refresh_lock_owners(cx), cx)
             });
-        let commands = div().w_full().min_w_0().flex_shrink_0().flex().flex_wrap().items_center().gap(px(gap))
+        let mut details_button = can_show_details.then(|| self.lock_owner_button(71603, 71603,
+            tr("lock.owner.more_details"), None, Some(if state.show_diagnostics { Glyph::ChevronDown } else { Glyph::Info }),
+            compact && count > 0, true, Tone::Ghost, |host, cx| {
+                if let Some(state) = host.lock_owners.as_mut() {
+                    state.show_diagnostics = !state.show_diagnostics;
+                    cx.notify();
+                }
+            }, cx));
+        let commands = (show_toolbar && count > 0).then(|| div().w_full().min_w_0().flex_shrink_0().flex().flex_wrap().items_center().gap(px(gap))
             .child(self.lock_owner_button(71604, 71604, tr("lock.owner.release"), Some(tr("lock.owner.release_help")), Some(Glyph::Unlock), false,
                 enabled && selected != 0 && state.confirm_end.is_none(), Tone::Primary,
                 move |host, cx| host.run_lock_owner_action(generation, process::Action::Release, None, cx), cx))
@@ -262,15 +305,7 @@ impl Browser {
                 Some(tr("lock.owner.end_help")), Some(Glyph::Close), false,
                 enabled && selected != 0 && state.confirm_end.is_none(), Tone::Secondary,
                 move |host, cx| host.request_lock_owner_end(generation, cx), cx))
-            .when(report.is_some() || !state.error.is_empty(), |d| d.child(
-                div().ml_auto().flex_none().child(self.lock_owner_button(71603, 71603,
-                    tr("lock.owner.more_details"), None, Some(if state.show_diagnostics { Glyph::ChevronDown } else { Glyph::Info }),
-                    compact, true, Tone::Ghost, |host, cx| {
-                        if let Some(state) = host.lock_owners.as_mut() {
-                            state.show_diagnostics = !state.show_diagnostics;
-                            cx.notify();
-                        }
-                    }, cx))));
+            .when_some(details_button.take(), |d, button| d.child(div().ml_auto().flex_none().child(button))));
         let scope = div().flex_none().w_full().min_w_0().h(px(control)).flex().items_center()
             .pl(px(2.)).pr(px(list_gutter + 7.)).gap(px(gap))
             .rounded(px(radius.row)).bg(ui_style::surface(&t, t.canvas))
@@ -282,6 +317,9 @@ impl Browser {
                 .when(selected != eligible && eligible > 0, |d| d.child(div().min_w_0().truncate()
                     .font_weight(FontWeight::NORMAL).text_size(px(t.details_font_size)).text_color(rgb(t.muted))
                     .child(fmt("lock.owner.selected_count", &[("count", selected.to_string())])))))
+            .when(partial && !state.busy && count > 0 && !compact, |d| d.child(
+                div().flex_none().rounded_full().px(px(7.)).py(px(2.)).bg(rgba((t.accent << 8) | 0x1c))
+                    .text_size(px(t.details_font_size)).text_color(rgb(t.text)).child(tr("部分结果"))))
             .when_some(columns, |d, columns| d
                 .child(div().flex_none().w(columns.pid).text_right().text_color(rgb(t.muted))
                     .text_size(px(t.details_font_size)).child("PID"))
@@ -290,18 +328,29 @@ impl Browser {
         let mut rows = div().id("lock-owner-content").track_scroll(&state.scroll).overflow_y_scroll()
             .w_full().h_full().min_h_0().min_w_0().pr(px(list_gutter)).flex().flex_col().gap(px(2.));
         for (index, owner) in state.owners().iter().enumerate() {
-            rows = rows.child(self.lock_owner_row(owner, index, &state, columns, &t, cx));
+            rows = rows.child(self.lock_owner_row(owner, index, state, columns, &t, cx));
         }
         if count == 0 {
-            let key = if state.busy { "正在检查占用…" }
-                else if !state.error.is_empty() { "检查失败，请刷新重试" }
-                else if report.is_some_and(|report| report.cancelled) { "查询已取消" }
-                else if report.is_some_and(|report| report.partial) { "可检查范围内未发现占用进程" }
+            let key = if state.busy && state.lifetime.0.is_cancelled() { "lock.owner.stopping" }
+                else if state.busy { "正在检查占用…" }
+                else if !state.error.is_empty() { query_error_key(&state.error) }
+                else if report.is_some_and(|report| report.cancelled) { "lock.owner.cancelled" }
+                else if partial { "可检查范围内未发现占用进程" }
                 else { "当前检查范围内未发现占用进程" };
-            rows = rows.child(div().p(px(padding)).w_full().text_color(rgb(t.muted)).child(tr(key)));
+            let label = tr(key);
+            let message = div().w_full().flex().flex_col().items_center().justify_center().gap(px(10.))
+                .px(px(padding)).py(px(gap)).text_center().text_color(rgb(t.text))
+                .child(crate::notification_card::status_badge(&t,
+                    if state.busy { Glyph::Refresh } else if !state.error.is_empty() || partial { Glyph::Info } else { Glyph::Unlock },
+                    t.accent, 36. * scale, state.busy.then_some(generation)))
+                .child(label)
+                .when(state.busy, |d| d.child(div().w(px(160. * scale)).max_w_full()
+                    .child(crate::notification_card::progress_meter(generation, None, &t, t.accent))));
+            rows = rows.justify_center().pr(px(0.)).child(semantic::element(message, 71613, 1, Role::Label, label,
+                None, None, self.accessibility_frame.as_ref().expect("frame before owner card")));
         }
         let tree = div().relative().flex_1().min_h_0().w_full().child(rows)
-            .child(owner_scrollbar(&state, &t));
+            .child(owner_scrollbar(state, &t));
         let mut panel = div().id("lock-owner-card").w(px(width)).h(px(height)).min_h_0().min_w_0().overflow_hidden()
             .p(px(padding)).rounded(px(radius.surface)).border_1().border_color(rgb(t.border))
             .bg(ui_style::role_surface(&t, ui_style::SurfaceRole::Floating))
@@ -309,29 +358,18 @@ impl Browser {
             .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
             .flex().flex_col().gap(px(gap))
             .child(title).when(show_pathbar, |d| d.child(pathbar))
-            .when(show_toolbar, |d| d.child(commands)).child(scope).child(tree);
+            .children(commands)
+            .when(count > 0, |d| d.child(scope)).child(tree)
+            .when_some(details_button.filter(|_| count == 0), |d, button| {
+                d.child(div().w_full().flex().justify_center().child(button))
+            });
         if let Some(confirm) = &state.confirm_end {
-            panel = panel.child(self.lock_owner_confirmation(confirm, &state, &t, padding, enabled, cx));
+            panel = panel.child(self.lock_owner_confirmation(confirm, state, &t, padding, enabled, cx));
         } else {
             let status = if !state.action_note.is_empty() { Some(state.action_note.clone()) }
-                else if !state.error.is_empty() { Some(tr("检查失败，请刷新重试").to_owned()) }
-                else if state.busy && report.is_some() { Some(tr("正在刷新…").to_owned()) }
+                else if state.busy && count > 0 { Some(tr("正在刷新…").to_owned()) }
                 else { None };
-            let details = state.show_diagnostics.then(|| {
-                if !state.error.is_empty() {
-                    return state.error.clone();
-                }
-                let Some(report) = report else { return String::new(); };
-                let counts = if report.coverage.processes_seen > 0 {
-                    fmt("lock.owner.scan_summary", &[("processes",report.coverage.processes_checked.to_string()),("owners",report.owners.len().to_string())])
-                } else {
-                    format!("{} {}",tr("已检查"),report.scanned)
-                };
-                let mut parts = vec![counts];
-                if report.partial || report.coverage.references_limited { parts.push(tr("部分结果").to_owned()); }
-                parts.extend(report.notices.iter().cloned());
-                parts.join(" · ")
-            });
+            let details = report.filter(|_| state.show_diagnostics && can_show_details).map(report_details);
             let footer = [status, details].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
             if !footer.is_empty() {
                 panel = panel.child(div().id("lock-owner-status").w_full().flex_none().min_w_0().max_h(px(line * 2. + 7.))

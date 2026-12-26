@@ -1,6 +1,6 @@
 //! Exact-byte HKCU adapter. Only the finite values used by toggle_policy are writable.
 //! No recursive key deletion; checked writes explicitly do not promise atomic CAS.
-use super::toggle_policy::{Backend,Raw,Gate,DIRECTORY,DIRECTORY_OPEN,DIRECTORY_OPEN_COMMAND,FOLDER,RUN,JOURNAL,DEFAULT_VERB,SECONDARY_VERB,RECYCLE_BIN};
+use super::toggle_policy::{Backend,Raw,Gate,DIRECTORY,DIRECTORY_OPEN,DIRECTORY_OPEN_COMMAND,DIRECTORY_EXPLORE,DIRECTORY_EXPLORE_COMMAND,ExploreKeys,FOLDER,RUN,JOURNAL,DEFAULT_VERB,SECONDARY_VERB,RECYCLE_BIN};
 use std::{ffi::c_void,ptr};
 type H=*mut c_void;
 const HKCU:H=0x80000001u32 as i32 as isize as H;
@@ -49,7 +49,7 @@ impl Drop for FolderRegistrationLock {
 fn writable(key:&str,name:&str)->bool {
  if key==JOURNAL{return matches!(name,"Startup"|"DefaultFolders"|"RecycleBin");}
  if key==RUN{return name=="FilesMate";}
- if key==DIRECTORY_OPEN_COMMAND{return name.is_empty();}
+ if matches!(key,DIRECTORY_OPEN_COMMAND|DIRECTORY_EXPLORE_COMMAND){return name.is_empty();}
  if key==RECYCLE_BIN { return name.is_empty(); }
  let recycle_open = format!(r"{RECYCLE_BIN}\open");
  if key==recycle_open { return name=="FilesMate.Owner"; }
@@ -79,6 +79,15 @@ fn contract_key(root:H,path:&str,values:&[&str],children:&[&str])->Result<bool,S
  }
  Ok(true)
 }
+fn has_key(root: H, path: &str) -> Result<bool, String> {
+    let mut handle = ptr::null_mut();
+    match unsafe { RegOpenKeyExW(root,wide(path).as_ptr(),0,9,&mut handle) } {
+        0 => { drop(Key(handle)); Ok(true) },
+        2 => Ok(false),
+        code => Err(error(code)),
+    }
+}
+
 fn fixed_local_target(exe:&std::path::Path)->Result<bool,String>{
   // A disconnected share or removable volume is not an uninstalled copy.
   let Some(std::path::Component::Prefix(prefix))=exe.components().next() else {return Ok(false)};
@@ -170,7 +179,9 @@ impl Backend for CurrentUser {
   if code!=0&&!(code==2&&new.is_none()){return Err(error(code));}
   if self.read(key,name)?.as_ref()!=new{return Err("登记写入后回读不一致".into());}
   drop(handle);
-  if new.is_none() && expected.is_some(){prune_detached_verb(key)?;}
+  if new.is_none() && expected.is_some() && key!=DIRECTORY_EXPLORE_COMMAND {
+      prune_detached_verb(key)?;
+  }
   Ok(())
  }
  fn installed_target_missing(&mut self, exe:&std::path::Path)->Result<bool,String>{
@@ -211,6 +222,27 @@ impl Backend for CurrentUser {
   let command=DIRECTORY_OPEN_COMMAND.strip_prefix(r"Software\Classes\").unwrap();
   Ok(contract_key(HKCR,open,&["","Icon","MultiSelectModel"],&["command"])?
       &&contract_key(HKCR,command,&[""],&[])?)
+ }
+ fn explore_slot(&mut self) -> Result<Option<ExploreKeys>, String> {
+    let machine=0x80000002u32 as i32 as isize as H;
+    // Read both scopes as well as the merged class. Even a named value,
+    // delegate, DDE handler or non-standard subkey disqualifies the slot.
+    if has_key(machine,DIRECTORY_EXPLORE)? {return Ok(None);}
+    for (root,prefix) in [(HKCR,r"Software\Classes\"),(HKCU,"")] {
+        let verb=DIRECTORY_EXPLORE.strip_prefix(prefix).unwrap();
+        let command=DIRECTORY_EXPLORE_COMMAND.strip_prefix(prefix).unwrap();
+        if !contract_key(root,verb,&[],&["command"])? ||
+           !contract_key(root,command,&[],&[])? {return Ok(None);}
+    }
+    Ok(Some(if has_key(HKCU,DIRECTORY_EXPLORE_COMMAND)? {ExploreKeys::Command}
+        else if has_key(HKCU,DIRECTORY_EXPLORE)? {ExploreKeys::Verb}
+        else {ExploreKeys::Absent}))
+ }
+ fn restore_explore_keys(&mut self,keys:ExploreKeys)->Result<(),String> {
+    // Only remove keys we introduced. Never prune an old empty command.
+    if keys!=ExploreKeys::Command { remove_empty_handler_key(DIRECTORY_EXPLORE_COMMAND)?; }
+    if keys==ExploreKeys::Absent { remove_empty_handler_key(DIRECTORY_EXPLORE)?; }
+    Ok(())
  }
  fn recycle_contract(&mut self)->Result<bool,String>{
     let root=RECYCLE_BIN.strip_prefix(r"Software\Classes\").unwrap();
@@ -346,7 +378,7 @@ mod tests {
             let backup = approved.test_commit(&mut registry, &root).unwrap();
             let data: serde_json::Value = serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
             assert_eq!(data["root"], "HKCU");
-            assert_eq!(data["values"].as_array().unwrap().len(), 9 + usize::from(keep_receipt));
+            assert_eq!(data["values"].as_array().unwrap().len(), 10 + usize::from(keep_receipt));
             std::fs::remove_file(&backup).unwrap();
             for (key, value) in defaults {
                 let expected = (keep_receipt || key == RECYCLE_BIN).then(|| Raw::sz(value));
@@ -372,6 +404,7 @@ mod tests {
         crate::system_integration::restore_default_folders_for_uninstall().unwrap();
         {
             assert!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap().is_none(), "reported success with stale Directory open");
+            assert_eq!(registry.explore_slot().unwrap(),Some(ExploreKeys::Absent));
             assert!(registry.read(DIRECTORY, "").unwrap().is_none(), "reported success with stale Directory selector");
             assert!(registry.read(FOLDER, "").unwrap().is_none(), "reported success with stale Folder selector");
         }
@@ -520,5 +553,52 @@ mod tests {
         assert_eq!(unsafe { RegQueryValueExW(delegate.0, name.as_ptr(), ptr::null_mut(),
             ptr::null_mut(), ptr::null_mut(), &mut len) }, 0);
         assert_eq!(len as usize, value.bytes.len());
+    }
+
+    #[test]
+    fn directory_explore_respects_key_shape_and_merged_handlers() {
+        if run_in_child("system_integration::toggle_native::tests::directory_explore_respects_key_shape_and_merged_handlers") {return;}
+        fn create(root:H, key:&str, value:Option<(&str,&str)>) {
+            let mut h=ptr::null_mut();
+            assert_eq!(unsafe{RegCreateKeyExW(root,wide(key).as_ptr(),0,ptr::null_mut(),0,0xf003f,
+                ptr::null(),&mut h,ptr::null_mut())},0);
+            let k=Key(h);
+            if let Some((name,data))=value {
+                let val=Raw::sz(data);
+                assert_eq!(unsafe{RegSetValueExW(k.0,wide(name).as_ptr(),0,val.kind,val.bytes.as_ptr(),val.bytes.len() as u32)},0);
+            }
+        }
+        let path=std::env::current_exe().unwrap();
+        let plan=Plan::new(path.to_str().unwrap(),Toggle::DefaultFolders).unwrap();
+        for (case,expected) in [
+            ("absent",Some(ExploreKeys::Absent)),("verb",Some(ExploreKeys::Verb)),
+            ("empty",Some(ExploreKeys::Command)),("delegate",None),
+            ("machine",None),("custom",None),("extension",None),
+        ] {
+            let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let _scope=TemporaryRegistry::new(&format!(r"Software\FilesMate-Explore-{}-{nonce}-{case}",std::process::id()));
+            let mut b=CurrentUser;
+            let cls=r"Folder\shell\explore\command";
+            create(HKCR,cls,Some(("DelegateExecute","system")));
+            match case {
+                "verb"=>create(HKCU,DIRECTORY_EXPLORE,None),
+                "empty"=>create(HKCU,DIRECTORY_EXPLORE_COMMAND,None),
+                "delegate"=>create(HKCR,r"Directory\shell\explore\command",Some(("DelegateExecute","foreign"))),
+                "machine"=>create(HKLM,DIRECTORY_EXPLORE_COMMAND,Some(("","provider"))),
+                "custom"=>create(HKCU,DIRECTORY_EXPLORE_COMMAND,Some(("","third-party"))),
+                "extension"=>create(HKCU,&format!(r"{DIRECTORY_EXPLORE}\ddeexec"),None),
+                _=>{}
+            }
+            assert_eq!(b.explore_slot().unwrap(),expected);
+            let prior=b.read(DIRECTORY_EXPLORE_COMMAND,"").unwrap();
+            assert_eq!(plan.set(&mut b,true),Ok(State::On));
+            assert_eq!(b.read(DIRECTORY_EXPLORE_COMMAND,"").unwrap(),
+                expected.map(|_|plan.entries[8].value.clone()).or_else(||prior.clone()));
+            plan.clone().restore_for_removal(&mut b).unwrap();
+            assert_eq!(b.explore_slot().unwrap(),expected);
+            assert_eq!(b.read(DIRECTORY_EXPLORE_COMMAND,"").unwrap(),prior);
+            assert!(!contract_key(HKCR,cls,&[],&[]).unwrap());
+            assert!(contract_key(HKCR,cls,&["DelegateExecute"],&[]).unwrap());
+        }
     }
 }

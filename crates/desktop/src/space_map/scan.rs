@@ -62,17 +62,26 @@ pub(crate) struct Node {
     pub(crate) object: u64,
     pub size: u64,
     pub disk: u64,
+    // Slot zero is shared by every leaf file. Directories (including empty
+    // ones) get a distinct slot, in the same order as their nodes.
+    directory: u32,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Counts {
     pub files: u32,
     pub folders: u32,
     first: u32,
     end: u32,
 }
-impl Node {
-    pub fn folder(&self) -> bool {
-        self.first != 0
-    }
+impl Counts {
     pub fn children(&self) -> std::ops::Range<u32> {
         self.first..self.end
+    }
+}
+impl Node {
+    pub fn folder(&self) -> bool {
+        self.directory != 0
     }
     pub fn bytes(&self, physical: bool) -> u64 {
         if physical { self.disk } else { self.size }
@@ -86,6 +95,7 @@ pub(crate) struct Tree {
     // Only that path keeps an extra write time to validate a subsequent action.
     fallback_times: Vec<u64>,
     pub nodes: Vec<Node>,
+    counts: Vec<Counts>,
     pub folders: u64,
     pub unreadable: u64,
     pub links: u64,
@@ -97,6 +107,7 @@ pub(crate) struct Tree {
 impl Tree {
     pub(crate) fn heap_bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Node>()
+            + self.counts.capacity() * size_of::<Counts>()
             + self.names.capacity() * size_of::<u16>()
             + self.fallback_times.capacity() * size_of::<u64>()
             + self.root.path.capacity()
@@ -104,6 +115,9 @@ impl Tree {
 
     pub fn get(&self, i: u32) -> &Node {
         &self.nodes[i as usize]
+    }
+    pub fn counts(&self, i: u32) -> &Counts {
+        &self.counts[self.get(i).directory as usize]
     }
     pub fn name(&self, i: u32) -> &[u16] {
         if self.mft {
@@ -188,7 +202,7 @@ impl Tree {
     pub fn walk_files(&self, dir: u32, cancel: &Cancel, mut visit: impl FnMut(u32)) {
         let mut dirs = vec![dir];
         while let Some(i) = dirs.pop() {
-            for child in self.get(i).children() {
+            for child in self.counts(i).children() {
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -307,12 +321,11 @@ impl Scan<'_> {
             ..Default::default()
         };
         if folder {
-            node.first = 1;
-            node.end = 1;
+            node.directory = u32::try_from(self.tree.counts.len()).map_err(|_| Failure::TooLarge)?;
+            self.tree.counts.push(Counts::default());
             self.dirs.push(id as u32);
             self.tree.folders += 1;
         } else {
-            node.files = 1;
             node.size = size;
             node.disk = disk;
             self.files += 1;
@@ -377,9 +390,10 @@ impl Scan<'_> {
             Err(e) => return Err(e),
             Ok(()) => {}
         }
-        let node = &mut self.tree.nodes[i as usize];
-        node.first = first;
-        node.end = end;
+        let slot = self.tree.get(i).directory as usize;
+        debug_assert_ne!(slot, 0);
+        self.tree.counts[slot].first = first;
+        self.tree.counts[slot].end = end;
         Ok(())
     }
 
@@ -388,7 +402,7 @@ impl Scan<'_> {
     fn assign_shared(&mut self, cancel: &Cancel) -> Result<(), Failure> {
         self.dirs.push(0);
         while let Some(i) = self.dirs.pop() {
-            for j in self.tree.get(i).children() {
+            for j in self.tree.counts(i).children() {
                 if cancel.is_cancelled() {
                     return Err(Failure::Cancelled);
                 }
@@ -759,9 +773,9 @@ fn inventory(
     let tree = Tree {
         root: meta.file.clone(),
         mft: false,
+        counts: vec![Counts { files: 1, ..Counts::default() }, Counts::default()],
         nodes: vec![Node {
-            first: 1,
-            end: 1,
+            directory: 1,
             object: meta.file.id.object,
             ..Default::default()
         }],
@@ -832,6 +846,7 @@ fn inventory(
     progress.send(scan.files, scan.tree.folders, scan.bytes);
     let mut tree = scan.tree;
     tree.nodes.shrink_to_fit();
+    tree.counts.shrink_to_fit();
     tree.names.shrink_to_fit();
     tree.fallback_times.shrink_to_fit();
     for i in (1..tree.nodes.len()).rev() {
@@ -843,8 +858,11 @@ fn inventory(
         let parent = &mut left[child.parent as usize];
         parent.size = parent.size.saturating_add(child.size);
         parent.disk = parent.disk.saturating_add(child.disk);
-        parent.files += child.files;
-        parent.folders += child.folders + u32::from(child.folder());
+        let child_counts = tree.counts[child.directory as usize];
+        debug_assert_ne!(parent.directory, 0);
+        let parent_counts = &mut tree.counts[parent.directory as usize];
+        parent_counts.files += child_counts.files;
+        parent_counts.folders += child_counts.folders + u32::from(child.folder());
     }
     if cancel.is_cancelled() {
         return Err(Failure::Cancelled);
@@ -857,6 +875,34 @@ fn inventory(
 mod tests {
     use super::super::view::{Mode, Rows, Scope};
     use super::*;
+    #[test]
+    fn files_share_counts_without_losing_empty_directories_or_file_identity() {
+        assert_eq!(size_of::<Node>(), 40);
+        assert_eq!(size_of::<Counts>(), 16);
+        let root = std::env::temp_dir().join(format!("fm-space-leaves-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("empty")).unwrap();
+        for id in 0..128 {
+            fs::write(root.join(format!("file-{id}.txt")), [id as u8]).unwrap();
+        }
+        let tree = run(&root, &Cancel::default(), &Progress::default()).unwrap();
+        assert_eq!(tree.counts.len(), 3);
+        let counts = tree.counts(0);
+        assert_eq!((counts.files, counts.folders, counts.children().len()), (128, 1, 129));
+        for id in counts.children() {
+            let n = tree.get(id);
+            assert_eq!(n.folder(), tree.label(id) == "empty");
+            assert_eq!(tree.counts(id).files, u32::from(!n.folder()));
+            assert!(tree.counts(id).children().is_empty());
+            assert_eq!(tree.path(id), root.join(tree.label(id)));
+        }
+        assert_eq!(tree.heap_bytes(), tree.nodes.capacity() * size_of::<Node>()
+            + tree.counts.capacity() * size_of::<Counts>()
+            + tree.names.capacity() * size_of::<u16>()
+            + tree.fallback_times.capacity() * size_of::<u64>() + tree.root.path.capacity());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn broad_inventory_preserves_ranges_and_depth_first_hard_link_ownership() {
         let dir = std::env::temp_dir().join(format!("fm-space-wide-{}", std::process::id()));
@@ -874,15 +920,15 @@ mod tests {
         }
         let tree = run(&dir, &Cancel::default(), &Progress::default()).unwrap();
         let root = tree.get(0);
-        assert_eq!((root.files, root.folders, root.size), (47, 48, 47 * 65536));
-        assert_eq!(root.children().len(), 48);
+        assert_eq!((tree.counts(0).files, tree.counts(0).folders, root.size), (47, 48, 47 * 65536));
+        assert_eq!(tree.counts(0).children().len(), 48);
         assert_eq!(tree.unreadable, 0);
         let mut first = true;
-        for i in root.children().rev() {
+        for i in tree.counts(0).children().rev() {
             let node = tree.get(i);
             assert!(node.folder());
-            assert_eq!(node.children().len(), usize::from(tree.path(i) != dirs[0]));
-            for child in node.children() {
+            assert_eq!(tree.counts(i).children().len(), usize::from(tree.path(i) != dirs[0]));
+            for child in tree.counts(i).children() {
                 assert_eq!(tree.get(child).parent, i);
                 assert_eq!(tree.label(child), "data.bin");
                 if tree.physical {
@@ -928,9 +974,9 @@ mod tests {
         let cancel = Cancel::default();
         let t = run(&dir, &cancel, &Progress::default()).unwrap();
         assert_eq!(t.folders, 2);
-        assert_eq!(t.get(0).folders, 2);
-        assert_eq!(t.nodes.iter().filter(|n| n.folders == 1).count(), 1);
-        assert_eq!(t.get(0).files, 3);
+        assert_eq!(t.counts(0).folders, 2);
+        assert_eq!(t.counts.iter().filter(|n| n.folders == 1).count(), 1);
+        assert_eq!(t.counts(0).files, 3);
         assert_eq!(t.get(0).size, 131072);
         if t.physical {
             assert_eq!(t.shared, 1);
@@ -971,7 +1017,7 @@ mod tests {
         let other = inventory(&dir, &cancel, &Progress::default(), false, false, None).unwrap();
         assert!(!other.physical);
         assert_eq!(other.get(0).size, t.get(0).size);
-        assert_eq!(other.get(0).files, t.get(0).files);
+        assert_eq!(other.counts(0).files, t.counts(0).files);
         let find = |tree: &Tree| {
             (1..tree.nodes.len() as u32)
                 .find(|&i| tree.path(i) == first)

@@ -152,14 +152,34 @@ pub(super) fn partition(weights: &[u64], aspect: f32) -> Vec<Rect> {
     }
     out
 }
-fn ext(name: &[u16]) -> String {
+// The common extension fits in a stack buffer. Keep the original Unicode
+// lowercasing (including contextual mappings) for non-ASCII or long suffixes.
+fn ext<'a>(name: &[u16], scratch: &'a mut [u8; 32]) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
     let Some(i) = name.iter().rposition(|&ch| ch == 46) else {
-        return String::new();
+        return Cow::Borrowed("");
     };
     if i == 0 || i + 1 == name.len() {
-        return String::new();
+        return Cow::Borrowed("");
     }
-    String::from_utf16_lossy(&name[i..]).to_lowercase()
+    let suffix = &name[i..];
+    if suffix.len() <= scratch.len() && suffix.iter().all(|&ch| ch < 128) {
+        for (out, &ch) in scratch.iter_mut().zip(suffix) {
+            *out = (ch as u8).to_ascii_lowercase();
+        }
+        return Cow::Borrowed(std::str::from_utf8(&scratch[..suffix.len()]).unwrap());
+    }
+    Cow::Owned(String::from_utf16_lossy(suffix).to_lowercase())
+}
+
+fn by_extension<T: Default>(
+    map: &mut HashMap<String, T>, key: std::borrow::Cow<'_, str>, update: impl FnOnce(&mut T),
+) {
+    if let Some(value) = map.get_mut(key.as_ref()) {
+        update(value);
+    } else {
+        update(map.entry(key.into_owned()).or_default());
+    }
 }
 pub(super) fn extension_color(extension: &str) -> usize {
     // Keep common high-volume formats apart. With a small palette, a raw
@@ -185,7 +205,7 @@ pub(super) fn extension_color(extension: &str) -> usize {
 }
 
 pub(super) fn file_color(name: &[u16]) -> usize {
-    extension_color(&ext(name))
+    extension_color(&ext(name, &mut [0; 32]))
 }
 
 impl Rows {
@@ -216,7 +236,7 @@ impl Rows {
         if let Some(g) = self.groups.get(i) {
             g.count
         } else {
-            tree.get(self.ids[i]).files
+            tree.counts(self.ids[i]).files
         }
     }
     // Files sharing an extension share their colour in the chart, list and
@@ -235,7 +255,7 @@ impl Rows {
         let needle = scope.filter.trim().to_lowercase();
         let filtered = !needle.is_empty();
         match scope.mode {
-            Mode::Folders if !filtered => out.ids = tree.get(scope.dir).children().collect(),
+            Mode::Folders if !filtered => out.ids = tree.counts(scope.dir).children().collect(),
             Mode::Folders => {
                 // Instant zero-disk-I/O subtree filter (SpaceSniffer / WizTree style)
                 tree.walk_files(scope.dir, cancel, |i| {
@@ -247,13 +267,15 @@ impl Rows {
             Mode::Types if scope.extension.is_none() => {
                 let mut map = HashMap::<String, (u64, u32)>::new();
                 tree.walk_files(scope.dir, cancel, |i| {
-                    let e = ext(tree.name(i));
+                    let mut scratch = [0; 32];
+                    let e = ext(tree.name(i), &mut scratch);
                     if filtered && !e.contains(&needle) && !tree.label(i).to_lowercase().contains(&needle) {
                         return;
                     }
-                    let g = map.entry(e).or_default();
-                    g.0 = g.0.saturating_add(tree.get(i).bytes(scope.disk));
-                    g.1 += 1
+                    by_extension(&mut map, e, |g| {
+                        g.0 = g.0.saturating_add(tree.get(i).bytes(scope.disk));
+                        g.1 += 1;
+                    });
                 });
                 out.groups = map
                     .into_iter()
@@ -263,7 +285,7 @@ impl Rows {
                     .sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.ext.cmp(&b.ext)));
             }
             _ => tree.walk_files(scope.dir, cancel, |i| {
-                if scope.extension.as_ref().is_none_or(|e| ext(tree.name(i)) == *e)
+                if scope.extension.as_ref().is_none_or(|e| ext(tree.name(i), &mut [0; 32]) == *e)
                     && (!filtered || tree.label(i).to_lowercase().contains(&needle))
                 {
                     out.ids.push(i)
@@ -288,7 +310,7 @@ impl Rows {
                     .fold(0u64, u64::saturating_add);
             }
         } else {
-            out.count = tree.get(scope.dir).files as u64;
+            out.count = tree.counts(scope.dir).files as u64;
             out.total = tree.get(scope.dir).bytes(scope.disk)
         }
         if out.total == 0 || cancel.is_cancelled() {
@@ -338,10 +360,10 @@ const CACHE_DEPTH: u8 = 96;
 impl Tile {
     fn type_weights(&self, tree: &Tree, weights: &mut HashMap<String, u64>) {
         if let Some(id) = self.node && !tree.get(id).folder() {
-            let key = ext(tree.name(id));
+            let mut scratch = [0; 32];
+            let key = ext(tree.name(id), &mut scratch);
             if key.chars().count() <= 10 {
-                let total = weights.entry(key).or_default();
-                *total = total.saturating_add(self.bytes);
+                by_extension(weights, key, |total| *total = total.saturating_add(self.bytes));
             }
         }
         for child in &self.inside {
@@ -358,7 +380,7 @@ impl Tile {
         for _ in 0..7 {
             let [child] = tile.inside.as_slice() else { break };
             let (Some(id), Some(next)) = (tile.node, child.node) else { break };
-            if tree.get(id).children().len() != 1 || !tree.get(next).folder() {
+            if tree.counts(id).children().len() != 1 || !tree.get(next).folder() {
                 break;
             }
             if path.is_empty() {
@@ -410,7 +432,7 @@ impl Tile {
         // the largest children, in O(n log k), without sorting the whole drive.
         let limit = ((self.bytes as f64 / total as f64 * 2048.) as usize).clamp(16, 1024);
         let mut top = std::collections::BinaryHeap::with_capacity(limit + 1);
-        for child in tree.get(node).children() {
+        for child in tree.counts(node).children() {
             if child & 2047 == 0 && cancel.is_cancelled() {
                 return;
             }
@@ -447,6 +469,26 @@ impl Tile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn common_suffixes_use_borrowed_storage_and_unusual_names_keep_their_group() {
+        let mut groups = HashMap::<String, usize>::new();
+        for (name, expected) in [
+            ("报告.PDF", ".pdf"), ("Résumé.pdf", ".pdf"), ("Photo.RAW.JpG", ".jpg"),
+            (".hidden", ""), ("untitled.", ""), ("no extension", ""),
+            ("data.ΣΟΣ", ".σος"), ("日本語.資料", ".資料"),
+            ("file.ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789", ".abcdefghijklmnopqrstuvwxyz123456789"),
+        ] {
+            let mut scratch = [0; 32];
+            let key = ext(&name.encode_utf16().collect::<Vec<_>>(), &mut scratch);
+            assert_eq!(key, expected);
+            if expected.is_ascii() && expected.len() <= 32 {
+                assert!(matches!(key, std::borrow::Cow::Borrowed(_)));
+            }
+            by_extension(&mut groups, key, |count| *count += 1);
+        }
+        assert_eq!(groups[".pdf"], 2);
+        assert_eq!(groups[""], 3);
+    }
     #[test]
     fn compact_cells_keep_names_before_secondary_text() {
         use super::super::render::{fits_tile_name, tile_detail};
@@ -500,12 +542,12 @@ mod tests {
         let mut tile = &rows.tiles[0];
         let (last, caption) = tile.compact(&tree, 40);
         assert_eq!(caption.as_deref(), Some("d › d › d › d › d › d › d › d"));
-        assert_eq!(tree.get(last.node.unwrap()).folders, 28);
+        assert_eq!(tree.counts(last.node.unwrap()).folders, 28);
         assert!(tile.compact(&tree, 2).1.is_none());
         for _ in 1..MAX_DEPTH {
             tile = &tile.inside[0];
         }
-        assert_eq!(tree.get(tile.node.unwrap()).folders, 4);
+        assert_eq!(tree.counts(tile.node.unwrap()).folders, 4);
         let scope = Scope { dir: tile.node.unwrap(), ..Scope::root(false) };
         let rows = Rows::query(&tree, &scope, &stop);
         let mut tile = &rows.tiles[0];
@@ -551,7 +593,7 @@ mod tests {
             ("plain", ""),
             ("a.", ""),
         ] {
-            assert_eq!(ext(&name.encode_utf16().collect::<Vec<_>>()), expect)
+            assert_eq!(ext(&name.encode_utf16().collect::<Vec<_>>(), &mut [0; 32]), expect)
         }
     }
 }

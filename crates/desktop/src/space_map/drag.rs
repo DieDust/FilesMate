@@ -34,7 +34,7 @@ impl Analyzer {
         let (Some(tree), Some(id)) = (&self.tree, node) else {
             return piece;
         };
-        if id == 0 {
+        if id == 0 || self.drag.is_some() {
             return piece;
         }
         let drag = FileDrag {

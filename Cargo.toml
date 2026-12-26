@@ -41,6 +41,11 @@ incremental = false
 
 # Keep maximum throughput on hot indexing, directory enumeration, SQLite, and image codecs
 # while optimizing large UI/protocol crates for smaller `.text` and better i-cache locality.
+# The GPUI host contains many specialized view builders. Prefer compact code
+# here, keeping the separate I/O, indexing and codec crates on their fast paths.
+[profile.release.package.filesmate-rust]
+opt-level = "s"
+
 [profile.release.package.fm-index]
 opt-level = 3
 [profile.release.package.fm-directory]

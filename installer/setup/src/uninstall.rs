@@ -47,6 +47,7 @@ fn verify_handlers(root: &winreg::RegKey, image: &Path) -> Result<()> {
     let expected = image.to_str().context("Invalid process path")?.to_uppercase();
     for verb in [
         r"Directory\shell\open",
+        r"Directory\shell\explore",
         r"Directory\shell\FilesMate.DefaultFolder",
         r"Directory\shell\FilesMate.OpenFolder",
         r"Folder\shell\FilesMate.DefaultFolder",
@@ -406,7 +407,7 @@ mod tests {
         let image = Path::new(r"C:\QA runner\filesmate-rust.exe");
         let check = (|| -> Result<()> {
             verify_handlers(&keys, image)?;
-            for verb in [r"Folder\shell\FilesMate.OpenFolder", r"Directory\shell\open",
+            for verb in [r"Folder\shell\FilesMate.OpenFolder", r"Directory\shell\open", r"Directory\shell\explore",
                 r"Directory\shell\FilesMate.DefaultFolder",
                 r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open"] {
                 let (key, _) = keys.create_subkey(format!(r"Software\Classes\{verb}"))?;

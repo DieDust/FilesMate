@@ -2885,13 +2885,15 @@ impl Browser {
         remember:bool,expected:Option<FileId>,child:Option<LocatedFile>,cx:&mut Context<Self>) {
         #[cfg(feature="experimental-compact-index")]
         let experimental_adopting=self.experimental_adopting(index);
-        debug_console::emit(
-            debug_console::Category::Directory,
-            "dir.navigate",
-            fm_settings::localization::format("切换到目录：{}", &[("0", (path.display()).to_string())]),
-            format!("tab={index} session={} remember={remember}", self.tabs[index].session.id),
-            Some(path.display().to_string()),
-        );
+        if debug_console::is_debug_mode() {
+            debug_console::emit(
+                debug_console::Category::Directory,
+                "dir.navigate",
+                fm_settings::localization::format("切换到目录：{}", &[("0", (path.display()).to_string())]),
+                format!("tab={index} session={} remember={remember}", self.tabs[index].session.id),
+                Some(path.display().to_string()),
+            );
+        }
         let _timing=fm_contracts::directory_timing::Span::new("ui_navigation_prepare",&path);
         self.operations.update(cx, |h, _| h.navigation_intents.navigated(self.tabs[index].session.id));
         if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("ui_navigation_event",&path,serde_json::json!({"session":self.tabs[index].session.id}));}
@@ -2958,7 +2960,7 @@ impl Browser {
         if let Some(frame) = &mut self.tabs[index].navigation_frame {
             frame.pending_view = None;
         }
-        if let Some(frame) = &self.tabs[index].navigation_frame {
+        if record_enabled() && let Some(frame) = &self.tabs[index].navigation_frame {
             record(serde_json::json!({"event":"directory_navigation_retained","session":self.tabs[index].session.id,
                 "source":frame.source,"target":path,"cached_rows":self.tabs[index].cache.len(),"interactive":false}));
         }
@@ -3839,7 +3841,9 @@ impl Browser {
                     }
                     if let Some(view)=t.view.as_mut(){view.metadata=status;view.selection_size=selection_size;}
                     ui_perf.logging();
-                    record(serde_json::json!({"event":"directory_metadata","ticket":ticket,"revision":revision,"applied":applied,"pending":status.pending,"failed":status.failed,"cache_rows":t.cache.len()}));
+                    if record_enabled() {
+                        record(serde_json::json!({"event":"directory_metadata","ticket":ticket,"revision":revision,"applied":applied,"pending":status.pending,"failed":status.failed,"cache_rows":t.cache.len()}));
+                    }
                     if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("ui_metadata_received",&t.session.directory,serde_json::json!({"ticket":ticket,"applied":applied,"pending":status.pending,"failed":status.failed}));}
                     ui_perf.apply();
                     self.accessibility_epoch+=1;dirty=true;
@@ -3937,6 +3941,13 @@ impl Browser {
                     // A real accepted View permanently ends initial-navigation permission.
                     t.initial_navigation=None;
                     let selection_epoch_changed=t.view.as_ref().is_none_or(|old|old.ticket!=v.ticket||old.revision!=v.revision||old.query_generation!=v.query_generation||old.selection_revision!=v.selection_revision||old.cache_epoch!=v.cache_epoch);
+                    if matches!(v.state, LoadState::Complete | LoadState::Empty | LoadState::Partial(_))
+                        && (v.rows >= 4096 || t.view.as_ref().is_some_and(|old| old.rows >= 4096))
+                        && t.view.as_ref().is_none_or(|old| old.ticket != v.ticket
+                            || old.revision != v.revision || matches!(old.state, LoadState::Loading | LoadState::Unknown))
+                    {
+                        app_lifecycle::schedule_heap_release(cx);
+                    }
                     let preserve_unsent_anchor = t.preserve_unsent_refresh_anchor(&v);
                     let provisional_rows = t.cache.values().any(|row| row.id.0 < 0);
                     #[cfg(windows)]
@@ -3967,8 +3978,10 @@ impl Browser {
                         {
                             t.fractional_offset = saved.ratio * t.geometry.band_height;
                         }
-                        record(serde_json::json!({"event":"directory_navigation_committed","ticket":ticket,
-                            "source":frame.source,"target":t.session.directory,"rows":v.rows,"state":v.state}));
+                        if record_enabled() {
+                            record(serde_json::json!({"event":"directory_navigation_committed","ticket":ticket,
+                                "source":frame.source,"target":t.session.directory,"rows":v.rows,"state":v.state}));
+                        }
                     }
                     t.navigation_expected = None;
                     t.unavailable = false;
@@ -4005,12 +4018,9 @@ impl Browser {
                     t.offset = t.options.query_offset;
                     let prev_rows = t.view.as_ref().map_or(0, |old| old.rows);
                     let prev_cache = t.cache.len();
-                    let prev_state_str = t.view.as_ref().map(|old| format!("{:?}", old.state));
                     let next_rows = v.rows;
                     let next_incoming_cached = v.cached_rows.len();
                     let next_revision = v.revision;
-                    let next_state_str = format!("{:?}", v.state);
-                    let dir_display = t.session.directory.display().to_string();
                     if provisional_rows { t.cache.clear(); }
                     let (replaced, incoming) = v.take_cached_rows(t.view.as_ref(), &mut t.cache);
                     if provisional_rows || replaced {
@@ -4018,30 +4028,34 @@ impl Browser {
                         t.pending_pages_since = None;
                     }
                     let after_cache = t.cache.len();
-                    if next_rows > 0 && after_cache == 0 {
-                        debug_console::emit(
-                            debug_console::Category::Anomaly,
-                            "anomaly.view_empty_cache",
-                            fm_settings::localization::format("目录视图已更新但行缓存为空（{next_rows} 项），将自动补拉首屏", &[("next_rows", next_rows.to_string())]),
-                            format!(
-                                "rev={next_revision} state={next_state_str} prev_rows={prev_rows} prev_cache={prev_cache} incoming_cached={next_incoming_cached}"
-                            ),
-                            Some(dir_display),
-                        );
-                    } else if prev_rows != next_rows
-                        || prev_state_str.as_deref() != Some(next_state_str.as_str())
-                        || (prev_cache > 0 && after_cache == 0)
-                    {
-                        debug_console::emit(
-                            debug_console::Category::Directory,
-                            "dir.view",
-                            fm_settings::localization::format("目录视图更新：{} 项（缓存 {prev_cache}→{after_cache}，{next_state_str}）", &[("0", (next_rows).to_string()), ("prev_cache", prev_cache.to_string()), ("after_cache", after_cache.to_string()), ("next_state_str", next_state_str.to_string())]),
-                            format!(
-                                "rev={next_revision} ticket={}:{} qgen={} incoming={next_incoming_cached}",
-                                v.ticket.session, v.ticket.generation, v.query_generation
-                            ),
-                            Some(dir_display),
-                        );
+                    if debug_console::is_debug_mode() {
+                        let next_state_str = format!("{:?}", v.state);
+                        let dir_display = t.session.directory.display().to_string();
+                        if next_rows > 0 && after_cache == 0 {
+                            debug_console::emit(
+                                debug_console::Category::Anomaly,
+                                "anomaly.view_empty_cache",
+                                fm_settings::localization::format("目录视图已更新但行缓存为空（{next_rows} 项），将自动补拉首屏", &[("next_rows", next_rows.to_string())]),
+                                format!(
+                                    "rev={next_revision} state={next_state_str} prev_rows={prev_rows} prev_cache={prev_cache} incoming_cached={next_incoming_cached}"
+                                ),
+                                Some(dir_display),
+                            );
+                        } else if prev_rows != next_rows
+                            || t.view.as_ref().is_none_or(|old| old.state != v.state)
+                            || (prev_cache > 0 && after_cache == 0)
+                        {
+                            debug_console::emit(
+                                debug_console::Category::Directory,
+                                "dir.view",
+                                fm_settings::localization::format("目录视图更新：{} 项（缓存 {prev_cache}→{after_cache}，{next_state_str}）", &[("0", (next_rows).to_string()), ("prev_cache", prev_cache.to_string()), ("after_cache", after_cache.to_string()), ("next_state_str", next_state_str.to_string())]),
+                                format!(
+                                    "rev={next_revision} ticket={}:{} qgen={} incoming={next_incoming_cached}",
+                                    v.ticket.session, v.ticket.generation, v.query_generation
+                                ),
+                                Some(dir_display),
+                            );
+                        }
                     }
                     if !self.is_primary {
                         self.quick_folder.content.names_applied(v.query_generation, next_incoming_cached);
@@ -8854,8 +8868,10 @@ fn main() {
     #[cfg(all(windows, feature = "experimental-native-filename-index"))]
     fm_application::lertaro_query::set_search_scratch_directory(&data_dir);
     #[cfg(windows)]
-    if normal_read_scope && matches!(profile.mode, fm_settings::profile_paths::Mode::Installed | fm_settings::profile_paths::Mode::TestInstalled)
-        && fm_platform_windows::system_integration::policy::launch_supported(&args[1..], false)
+    if normal_read_scope && !review_only && compact_launch.is_none()
+        && (matches!(profile.mode, fm_settings::profile_paths::Mode::Installed | fm_settings::profile_paths::Mode::TestInstalled)
+            && fm_platform_windows::system_integration::policy::launch_supported(&args[1..], false)
+            || profile.mode == fm_settings::profile_paths::Mode::Portable)
     {
         let _ = std::thread::Builder::new()
             .name("fm-startup-integration".into())
