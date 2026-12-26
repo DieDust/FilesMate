@@ -13,14 +13,59 @@ static REFRESH:OnceLock<Mutex<HashMap<u64,Vec<serde_json::Value>>>>=OnceLock::ne
 static EVENTS:OnceLock<Mutex<HashMap<u64,mpsc::SyncSender<()>>>>=OnceLock::new();
 static NEXT:AtomicU64=AtomicU64::new(19600);
 pub(crate)fn take_losses(paths:&[PathBuf])->Vec<(PathBuf,Injected)>{let mut q=INJECT.get_or_init(Default::default).lock().unwrap();paths.iter().filter_map(|p|q.remove(p).map(|k|(p.clone(),k))).collect()}
-pub(crate)fn refreshed(ticket:Ticket,causes:serde_json::Value){let mut m=REFRESH.get_or_init(Default::default).lock().unwrap();let list=m.entry(ticket.session).or_default();assert!(list.len()<32);list.push(causes);}
+// Directory clients in other suites reuse session numbers. Only collect events
+// for active watch fixtures, including callbacks that race the open/close.
+const MAX_REFRESHES: usize = 32;
+struct RefreshLog(u64);
+impl RefreshLog {
+    fn register(session: u64) -> Self {
+        let prior = REFRESH.get_or_init(Default::default).lock().unwrap().insert(session, Vec::new());
+        assert!(prior.is_none(), "duplicate watch fixture session");
+        Self(session)
+    }
+}
+impl Drop for RefreshLog {
+    fn drop(&mut self) {
+        let entries = REFRESH.get().unwrap().lock().unwrap().remove(&self.0);
+        if !std::thread::panicking() {
+            assert!(entries.unwrap().len() <= MAX_REFRESHES, "unexpected native refresh loop");
+        }
+    }
+}
+pub(crate) fn refreshed(ticket: Ticket, causes: serde_json::Value) {
+    let Some(logs) = REFRESH.get() else { return };
+    let mut logs = logs.lock().unwrap();
+    if let Some(entries) = logs.get_mut(&ticket.session) {
+        // Keep one overflow marker. Fail on the test thread without poisoning
+        // the shared lock or taking down an unrelated directory actor.
+        if entries.len() <= MAX_REFRESHES {
+            entries.push(causes);
+        }
+    }
+}
+#[test]
+fn late_refreshes_do_not_recreate_retired_sessions() {
+    let session = NEXT.fetch_add(1, Ordering::SeqCst);
+    let ticket = Ticket { session, lane: Lane::Directory, generation: 1 };
+    {
+        let _log = RefreshLog::register(session);
+        refreshed(ticket, serde_json::Value::Null);
+        let n = REFRESH.get().unwrap().lock().unwrap()[&session].len();
+        assert_eq!(n, 1);
+    }
+    for _ in 0..=MAX_REFRESHES {
+        refreshed(ticket, serde_json::Value::Null);
+    }
+    let leaked = REFRESH.get().unwrap().lock().unwrap().contains_key(&session);
+    assert!(!leaked);
+}
 pub(crate)fn event(ticket:Ticket){if let Some(tx)=EVENTS.get_or_init(Default::default).lock().unwrap().get(&ticket.session){let _=tx.try_send(());}}
 fn terminal(rx:&mpsc::Receiver<DirectoryUpdate>,ticket:Ticket)->ViewSummary{let until=Instant::now()+Duration::from_secs(8);loop{assert!(Instant::now()<until,"native terminal deadline");match rx.recv_timeout(Duration::from_millis(50)){Ok(DirectoryUpdate::View(v))if v.ticket==ticket&&!matches!(v.state,LoadState::Unknown|LoadState::Loading)=>return v,Ok(DirectoryUpdate::Error{ticket:t,message})if t==ticket=>panic!("{message}"),_=>{}}}}
-struct Fixture{base:PathBuf,root:PathBuf,client:Client,rx:mpsc::Receiver<DirectoryUpdate>,ticket:Ticket,view:ViewSummary,counts:Vec<(PathBuf,Arc<std::sync::atomic::AtomicUsize>)>}
+struct Fixture{_refresh_log:RefreshLog,base:PathBuf,root:PathBuf,client:Client,rx:mpsc::Receiver<DirectoryUpdate>,ticket:Ticket,view:ViewSummary,counts:Vec<(PathBuf,Arc<std::sync::atomic::AtomicUsize>)>}
 impl Fixture{
  fn new(label:&str)->Self{Self::layout(label,true)}
  fn flat(label:&str)->Self{Self::layout(label,false)}
- fn layout(label:&str,nested:bool)->Self{let id=NEXT.fetch_add(1,Ordering::SeqCst);let base=PathBuf::from(std::env::var_os("FM_WATCH196_TEST_ROOT").unwrap()).join(format!("{}-{}-{}",label,std::process::id(),id));assert!(!base.exists());let root=base.join("data");std::fs::create_dir_all(&root).unwrap();if nested{std::fs::create_dir_all(root.join("branch/nested")).unwrap();std::fs::write(root.join("branch/nested/leaf.txt"),b"leaf").unwrap();}std::fs::write(root.join("old.txt"),b"old").unwrap();std::fs::write(root.join("change.txt"),b"x").unwrap();let client=Client::start(base.join("cache")).unwrap();let(tx,rx)=mpsc::sync_channel(RESPONSE_QUEUE);let ticket=Ticket{session:id,lane:Lane::Directory,generation:1};client.send(Command::Open{ticket,path:root.clone(),expected:None,cancel:Cancel::default(),reply:tx}).unwrap();let view=terminal(&rx,ticket);assert_eq!(view.state,LoadState::Complete);assert_eq!(view.rows,if nested{3}else{2});let paths=if nested{vec![root.clone(),root.join("branch"),root.join("branch/nested")]}else{vec![root.clone()]};let counts=paths.into_iter().map(|p|{let count=crate::nav182_actor_tests::install_count(p.clone());(p,count)}).collect();Self{base,root,client,rx,ticket,view,counts}}
+ fn layout(label:&str,nested:bool)->Self{let id=NEXT.fetch_add(1,Ordering::SeqCst);let _refresh_log=RefreshLog::register(id);let base=PathBuf::from(std::env::var_os("FM_WATCH196_TEST_ROOT").unwrap()).join(format!("{}-{}-{}",label,std::process::id(),id));assert!(!base.exists());let root=base.join("data");std::fs::create_dir_all(&root).unwrap();if nested{std::fs::create_dir_all(root.join("branch/nested")).unwrap();std::fs::write(root.join("branch/nested/leaf.txt"),b"leaf").unwrap();}std::fs::write(root.join("old.txt"),b"old").unwrap();std::fs::write(root.join("change.txt"),b"x").unwrap();let client=Client::start(base.join("cache")).unwrap();let(tx,rx)=mpsc::sync_channel(RESPONSE_QUEUE);let ticket=Ticket{session:id,lane:Lane::Directory,generation:1};client.send(Command::Open{ticket,path:root.clone(),expected:None,cancel:Cancel::default(),reply:tx}).unwrap();let view=terminal(&rx,ticket);assert_eq!(view.state,LoadState::Complete);assert_eq!(view.rows,if nested{3}else{2});let paths=if nested{vec![root.clone(),root.join("branch"),root.join("branch/nested")]}else{vec![root.clone()]};let counts=paths.into_iter().map(|p|{let count=crate::nav182_actor_tests::install_count(p.clone());(p,count)}).collect();Self{_refresh_log,base,root,client,rx,ticket,view,counts}}
  fn expand(&self,depth:u16)->(mpsc::Receiver<()>,Release,mpsc::Receiver<u64>){let(entered,gate)=crate::watch::block_test_mode_upgrade(self.root.clone());let ack=crate::nav182_actor_tests::install_ack(self.root.clone());self.client.send(Command::Expand{ticket:self.ticket,row:self.view.root,how:Expansion::Depth(depth),cancel:Cancel::default()}).unwrap();(entered,Release(gate),ack)}
  fn observe(&self,expected:usize)->ViewSummary{let deadline=Instant::now()+Duration::from_secs(8);loop{assert!(Instant::now()<deadline,"current expansion reply deadline");match self.rx.recv_timeout(Duration::from_millis(30)){Ok(DirectoryUpdate::View(v))if v.ticket==self.ticket=>{if v.memory_revision<=self.view.memory_revision{eprintln!("skip pre-expansion View memory={} rows={}",v.memory_revision,v.rows);continue;}if !matches!(v.state,LoadState::Unknown|LoadState::Loading){assert_eq!(v.state,LoadState::Complete);assert_eq!(v.rows,expected);return v;}},Ok(DirectoryUpdate::Error{ticket,message})if ticket==self.ticket=>panic!("{message}"),_=>{}}}}
  fn quiet(&self){let until=Instant::now()+Duration::from_millis(350);while Instant::now()<until{if let Ok(DirectoryUpdate::View(v))=self.rx.recv_timeout(Duration::from_millis(10)){if v.ticket==self.ticket{assert!(!matches!(v.state,LoadState::Failed(_)));}}}}

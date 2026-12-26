@@ -71,17 +71,32 @@ pub(super) fn check_local_drive(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn normalized(file: &LocatedFile) -> Result<(LocatedFile, bool), String> {
+fn target_error(error: std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "Owner target changed".into(),
+        std::io::ErrorKind::PermissionDenied => "Owner access denied".into(),
+        _ => error.to_string(),
+    }
+}
+
+fn normalized(file: &LocatedFile) -> Result<(LocatedFile, bool, bool), String> {
     let (path, root) = super::path_policy::normalize(&file.path)?;
     check_local_drive(&path)?;
     for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        if std::fs::symlink_metadata(ancestor).map_err(|error| error.to_string())?.file_attributes() & 0x400 != 0 {
+        if std::fs::symlink_metadata(ancestor).map_err(target_error)?.file_attributes() & 0x400 != 0 {
             return Err("Reparse paths are not followed by owner queries".into());
         }
     }
-    let bound = LocatedFile { id: file.id, path };
-    fm_platform_windows::verify(&bound).map_err(|error| error.to_string())?;
-    Ok((bound, root))
+    // Determine kind and validate the captured identity on the same
+    // no-follow handle. The query also checks its own handle before use.
+    let entry = fm_platform_windows::inspect(&path).map_err(target_error)?;
+    if entry.file.id != file.id {
+        return Err("Owner target changed".into());
+    }
+    if entry.is_link {
+        return Err("Reparse paths are not followed by owner queries".into());
+    }
+    Ok((entry.file, root, entry.is_dir))
 }
 
 fn owners(file: &LocatedFile) -> Result<Vec<u32>, String> {
@@ -132,16 +147,14 @@ pub fn query(roots: &[LocatedFile], cancel: &Cancel) -> Result<Report, String> {
     let mut files = Vec::new();
     let mut report = Report { targets: roots.to_vec(), ..Default::default() };
     for file in roots {
-        let (bound, drive) = normalized(file)?;
+        if cancel.is_cancelled() {
+            return Ok(Report { partial: true, cancelled: true, ..report });
+        }
+        let (bound, drive, folder) = normalized(file)?;
         if drive && roots.len() == 1 {
             return volume236_native::query(&bound, cancel);
         }
-        match fm_platform_windows::inspect(&bound.path) {
-            Ok(entry) if entry.file.id == bound.id && !entry.is_link => {
-                if entry.is_dir { folders.push(bound); } else { files.push(bound); }
-            }
-            _ => { report.partial = true; }
-        }
+        if folder { folders.push(bound); } else { files.push(bound); }
     }
     if !folders.is_empty() {
         let scanned = volume236_native::query_folders(&folders, false, cancel)?;
@@ -200,5 +213,28 @@ pub fn capture_drive(path: &Path) -> Result<LocatedFile, String> {
     let (path, root) = super::path_policy::normalize(path)?;
     if !root { return Err("Expected an explicit local drive root".into()); }
     check_local_drive(&path)?;
-    fm_platform_windows::locate(&path).map_err(|error| error.to_string())
+    fm_platform_windows::locate(&path).map_err(target_error)
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn a_reused_path_or_missing_target_cannot_silently_replace_the_captured_item() {
+        let dir = std::env::temp_dir().join(format!("fm-owners-id-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("確認.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let captured = fm_platform_windows::locate(&path).unwrap();
+        assert_eq!(normalized(&captured).unwrap(), (captured.clone(), false, false));
+        std::fs::rename(&path, dir.join("old.txt")).unwrap();
+        assert_eq!(normalized(&captured).unwrap_err(), "Owner target changed");
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_eq!(normalized(&captured).unwrap_err(), "Owner target changed");
+        let cancelled = Cancel::default();
+        cancelled.cancel();
+        assert!(query(&[captured], &cancelled).unwrap().cancelled);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

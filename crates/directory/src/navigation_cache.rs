@@ -6,6 +6,16 @@ use super::navigation_cache_policy::NODE_CHARGE;
 
 pub(super) const SCHEMA:&str="CREATE TABLE IF NOT EXISTS navigation_cached_fields(node INTEGER PRIMARY KEY REFERENCES node ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS navigation_refresh(node INTEGER PRIMARY KEY REFERENCES node ON DELETE CASCADE);";
+// A finished flat listing has no descendants below its files. Avoid
+// materializing a recursive set of every file and looking each one up again.
+// The parent-index limit check must succeed before choosing this path. Keep
+// issues and expandable trees on the fully bounded recursive calculation.
+const FLAT_LISTING: &str = "SELECT NOT EXISTS(SELECT 1 FROM issue)
+    AND NOT EXISTS(SELECT 1 FROM node WHERE parent=?1 AND dir=1)";
+pub(super) const MEASURE_FLAT: &str = "SELECT count(*), coalesce(sum(
+    ?2 + length(path) + 2*length(base) + octet_length(name) + octet_length(key)
+       + octet_length(kind) + octet_length(details) + octet_length(state)), 0)
+    FROM node WHERE parent=?1 OR id=?1";
 pub(super) const MEASURE:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id LIMIT ?2)
 SELECT (SELECT count(*) FROM scope),
 coalesce((SELECT sum(?3+length(path)+2*length(base)+length(CAST(name AS BLOB))+length(CAST(key AS BLOB))+length(CAST(kind AS BLOB))+length(CAST(details AS BLOB))+length(CAST(state AS BLOB))) FROM node WHERE id IN(SELECT id FROM scope)),0)
@@ -36,17 +46,24 @@ impl Catalog {
             || (baseline&&matches!(state,LoadState::Unknown|LoadState::Loading|LoadState::Cancelled));
         // Immediate children alone can rule out reuse. Check the parent
         // index before summing paths and metadata across a large subtree.
-        let too_many_children = self.foreground_retirement.borrow().enabled
-            && self.db.query_row(
+        let child_limit = self.foreground_retirement.borrow().enabled.then(|| {
+            self.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM node WHERE parent=?1 LIMIT 1 OFFSET ?2)",
                 params![root.0, next.measure_nodes().saturating_sub(2) as i64],
                 |row| row.get::<_, bool>(0),
-            ).unwrap_or(false);
+            ).ok()
+        }).flatten();
+        let too_many_children = child_limit == Some(true);
         let measure_timer=fm_contracts::directory_timing::enabled().then(std::time::Instant::now);
-        let measurement=if eligible && !too_many_children {
+        let flat = eligible && child_limit == Some(false)
+            && self.db.query_row(FLAT_LISTING, [root.0], |r| r.get::<_, bool>(0)).unwrap_or(false);
+        let measurement = if flat {
+            self.db.query_row(MEASURE_FLAT, params![root.0, NODE_CHARGE as i64],
+                |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?))).map(Some).map_err(err)
+        } else if eligible && !too_many_children {
             self.db.query_row(MEASURE,params![root.0,next.measure_nodes()as i64,NODE_CHARGE as i64],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,usize>(1)?))).map(Some).map_err(err)
         }else{Ok(None)};
-        if let Some(t)=measure_timer {fm_contracts::directory_timing::emit("retirement_measure",Path::new(""),serde_json::json!({"root":root.0,"eligible":eligible,"ok":measurement.is_ok(),"measurement":measurement.as_ref().ok(),"limit":next.measure_nodes(),"duration_ms":t.elapsed().as_secs_f64()*1000.}));}
+        if let Some(t)=measure_timer {fm_contracts::directory_timing::emit("retirement_measure",Path::new(""),serde_json::json!({"root":root.0,"eligible":eligible,"flat":flat,"ok":measurement.is_ok(),"measurement":measurement.as_ref().ok(),"limit":next.measure_nodes(),"duration_ms":t.elapsed().as_secs_f64()*1000.}));}
         let measured=measurement.as_ref().ok().copied().flatten();
         let oversized = too_many_children || measured.is_some_and(|(count, bytes)|
             count >= next.measure_nodes() || bytes > next.bytes_limit());

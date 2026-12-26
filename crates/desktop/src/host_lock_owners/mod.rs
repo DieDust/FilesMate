@@ -4,6 +4,7 @@ mod modules;
 pub(crate) mod native;
 mod path_policy;
 mod process;
+mod report_copy;
 mod row236;
 mod view;
 mod volume236_model;
@@ -33,7 +34,9 @@ struct EndRequest {
 
 pub struct State {
     expanded: BTreeSet<ProcessKey>,
-    unselected: BTreeSet<ProcessKey>,
+    chosen: BTreeSet<ProcessKey>,
+    has_result: bool,
+    copied_item: Option<(u64, std::time::Instant)>,
     confirm_end: Option<EndRequest>,
     acting: bool,
     action_note: String,
@@ -55,7 +58,9 @@ impl State {
     fn new(files: Vec<LocatedFile>, drive: Option<PathBuf>) -> Self {
         Self {
             expanded: BTreeSet::new(),
-            unselected: BTreeSet::new(),
+            chosen: BTreeSet::new(),
+            has_result: false,
+            copied_item: None,
             confirm_end: None,
             acting: false,
             action_note: String::new(),
@@ -85,12 +90,13 @@ impl State {
     }
 
     fn selected(&self) -> impl Iterator<Item = &native::Owner> {
-        self.owners().iter().filter(|owner| owner.can_end && !self.unselected.contains(&owner.key()))
+        self.owners().iter().filter(|owner| owner.can_end && self.chosen.contains(&owner.key()))
     }
 
     fn fail_query(&mut self, error: String) {
         // A later retry clears the error before it starts. Never show stale
         // processes during that retry, and free any cached paths immediately.
+        self.copied_item = None;
         self.report = None;
         self.resources.clear();
         self.confirm_end = None;
@@ -98,10 +104,22 @@ impl State {
     }
 
     fn set_report(&mut self, report: native::Report) {
+        self.error.clear();
+        self.copied_item = None;
         let keys: BTreeSet<_> = report.owners.iter().map(native::Owner::key).collect();
         self.expanded.retain(|key| keys.contains(key));
-        self.unselected.retain(|key| keys.contains(key));
-        if self.report.is_none() && report.owners.len() == 1 {
+        // Only the first successful query preselects eligible owners. A
+        // refresh must not add a process to a pending user choice, including
+        // a new process with the same PID but a different creation time.
+        self.confirm_end = None;
+        if !report.cancelled {
+            self.chosen = report.owners.iter()
+                .filter(|owner| owner.can_end && (!self.has_result || self.chosen.contains(&owner.key())))
+                .map(native::Owner::key)
+                .collect();
+            self.has_result = true;
+        }
+        if self.owners().is_empty() && report.owners.len() == 1 {
             self.expanded.insert(report.owners[0].key());
         }
         if !report.targets.is_empty() {
@@ -267,6 +285,7 @@ impl Browser {
     fn refresh_lock_owners(&mut self, cx: &mut Context<Self>) {
         let Some(state) = self.lock_owners.as_mut().filter(|state| !state.busy && !state.acting) else { return; };
         state.busy = true;
+        state.copied_item = None;
         state.error.clear();
         state.action_note.clear();
         state.confirm_end = None;
@@ -303,8 +322,8 @@ impl Browser {
     fn toggle_lock_owner_selection(&mut self, generation: u64, key: ProcessKey, cx: &mut Context<Self>) {
         let Some(state) = self.lock_owners.as_mut().filter(|state| state.ready(generation)) else { return; };
         if state.owners().iter().any(|owner| owner.key() == key && owner.can_end) {
-            if !state.unselected.remove(&key) {
-                state.unselected.insert(key);
+            if !state.chosen.remove(&key) {
+                state.chosen.insert(key);
             }
             state.confirm_end = None;
             cx.notify();
@@ -313,10 +332,12 @@ impl Browser {
 
     fn toggle_all_lock_owners(&mut self, generation: u64, cx: &mut Context<Self>) {
         let Some(state) = self.lock_owners.as_mut().filter(|state| state.ready(generation)) else { return; };
-        if state.unselected.is_empty() {
-            state.unselected = state.owners().iter().filter(|owner| owner.can_end).map(native::Owner::key).collect();
+        let eligible: BTreeSet<_> = state.owners().iter()
+            .filter(|owner| owner.can_end).map(native::Owner::key).collect();
+        if state.chosen == eligible {
+            state.chosen.clear();
         } else {
-            state.unselected.clear();
+            state.chosen = eligible;
         }
         state.confirm_end = None;
         cx.notify();

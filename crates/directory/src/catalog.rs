@@ -678,7 +678,15 @@ impl Catalog {
         // Close is committed independently of optional cache bookkeeping. Never
         // restore a ghost panel when an optional retention measurement fails.
         let delete_timer=fm_contracts::directory_timing::enabled().then(std::time::Instant::now);
-        let deletion=self.db.execute("DELETE FROM panel WHERE id=?",[panel as i64]);
+        // A bulk range delete avoids SQLite collecting and looking up each
+        // visible composite key again during the panel cascade. Both deletes
+        // must roll back together if the panel cannot be released.
+        let deletion = (|| -> rusqlite::Result<()> {
+            let tx = self.db.unchecked_transaction()?;
+            tx.execute("DELETE FROM visible WHERE panel=?", [panel as i64])?;
+            tx.execute("DELETE FROM panel WHERE id=?", [panel as i64])?;
+            tx.commit()
+        })();
         if let Some(t)=delete_timer {fm_contracts::directory_timing::emit("retirement_panel_delete",Path::new(""),serde_json::json!({"panel":panel,"root":root,"ok":deletion.is_ok(),"duration_ms":t.elapsed().as_secs_f64()*1000.}));}
         deletion.map_err(err)?;
         self.folder_sizes.borrow_mut().close(panel);

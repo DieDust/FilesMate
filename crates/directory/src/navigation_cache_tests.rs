@@ -104,3 +104,58 @@ fn failed_panel_install_preserves_previous_root_and_expansion() {
     assert_eq!(catalog.root(12).unwrap(), next_id);
     assert!(catalog.expanded(12, next_id).unwrap());
 }
+
+#[test]
+fn flat_listing_and_recursive_cache_charges_match_with_multibyte_fields() {
+    for (directory, issue) in [(false, false), (true, false), (false, true)] {
+        let (mut c, root, row) = setup();
+        c.enable_browse_retirement();
+        c.db.execute(
+            "UPDATE node SET dir=?1, name='海辺🪸.dat', key='測試', kind='データ' WHERE id=?2",
+            params![directory, row.0],
+        ).unwrap();
+        if directory {
+            c.db.execute(
+                "INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,state)
+                 VALUES(?1,x'0001',x'01','子項目','','',1,9,0,0,47,0,'{}')",
+                [row.0],
+            ).unwrap();
+        }
+        if issue {
+            c.db.execute("INSERT INTO issue VALUES(?1, NULL, '无法读取')", [root.0]).unwrap();
+        }
+        let charge = navigation_cache_policy::NODE_CHARGE as i64;
+        let expected = c.db.query_row(navigation_cache::MEASURE,
+            params![root.0, 100, charge],
+            |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?))).unwrap();
+        let direct = c.db.query_row(navigation_cache::MEASURE_FLAT, params![root.0, charge],
+            |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?))).unwrap();
+        assert_eq!(expected == direct, !directory && !issue);
+        c.close_panel(1).unwrap();
+        assert_eq!(c.navigation_roots.borrow().usage(), (1, expected.1));
+    }
+}
+
+#[test]
+fn rejected_panel_close_preserves_visible_rows_and_other_owners() {
+    let (mut c, root, _) = setup();
+    c.open_panel_entry(2, &c.entry(root).unwrap()).unwrap();
+    for panel in [1, 2] {
+        c.project(panel, &ViewOptions::default(), None, 0).unwrap();
+        assert_eq!(c.page(panel, 0).unwrap().len(), 1);
+    }
+    c.db.execute_batch(
+        "CREATE TRIGGER block_close BEFORE DELETE ON panel
+         WHEN OLD.id=1 BEGIN SELECT RAISE(ABORT, 'panel busy'); END;"
+    ).unwrap();
+    assert!(c.close_panel(1).unwrap_err().contains("panel busy"));
+    assert!(c.db.is_autocommit());
+    for panel in [1, 2] {
+        assert_eq!(c.root(panel).unwrap(), root);
+        assert_eq!(c.page(panel, 0).unwrap().len(), 1);
+    }
+    c.db.execute_batch("DROP TRIGGER block_close;").unwrap();
+    c.close_panel(1).unwrap();
+    assert_eq!(c.page(2, 0).unwrap().len(), 1);
+    assert_eq!(c.navigation_roots.borrow().usage(), (0, 0));
+}

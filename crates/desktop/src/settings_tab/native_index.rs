@@ -126,18 +126,7 @@ fn total_usage(view: &runtime::View, bytes_for: impl Fn(&runtime::Source) -> Opt
     }
 }
 
-fn format_count_commas(value: u64) -> String {
-    let raw = value.to_string();
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
-    for (idx, &b) in bytes.iter().enumerate() {
-        if idx > 0 && (bytes.len() - idx) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(b as char);
-    }
-    out
-}
+use crate::columns::format_count_commas;
 
 fn source_usage(source: &runtime::Source, scanning: bool) -> String {
     let allocated = source.storage_allocated_bytes;

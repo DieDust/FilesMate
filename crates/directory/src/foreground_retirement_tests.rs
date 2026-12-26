@@ -196,3 +196,41 @@ fn replacement_failure_keeps_quarantine_and_drainable_job() {
     assert!(c.entry(root).is_err());
     fk(&c);
 }
+
+#[test]
+fn oversized_retirement_does_not_block_a_bounded_cache_eviction() {
+    let (c, large, ordinary) = setup(300);
+    c.db.execute("DELETE FROM panel WHERE id=1", []).unwrap();
+    assert!(c.try_defer_oversized_retirement(large).unwrap());
+    c.set_state(ordinary, LoadState::Complete).unwrap();
+    c.close_panel(2).unwrap();
+    assert!(c.entry(ordinary).is_ok());
+    let other = c.open_panel_entry(3,
+        &sort_metadata_tests::entry(3, "E:/another".into(), true)).unwrap();
+    c.set_state(other, LoadState::Complete).unwrap();
+    c.close_panel(3).unwrap();
+    assert!(c.entry(other).is_err(), "a single-slice eviction should not occupy another slot");
+    assert_eq!(c.db.query_row("SELECT count(*) FROM navigation_retiring", [],
+        |r| r.get::<_, usize>(0)).unwrap(), 2);
+    drain(&c);
+    assert!(c.entry(large).is_err());
+    assert!(c.entry(ordinary).is_err());
+    fk(&c);
+}
+
+#[test]
+fn retirement_charges_cover_all_pending_jobs_until_their_final_commit() {
+    use foreground_retirement::{DEBT_BYTES, DEBT_NODES};
+    for upper in [(DEBT_NODES - 299, 64 * 1024), (400, DEBT_BYTES - 9)] {
+        let (c, first, second) = setup(300);
+        c.db.execute("DELETE FROM panel", []).unwrap();
+        assert!(c.try_defer_retirement(first, 301, 4096, &[]).unwrap());
+        c.pump_foreground_retirement().unwrap();
+        assert!(!c.try_defer_retirement(second, upper.0, upper.1, &[]).unwrap());
+        assert!(c.try_defer_retirement(second, DEBT_NODES - 301, DEBT_BYTES - 4096, &[]).unwrap());
+        assert_eq!(c.db.query_row("SELECT count(*) FROM navigation_retiring", [],
+            |r| r.get::<_, usize>(0)).unwrap(), 2);
+        drain(&c);
+        fk(&c);
+    }
+}

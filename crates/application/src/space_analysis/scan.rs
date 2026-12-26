@@ -27,7 +27,7 @@ const UPDATE: u8 = 3;
 const ENABLE: u8 = 4;
 const STANDARD: u8 = 5;
 #[derive(Default)]
-pub(crate) struct Progress {
+pub struct Progress {
     stage: AtomicU8,
     pub files: AtomicU64,
     pub dirs: AtomicU64,
@@ -55,24 +55,28 @@ impl Progress {
         self.bytes.store(bytes, Ordering::Relaxed);
     }
 }
+// A node needs one directory reference, never two. A file refers to its
+// containing directory. A directory refers to its own record, which also
+// stores its parent. Node indices, file IDs and byte totals stay full width.
+const DIRECTORY: u32 = 1 << 31;
+
 #[derive(Default, Debug)]
-pub(crate) struct Node {
-    pub parent: u32,
+pub struct Node {
+    branch: u32,
     name: u32,
-    pub(crate) object: u64,
+    pub object: u64,
     pub size: u64,
     pub disk: u64,
-    // Slot zero is shared by every leaf file. Directories (including empty
-    // ones) get a distinct slot, in the same order as their nodes.
-    directory: u32,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct Counts {
+pub struct Counts {
     pub files: u32,
     pub folders: u32,
     first: u32,
     end: u32,
+    node: u32,
+    parent: u32,
 }
 impl Counts {
     pub fn children(&self) -> std::ops::Range<u32> {
@@ -81,20 +85,32 @@ impl Counts {
 }
 impl Node {
     pub fn folder(&self) -> bool {
-        self.directory != 0
+        self.branch & DIRECTORY != 0
+    }
+    fn branch_slot(&self) -> usize {
+        (self.branch & !DIRECTORY) as usize
+    }
+    // Files share the immutable counts at slot zero.
+    fn counts_slot(&self) -> usize {
+        if self.folder() { self.branch_slot() } else { 0 }
     }
     pub fn bytes(&self, physical: bool) -> u64 {
         if physical { self.disk } else { self.size }
     }
 }
-pub(crate) struct Tree {
+// Grow by one MiB at a time after the first page. This avoids a second
+// entire copy of the tree at capacity boundaries.
+type Nodes = platform::ntfs_space::InventoryRows<Node, {32 * 1024}>;
+
+pub struct Tree {
     pub root: LocatedFile,
     pub mft: bool,
-    names: Vec<u16>,
+    mft_names: platform::ntfs_space::NamePool,
+    names: platform::ntfs_space::SequentialNames,
     // The read_dir fallback has no file ID without opening every individual file.
     // Only that path keeps an extra write time to validate a subsequent action.
     fallback_times: Vec<u64>,
-    pub nodes: Vec<Node>,
+    nodes: Nodes,
     counts: Vec<Counts>,
     pub folders: u64,
     pub unreadable: u64,
@@ -105,33 +121,41 @@ pub(crate) struct Tree {
     pub elapsed: Duration,
 }
 impl Tree {
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.nodes.capacity() * size_of::<Node>()
+    pub fn heap_bytes(&self) -> usize {
+        self.nodes.heap_bytes()
             + self.counts.capacity() * size_of::<Counts>()
-            + self.names.capacity() * size_of::<u16>()
+            + self.mft_names.heap_bytes()
+            + self.names.heap_bytes()
             + self.fallback_times.capacity() * size_of::<u64>()
             + self.root.path.capacity()
     }
 
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
     pub fn get(&self, i: u32) -> &Node {
         &self.nodes[i as usize]
     }
     pub fn counts(&self, i: u32) -> &Counts {
-        &self.counts[self.get(i).directory as usize]
+        &self.counts[self.get(i).counts_slot()]
+    }
+    pub fn directory_node(&self, object: u64) -> Option<u32> {
+        self.counts.iter().skip(1).map(|dir| dir.node).find(|&i| self.get(i).object == object)
+    }
+    pub fn parent(&self, i: u32) -> u32 {
+        let node = self.get(i);
+        let branch = &self.counts[node.branch_slot()];
+        if node.folder() { branch.parent } else { branch.node }
     }
     pub fn name(&self, i: u32) -> &[u16] {
         if self.mft {
             if i == 0 {
                 return &[];
             }
-            let offset = self.get(i).name as usize;
-            return &self.names[offset + 1..offset + 1 + self.names[offset] as usize];
+            return self.mft_names.name(self.get(i).name);
         }
-        let end = self
-            .nodes
-            .get(i as usize + 1)
-            .map_or(self.names.len(), |n| n.name as usize);
-        &self.names[self.get(i).name as usize..end]
+        let next = self.nodes.get(i as usize + 1).map(|n| n.name);
+        self.names.name(self.get(i).name, next)
     }
     pub fn label(&self, i: u32) -> String {
         String::from_utf16_lossy(self.name(i))
@@ -140,7 +164,7 @@ impl Tree {
         let mut chain = Vec::new();
         while i != 0 {
             chain.push(i);
-            i = self.get(i).parent
+            i = self.parent(i)
         }
         let mut path = self.root.path.clone();
         for j in chain.into_iter().rev() {
@@ -187,7 +211,7 @@ impl Tree {
             if !path.pop() {
                 return None;
             }
-            current = self.get(current).parent;
+            current = self.parent(current);
             let dir = platform::inspect(&path).ok()?;
             if dir.is_link
                 || !dir.is_dir
@@ -217,7 +241,7 @@ impl Tree {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum Failure {
+pub enum Failure {
     Unavailable,
     Link,
     Cancelled,
@@ -237,16 +261,34 @@ impl Failure {
 // Extra metadata only for a user-scoped MCP scan. In particular, never
 // turn skipped or inaccessible directories into empty-folder candidates.
 #[derive(Default)]
-pub(crate) struct Audit {
+pub struct Audit {
     pub modified_ms: Vec<u64>,
     pub skipped: HashMap<u32, (u64, u64)>,
     pub shared: HashMap<u64, u64>,
+}
+
+// The common case is one or two hard links among millions of unrelated
+// objects. A clear bit proves that the costly set lookup is unnecessary.
+// A set bit never proves identity. The full u64 comparison always follows.
+#[derive(Default)]
+struct DuplicateCandidates(Vec<u64>);
+impl DuplicateCandidates {
+    fn note(&mut self, id: u64) {
+        if self.0.is_empty() {
+            self.0.resize(1024, 0);
+        }
+        self.0[(id as u16 >> 6) as usize] |= 1 << (id & 63);
+    }
+    fn contains_bucket(&self, id: u64) -> bool {
+        self.0.get((id as u16 >> 6) as usize).is_some_and(|bits| bits & (1 << (id & 63)) != 0)
+    }
 }
 
 struct Scan<'a> {
     audit: Option<&'a mut Audit>,
     tree: Tree,
     seen: HashSet<u64>,
+    candidates: DuplicateCandidates,
     dirs: Vec<u32>,
     files: u64,
     bytes: u64,
@@ -273,15 +315,13 @@ impl Scan<'_> {
         disk: u64,
         modified_ms: u64,
     ) -> Result<(), Failure> {
-        if self.tree.names.len() + name.len() > u32::MAX as usize {
-            return Err(Failure::TooLarge);
+        if attrs & 0x400 != 0 {
+            self.skipped(parent, true);
+            return Ok(());
         }
-        let offset = self.tree.names.len() as u32;
-        if attrs & 0x400 == 0 {
-            self.tree.names.extend_from_slice(name);
-            if let Some(audit) = &mut self.audit {
-                audit.modified_ms.push(modified_ms);
-            }
+        let offset = self.tree.names.append(name).ok_or(Failure::TooLarge)?;
+        if let Some(audit) = &mut self.audit {
+            audit.modified_ms.push(modified_ms);
         }
         self.add(
             parent,
@@ -315,17 +355,25 @@ impl Scan<'_> {
             return Err(Failure::TooLarge);
         }
         let mut node = Node {
-            parent,
             name,
             object,
             ..Default::default()
         };
         if folder {
-            node.directory = u32::try_from(self.tree.counts.len()).map_err(|_| Failure::TooLarge)?;
-            self.tree.counts.push(Counts::default());
+            if self.tree.counts.len() >= DIRECTORY as usize {
+                return Err(Failure::TooLarge);
+            }
+            node.branch = DIRECTORY | self.tree.counts.len() as u32;
+            self.tree.counts.push(Counts {
+                node: id as u32,
+                parent,
+                ..Counts::default()
+            });
             self.dirs.push(id as u32);
             self.tree.folders += 1;
         } else {
+            node.branch = self.tree.get(parent).counts_slot() as u32;
+            debug_assert_ne!(node.branch, 0);
             node.size = size;
             node.disk = disk;
             self.files += 1;
@@ -340,6 +388,8 @@ impl Scan<'_> {
                 // parallel walk has to defer hard-link attribution.
                 if self.tree.mft {
                     node.disk = 0;
+                } else {
+                    self.candidates.note(object);
                 }
             }
         }
@@ -360,7 +410,6 @@ impl Scan<'_> {
         self.tree.mft = true;
         self.tree.physical = true;
         self.tree.fallback_times.clear();
-        self.tree.nodes.reserve_exact(index.count());
         while let Some(parent) = self.dirs.pop() {
             let first = self.tree.nodes.len() as u32;
             if cancel.is_cancelled() {
@@ -374,7 +423,7 @@ impl Scan<'_> {
             }
             self.finish_directory(parent, first, Ok(()))?;
         }
-        self.tree.names = index.into_names();
+        self.tree.mft_names = index.into_name_pool();
         Ok(())
     }
 
@@ -390,7 +439,7 @@ impl Scan<'_> {
             Err(e) => return Err(e),
             Ok(()) => {}
         }
-        let slot = self.tree.get(i).directory as usize;
+        let slot = self.tree.get(i).counts_slot();
         debug_assert_ne!(slot, 0);
         self.tree.counts[slot].first = first;
         self.tree.counts[slot].end = end;
@@ -409,7 +458,9 @@ impl Scan<'_> {
                 let child = &mut self.tree.nodes[j as usize];
                 if child.folder() {
                     self.dirs.push(j);
-                } else if !self.seen.remove(&child.object) {
+                } else if self.candidates.contains_bucket(child.object)
+                    && !self.seen.remove(&child.object)
+                {
                     child.disk = 0;
                 }
             }
@@ -667,13 +718,13 @@ impl Scan<'_> {
     }
 }
 
-pub(crate) fn run(path: &Path, cancel: &Cancel, progress: &Progress) -> Result<Tree, Failure> {
+pub fn run(path: &Path, cancel: &Cancel, progress: &Progress) -> Result<Tree, Failure> {
     inventory(path, cancel, progress, true, false, None)
 }
 
 /// Keep the privileged metadata channel exclusive to the interactive analyzer.
 /// Folder scans and external tool calls retain the caller's ordinary visibility.
-pub(crate) fn run_for_ui(
+pub fn run_for_ui(
     path: &Path,
     cancel: &Cancel,
     progress: &Progress,
@@ -724,7 +775,7 @@ fn try_mft(
     progress.stage.store(reason, Ordering::Relaxed);
     Ok(None)
 }
-pub(crate) fn audited(path: &Path, cancel: &Cancel) -> Result<(Tree, Audit), Failure> {
+pub fn audited(path: &Path, cancel: &Cancel) -> Result<(Tree, Audit), Failure> {
     let mut audit = Audit::default();
     audit.modified_ms.push(0);
     let tree = inventory(path, cancel, &Progress::default(), true, false, Some(&mut audit))?;
@@ -773,13 +824,18 @@ fn inventory(
     let tree = Tree {
         root: meta.file.clone(),
         mft: false,
+        mft_names: Default::default(),
         counts: vec![Counts { files: 1, ..Counts::default() }, Counts::default()],
-        nodes: vec![Node {
-            directory: 1,
-            object: meta.file.id.object,
-            ..Default::default()
-        }],
-        names: Vec::new(),
+        nodes: {
+            let mut nodes = Nodes::default();
+            nodes.push(Node {
+                branch: DIRECTORY | 1,
+                object: meta.file.id.object,
+                ..Default::default()
+            });
+            nodes
+        },
+        names: Default::default(),
         fallback_times: if cursor.is_some() {
             Vec::new()
         } else {
@@ -797,6 +853,7 @@ fn inventory(
         audit,
         tree,
         seen: HashSet::new(),
+        candidates: DuplicateCandidates::default(),
         dirs: vec![0],
         files: 0,
         bytes: 0,
@@ -842,27 +899,29 @@ fn inventory(
         scan.assign_shared(cancel)?;
     }
     drop(scan.seen);
+    drop(scan.candidates);
     drop(scan.dirs);
     progress.send(scan.files, scan.tree.folders, scan.bytes);
     let mut tree = scan.tree;
-    tree.nodes.shrink_to_fit();
+    tree.nodes.compact_tail();
     tree.counts.shrink_to_fit();
-    tree.names.shrink_to_fit();
+    tree.names.compact();
     tree.fallback_times.shrink_to_fit();
     for i in (1..tree.nodes.len()).rev() {
         if i & 4095 == 0 && cancel.is_cancelled() {
             return Err(Failure::Cancelled);
         }
-        let (left, right) = tree.nodes.split_at_mut(i);
-        let child = &right[0];
-        let parent = &mut left[child.parent as usize];
-        parent.size = parent.size.saturating_add(child.size);
-        parent.disk = parent.disk.saturating_add(child.disk);
-        let child_counts = tree.counts[child.directory as usize];
-        debug_assert_ne!(parent.directory, 0);
-        let parent_counts = &mut tree.counts[parent.directory as usize];
+        let parent_index = tree.parent(i as u32);
+        let child = &tree.nodes[i];
+        let child_counts = tree.counts[child.counts_slot()];
+        let (size, disk, folder) = (child.size, child.disk, child.folder());
+        let parent = &mut tree.nodes[parent_index as usize];
+        parent.size = parent.size.saturating_add(size);
+        parent.disk = parent.disk.saturating_add(disk);
+        debug_assert!(parent.folder());
+        let parent_counts = &mut tree.counts[parent.counts_slot()];
         parent_counts.files += child_counts.files;
-        parent_counts.folders += child_counts.folders + u32::from(child.folder());
+        parent_counts.folders += child_counts.folders + u32::from(folder);
     }
     if cancel.is_cancelled() {
         return Err(Failure::Cancelled);
@@ -875,10 +934,61 @@ fn inventory(
 mod tests {
     use super::super::view::{Mode, Rows, Scope};
     use super::*;
+
+    #[test]
+    fn cross_page_links_use_full_identity_and_depth_first_charging() {
+        let root = std::env::temp_dir().join(format!("fm-space-pages-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let progress = Progress::default();
+        let mut tree = run(&root, &Cancel::default(), &progress).unwrap();
+        fs::remove_dir(&root).unwrap();
+        tree.physical = true;
+        let mut scan = Scan {
+            tree,
+            progress: &progress,
+            audit: None,
+            seen: HashSet::new(),
+            candidates: DuplicateCandidates::default(),
+            dirs: Vec::new(),
+            files: 0,
+            bytes: 0,
+        };
+        let first = [0x6587, 0x4ef6];
+        let last = [0x1e00, 0xd800];
+        scan.append(0, &first, 500, 0x10, 0, 0, 0).unwrap();
+        scan.append(0, &last, 501, 0x10, 0, 0, 0).unwrap();
+        scan.finish_directory(0, 1, Ok(())).unwrap();
+        let link = 0xff01_0000_0070_00c5;
+        let other = link ^ (1 << 48);
+        // Simulate parallel read completion in inverse depth-first order.
+        scan.append(1, &first, link, 0, 80, 64, 0).unwrap();
+        scan.append(1, &first, other, 0, 80, 64, 0).unwrap();
+        for i in 0..33_000u64 {
+            scan.append(1, &[0xdffe, 0x65e5, i as u16, 65, 66], 1000+i, 0, 1, 4, 0).unwrap();
+        }
+        scan.finish_directory(1, 3, Ok(())).unwrap();
+        let tail = scan.tree.nodes.len() as u32;
+        scan.append(2, &last, link, 0, 80, 64, 0).unwrap();
+        scan.finish_directory(2, tail, Ok(())).unwrap();
+        scan.dirs.clear();
+        scan.assign_shared(&Cancel::default()).unwrap();
+        assert_eq!(scan.tree.shared, 1);
+        assert_eq!(scan.bytes, 128 + 33_000 * 4);
+        assert_eq!(scan.tree.get(3).disk, 0);
+        assert_eq!(scan.tree.get(4).disk, 64);
+        assert_eq!(scan.tree.get(tail).disk, 64);
+        assert_eq!(scan.tree.parent(tail), 2);
+        assert_eq!(scan.tree.parent(tail - 1), 1);
+        assert_eq!(scan.tree.name(tail), last);
+        assert_eq!(scan.tree.name(tail - 1), [0xdffe, 0x65e5, 32999, 65, 66]);
+        assert_eq!(scan.tree.directory_node(501), Some(2));
+        assert_eq!(scan.tree.directory_node(link), None);
+    }
+
     #[test]
     fn files_share_counts_without_losing_empty_directories_or_file_identity() {
-        assert_eq!(size_of::<Node>(), 40);
-        assert_eq!(size_of::<Counts>(), 16);
+        assert_eq!(size_of::<Node>(), 32);
+        assert_eq!(size_of::<Counts>(), 24);
         let root = std::env::temp_dir().join(format!("fm-space-leaves-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join("empty")).unwrap();
@@ -887,20 +997,77 @@ mod tests {
         }
         let tree = run(&root, &Cancel::default(), &Progress::default()).unwrap();
         assert_eq!(tree.counts.len(), 3);
+        assert_eq!(tree.parent(0), 0);
+        assert_eq!(tree.counts(0).node, 0);
         let counts = tree.counts(0);
         assert_eq!((counts.files, counts.folders, counts.children().len()), (128, 1, 129));
         for id in counts.children() {
             let n = tree.get(id);
             assert_eq!(n.folder(), tree.label(id) == "empty");
+            assert_eq!(tree.parent(id), 0);
+            if n.folder() {
+                assert_eq!(tree.counts(id).node, id);
+            }
             assert_eq!(tree.counts(id).files, u32::from(!n.folder()));
             assert!(tree.counts(id).children().is_empty());
             assert_eq!(tree.path(id), root.join(tree.label(id)));
         }
-        assert_eq!(tree.heap_bytes(), tree.nodes.capacity() * size_of::<Node>()
+        assert_eq!(tree.heap_bytes(), tree.nodes.heap_bytes()
             + tree.counts.capacity() * size_of::<Counts>()
-            + tree.names.capacity() * size_of::<u16>()
+            + tree.mft_names.heap_bytes()
+            + tree.names.heap_bytes()
             + tree.fallback_times.capacity() * size_of::<u64>() + tree.root.path.capacity());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dense_flat_list_keeps_every_row_and_drills_into_exact_type_totals() {
+        let dir = std::env::temp_dir().join(format!("fm-space-dense-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let suffixes = [".TXT", ".txt", ".Md", ".csv", ".資料", ""];
+        for i in 0..600 {
+            let suffix = suffixes[i % suffixes.len()];
+            fs::write(dir.join(format!("data-測試-{i:03}{suffix}")), [1u8; 64]).unwrap();
+        }
+        let cancel = Cancel::default();
+        let tree = run(&dir, &cancel, &Progress::default()).unwrap();
+        let scope = Scope::root(false);
+        let rows = Rows::query(&tree, &scope, &cancel);
+        assert_eq!((rows.len(), rows.total), (600, 600 * 64));
+        assert!(rows.tiles.is_empty());
+        assert_eq!(rows.overview.len(), 5);
+        assert_eq!(rows.overview[0].kind.as_deref(), Some(".txt"));
+        assert_eq!(rows.overview[0].files, 200);
+        assert_eq!(rows.overview.iter().map(|g| g.bytes).sum::<u64>(), rows.total);
+        assert_eq!(rows.overview.iter().map(|g| g.files).sum::<u32>(), 600);
+        assert!(rows.slice_for(&tree, 600).is_none());
+        for (pos, group) in rows.overview.iter().enumerate() {
+            let detail = Scope { mode: Mode::Types, extension: group.kind.clone(), ..scope.clone() };
+            let drill = Rows::query(&tree, &detail, &cancel);
+            assert_eq!((drill.count, drill.total), (group.files.into(), group.bytes));
+            let expected: Vec<_> = (0..rows.len()).filter(|&i| rows.slice_for(&tree, i) == Some(pos))
+                .map(|i| rows.id(i).unwrap()).collect();
+            assert_eq!((0..drill.len()).map(|i| drill.id(i).unwrap()).collect::<Vec<_>>(), expected);
+        }
+        let filter = Scope { filter: "  DATA-測試-01  ".into(), ..scope.clone() };
+        assert!(filter.path_rows());
+        let filtered = Rows::query(&tree, &filter, &cancel);
+        assert_eq!(filtered.len(), 10);
+        assert!(filtered.overview.is_empty());
+        assert!(!filtered.tiles.is_empty());
+        let stop = Cancel::default();
+        stop.cancel();
+        assert_eq!(Rows::query(&tree, &filter, &stop).len(), 0);
+        fs::create_dir(dir.join("subfolder")).unwrap();
+        let nested = run(&dir, &cancel, &Progress::default()).unwrap();
+        assert!(Rows::query(&nested, &scope, &cancel).overview.is_empty());
+        fs::write(dir.join("large.txt"), [1; 8192]).unwrap();
+        let dominant = run(&dir, &cancel, &Progress::default()).unwrap();
+        let largest = Scope { mode: Mode::Largest, ..scope };
+        let top = Rows::query(&dominant, &largest, &cancel);
+        assert!(top.overview.is_empty());
+        assert_eq!(top.name(&dominant, 0), "large.txt");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -929,7 +1096,7 @@ mod tests {
             assert!(node.folder());
             assert_eq!(tree.counts(i).children().len(), usize::from(tree.path(i) != dirs[0]));
             for child in tree.counts(i).children() {
-                assert_eq!(tree.get(child).parent, i);
+                assert_eq!(tree.parent(child), i);
                 assert_eq!(tree.label(child), "data.bin");
                 if tree.physical {
                     assert_eq!(node.disk, if first { root.disk } else { 0 });
@@ -1025,12 +1192,23 @@ mod tests {
         };
         let id = find(&t);
         let fallback_id = find(&other);
-        let sub = t.get(id).parent;
+        let sub = t.parent(id);
         let mut prior = Scope::root(true);
         prior.mode = Mode::Largest;
         prior.dir = u32::MAX; // stale indices must never reach a refreshed tree
         let resumed = prior.clone().resume(&other, t.location(sub).id);
         assert_eq!(other.path(resumed.dir), b);
+        for tree in [&t, &other] {
+            for i in 1..tree.nodes.len() as u32 {
+                let parent = tree.parent(i);
+                assert!(parent < i && tree.get(parent).folder());
+                assert!(tree.counts(parent).children().contains(&i));
+                assert_eq!(tree.path(i).parent(), Some(tree.path(parent).as_path()));
+                if tree.get(i).folder() {
+                    assert_eq!(tree.counts(i).node, i);
+                }
+            }
+        }
         assert!(!resumed.disk);
         assert_eq!(resumed.mode, Mode::Largest);
         assert_eq!(prior.resume(&other, t.location(id).id).dir, 0);

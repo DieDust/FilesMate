@@ -2,6 +2,20 @@
 use super::*;
 use fm_contracts::item_interaction::{ItemClick, ItemKey, SelectionModifiers};
 
+pub(super) fn move_selection(key: &str, selected: Option<usize>, n: usize, page: usize) -> Option<usize> {
+    let last = n.checked_sub(1)?;
+    let row = selected.unwrap_or(0).min(last);
+    Some(match key {
+        "home" => 0,
+        "end" => last,
+        "up" => row.saturating_sub(1),
+        "down" => selected.map_or(0, |_| (row + 1).min(last)),
+        "pageup" => row.saturating_sub(page.max(1)),
+        "pagedown" => row.saturating_add(page.max(1)).min(last),
+        _ => return None,
+    })
+}
+
 struct Visit {
     path: PathBuf,
     scope: Scope,
@@ -97,7 +111,7 @@ impl Analyzer {
             if id == 0 || !path.pop() {
                 return false;
             }
-            id = tree.get(id).parent;
+            id = tree.parent(id);
         }
     }
     pub(crate) fn filter_focused(&self, w: &Window, cx: &App) -> bool {
@@ -241,6 +255,19 @@ impl Analyzer {
 #[cfg(test)]
 mod tests {
     use super::{History, Scope, Visit};
+    #[test]
+    fn list_keyboard_navigation_handles_empty_pages_and_bounds() {
+        use super::move_selection as next;
+        assert_eq!(next("end", None, 0, 11), None);
+        assert_eq!(next("down", None, 400, 11), Some(0));
+        assert_eq!(next("end", None, 400, 11), Some(399));
+        assert_eq!(next("home", Some(19), 400, 11), Some(0));
+        assert_eq!(next("pagedown", Some(396), 400, 11), Some(399));
+        assert_eq!(next("pageup", Some(396), 400, 11), Some(385));
+        assert_eq!(next("pageup", Some(4), 400, 11), Some(0));
+        assert_eq!(next("pagedown", Some(10), 400, 0), Some(11));
+        assert_eq!(next("down", Some(900), 1, 0), Some(0));
+    }
     fn visit(path: &str, dir: u32) -> Visit {
         Visit {
             path: path.into(),

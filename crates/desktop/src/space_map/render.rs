@@ -1,5 +1,7 @@
 use super::*;
-use crate::{chrome_ui, columns::format_size, ui_catalog::Glyph, ui_icons, ui_style};
+
+mod overview;
+use crate::{chrome_ui, columns::{format_count_commas, format_size}, ui_catalog::Glyph, ui_icons, ui_style};
 use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy)]
@@ -63,7 +65,7 @@ pub(super) fn tint(i: usize, t: &ThemeSnapshot) -> u32 {
     palette[i % palette.len()]
 }
 
-fn percent(value: u64, total: u64) -> String {
+pub(super) fn percent(value: u64, total: u64) -> String {
     if total == 0 {
         return "—".into();
     }
@@ -125,6 +127,14 @@ fn item_icon(
         .into_any_element()
 }
 
+fn row_height(scope: &Scope, t: &ThemeSnapshot) -> f32 {
+    if scope.path_rows() {
+        (t.font_size * 1.45 + t.details_font_size * 1.35 + 16.).max(46.)
+    } else {
+        (t.font_size * 1.55 + 14.).max(34.)
+    }
+}
+
 fn strip() -> Div {
     div().flex().items_center().min_w_0().gap(px(5.))
 }
@@ -141,13 +151,13 @@ fn edge(t: &ThemeSnapshot) -> Div {
 }
 
 fn elided(text: String, t: &ThemeSnapshot, size: f32, tooltip: bool) -> Div {
-    elided_hit(text, t, size, tooltip, None)
+    elided_hit(text, t, size, tooltip, None, false)
 }
 
-fn elided_hit(text: String, t: &ThemeSnapshot, size: f32, tooltip: bool, hit: Option<crate::item_interaction::NameHit>) -> Div {
+fn elided_hit(text: String, t: &ThemeSnapshot, size: f32, tooltip: bool, hit: Option<crate::item_interaction::NameHit>, keep_prefix: bool) -> Div {
     use crate::ui_elided_label::{Elide, label};
     let len = text.len();
-    let inner = label(text, size, Elide::Middle);
+    let inner = label(text, size, if keep_prefix { Elide::Tail } else { Elide::Middle });
     let inner = if let Some(h) = hit { inner.with_name_hit(h, len) } else { inner };
     div().min_w_0().overflow_hidden().child(if tooltip {
         inner.with_clipped_tooltip(Some(t))
@@ -252,7 +262,12 @@ impl Analyzer {
             Act::Up => self.up(cx),
             Act::Root => {
                 self.settings_open = false;
-                self.query(Scope::root(self.scope.disk), cx)
+                // Keep the active filter in sync with the visible input,
+                // just as Up, breadcrumbs and history navigation do.
+                self.query(Scope {
+                    filter: self.scope.filter.clone(),
+                    ..Scope::root(self.scope.disk)
+                }, cx)
             }
             Act::Sizes(disk) => self.query(
                 Scope {
@@ -517,12 +532,17 @@ impl Analyzer {
     fn list(&self, n: usize, width: f32, t: &ThemeSnapshot, cx: &mut Context<Self>) -> Div {
         let epoch = self.epoch;
         let show_shares = width >= t.font_size * 22.5;
-        let folders = self.scope.mode == Mode::Folders;
-        let show_files = folders && width >= t.font_size * 26.;
-        let show_dirs = folders && width >= t.font_size * 32.;
+        let folders = !self.scope.path_rows();
+        let file_only = folders && self.tree.as_ref().is_some_and(|tree| tree.counts(self.scope.dir).folders == 0);
+        let show_files = folders && !file_only && width >= t.font_size * 26.;
+        let show_dirs = folders && !file_only && width >= t.font_size * 32.;
+        // At the narrow end of a drag, spend the width on the part that
+        // distinguishes numbered files. The type is already in the filter.
+        let tight = width < t.font_size * 16.;
+        let dense = self.rows.as_ref().is_some_and(|r| !r.overview.is_empty());
         let physical = self.tree.as_ref().is_some_and(|tree| tree.physical);
         let both_sizes = folders && physical && width >= t.font_size * 39.;
-        let wide_bars = width >= t.font_size * if folders { 49. } else { 30. };
+        let wide_bars = !dense && width >= t.font_size * if folders { 49. } else { 30. };
         let count_w = (t.details_font_size * 5.4)
             .max(approx_text_width(tr("文件夹数"), t.details_font_size) + 4.).max(58.);
         let disk = physical && self.scope.disk;
@@ -533,6 +553,14 @@ impl Analyzer {
             .max(if both_sizes {
                 metric_width.max(approx_text_width(tr(other_label), t.details_font_size) + 6.)
             } else { 0. }).min((width * 0.32).max(52.));
+        // The largest result is first. A short byte value needs much less
+        // room than a decimal MB figure in a narrow pane.
+        let tiny_sizes = self.rows.as_ref().zip(self.tree.as_ref()).is_some_and(|(rows, tree)| {
+            rows.len() > 0 && rows.bytes(tree, &self.scope, 0) < 1024
+        });
+        let size_w = if tight && tiny_sizes {
+            size_w.min((t.details_font_size * 3.75).max(46.))
+        } else { size_w };
         let share_w = (t.details_font_size * 4.3).max(46.);
         let header_h = (t.details_font_size + 18.).max(30.);
         let gutter = 10.;
@@ -592,7 +620,7 @@ impl Analyzer {
             });
 
         let rows = uniform_list(
-            "space-list",
+            ("space-list", epoch),
             n,
             cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                 let mut list = Vec::new();
@@ -604,12 +632,8 @@ impl Analyzer {
                 };
                 let t = s.theme.read(cx).clone();
                 let light = ui_style::color_math::light_surface(t.panel);
-                let tall = s.scope.mode != Mode::Folders;
-                let row_h = if tall {
-                    (t.font_size * 1.45 + t.details_font_size * 1.35 + 16.).max(46.)
-                } else {
-                    (t.font_size * 1.55 + 14.).max(34.)
-                };
+                let tall = s.scope.path_rows();
+                let row_h = row_height(&s.scope, &t);
                 let icon_side = (t.font_size + 4.).clamp(16., 24.);
                 let row_radius = ui_style::CornerRadii::new(&t).row.max(6.);
 
@@ -632,7 +656,6 @@ impl Analyzer {
                     } else {
                         t.panel
                     };
-                    let icon = item_icon(tree, id, kind, icon_side, color, row_surface_ink);
                     let name = rows.name(tree, i);
                     let hit = crate::item_interaction::NameHit::default();
                     let mut title = div()
@@ -643,18 +666,18 @@ impl Analyzer {
                         .flex_col()
                         .justify_center()
                         .child(
-                            elided_hit(name, &t, t.font_size, true, Some(hit.clone()))
+                            elided_hit(name, &t, t.font_size, true, Some(hit.clone()), tight)
                                 .w_full()
                                 .flex_none()
-                                .when(selected || (bytes > 0 && i < 3), |d| {
+                                .when(!tight && (selected || (bytes > 0 && i < 3)), |d| {
                                     d.font_weight(FontWeight::MEDIUM)
                                 }),
                         );
                     if tall {
                         let detail = if let Some(j) = id {
-                            tree.path(tree.get(j).parent).display().to_string()
+                            tree.path(tree.parent(j)).display().to_string()
                         } else {
-                            format!("{} {}", tr("文件数"), rows.files(tree, i))
+                            format!("{} {}", tr("文件数"), format_count_commas(rows.files(tree, i).into()))
                         };
                         title = title.child(
                             elided(detail, &t, t.details_font_size, true)
@@ -675,11 +698,11 @@ impl Analyzer {
                         .relative()
                         .w_full()
                         .h(px(row_h))
-                        .pl(px(9.))
+                        .pl(px(if tight { 6. } else { 9. }))
                         .pr(px(gutter))
                         .flex()
                         .items_center()
-                        .gap(px(7.))
+                        .gap(px(if tight { 4. } else { 7. }))
                         .cursor_pointer()
                         .rounded(px(row_radius))
                         .overflow_hidden()
@@ -720,11 +743,13 @@ impl Analyzer {
                         .child(
                             div()
                                 .flex_none()
-                                .size(px(if selected || hovered { 8. } else { 7. }))
+                                .size(px(if tight { 6. } else { 8. }))
                                 .rounded_full()
                                 .bg(dot_bg),
                         )
-                        .child(div().flex_none().child(icon))
+                        .when(!tight, |d| d.child(div().flex_none().child(
+                            item_icon(tree, id, kind, icon_side, color, row_surface_ink),
+                        )))
                         .child(title)
                         .when(wide_bars && rows.total > 0, |d| {
                             let track_w = (width * 0.26).clamp(76., 210.);
@@ -2071,6 +2096,9 @@ impl Analyzer {
                 .child(ui_style::glyph(Glyph::Info, 26., t.muted))
                 .child(tr("没有可绘制的大小"));
         }
+        if !rows.overview.is_empty() {
+            return self.type_map(tree, rows, [width, height], t, w, cx);
+        }
         let pad_card = 5.0_f32;
         let inner_w = (width - pad_card * 2. - 2.).max(1.);
         let inner_h = (height - pad_card * 2. - 2.).max(1.);
@@ -2187,7 +2215,7 @@ impl Analyzer {
         .size_full();
 
         let inner_stage = div()
-            .id("space-map-stage")
+            .id(("space-map-stage", self.epoch))
             .on_hover(cx.listener(|s, over: &bool, _, cx| {
                 if !over && s.hovered.take().is_some() {
                     s.peek = None;
@@ -2397,29 +2425,7 @@ impl Analyzer {
                     cx.stop_propagation();
                     if s.epoch != epoch || s.drag.is_some() { return; }
                     if rest && up.is_none() {
-                        let cw = s
-                            .region
-                            .map(|sz| (f32::from(sz.width) - layout::HORIZONTAL_PADDING).max(60.))
-                            .unwrap_or(600.);
-                        let (_, narrow) = layout::effective_arrangement(
-                            s.layout.kind,
-                            cw,
-                            s.theme.read(cx).font_size,
-                            s.compact_list,
-                        );
-                        if narrow {
-                            s.compact_list = true;
-                        } else if s.layout.kind == Arrangement::Map {
-                            s.use_layout(
-                                Layout {
-                                    kind: Arrangement::Side,
-                                    ..s.layout
-                                },
-                                cx,
-                            )
-                        }
-                        s.scroll.scroll_to_item_strict(i, ScrollStrategy::Top);
-                        cx.notify()
+                        s.show_list_row(i, cx)
                     } else {
                         let nested = if rest { up } else { node.filter(|_| depth > 1) };
                         s.click_item(i, nested, Some(&hit), Some(norm_origin), event, window, cx)
@@ -2567,7 +2573,7 @@ impl Analyzer {
         width: f32,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if rows.total == 0 || rows.len() == 0 {
+        if rows.total == 0 || rows.is_empty() {
             return None;
         }
         let light = ui_style::color_math::light_surface(t.panel);
@@ -2576,13 +2582,13 @@ impl Analyzer {
         // Logical file sizes can legitimately exceed the volume capacity.
         let drive_cap = tree.capacity.filter(|c| {
             c.total_bytes > 0 && tree.root.path.parent().is_none()
-                && self.scope.dir == 0 && self.scope.extension.is_none()
-                && self.scope.filter.trim().is_empty()
+                && self.scope.dir == 0 && !self.scope.is_subset()
         });
         let physical_cap = drive_cap.filter(|c| tree.physical && self.scope.disk
             && !c.quota_limited && rows.total == tree.get(0).disk && rows.total <= c.used_bytes);
         let denom = physical_cap.map_or(rows.total, |c| c.total_bytes.max(rows.total));
-        let top_n = rows.len().min(7);
+        let summary = !rows.overview.is_empty();
+        let top_n = if summary { rows.overview.len() } else { rows.len().min(7) };
         let mut shown_bytes = 0u64;
         let mut bar = div()
             .w_full()
@@ -2595,7 +2601,8 @@ impl Analyzer {
             .gap(px(1.5));
 
         for i in 0..top_n {
-            let bytes = rows.bytes(tree, &self.scope, i);
+            let part = rows.overview.get(i);
+            let bytes = part.map_or_else(|| rows.bytes(tree, &self.scope, i), |p| p.bytes);
             if bytes == 0 {
                 break;
             }
@@ -2604,9 +2611,14 @@ impl Analyzer {
                 continue;
             }
             shown_bytes = shown_bytes.saturating_add(bytes);
-            let color = tint(rows.color_index(tree, i), t);
-            let active = self.hovered == Some(i) || self.selected == Some(i);
-            let name = rows.name(tree, i);
+            let (color, active, name) = if let Some(part) = part {
+                let color = part.kind.as_deref().map_or(t.muted, |k| tint(view::extension_color(k), t));
+                let active = self.hovered.or(self.selected)
+                    .is_some_and(|row| rows.slice_for(tree, row) == Some(i));
+                (color, active, part.label().to_owned())
+            } else {
+                (tint(rows.color_index(tree, i), t), self.hovered == Some(i) || self.selected == Some(i), rows.name(tree, i))
+            };
             let tip = format!("{name}\n{} · {}", format_size(bytes), percent(bytes, rows.total));
             let tip_theme = t.clone();
             bar = bar.child(
@@ -2634,14 +2646,18 @@ impl Analyzer {
                         .into()
                     })
                     .on_hover(cx.listener(move |s, over: &bool, _, cx| {
-                        if s.epoch == epoch {
+                        if !summary && s.epoch == epoch {
                             s.hover_item(i, *over, cx);
                         }
                     }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |s, event, w, cx| {
-                        if s.epoch == epoch {
-                            s.click_item(i, None, None, None, event, w, cx)
+                        if s.epoch == epoch && s.drag.is_none() {
+                            if summary {
+                                s.open_slice(i, w, cx)
+                            } else {
+                                s.click_item(i, None, None, None, event, w, cx)
+                            }
                         }
                     })),
             );
@@ -2882,10 +2898,10 @@ impl Analyzer {
         // Clickable ancestor breadcrumb chain when drilled down
         if self.scope.dir != 0 && width >= 430. {
             let mut ancestors = Vec::new();
-            let mut cursor = tree.get(self.scope.dir).parent;
+            let mut cursor = tree.parent(self.scope.dir);
             while cursor != 0 {
                 ancestors.push(cursor);
-                cursor = tree.get(cursor).parent;
+                cursor = tree.parent(cursor);
             }
             ancestors.reverse();
 
@@ -3133,22 +3149,26 @@ impl Analyzer {
                 "{metric_label}: {} · {} {}",
                 format_size(rows.total),
                 tr("文件数"),
-                rows.count
+                format_count_commas(rows.count)
             );
-            if self.scope.extension.is_none() {
+            if !self.scope.is_subset() {
                 summary_tip.push_str(&format!(
                     " · {} {}",
                     tr("文件夹数"),
-                    tree.counts(self.scope.dir).folders
+                    format_count_commas(tree.counts(self.scope.dir).folders.into())
                 ));
             }
             if tree.unreadable > 0 {
-                summary_tip.push_str(&format!(" · {} {}", tr("不可读项目"), tree.unreadable));
+                if self.scope.dir == 0 && !self.scope.is_subset() {
+                    summary_tip.push_str(&format!(" · {} {}", tr("不可读项目"), format_count_commas(tree.unreadable)));
+                } else {
+                    summary_tip.push_str(&format!(" · {}", tr("部分结果")));
+                }
             }
             let tip_theme = t.clone();
             loc = loc.child(
                 div()
-                    .id("space-total-pill")
+                    .id(("space-total-pill", self.epoch))
                     .flex_none()
                     .pl(px(6.))
                     .whitespace_nowrap()
@@ -3165,12 +3185,12 @@ impl Analyzer {
                     }),
             );
             if single_row && !self.stale && remaining > 0. {
-                let mut counts = format!("·  {} {}", tr("文件数"), rows.count);
-                if self.scope.extension.is_none() && self.scope.filter.is_empty() {
+                let mut counts = format!("·  {} {}", tr("文件数"), format_count_commas(rows.count));
+                if !self.scope.is_subset() {
                     counts.push_str(&format!(
                         " · {} {}",
                         tr("文件夹数"),
-                        tree.counts(self.scope.dir).folders
+                        format_count_commas(tree.counts(self.scope.dir).folders.into())
                     ));
                 }
                 let counts_w = crate::ui_elided_label::tab_title_width(
@@ -3499,7 +3519,7 @@ impl Analyzer {
                 .child(tr("分析中…"));
         };
 
-        if rows.len() == 0 {
+        if rows.is_empty() {
             let can_up = self.scope.up(tree).is_some();
             let cur_dir = tree.counts(self.scope.dir);
             let cur_name = if self.scope.dir == 0 {
@@ -3778,7 +3798,6 @@ impl Analyzer {
         }
 
         // Idle scan metadata strip (no disabled file action clutter).
-        let dir = tree.get(self.scope.dir);
         let mut detail = Vec::new();
         if tree.mft {
             detail.push("NTFS · MFT".into());
@@ -3787,7 +3806,7 @@ impl Analyzer {
         }
         if let Some(cap) = tree.capacity
             && tree.root.path.parent().is_none()
-            && self.scope.dir == 0
+            && self.scope.dir == 0 && !self.scope.is_subset()
         {
             detail.push(format!(
                 "{} {} · {} {}",
@@ -3804,14 +3823,14 @@ impl Analyzer {
                 ));
             }
         }
-        if self.scope.dir == 0 && self.scope.extension.is_none() {
+        if self.scope.dir == 0 && !self.scope.is_subset() {
             for (key, n) in [("跳过的链接", tree.links), ("硬链接去重", tree.shared)] {
                 if n > 0 {
                     detail.push(format!("{} {n}", tr(key)));
                 }
             }
         }
-        if tree.physical && dir.size != dir.disk && self.scope.extension.is_none() {
+        if let Some(other) = rows.alternate_total.filter(|&bytes| bytes != rows.total) {
             detail.push(format!(
                 "{} {}",
                 tr(if self.scope.disk {
@@ -3819,7 +3838,7 @@ impl Analyzer {
                 } else {
                     "磁盘占用"
                 }),
-                format_size(dir.bytes(!self.scope.disk))
+                format_size(other)
             ));
         }
         let time = if tree.elapsed.as_millis() < 1000 {
@@ -3867,7 +3886,7 @@ impl Analyzer {
                 );
             }
         }
-        if self.scope.dir == 0 && self.scope.extension.is_none() && tree.unreadable > 0 {
+        if self.scope.dir == 0 && !self.scope.is_subset() && tree.unreadable > 0 {
             let warn = ui_style::status::warning(t, t.panel);
             bar = bar.child(
                 div()
@@ -3979,21 +3998,25 @@ impl Render for Analyzer {
                             )
                         }
                     }
-                    "up" | "down" => {
-                        let Some(n) = s.rows.as_ref().map(Rows::len).filter(|&n| n > 0) else {
+                    key @ ("up" | "down" | "home" | "end" | "pageup" | "pagedown")
+                        if !e.keystroke.modifiers.alt && !e.keystroke.modifiers.platform => {
+                        let height = f32::from(s.scroll.0.borrow().base_handle.bounds().size.height);
+                        let page = (height / row_height(&s.scope, s.theme.read(cx))).floor() as usize;
+                        let n = s.rows.as_ref().map_or(0, Rows::len);
+                        let Some(next) = super::interaction::move_selection(key, s.selected, n, page) else {
                             return;
-                        };
-                        let next = match (s.selected, e.keystroke.key.as_str()) {
-                            (None, _) => 0,
-                            (Some(i), "up") => i.saturating_sub(1),
-                            (Some(i), _) => (i + 1).min(n - 1),
                         };
                         s.hovered = None;
                         s.peek = None;
                         s.notice = None;
                         s.selected = Some(next);
                         s.nested = None;
-                        s.scroll.scroll_to_item(next, ScrollStrategy::Center);
+                        let strategy = if matches!(key, "home" | "pageup" | "up") {
+                            ScrollStrategy::Top
+                        } else {
+                            ScrollStrategy::Bottom
+                        };
+                        s.scroll.scroll_to_item(next, strategy);
                         cx.notify()
                     }
                     "enter" => {
@@ -4054,5 +4077,18 @@ impl Render for Analyzer {
                     .children(self.options_popover(&t, w, cx))
                     .children(self.switcher_popover(&t, w, cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod cell_tests {
+    #[test]
+    fn compact_cells_keep_names_before_secondary_text() {
+        use super::{fits_tile_name, tile_detail};
+        assert!(fits_tile_name(32., 24., 12.));
+        assert!(!fits_tile_name(14., 70., 12.));
+        assert!(!fits_tile_name(80., 14., 12.));
+        assert!(tile_detail(1024, 2048, 18., 12.).is_none());
+        assert!(tile_detail(1024, 2048, 240., 12.).unwrap().contains("50"));
     }
 }

@@ -32,13 +32,17 @@ pub(super) enum Resource {
 }
 
 impl Resource {
-    fn path(self, owner: &native::Owner) -> std::borrow::Cow<'_, str> {
+    pub(super) fn path(self, owner: &native::Owner) -> std::borrow::Cow<'_, str> {
         match self {
             Self::File(i) => owner.files[i].path.to_string_lossy(),
             Self::Reference(i) => owner.references[i].as_str().into(),
             Self::Module(i) => owner.modules[i].as_str().into(),
         }
     }
+    pub(super) fn label(self, owner: &native::Owner, path: &str) -> &'static str {
+        self.kind(path, owner).label()
+    }
+
     fn kind(self, path: &str, owner: &native::Owner) -> ResourceKind {
         if matches!(self, Self::Module(_)) {
             ResourceKind::Module
@@ -180,7 +184,7 @@ impl Browser {
         let main = semantic::element(main, id, 1, Role::Button, label,
             Some(semantic::Route::Button {key:"lock-owner-details",run:action}), Some(focus), &frame)
             .author_id(format!("fm-owner-{}-{}",key.0,key.1));
-        let selected = owner.can_end && !state.unselected.contains(&key);
+        let selected = owner.can_end && state.chosen.contains(&key);
         let selector = self.lock_owner_checkbox(72000 + index as u64, &select_label, selected,
             state.ready(generation) && owner.can_end, false,
             move |host, cx| host.toggle_lock_owner_selection(generation, key, cx), cx);
@@ -203,6 +207,8 @@ impl Browser {
             let hint = fm_settings::localization::format("lock.owner.copy_resource", &[("path", path.clone())]);
             let is_folder = state.files.iter().any(|file| file.path == Path::new(&path))
                 && state.report.as_ref().is_some_and(|report| report.coverage.processes_seen > 0);
+            let id = 73000 + index as u64 * 256 + offset as u64;
+            let copied = state.copied(id);
             let leaf = div().id(("lock-owner-resource", index * 256 + offset))
                 .h(px(resource_row_height(theme))).min_w_0().flex_shrink_0().flex().items_center().gap(px(6.))
                 .px(px(4.)).rounded(px(radius)).hover(|d| d.bg(ui_style::command_hover_surface(theme, false)))
@@ -210,11 +216,11 @@ impl Browser {
                 .child(div().flex_1().min_w_0().h(px(line)).overflow_hidden().child(middle_ellipsis::render(shown, theme)))
                 .child(div().flex_none().w(px(theme.details_font_size * 7.5)).text_right().truncate()
                     .text_size(px(theme.details_font_size)).text_color(rgb(theme.muted)).child(kind.label()))
-                .child(ui_style::glyph(Glyph::Copy, theme.details_font_size, theme.muted).flex_none());
-            let id = 73000 + index as u64 * 256 + offset as u64;
+                .child(ui_style::glyph(if copied { Glyph::Check } else { Glyph::Copy },
+                    theme.details_font_size, if copied { theme.accent } else { theme.muted }).flex_none());
             let label = format!("{} · {}", kind.label(), hint);
             tree = tree.child(self.lock_owner_control(id, id, &label, Some(&hint), true, None, leaf,
-                move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())), cx));
+                move |host, cx| host.copy_owner_text(generation, id, path.clone(), cx), cx));
         }
         row.child(tree).into_any_element()
     }

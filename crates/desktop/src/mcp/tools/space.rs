@@ -1,7 +1,8 @@
 //! One user-scoped inventory per MCP connection. Never shared with the elevated
 //! UI scanner, persisted, or consulted to authorize filesystem changes.
 use super::*;
-use crate::space_map::scan::{self, Audit, Tree};
+use fm_application::space_analysis::scan::{self, Audit, Tree};
+use fm_application::space_analysis::file_names::{by_extension, suffix};
 use std::{
     collections::{BinaryHeap, VecDeque},
     os::windows::ffi::OsStrExt,
@@ -329,15 +330,6 @@ struct Summary {
     empty: Vec<u32>,
 }
 
-fn extension(name: &[u16]) -> String {
-    match name.iter().rposition(|&c| c == b'.' as u16) {
-        Some(i) if i > 0 && i + 1 < name.len() => {
-            String::from_utf16_lossy(&name[i + 1..]).to_lowercase()
-        }
-        _ => String::new(),
-    }
-}
-
 impl Summary {
     fn build(
         tree: &Tree,
@@ -391,9 +383,11 @@ impl Summary {
                         out.shared += 1;
                     }
                 }
-                let value = types.entry(extension(tree.name(id))).or_default();
-                value.0 = value.0.saturating_add(b);
-                value.1 += 1;
+                let mut scratch = [0; 32];
+                by_extension(&mut types, suffix(tree.name(id), &mut scratch), |value| {
+                    value.0 = value.0.saturating_add(b);
+                    value.1 += 1;
+                });
                 out.largest.add(b, id);
             }
         }
@@ -489,7 +483,7 @@ impl Candidates {
                 let name = tree.name(id);
                 if name.starts_with(&[126, 36])
                     || matches!(
-                        extension(name).as_str(),
+                        suffix(name, &mut [0; 32]).as_ref(),
                         "tmp" | "temp" | "bak" | "old" | "dmp" | "log" | "crdownload" | "part"
                     )
                 {

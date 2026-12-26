@@ -4,13 +4,13 @@ mod interaction;
 mod layout;
 mod motion;
 mod render;
+mod summary;
 
 pub(crate) fn example_tint(extension: &str, t: &fm_contracts::ThemeSnapshot) -> u32 {
     render::tint(view::extension_color(extension), t)
 }
 use layout::{Arrangement, Divider, Layout};
-pub(crate) mod scan;
-mod view;
+use fm_application::space_analysis::{scan, view};
 use super::Browser;
 use fm_contracts::{Cancel, ThemeSnapshot};
 use fm_settings::localization::tr;
@@ -272,6 +272,7 @@ pub(crate) struct Analyzer {
     region: Option<Size<Pixels>>,
     viewport: Option<Size<Pixels>>,
     notice: Option<&'static str>,
+    notice_expiry: Option<Task<()>>,
     scroll: UniformListScrollHandle,
 }
 
@@ -342,6 +343,7 @@ impl Analyzer {
             region: None,
             viewport: None,
             notice: None,
+            notice_expiry: None,
             scroll: UniformListScrollHandle::new(),
         };
         state.start(cx);
@@ -453,6 +455,7 @@ impl Analyzer {
         self.drag = None;
         self.rows = None;
         self.notice = None;
+        self.notice_expiry = None;
         self.error = None;
         self.scroll = UniformListScrollHandle::new();
         self.motion.borrow_mut().clear_targets();
@@ -562,7 +565,7 @@ impl Analyzer {
                 }
                 match result {
                     Ok((tree, scope, rows)) => {
-                        if tree.nodes.len() >= 4096 {
+                        if tree.node_count() >= 4096 {
                             crate::app_lifecycle::schedule_heap_release(cx);
                         }
                         s.tree = Some(tree);
@@ -598,7 +601,7 @@ impl Analyzer {
             let mut cur = scope.dir;
             let mut descendant = false;
             while cur != 0 {
-                cur = tree.get(cur).parent;
+                cur = tree.parent(cur);
                 if cur == self.scope.dir {
                     descendant = true;
                     break;
@@ -737,7 +740,7 @@ impl Analyzer {
             "metric": if self.scope.disk { "disk" } else { "size" },
             "extension_filter": self.scope.extension,
             "stale": self.stale,
-            "scanning": self.tree.is_none() && self.error.is_none(),
+            "scanning": self.scanning(),
             "total_bytes": self.rows.as_ref().map(|r| r.total),
             "item_count": self.rows.as_ref().map(|r| r.len()),
         })
@@ -1050,7 +1053,8 @@ impl Analyzer {
     fn notify(&mut self, key: &'static str, cx: &mut Context<Self>) {
         self.notice = Some(key);
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        // Repeating the same action restarts its entire feedback interval.
+        self.notice_expiry = Some(cx.spawn(async move |this, cx| {
             Timer::after(Duration::from_secs(3)).await;
             let _ = this.update(cx, |s, cx| {
                 if s.notice == Some(key) {
@@ -1058,8 +1062,7 @@ impl Analyzer {
                     cx.notify()
                 }
             });
-        })
-        .detach()
+        }));
     }
     fn copy(&mut self, summary: bool, cx: &mut Context<Self>) {
         let (Some(tree), Some(rows)) = (&self.tree, &self.rows) else {
@@ -1068,43 +1071,11 @@ impl Analyzer {
         if !summary && self.selected.is_some_and(|i| rows.kind(i).is_some()) {
             return;
         }
-        let mut output = tree
-            .path(if summary { self.scope.dir } else { self.target() })
-            .display()
-            .to_string();
-        if summary {
-            use std::fmt::Write;
-            let _ = write!(
-                output,
-                "\r\n{} · {} · {} {}\r\n",
-                tr(if self.scope.disk {
-                    "磁盘占用"
-                } else {
-                    "文件大小"
-                }),
-                crate::columns::format_size(rows.total),
-                tr("文件数"),
-                rows.count
-            );
-            for i in 0..rows.len().min(20) {
-                let name = if self.scope.mode != Mode::Folders
-                    && let Some(id) = rows.id(i)
-                {
-                    tree.path(id).display().to_string()
-                } else {
-                    rows.name(tree, i)
-                };
-                let _ = write!(
-                    output,
-                    "{}\t{}\r\n",
-                    crate::columns::format_size(rows.bytes(tree, &self.scope, i)),
-                    name
-                );
-            }
-            if rows.len() > 20 {
-                let _ = write!(output, "… +{}", rows.len() - 20);
-            }
-        }
+        let output = if summary {
+            summary::report(tree, rows, &self.scope, self.stale, fm_settings::localization::current())
+        } else {
+            tree.path(self.target()).display().to_string()
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(output));
         self.notify(if summary { "已复制统计" } else { "已复制路径" }, cx)
     }

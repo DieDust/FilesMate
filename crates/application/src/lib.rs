@@ -4,6 +4,8 @@ mod local_directory_query;
 pub mod lertaro_query;
 pub use fm_directory::service::FolderSizePendingReceipt;
 pub mod input_path;
+#[cfg(windows)]
+pub mod space_analysis;
 pub use fm_directory::enable_product_foreground_retirement;
 pub use fm_directory::service::FolderSizePage;
 mod product_index_route;

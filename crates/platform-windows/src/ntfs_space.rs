@@ -516,13 +516,120 @@ pub(crate) fn stream(
     Ok(())
 }
 
+// Append whole records to the page containing their starting offset.
+// An entry can extend by at most 255 UTF-16 units past the page boundary.
+// Keeping the exact starting offset per page avoids padding or changing
+// Child::name. Growing a large index never copies all preceding names.
+const NAME_PAGE: usize = 1 << 17;
+const MAX_NAME_UNITS: usize = 255;
+
+struct NamePage {
+    start: u32,
+    units: Vec<u16>,
+}
+
+#[derive(Default)]
+pub struct NamePool {
+    pages: Vec<NamePage>,
+    len: usize,
+}
+
+impl NamePool {
+    fn next_page(&mut self, small_first: bool) -> &mut Vec<u16> {
+        let index = self.len / NAME_PAGE;
+        if index == self.pages.len() {
+            let capacity = if index == 0 && small_first {
+                0
+            } else {
+                NAME_PAGE - self.len % NAME_PAGE + MAX_NAME_UNITS
+            };
+            self.pages.push(NamePage { start: self.len as u32, units: Vec::with_capacity(capacity) });
+        }
+        &mut self.pages[index].units
+    }
+
+    fn push(&mut self, name: &[u8]) {
+        let count = name.len() / 2;
+        let page = self.next_page(false);
+        page.push(count as u16);
+        page.extend(name.chunks_exact(2).map(|p| w(p, 0)));
+        self.len += count + 1;
+    }
+
+    /// Resolve a Child::name offset from the same Index.
+    pub fn name(&self, offset: u32) -> &[u16] {
+        let page = &self.pages[offset as usize / NAME_PAGE];
+        let local = (offset - page.start) as usize;
+        let len = page.units[local] as usize;
+        &page.units[local + 1..local + 1 + len]
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.pages.capacity() * std::mem::size_of::<NamePage>()
+            + self.pages.iter().map(|page| page.units.capacity() * 2).sum::<usize>()
+    }
+
+    fn into_flat(self) -> Vec<u16> {
+        let mut out = Vec::with_capacity(self.len);
+        for page in self.pages {
+            out.extend_from_slice(&page.units);
+        }
+        out
+    }
+}
+
+/// Names returned by directory enumeration already appear in tree order.
+/// Their lengths come from consecutive offsets, so there is no per-file
+/// length field. The MFT format instead needs a prefix for random lookups.
+#[derive(Default)]
+pub struct SequentialNames(NamePool);
+
+impl SequentialNames {
+    pub fn append(&mut self, name: &[u16]) -> Option<u32> {
+        let start = self.0.len;
+        let end = start.checked_add(name.len())?;
+        if name.len() > NAME_PAGE || end > u32::MAX as usize {
+            return None;
+        }
+        if !name.is_empty() {
+            self.0.next_page(true).extend_from_slice(name);
+            self.0.len = end;
+        }
+        Some(start as u32)
+    }
+
+    /// Use the next row's offset or None for the final row.
+    pub fn name(&self, start: u32, next: Option<u32>) -> &[u16] {
+        let end = next.map_or(self.0.len, |n| n as usize);
+        if start as usize == end {
+            return &[];
+        }
+        let page = &self.0.pages[start as usize / NAME_PAGE];
+        let base = page.start as usize;
+        &page.units[start as usize - base..end - base]
+    }
+
+    pub fn compact(&mut self) {
+        if let Some(first) = self.0.pages.first_mut() {
+            first.units.shrink_to_fit();
+        }
+        if self.0.pages.len() > 1 {
+            self.0.pages.last_mut().unwrap().units.shrink_to_fit();
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.0.heap_bytes()
+    }
+}
+
 // Group by full parent reference, including the sequence number. A reused
 // record number cannot adopt a deleted directory's children.
 #[derive(Default)]
 pub struct Index {
     heads: HashMap<u64, u32>,
-    rows: Vec<Row>,
-    names: Vec<u16>,
+    rows: InventoryRows<Row, PAGE_ROWS>,
+    names: NamePool,
     pub files: u64,
     pub dirs: u64,
     pub bytes: u64,
@@ -533,8 +640,82 @@ struct Row {
     disk: u64,
     next: u32,
     name: u32,
-    flags: u32,
 }
+
+// Grow the record table without reallocating all previously read rows.
+// The wire format accepts only nonnegative i64 sizes. Each record also uses
+// at least two UTF-16 units (length + nonempty name) in a u32-sized pool,
+// so the largest possible row index is 2^31-2. Keep that last 31-bit value
+// as the end marker and use the three spare bits for the validated flags.
+const PAGE_ROWS: usize = 256 * 1024;
+const NO_NEXT: u32 = i32::MAX as u32;
+const FLAG: u64 = 1 << 63;
+
+/// Append-only inventory with stable logical indexes. Large scans allocate
+/// one page at a time instead of copying all earlier rows during growth.
+/// Used by both native NTFS ingestion and the desktop analysis tree.
+pub struct InventoryRows<T, const ROWS: usize> {
+    pages: Vec<Vec<T>>,
+    len: usize,
+}
+
+impl<T, const ROWS: usize> Default for InventoryRows<T, ROWS> {
+    fn default() -> Self {
+        const { assert!(ROWS > 0); }
+        Self { pages: Vec::new(), len: 0 }
+    }
+}
+impl<T, const ROWS: usize> InventoryRows<T, ROWS> {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn push(&mut self, row: T) {
+        let page = self.len / ROWS;
+        if page == self.pages.len() {
+            // Scale the first allocation to small directories.
+            self.pages.push(Vec::with_capacity(if page == 0 { 4 } else { ROWS }));
+        }
+        self.pages[page].push(row);
+        self.len += 1;
+    }
+    pub fn get(&self, i: usize) -> Option<&T> {
+        self.pages.get(i / ROWS)?.get(i % ROWS)
+    }
+    pub fn compact_tail(&mut self) {
+        if let Some(page) = self.pages.last_mut() {
+            page.shrink_to_fit();
+        }
+    }
+    pub fn heap_bytes(&self) -> usize {
+        self.pages.capacity() * std::mem::size_of::<Vec<T>>()
+            + self.pages.iter().map(|p| p.capacity() * std::mem::size_of::<T>()).sum::<usize>()
+    }
+}
+impl<T, const ROWS: usize> std::ops::Index<usize> for InventoryRows<T, ROWS> {
+    type Output = T;
+    fn index(&self, i: usize) -> &T {
+        &self.pages[i / ROWS][i % ROWS]
+    }
+}
+impl<T, const ROWS: usize> std::ops::IndexMut<usize> for InventoryRows<T, ROWS> {
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        &mut self.pages[i / ROWS][i % ROWS]
+    }
+}
+
+impl Row {
+    fn with_flags(mut self, flags: u32) -> Self {
+        debug_assert!(self.size < FLAG && self.disk < FLAG && self.next <= NO_NEXT);
+        self.size |= u64::from(flags & DIRECTORY != 0) << 63;
+        self.disk |= u64::from(flags & REPARSE != 0) << 63;
+        self.next |= u32::from(flags & SHARED != 0) << 31;
+        self
+    }
+}
+
 pub struct Child {
     pub id: u64,
     pub size: u64,
@@ -546,7 +727,7 @@ pub struct Child {
 impl Index {
     pub fn push(&mut self, mut page: &[u8]) -> io::Result<()> {
         while !page.is_empty() {
-            require(page.len() >= 38 && self.rows.len() < u32::MAX as usize)?;
+            require(page.len() >= 38 && self.rows.len() < NO_NEXT as usize)?;
             let len = w(page, 36) as usize;
             let name = page.get(38..38 + len).ok_or_else(bad)?;
             check_name(name)?;
@@ -559,24 +740,24 @@ impl Index {
                 id & MASK >= 16
                     && id != parent
                     && flags & !(DIRECTORY | REPARSE | SHARED) == 0
-                    && self.names.len() + 1 + len / 2 <= u32::MAX as usize
+                    && self.names.len + 1 + len / 2 <= u32::MAX as usize
                     && size <= i64::MAX as u64
                     && disk <= i64::MAX as u64,
             )?;
             let next = self
                 .heads
                 .insert(parent, self.rows.len() as u32)
-                .unwrap_or(u32::MAX);
-            self.rows.push(Row {
-                id,
-                size,
-                disk,
-                next,
-                name: self.names.len() as u32,
-                flags,
-            });
-            self.names.push((len / 2) as u16);
-            self.names.extend(name.chunks_exact(2).map(|p| w(p, 0)));
+                .unwrap_or(NO_NEXT);
+            self.rows.push(
+                Row {
+                    id,
+                    size,
+                    disk,
+                    next,
+                    name: self.names.len as u32,
+                }.with_flags(flags),
+            );
+            self.names.push(name);
             if flags & REPARSE == 0 {
                 if flags & DIRECTORY != 0 {
                     self.dirs += 1
@@ -598,22 +779,27 @@ impl Index {
         self.rows.len()
     }
     // Keep the original UTF-16 pool when reordering rows for the tree.
-    pub fn into_names(self) -> Vec<u16> {
+    pub fn into_name_pool(self) -> NamePool {
         self.names
     }
+    /// Preserve the flat representation for callers that need it.
+    pub fn into_names(self) -> Vec<u16> {
+        self.into_name_pool().into_flat()
+    }
     pub fn children(&mut self, parent: u64) -> impl Iterator<Item = Child> + '_ {
-        let mut i = self.heads.remove(&parent).unwrap_or(u32::MAX);
+        let mut i = self.heads.remove(&parent).unwrap_or(NO_NEXT);
         let rows = &self.rows;
         std::iter::from_fn(move || {
             let r = rows.get(i as usize)?;
-            i = r.next;
+            i = r.next & NO_NEXT;
             Some(Child {
                 id: r.id,
-                size: r.size,
-                disk: r.disk,
+                size: r.size & !FLAG,
+                disk: r.disk & !FLAG,
                 name: r.name,
-                attrs: r.flags & (DIRECTORY | REPARSE),
-                shared: r.flags & SHARED != 0,
+                attrs: (u32::from(r.size & FLAG != 0) * DIRECTORY)
+                    | (u32::from(r.disk & FLAG != 0) * REPARSE),
+                shared: r.next & !NO_NEXT != 0,
             })
         })
     }
@@ -622,6 +808,46 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_names_retain_contiguous_offsets_across_exact_and_split_boundaries() {
+        let mut pool = SequentialNames::default();
+        assert!(pool.name(0, None).is_empty());
+        let mut cases = Vec::new();
+        for (len, unit) in [(NAME_PAGE-1, 88), (3, 0xdaba), (NAME_PAGE-2, 0x6d4b),
+                            (2, 0x65e5), (255, 0x0080), (0, 0), (1, 89)] {
+            let data = vec![unit; len];
+            let offset = pool.append(&data).unwrap();
+            cases.push((offset, data));
+        }
+        assert_eq!(cases[3].0, (2 * NAME_PAGE) as u32);
+        assert_eq!(pool.append(&vec![0; NAME_PAGE + 1]), None);
+        let old = pool.heap_bytes();
+        pool.compact();
+        assert!(pool.heap_bytes() <= old);
+        for (i, (start, name)) in cases.iter().enumerate() {
+            assert_eq!(pool.name(*start, cases.get(i+1).map(|v| v.0)), name.as_slice());
+        }
+    }
+
+    #[test]
+    fn inventory_rows_keep_indices_and_account_for_partial_pages() {
+        let mut rows = InventoryRows::<u64, 32>::default();
+        assert!(rows.is_empty());
+        assert_eq!(rows.heap_bytes(), 0);
+        for n in 0..98 { rows.push(n); }
+        assert_eq!(rows.len(), 98);
+        rows[32] = 999;
+        rows.compact_tail();
+        for n in 0..98 {
+            assert_eq!(rows.get(n).copied(), Some(if n == 32 { 999 } else { n as u64 }));
+        }
+        assert_eq!(rows.get(98), None);
+        assert!(rows.heap_bytes() >= 98 * 8);
+        rows.push(98);
+        assert_eq!(rows[98], 98);
+    }
+
     fn put16(b: &mut [u8], i: usize, n: u16) {
         b[i..i + 2].copy_from_slice(&n.to_le_bytes())
     }
@@ -698,6 +924,85 @@ mod tests {
         assert!(record(&b, 88, &mut parts, &mut page).is_err());
         assert!(page.is_empty());
     }
+    #[test]
+    fn inventory_retains_ids_flags_and_names_across_pages_and_reallocation() {
+        assert_eq!(size_of::<Row>(), 32);
+        let mut index = Index::default();
+        let mut page = Vec::new();
+        let flags = [
+            0, DIRECTORY, REPARSE, SHARED, DIRECTORY | REPARSE,
+            REPARSE | SHARED, DIRECTORY | SHARED, DIRECTORY | REPARSE | SHARED,
+        ];
+        let count = PAGE_ROWS + 17;
+        for i in 0..count {
+            let id = (7 << 48) + 16 + i as u64;
+            let parent = if i % 2 == 0 { 5 } else { (6 << 48) | 5 };
+            encode(&mut page, id, parent, flags[i % flags.len()], (i as u64, 3), b"X\0");
+            if i % 997 == 0 {
+                index.push(&page).unwrap();
+                page.clear();
+            }
+        }
+        index.push(&page).unwrap();
+        assert_eq!(index.count(), count);
+        for (parity, parent) in [(1, (6 << 48) | 5), (0, 5)] {
+            let mut children = index.children(parent);
+            for i in (parity..count).step_by(2).rev() {
+                let c = children.next().unwrap();
+                assert_eq!(c.id, (7 << 48) + 16 + i as u64);
+                assert_eq!((c.size, c.disk, c.name), (i as u64, 3, i as u32 * 2));
+                let bits = flags[i % flags.len()];
+                assert_eq!(c.attrs, bits & (DIRECTORY | REPARSE));
+                assert_eq!(c.shared, bits & SHARED != 0);
+            }
+            assert!(children.next().is_none());
+            drop(children);
+            assert!(index.children(parent).next().is_none());
+        }
+        assert!(index.into_names().chunks_exact(2).all(|pair| pair == [1, 88]));
+    }
+
+    #[test]
+    fn split_pages_keep_utf16_names_and_all_bits_of_valid_record_fields() {
+        let mut index = Index::default();
+        let mut wire = Vec::new();
+        let max = i64::MAX as u64;
+        let mut names = Vec::new();
+        let mut offsets = Vec::new();
+        let mut units = 0u32;
+        for i in 0..2400 {
+            let mut name: Vec<_> = format!("目录 · 資料 🔍 {i}").encode_utf16().collect();
+            name.resize(if i % 2 == 0 { 255 } else { 108 }, 0x6a94);
+            if i % 97 == 0 {
+                *name.last_mut().unwrap() = 0xd800;
+            }
+            let flags = if i % 2 == 0 { DIRECTORY | SHARED } else { REPARSE };
+            let bytes: Vec<_> = name.iter().flat_map(|u| u.to_le_bytes()).collect();
+            encode(&mut wire, u64::MAX - i as u64, 5, flags, (max - i as u64, max), &bytes);
+            offsets.push(units);
+            units += 1 + name.len() as u32;
+            names.push(name);
+            if wire.len() >= 200_000 {
+                index.push(&wire).unwrap();
+                wire.clear();
+            }
+        }
+        index.push(&wire).unwrap();
+        let children: Vec<_> = index.children(5).collect();
+        let pool = index.into_name_pool();
+        assert!(pool.pages.len() >= 3);
+        assert!(pool.pages[1].start as usize > NAME_PAGE);
+        assert!(pool.heap_bytes() >= units as usize * 2);
+        assert_eq!(children.len(), names.len());
+        for (i, child) in children.iter().rev().enumerate() {
+            assert_eq!((child.id, child.name), (u64::MAX - i as u64, offsets[i]));
+            assert_eq!((child.size, child.disk), (max - i as u64, max));
+            assert_eq!(child.shared, i % 2 == 0);
+            assert_eq!(child.attrs, if i % 2 == 0 { DIRECTORY } else { REPARSE });
+            assert_eq!(pool.name(child.name), names[i].as_slice());
+        }
+    }
+
     #[test]
     fn missing_default_stream_does_not_count_alternate_data() {
         let mut b = sample();

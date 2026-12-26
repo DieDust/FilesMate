@@ -1,17 +1,18 @@
 //! Queries use only the inventory. Sorting and grouping never walk the disk again.
 use super::scan::Tree;
+use super::file_names::{by_extension, ext, name_contains};
 use fm_contracts::Cancel;
 use std::{cmp::Reverse, collections::HashMap};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
+pub enum Mode {
     Folders,
     Types,
     Largest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Scope {
+pub struct Scope {
     pub dir: u32,
     pub mode: Mode,
     pub extension: Option<String>,
@@ -19,6 +20,14 @@ pub(super) struct Scope {
     pub filter: String,
 }
 impl Scope {
+    // A folder filter walks descendants, so two matches can have the same
+    // name. Give them the same parent-path line as a large-file query.
+    pub fn path_rows(&self) -> bool {
+        self.mode != Mode::Folders || !self.filter.trim().is_empty()
+    }
+    pub fn is_subset(&self) -> bool {
+        self.extension.is_some() || !self.filter.trim().is_empty()
+    }
     pub fn root(disk: bool) -> Self {
         Self {
             dir: 0,
@@ -35,11 +44,7 @@ impl Scope {
         self.dir = if self.dir == 0 || dir.volume != tree.root.id.volume || dir.object == 0 {
             0
         } else {
-            tree.nodes
-                .iter()
-                .position(|node| node.folder() && node.object == dir.object)
-                .map(|i| i as u32)
-                .unwrap_or(0)
+            tree.directory_node(dir.object).unwrap_or(0)
         };
         self
     }
@@ -57,7 +62,7 @@ impl Scope {
             });
         }
         (self.dir != 0).then(|| Self {
-            dir: tree.get(self.dir).parent,
+            dir: tree.parent(self.dir),
             ..self.clone()
         })
     }
@@ -70,30 +75,107 @@ struct Group {
     count: u32,
 }
 #[derive(Default)]
-pub(super) struct Rows {
+pub struct Rows {
     ids: Vec<u32>,
     groups: Vec<Group>,
     pub total: u64,
+    /// The other size metric for precisely the same files, when available.
+    pub alternate_total: Option<u64>,
     pub count: u64,
     pub tiles: Vec<Tile>,
     pub legend: Vec<String>,
+    pub overview: Vec<TypeSlice>,
 }
+
+/// A summary is a navigation target, never a file index. In particular the
+/// last slice ("other") opens the complete type list, not a file action.
+pub struct TypeSlice {
+    pub kind: Option<String>,
+    pub bytes: u64,
+    pub files: u32,
+}
+
+impl TypeSlice {
+    pub fn label(&self) -> &str {
+        match self.kind.as_deref() {
+            Some("") => fm_settings::localization::tr("无扩展名"),
+            Some(value) => value,
+            None => fm_settings::localization::tr("其他项目"),
+        }
+    }
+}
+
+fn ranked_groups(map: HashMap<String, (u64, u32)>) -> Vec<Group> {
+    let mut groups: Vec<_> = map
+        .into_iter()
+        .map(|(ext, (bytes, count))| Group { ext, bytes, count })
+        .collect();
+    groups.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.ext.cmp(&b.ext)));
+    groups
+}
+
+fn overview_slices(groups: Vec<Group>, total: u64) -> Vec<TypeSlice> {
+    let mut parts = Vec::new();
+    let mut rest = TypeSlice { kind: None, bytes: 0, files: 0 };
+    for g in groups {
+        // A sliver too small for a label isn't a useful drill-down target.
+        if parts.len() < 9 && (parts.is_empty() || g.bytes >= total.div_ceil(60)) {
+            parts.push(TypeSlice { kind: Some(g.ext), bytes: g.bytes, files: g.count });
+        } else {
+            rest.bytes = rest.bytes.saturating_add(g.bytes);
+            rest.files += g.count;
+        }
+    }
+    if rest.bytes > 0 {
+        parts.push(rest);
+    }
+    parts
+}
+
+fn dense_overview(tree: &Tree, ids: &[u32], total: u64, disk: bool, cancel: &Cancel) -> Vec<TypeSlice> {
+    // Keep the regular treemap whenever there is a substantial individual
+    // file or any visible directory. Never walk into an unrelated subtree.
+    if ids.len() < 512 || total == 0 || tree.get(ids[0]).bytes(disk) > total.div_ceil(256) {
+        return Vec::new();
+    }
+    let mut map = HashMap::new();
+    for (j, &id) in ids.iter().enumerate() {
+        if j % 512 == 0 && cancel.is_cancelled() {
+            return Vec::new();
+        }
+        let node = tree.get(id);
+        if node.folder() {
+            return Vec::new();
+        }
+        // Bound auxiliary storage even for generated, unique suffixes.
+        if map.len() > 4096 {
+            return Vec::new();
+        }
+        let mut scratch = [0; 32];
+        by_extension(&mut map, ext(tree.name(id), &mut scratch), |g: &mut (u64, u32)| {
+            g.0 = g.0.saturating_add(node.bytes(disk));
+            g.1 += 1;
+        });
+    }
+    overview_slices(ranked_groups(map), total)
+}
+
 #[derive(Clone, Copy)]
-pub(super) struct Rect {
+pub struct Rect {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
 }
 #[derive(Clone)]
-pub(super) struct Tile {
+pub struct Tile {
     pub item: Option<usize>,
     pub bytes: u64,
     pub node: Option<u32>,
     pub inside: Vec<Tile>,
 }
 
-pub(super) fn partition(weights: &[u64], aspect: f32) -> Vec<Rect> {
+pub fn partition(weights: &[u64], aspect: f32) -> Vec<Rect> {
     fn cut(data: &[u64], total: u64, r: Rect, aspect: f32, out: &mut Vec<Rect>) {
         if data.len() <= 1 {
             if total > 0 {
@@ -152,36 +234,7 @@ pub(super) fn partition(weights: &[u64], aspect: f32) -> Vec<Rect> {
     }
     out
 }
-// The common extension fits in a stack buffer. Keep the original Unicode
-// lowercasing (including contextual mappings) for non-ASCII or long suffixes.
-fn ext<'a>(name: &[u16], scratch: &'a mut [u8; 32]) -> std::borrow::Cow<'a, str> {
-    use std::borrow::Cow;
-    let Some(i) = name.iter().rposition(|&ch| ch == 46) else {
-        return Cow::Borrowed("");
-    };
-    if i == 0 || i + 1 == name.len() {
-        return Cow::Borrowed("");
-    }
-    let suffix = &name[i..];
-    if suffix.len() <= scratch.len() && suffix.iter().all(|&ch| ch < 128) {
-        for (out, &ch) in scratch.iter_mut().zip(suffix) {
-            *out = (ch as u8).to_ascii_lowercase();
-        }
-        return Cow::Borrowed(std::str::from_utf8(&scratch[..suffix.len()]).unwrap());
-    }
-    Cow::Owned(String::from_utf16_lossy(suffix).to_lowercase())
-}
-
-fn by_extension<T: Default>(
-    map: &mut HashMap<String, T>, key: std::borrow::Cow<'_, str>, update: impl FnOnce(&mut T),
-) {
-    if let Some(value) = map.get_mut(key.as_ref()) {
-        update(value);
-    } else {
-        update(map.entry(key.into_owned()).or_default());
-    }
-}
-pub(super) fn extension_color(extension: &str) -> usize {
+pub fn extension_color(extension: &str) -> usize {
     // Keep common high-volume formats apart. With a small palette, a raw
     // polynomial hash put .exe, .db and .pdf in the same bucket.
     match extension {
@@ -197,6 +250,12 @@ pub(super) fn extension_color(extension: &str) -> usize {
         ".msi" => 9,
         ".zst" => 10,
         ".psd" => 11,
+        ".csv" | ".xlsx" | ".xls" => 0,
+        ".txt" | ".doc" | ".docx" => 1,
+        ".md" => 2,
+        ".log" => 3,
+        ".json" => 4,
+        ".ini" => 5,
         _ => {
             let h = extension.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
             (h ^ (h >> 16)) as usize
@@ -204,11 +263,20 @@ pub(super) fn extension_color(extension: &str) -> usize {
     }
 }
 
-pub(super) fn file_color(name: &[u16]) -> usize {
+pub fn file_color(name: &[u16]) -> usize {
     extension_color(&ext(name, &mut [0; 32]))
 }
 
 impl Rows {
+    pub fn slice_for(&self, tree: &Tree, row: usize) -> Option<usize> {
+        let id = self.id(row)?;
+        let mut scratch = [0; 32];
+        let kind = ext(tree.name(id), &mut scratch);
+        self.overview.iter().position(|part| part.kind.as_deref().is_none_or(|k| k == kind))
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty() && self.groups.is_empty()
+    }
     pub fn len(&self) -> usize {
         self.groups.len().max(self.ids.len())
     }
@@ -254,12 +322,24 @@ impl Rows {
         let mut out = Self::default();
         let needle = scope.filter.trim().to_lowercase();
         let filtered = !needle.is_empty();
+        let mut folded = String::new();
+        let subset = scope.is_subset();
+        let (mut matched, mut logical, mut allocated) = (0u64, 0u64, 0u64);
+        // Count matches while the node is already hot. A sorted list can be
+        // in a very different order from the inventory on a large volume.
+        let mut include = |i| {
+            let node = tree.get(i);
+            matched += 1;
+            logical = logical.saturating_add(node.size);
+            allocated = allocated.saturating_add(node.disk);
+        };
         match scope.mode {
             Mode::Folders if !filtered => out.ids = tree.counts(scope.dir).children().collect(),
             Mode::Folders => {
                 // Instant zero-disk-I/O subtree filter (SpaceSniffer / WizTree style)
                 tree.walk_files(scope.dir, cancel, |i| {
-                    if tree.label(i).to_lowercase().contains(&needle) {
+                    if name_contains(tree.name(i), &needle, &mut folded) {
+                        include(i);
                         out.ids.push(i);
                     }
                 });
@@ -269,25 +349,29 @@ impl Rows {
                 tree.walk_files(scope.dir, cancel, |i| {
                     let mut scratch = [0; 32];
                     let e = ext(tree.name(i), &mut scratch);
-                    if filtered && !e.contains(&needle) && !tree.label(i).to_lowercase().contains(&needle) {
+                    if filtered && !e.contains(&needle) && !name_contains(tree.name(i), &needle, &mut folded) {
                         return;
+                    }
+                    if subset {
+                        include(i);
                     }
                     by_extension(&mut map, e, |g| {
                         g.0 = g.0.saturating_add(tree.get(i).bytes(scope.disk));
                         g.1 += 1;
                     });
                 });
-                out.groups = map
-                    .into_iter()
-                    .map(|(ext, (bytes, count))| Group { ext, bytes, count })
-                    .collect();
-                out.groups
-                    .sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.ext.cmp(&b.ext)));
+                if cancel.is_cancelled() {
+                    return Self::default();
+                }
+                out.groups = ranked_groups(map);
             }
             _ => tree.walk_files(scope.dir, cancel, |i| {
                 if scope.extension.as_ref().is_none_or(|e| ext(tree.name(i), &mut [0; 32]) == *e)
-                    && (!filtered || tree.label(i).to_lowercase().contains(&needle))
+                    && (!filtered || name_contains(tree.name(i), &needle, &mut folded))
                 {
+                    if subset {
+                        include(i);
+                    }
                     out.ids.push(i)
                 }
             }),
@@ -297,23 +381,28 @@ impl Rows {
         }
         out.ids
             .sort_unstable_by_key(|&i| (Reverse(tree.get(i).bytes(scope.disk)), i));
-        if scope.extension.is_some() || filtered {
-            if !out.groups.is_empty() {
-                out.count = out.groups.iter().map(|g| g.count as u64).sum();
-                out.total = out.groups.iter().map(|g| g.bytes).fold(0u64, u64::saturating_add);
-            } else {
-                out.count = out.ids.len() as u64;
-                out.total = out
-                    .ids
-                    .iter()
-                    .map(|&i| tree.get(i).bytes(scope.disk))
-                    .fold(0u64, u64::saturating_add);
-            }
-        } else {
-            out.count = tree.counts(scope.dir).files as u64;
-            out.total = tree.get(scope.dir).bytes(scope.disk)
+        if !subset {
+            let root = tree.get(scope.dir);
+            matched = tree.counts(scope.dir).files.into();
+            logical = root.size;
+            allocated = root.disk;
+        }
+        out.count = matched;
+        out.total = if scope.disk { allocated } else { logical };
+        if tree.physical {
+            out.alternate_total = Some(if scope.disk { logical } else { allocated });
         }
         if out.total == 0 || cancel.is_cancelled() {
+            return out;
+        }
+        out.overview = dense_overview(tree, &out.ids, out.total, scope.disk, cancel);
+        if !out.overview.is_empty() {
+            // All rows remain selectable in the list. The chart, meter and
+            // legend share the same exact aggregation instead of a sampled tail.
+            out.legend = out.overview.iter()
+                .filter_map(|part| part.kind.clone())
+                .filter(|k| k.chars().count() <= 10)
+                .collect();
             return out;
         }
         let mut remainder = out.total;
@@ -353,7 +442,7 @@ impl Rows {
 }
 
 // This only bounds the nested UI. Each drill-down gets a fresh viewport.
-pub(super) const MAX_DEPTH: u8 = 32;
+pub const MAX_DEPTH: u8 = 32;
 // Auto can fold directory chains into one heading. Bound the scan-query
 // cache separately so ordinary 32-level settings don't truncate those chains.
 const CACHE_DEPTH: u8 = 96;
@@ -373,7 +462,7 @@ impl Tile {
 
     // Join only consecutive single-folder levels. Never hide a sibling,
     // including an empty folder or a zero-length file.
-    pub(super) fn compact<'a>(&'a self, tree: &Tree, max_chars: usize) -> (&'a Self, Option<String>) {
+    pub fn compact<'a>(&'a self, tree: &Tree, max_chars: usize) -> (&'a Self, Option<String>) {
         let mut tile = self;
         let mut path = String::new();
         let mut chars = 0;
@@ -398,7 +487,7 @@ impl Tile {
 
     // Allocate no temporary tiles during resize. Fold the small tail into
     // one visible tile, preserving its total area and every row in the list.
-    pub(super) fn visible(tiles: &[Self], area: f32) -> (&[Self], Option<Self>) {
+    pub fn visible(tiles: &[Self], area: f32) -> (&[Self], Option<Self>) {
         let total = tiles.iter().map(|t| t.bytes).sum::<u64>();
         let limit = ((area / 144.) as usize).clamp(12, 1536);
         let min_bytes = (total as f64 * 95. / area.max(1.) as f64) as u64;
@@ -490,14 +579,18 @@ mod tests {
         assert_eq!(groups[""], 3);
     }
     #[test]
-    fn compact_cells_keep_names_before_secondary_text() {
-        use super::super::render::{fits_tile_name, tile_detail};
-        assert!(fits_tile_name(32., 24., 12.));
-        assert!(!fits_tile_name(14., 70., 12.));
-        assert!(!fits_tile_name(80., 14., 12.));
-        assert!(tile_detail(1024, 2048, 18., 12.).is_none());
-        assert!(tile_detail(1024, 2048, 240., 12.).unwrap().contains("50"));
+    fn type_summary_counts_the_tail_without_giving_it_a_file_target() {
+        let groups = ranked_groups((0..24).rev().map(|i| (format!(".{i:02}"), (100, 3))).collect());
+        let parts = overview_slices(groups, 2400);
+        assert_eq!(parts.len(), 10);
+        assert_eq!(parts.first().unwrap().kind.as_deref(), Some(".00"));
+        let tail = parts.last().unwrap();
+        assert!(tail.kind.is_none());
+        assert_eq!((tail.files, tail.bytes), (45, 1500));
+        assert_eq!(parts.iter().map(|p| p.bytes).sum::<u64>(), 2400);
+        assert_eq!(parts.iter().map(|p| p.files).sum::<u32>(), 72);
     }
+
     #[test]
     fn file_colors_match_type_rows_and_keep_common_extensions_apart() {
         let mut colors = std::collections::HashSet::new();

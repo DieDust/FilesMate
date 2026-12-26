@@ -6,14 +6,20 @@ const MAX_DEPTH:usize=64;
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct Frame{id:i64,parent:Option<i64>,after:i64}
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct RetireJob{root:i64,identity:(Vec<u8>,i64,i64),frames:Vec<Frame>,complete:bool}
+struct RetireJob {
+    root: i64,
+    identity: (Vec<u8>, i64, i64),
+    frames: Vec<Frame>,
+    complete: bool,
+    charge: Option<(usize, usize)>,
+}
 #[derive(Debug)]struct Batch{steps:usize,deleted:usize,complete:bool}
 impl RetireJob {
- fn begin(c:&Catalog,root:RowId)->Result<Self>{
+ fn begin(c:&Catalog,root:RowId,charge:Option<(usize, usize)>)->Result<Self>{
   let (path,volume,object,parent)=c.db.query_row("SELECT path,volume,object,parent FROM node WHERE id=?",[root.0],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<i64>>(3)?))).map_err(err)?;
   if parent.is_some(){return Err("retirement requires a root".into());}
   if c.db.query_row("SELECT EXISTS(SELECT 1 FROM panel WHERE root=?)",[root.0],|r|r.get::<_,bool>(0)).map_err(err)? {return Err("root still owned".into());}
-  Ok(Self{root:root.0,identity:(path,volume,object),frames:vec![Frame{id:root.0,parent:None,after:0}],complete:false})
+  Ok(Self{root:root.0,identity:(path,volume,object),frames:vec![Frame{id:root.0,parent:None,after:0}],complete:false,charge})
  }
  fn batch(&mut self,c:&Catalog,steps:usize,cancelled:bool)->Result<Batch>{
   if cancelled{return Err("retirement cancelled".into());}
@@ -129,13 +135,28 @@ impl Catalog {
   let mut state=self.foreground_retirement.borrow_mut();
   if !state.enabled || state.halted {return Ok(false);}
   let rejected=|reason:&str|{if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("retirement_rejected",Path::new(""),serde_json::json!({"root":root.0,"reason":reason,"nodes":charge.map(|x|x.0),"bytes":charge.map(|x|x.1),"debt_cap":DEBT_BYTES,"node_cap":DEBT_NODES}));}false};
-  // Keep the existing one-job budget for ordinary cache eviction. Oversized
-  // trees stay in the disposable database, bounded by its existing page limit.
-  if state.jobs.len() >= MAX_QUEUED_ROOTS || (charge.is_some() && !state.jobs.is_empty()) {
+  if state.jobs.len() >= MAX_QUEUED_ROOTS {
       return Ok(rejected("queue_full"));
   }
-  if charge.is_some_and(|(nodes, bytes)| nodes > DEBT_NODES || bytes == 0 || bytes > DEBT_BYTES) {
-      return Ok(rejected("debt_limit"));
+  // Share the original node and byte limits across outstanding cache
+  // evictions. Keep each reservation until its final commit or handoff,
+  // even if a job has only one slice left. Oversized listings still count
+  // toward the root and database limits but were never charged to the LRU.
+  if let Some((nodes, bytes)) = charge {
+      if nodes == 0 || bytes == 0 || nodes > DEBT_NODES || bytes > DEBT_BYTES {
+          return Ok(rejected("debt_limit"));
+      }
+      let (mut remaining_nodes, mut remaining_bytes) = (DEBT_NODES - nodes, DEBT_BYTES - bytes);
+      for (held_nodes, held_bytes) in state.jobs.iter().filter_map(|job| job.charge) {
+          if nodes <= MAX_STEPS {
+              return Ok(rejected("single_slice"));
+          }
+          if held_nodes > remaining_nodes || held_bytes > remaining_bytes {
+              return Ok(rejected("debt_limit"));
+          }
+          remaining_nodes -= held_nodes;
+          remaining_bytes -= held_bytes;
+      }
   }
   let used=self.db.query_row("SELECT (page_count-freelist_count)*page_size FROM pragma_page_count,pragma_freelist_count,pragma_page_size",[],|r|r.get::<_,i64>(0)).map_err(err)?;
   if used>USED_DB_BYTES{return Ok(rejected("database_headroom"));}
@@ -148,7 +169,7 @@ impl Catalog {
     ) SELECT EXISTS(SELECT 1 FROM parents p JOIN node n ON n.parent=p.id WHERE p.depth=?2-1)",
     params![root.0,MAX_DEPTH as i64],|r|r.get(0)).map_err(err)?;
   if too_deep{return Ok(rejected("depth_limit"));}
-  let job=RetireJob::begin(self,root)?;
+  let job=RetireJob::begin(self,root,charge)?;
   let tx=self.db.unchecked_transaction().map_err(err)?;
   tx.execute("INSERT INTO navigation_retiring(root) VALUES(?)",[root.0]).map_err(err)?;
   for &other in evicted.iter().filter(|&&id|id!=root.0) {Self::evict_inactive(&tx,other)?;}

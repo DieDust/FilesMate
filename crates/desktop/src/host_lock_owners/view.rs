@@ -34,7 +34,11 @@ fn control_height(t: &ThemeSnapshot) -> f32 {
 }
 
 fn query_error_key(error: &str) -> &'static str {
-    if error.contains("timed out") || error.contains("deadline") {
+    if error == "Owner target changed" || error.contains("identity changed") {
+        "lock.owner.target_changed"
+    } else if error == "Owner access denied" {
+        "lock.owner.access_denied"
+    } else if error.contains("timed out") || error.contains("deadline") {
         "lock.owner.timeout"
     } else if error.contains("still ending") {
         "lock.owner.retry_later"
@@ -45,7 +49,7 @@ fn query_error_key(error: &str) -> &'static str {
     }
 }
 
-fn report_details(report: &native::Report) -> String {
+pub(super) fn report_details(report: &native::Report) -> String {
     let tr = fm_settings::localization::tr;
     let fmt = fm_settings::localization::format;
     let c = &report.coverage;
@@ -222,7 +226,11 @@ impl Browser {
         let show_pathbar = state.confirm_end.is_none() || available_height >= 225. * scale;
         let resource_count: usize = state.owners().iter().zip(&state.resources)
             .filter(|(owner, _)| state.expanded.contains(&owner.key())).map(|(_, paths)| paths.len()).sum();
-        let rows_height = if count == 0 { 68. * scale } else {
+        let rows_height = if count == 0 {
+            // The progress bar and longer status strings must fit below the badge.
+            36. * scale + line * (if compact { 3. } else { 2. }) + gap * 2.
+                + if state.busy { 28. } else { 10. }
+        } else {
             count as f32 * (process_row_height(&t) + 2.) + resource_count.min(32) as f32 * resource_row_height(&t)
                 + if resource_count > 0 { 7. } else { 0. }
         };
@@ -240,8 +248,20 @@ impl Browser {
             + toolbar_height + 4. + rows_height + footer_height;
         let height = preferred_height.min(available_height);
         let title = div().flex_shrink_0().w_full().flex().items_center().justify_between()
-            .child(div().min_w_0().truncate().text_size(px(t.font_size * 1.14)).font_weight(FontWeight::SEMIBOLD)
+            .child(div().min_w_0().flex_1().truncate().text_size(px(t.font_size * 1.14)).font_weight(FontWeight::SEMIBOLD)
                 .child(tr("谁在占用")))
+            .when(can_show_details && state.confirm_end.is_none(), |d| {
+                let copied = state.copied(71614);
+                d.child(self.lock_owner_button(71614, 71614,
+                    tr(if copied { "已复制" } else { "lock.owner.copy_report" }),
+                    Some(tr("lock.owner.copy_report_tip")),
+                    Some(if copied { Glyph::Check } else { Glyph::Copy }), compact, enabled, Tone::Ghost,
+                    move |host, cx| {
+                        if let Some(text) = host.lock_owners.as_ref().and_then(|s| s.report_text(generation)) {
+                            host.copy_owner_text(generation, 71614, text, cx);
+                        }
+                    }, cx))
+            })
             .child(self.lock_owner_button(71600, 71600, tr("关闭"), None, Some(Glyph::Close), true, true, Tone::Ghost,
                 |host, cx| {
                     if let Some(state) = &host.lock_owners {
@@ -269,8 +289,10 @@ impl Browser {
             .pr(px(2.)).rounded(px(radius.control)).bg(ui_style::surface(&t, t.canvas))
             .border_1().border_color(rgb(t.border))
             .child(path)
-            .child(self.lock_owner_button(71608, 71608, tr("复制路径"), None, Some(Glyph::Copy), true, !full.is_empty(), Tone::Ghost,
-                move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(full.clone())), cx))
+            .child(self.lock_owner_button(71608, 71608, tr("复制路径"), None,
+                Some(if state.copied(71608) { Glyph::Check } else { Glyph::CopyPath }),
+                true, !full.is_empty(), Tone::Ghost,
+                move |host, cx| host.copy_owner_text(generation, 71608, full.clone(), cx), cx))
             .child(if state.busy {
                 let cancel_node = cancel_identity::node(generation);
                 self.lock_owner_button(71602, cancel_node.unwrap_or(71602), tr("取消查询"), None, Some(Glyph::Stop), true,
