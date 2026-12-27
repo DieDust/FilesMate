@@ -5943,6 +5943,11 @@ impl Browser {
         );
         let presentation = ui_catalog::from_action_key(id).map(|command| {
             let mut presentation = ui_catalog::resolve(command, state);
+            if id == "toolbar-recycle" {
+                presentation.spec.label = chrome_ui::toolbar_plan::operation_label(
+                    id, presentation.spec.label, self.permanent_toolbar_delete(cx),
+                );
+            }
             if command == ui_catalog::CommandId::Rename
                 && self.tabs[self.active].view.as_ref().is_some_and(|view| view.selected > 1)
             {

@@ -54,13 +54,13 @@ fn compose(t: &ThemeSnapshot, p: &fm_settings::Preferences, scene: Scene, direct
         let navigation = chrome::navigation(vec![action("preview-back", Glyph::Back), action("preview-forward", Glyph::Forward), action("preview-up", Glyph::Up), action("preview-refresh", Glyph::Refresh)],
             path, action("preview-scope", Glyph::Folder), div().child(fm_settings::localization::tr("搜索此文件夹")).into_any_element(), Some(action("preview-search", Glyph::Search)), width, t).into_any_element();
         let bookmarks = chrome::bookmarks(vec![chrome::bookmark("preview-bookmark", fm_settings::localization::tr("文档"), t).into_any_element()], action("preview-bookmark-more", Glyph::More), t).into_any_element();
-        let (keys, plan, more, normalized) = super::toolbar_plan::measured_plan(p.toolbar.clone(), (width - chrome::sidebar_width(width, density)).max(0.), t, w, true, false, false);
+        let (keys, plan, more, normalized) = super::toolbar_plan::measured_plan(p.toolbar.clone(), (width - chrome::sidebar_width(width, density)).max(0.), t, w, true, false, false, p.operations.permanent_delete);
         let mut left = Vec::new(); let mut right = Vec::new();
 
         for key in plan.primary.iter().filter_map(|key| keys.iter().copied().find(|candidate| candidate == key)) {
             if let Some(command) = crate::ui_catalog::from_action_key(key) {
                 let spec = command.spec(); let item = normalized.item(key);
-                let label = item.accessible_text(if key=="toolbar-new-folder" {fm_settings::localization::tr("新建")}else{spec.label}).to_owned();
+                let label = item.accessible_text(if key=="toolbar-new-folder" {fm_settings::localization::tr("新建")}else{super::toolbar_plan::operation_label(key,spec.label,p.operations.permanent_delete)}).to_owned();
                 let button = chrome::action(key,label,match key {
                     "new-file-window"=>Icon::NewWindow,"split-workspace"=>Icon::SplitVertical,
                     "folder-size-menu"=>Icon::FolderSize,"collection"=>Icon::Collection,"preview-pane"=>Icon::RightPane,

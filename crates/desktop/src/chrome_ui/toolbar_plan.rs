@@ -76,7 +76,17 @@ fn fit_slots(items: &[LayoutItem], budget: SlotBudget, configured_more: bool) ->
     plan.overflow.sort_unstable();
     plan
 }
-pub fn measured_plan(mut toolbar:fm_settings::Toolbar,width:f32,t:&ThemeSnapshot,window:&Window,is_primary:bool,alphabet:bool,recycle:bool)->(Vec<&'static str>,Plan,bool,fm_settings::Toolbar) {
+/// Only the local toolbar routes Delete through the permanent-delete preference.
+/// Keep the label used by layout, tooltips and screen readers in sync.
+pub(crate) fn operation_label(key: &str, fallback: &'static str, permanent: bool) -> &'static str {
+    if key == "toolbar-recycle" && permanent {
+        fm_settings::localization::tr("operation.permanent_delete")
+    } else {
+        fallback
+    }
+}
+
+pub fn measured_plan(mut toolbar:fm_settings::Toolbar,width:f32,t:&ThemeSnapshot,window:&Window,is_primary:bool,alphabet:bool,recycle:bool,permanent:bool)->(Vec<&'static str>,Plan,bool,fm_settings::Toolbar) {
     let m=if is_primary {super::metrics(t)} else {ui_style::Metrics::new(t)};
     if is_primary {
         for key in fm_settings::toolbar_layout::ITEM_KEYS.into_iter().filter(|key| default_show_text(key)) {
@@ -119,7 +129,7 @@ pub fn measured_plan(mut toolbar:fm_settings::Toolbar,width:f32,t:&ThemeSnapshot
             } else { 0. };
         }
         let item=toolbar_item(&toolbar,key,is_primary);let spec=ui_catalog::from_action_key(key).expect("catalog toolbar key").spec();
-        let label=item.display_text(toolbar_label(key, spec.label, t, is_primary));
+        let label=item.display_text(toolbar_label(key, operation_label(key, spec.label, permanent), t, is_primary));
         let text=item.text_visible().then(||label_width(label,t,window,if is_primary {super::ChromeRoles::TOOLBAR_LABEL}else{t.font_size}));
         let chevron=(is_primary&&(key=="split-workspace" || (item.text_visible()&&matches!(key,"toolbar-new-folder"|"sort-menu"|"view-menu"|"filter-menu")))).then_some(super::ChromeRoles::CHEVRON);
         let new=is_primary&&key=="toolbar-new-folder";
@@ -161,6 +171,16 @@ pub(crate) fn toolbar_label<'a>(key: &str, default: &'a str, theme: &ThemeSnapsh
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn permission_retry_toolbar_distinguishes_permanent_deletion_from_recycling() {
+        let recycle = fm_settings::localization::tr("移到回收站");
+        let permanent = fm_settings::localization::tr("operation.permanent_delete");
+        assert_ne!(permanent, recycle);
+        assert_eq!(super::operation_label("toolbar-recycle", recycle, true), permanent);
+        assert_eq!(super::operation_label("toolbar-recycle", recycle, false), recycle);
+        assert_eq!(super::operation_label("toolbar-copy", "copy", true), "copy");
+    }
+
     use super::{action_width,fit_slots,row_width,LayoutItem,SlotBudget};
     fn item(width:f32,right:bool)->LayoutItem {LayoutItem {width,right,visible:true,menu_only:false}}
     fn budget(width:f32)->SlotBudget {SlotBudget {width,padding:6.,group_gap:6.,item_gap:2.,more_width:34.}}

@@ -15,6 +15,11 @@ fn toolbar_popup_anchor(key: &str, bounds: Bounds<Pixels>) -> Point<Pixels> {
 }
 
 impl Browser {
+    pub(super) fn permanent_toolbar_delete(&self, cx: &App) -> bool {
+        self.preferences.read(cx).prefs.operations.permanent_delete
+            && self.remote_drawer_active_capabilities(cx).is_none()
+    }
+
     /// Applied filters and an open popup are independent. In particular global
     /// results remain filtered after dismissing the popup or clearing the text.
     pub(crate) fn search_filter_applied(&self) -> bool {
@@ -230,7 +235,7 @@ impl Browser {
         let recycle = self.tabs[self.active].kind == TabKind::Recycle;
         let (keys, plan, more_visible, toolbar) = crate::chrome_ui::toolbar_plan::measured_plan(
             toolbar, width, &t, window, self.is_primary, self.alphabet_toolbar_visible(cx),
-            recycle);
+            recycle, self.permanent_toolbar_delete(cx));
         *self.functionality.toolbar.borrow_mut() = plan.clone();
         let mut left = Vec::new();
         let mut right = Vec::new();

@@ -125,7 +125,7 @@ impl Browser {
         let t=self.theme.read(cx).clone();let d=self.settings_design(cx);
         let spec=ui_catalog::from_action_key(key).unwrap().spec();
         let item=self.effective_toolbar_item(key,cx);
-        let default = chrome_ui::toolbar_plan::toolbar_label(key, spec.label, &t, false);
+        let default = chrome_ui::toolbar_plan::toolbar_label(key, chrome_ui::toolbar_plan::operation_label(key, spec.label, self.preferences.read(cx).prefs.operations.permanent_delete), &t, false);
         let label = item.accessible_text(default).to_owned();
         let visual_label=if item.label.as_deref()==Some(""){fm_settings::localization::tr("仅图标")}else{item.display_text(default)}.to_owned();
         if let Some((editing,input))=&self.functionality.label_edit {
@@ -241,7 +241,7 @@ impl Browser {
         let item = self.effective_toolbar_item(selected,cx);
         let shown = !self.toolbar_stored(selected,cx);
         let spec = ui_catalog::from_action_key(selected)?.spec();
-        let default = chrome_ui::toolbar_plan::toolbar_label(selected, spec.label, &t, false);
+        let default = chrome_ui::toolbar_plan::toolbar_label(selected, chrome_ui::toolbar_plan::operation_label(selected, spec.label, self.preferences.read(cx).prefs.operations.permanent_delete), &t, false);
         let name = item.accessible_text(default).to_owned();
         let visible = self.settings_toggle(56500, tr("显示工具"), shown, move |host, cx| {
             if shown { host.change_toolbar_item(selected, |item| item.visible = false, cx); }
@@ -401,12 +401,12 @@ impl Browser {
     }
 }
 
-fn toolbar_preview_face(key: &'static str, item: &Item, theme: &ThemeSnapshot) -> AnyElement {
+fn toolbar_preview_face(key: &'static str, item: &Item, theme: &ThemeSnapshot, permanent: bool) -> AnyElement {
     if key == crate::alphabet_rail::TOOLBAR_KEY {
         return crate::alphabet_rail::toolbar_face(item, theme, false, true).into_any_element();
     }
     let spec = ui_catalog::from_action_key(key).unwrap().spec();
-    let label = chrome_ui::toolbar_plan::toolbar_label(key, spec.label, theme, true);
+    let label = chrome_ui::toolbar_plan::toolbar_label(key, chrome_ui::toolbar_plan::operation_label(key, spec.label, permanent), theme, true);
     chrome_ui::toolbar_action_face(key, item.accessible_text(label).to_owned(),
         spec.icon.unwrap_or(ui_catalog::Glyph::More), item.icon_visible(), item.text_visible(),
         true, false, false, theme).into_any_element()
@@ -416,11 +416,12 @@ impl Browser {
     fn render_toolbar_live_preview(&self, toolbar: Toolbar, width: f32, window: &Window,
         cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.read(cx).clone();
-        let (keys, plan, more, toolbar) = chrome_ui::toolbar_plan::measured_plan(toolbar, width, &theme, window, self.is_primary, true, false);
+        let permanent = self.preferences.read(cx).prefs.operations.permanent_delete;
+        let (keys, plan, more, toolbar) = chrome_ui::toolbar_plan::measured_plan(toolbar, width, &theme, window, self.is_primary, true, false, permanent);
         let mut left = Vec::new();
         let mut right = Vec::new();
         for key in plan.primary.iter().filter_map(|key| keys.iter().copied().find(|candidate| candidate == key)) {
-            let face = toolbar_preview_face(key, &toolbar.item(key), &theme);
+            let face = toolbar_preview_face(key, &toolbar.item(key), &theme, permanent);
             if toolbar.group_for(key) == Some(1) { right.push(face); } else { left.push(face); }
         }
         div().id("live-toolbar-preview").w_full().min_w_0().flex_none().flex().flex_col().gap(px(6.))
@@ -429,7 +430,7 @@ impl Browser {
                 .rounded(px(ui_style::CornerRadii::new(&theme).surface))
                 .border_1().border_color(rgb(theme.border))
                 .child(chrome_ui::toolbar_with_overflow(left, right,
-                    more.then(|| toolbar_preview_face("menu", &toolbar.item("menu"), &theme)), &theme)))
+                    more.then(|| toolbar_preview_face("menu", &toolbar.item("menu"), &theme, permanent)), &theme)))
             .into_any_element()
     }
 }
