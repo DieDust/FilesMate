@@ -287,3 +287,6 @@ fn accepted_primary_reveals_an_available_row_even_when_ctrl_toggled_it_out_of_se
     assert_eq!(out.reveals, [49]);
     assert_eq!(out.focuses, [49]);
 }
+
+#[path = "quick_keyboard_gpui_tests.rs"]
+mod quick_keyboard_gpui_tests;
