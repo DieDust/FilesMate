@@ -839,8 +839,34 @@ fn two_real_volumes_both_directions_with_mixed_batch_and_undo() {
         assert_eq!(volume, request.captured.sources[0].id.volume);
         assert_ne!(volume, request.captured.sources[1].id.volume);
         assert!(f.c().exercise_cross_move.is_none());
+        // A shell restore can leave the expected bytes in place while
+        // changing access rights or the identity of a descendant.
+        let snapshot = |dir: &Path| {
+            [
+                "other.bin",
+                "nested",
+                "nested/folder",
+                "nested/folder/empty",
+                "nested/folder/data.txt",
+            ]
+            .map(|name| {
+                let item = platform::locate(&dir.join(name)).unwrap();
+                let meta = native::read(&item).unwrap();
+                (
+                    name,
+                    item.id,
+                    meta.created,
+                    meta.modified,
+                    meta.attributes,
+                    meta.access,
+                    meta.protected,
+                )
+            })
+        };
+        let originals = snapshot(&cross);
         let report = f.run(&request);
         complete(&report);
+        let copies = snapshot(&f.dst);
         assert!(
             f.c()
                 .history_snapshot()
@@ -861,8 +887,21 @@ fn two_real_volumes_both_directions_with_mixed_batch_and_undo() {
             assert_eq!(platform::locate(&original.path).unwrap(), *original);
         }
         assert_eq!(fs::read_dir(&f.dst).unwrap().count(), 0);
-        complete(&f.history(FileCommand::Redo));
+        assert_eq!(snapshot(&cross), originals, "Undo, reverse={reverse}");
+        let redo = f.history(FileCommand::Redo);
+        if f.dst.join("nested/folder/data.txt").is_file() {
+            for (actual, expected) in snapshot(&f.dst).into_iter().zip(copies) {
+                assert_eq!(actual, expected, "Redo, reverse={reverse}");
+            }
+        }
+        complete(&redo);
+        assert_eq!(snapshot(&f.dst), copies);
         complete(&f.history(FileCommand::Undo));
+        assert_eq!(
+            snapshot(&cross),
+            originals,
+            "Second Undo, reverse={reverse}"
+        );
         drop(f);
         assert_eq!(
             peer.canonicalize().unwrap().parent(),
