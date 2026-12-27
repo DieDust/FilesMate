@@ -299,7 +299,7 @@ struct MetadataProof {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     protected: Vec<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    legacy: Vec<(usize, u16)>,
+    legacy: Vec<(usize, u64)>,
 }
 
 fn metadata_digest(stamps: &[Stamp], cancel: &Cancel) -> io::Result<MetadataProof> {
@@ -325,10 +325,10 @@ fn project_metadata(
         sum.update(meta.attributes.to_le_bytes());
         rights.update(meta.access);
         let flag = meta.protected;
-        if meta.legacy_prefix != 0 {
-            legacy.push((index, meta.legacy_prefix));
+        if meta.legacy_explicit != 0 {
+            legacy.push((index, meta.legacy_explicit));
             rights.update([2]);
-            rights.update(meta.legacy_prefix.to_le_bytes());
+            rights.update(meta.legacy_explicit.to_le_bytes());
         }
         if flag {
             protected.resize(index / 8 + 1, 0);
@@ -366,7 +366,12 @@ impl Receipt {
 
     /// Only entered for the exact item just returned by the Shell. Neither
     /// preflight nor normal history validation is permitted to repair changes.
-    pub(super) fn verify_restored(&self, id: FileId, stamps: &[Stamp]) -> io::Result<()> {
+    pub(super) fn verify_restored(
+        &self,
+        tx: &Transaction,
+        id: FileId,
+        stamps: &[Stamp],
+    ) -> io::Result<()> {
         let expected = if id == self.source {
             &self.source_meta
         } else if id == self.destination {
@@ -377,6 +382,15 @@ impl Receipt {
         if stamps.first().is_none_or(|s| s.file.id != id) {
             return Err(error(HISTORY));
         }
+        let peer = if id == self.source {
+            self.destination
+        } else {
+            self.source
+        };
+        let counterpart = tx.inverse.iter().find_map(|action| match action {
+            Inverse::Remove { file, stamp } if file.id == peer => Some(stamp),
+            _ => None,
+        });
         let mut fixes = Vec::new();
         let mut legacy = expected.legacy.iter().copied().peekable();
         let projected = project_metadata(stamps, &Cancel::default(), |index, meta| {
@@ -384,20 +398,23 @@ impl Receipt {
                 .protected
                 .get(index / 8)
                 .is_some_and(|byte| byte & (1 << (index % 8)) != 0);
-            let mut projected = meta;
-            if let Some((_, count)) = legacy.next_if(|(i, _)| *i == index) {
-                if count != meta.legacy_prefix {
-                    projected = native::project_restore(
-                        &stamps[index].file,
-                        native::RestoreLayout::Legacy(count),
-                    )?;
+            let mode = if let Some((_, mask)) = legacy.next_if(|(i, _)| *i == index) {
+                if mask == meta.legacy_explicit {
+                    return Ok(meta);
                 }
+                let other = counterpart
+                    .and_then(|tree| tree.get(index))
+                    .filter(|s| s.relative.path == stamps[index].relative.path)
+                    .ok_or_else(|| error(HISTORY))?;
+                native::RestoreLayout::Legacy(mask, &other.file)
             } else if protected && !meta.protected {
-                projected =
-                    native::project_restore(&stamps[index].file, native::RestoreLayout::Protected)?;
-            }
+                native::RestoreLayout::Protected
+            } else {
+                return Ok(meta);
+            };
+            let projected = native::project_restore(&stamps[index].file, mode)?;
             if projected != meta {
-                fixes.push((index, meta, projected));
+                fixes.push((index, meta, projected, mode));
             }
             Ok(projected)
         })?;
@@ -411,9 +428,9 @@ impl Receipt {
         if fixes.is_empty() {
             return Ok(());
         }
-        for (index, meta, projected) in fixes {
+        for (index, meta, projected, mode) in fixes {
             let file = &stamps[index].file;
-            native::restore_layout(file, meta, projected)?;
+            native::restore_layout(file, meta, projected, mode)?;
         }
         self.verify(id, stamps, &Cancel::default())
     }

@@ -368,7 +368,7 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
                 meta.attributes,
                 meta.access,
                 meta.protected,
-                meta.legacy_prefix,
+                meta.legacy_explicit,
             )
         })
     };

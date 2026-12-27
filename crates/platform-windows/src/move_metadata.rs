@@ -1,5 +1,5 @@
-//! NTFS metadata used by verified cross-volume moves only. All writes are
-//! confined to newly created stage objects, never the source or its parent.
+//! NTFS metadata for verified cross-volume moves. Writes are limited to
+//! owned stage objects and proven identities just restored by the Shell.
 use super::{metadata_windows_error as win_error, source_snapshot, *};
 use sha2::{Digest, Sha256};
 use std::os::windows::io::FromRawHandle;
@@ -40,13 +40,15 @@ pub struct Metadata {
     pub access: [u8; 32],
     pub protected: bool,
     explicit: bool,
-    /// Prefix of explicit allow entries in an older non-auto-inheriting DACL.
-    pub legacy_prefix: u16,
+    /// One bit per explicit grant in an older non-auto-inheriting DACL.
+    pub legacy_explicit: u64,
 }
 
 struct Descriptor {
     ptr: PSECURITY_DESCRIPTOR,
     control: u16,
+    acl: *mut ACL,
+    principals: [u8; 32],
 }
 
 impl Drop for Descriptor {
@@ -79,37 +81,85 @@ fn open_with(file: &LocatedFile, extra: u32) -> io::Result<File> {
     Ok(handle)
 }
 
-// Some older NTFS trees have explicit grants but no auto-inheritance
-// marker. Shell restore can append inherited duplicates of these grants.
-// Project only the original explicit prefix on our private descriptor. Any
-// other change in access rights or order must fail the whole-tree proof.
-#[derive(Clone, Copy)]
-pub enum RestoreLayout {
-    Protected,
-    Legacy(u16),
+// Compare plain allow lists only. The Shell can split, merge, reorder or
+// duplicate grants during restore. Compare access to the object separately
+// from propagation, by exact SID and flags. This is an additional guard:
+// the unmodified ordered hash of the original must still match before use.
+fn grants(sd: &Descriptor) -> io::Result<std::collections::BTreeMap<(Vec<u8>, u8), u32>> {
+    let mut rights = std::collections::BTreeMap::new();
+    // SAFETY: GetSecurityInfo owns this validated ACL for the life of sd.
+    unsafe {
+        for index in 0..(*sd.acl).AceCount {
+            let mut raw = std::ptr::null_mut();
+            GetAce(sd.acl, index.into(), &mut raw).map_err(|_| permissions())?;
+            let head = raw.cast::<ACE_HEADER>().read();
+            if head.AceType != 0 || head.AceSize < 16 {
+                return Err(permissions());
+            }
+            let bytes = std::slice::from_raw_parts(raw.cast::<u8>(), head.AceSize as usize);
+            let mask = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let sid = &bytes[8..];
+            let flags = head.AceFlags & !(INHERITED_ACE.0 as u8);
+            const INHERIT_ONLY: u8 = 8;
+            if flags & !0x0f != 0 {
+                return Err(permissions());
+            }
+            if flags & INHERIT_ONLY == 0 {
+                *rights.entry((sid.to_vec(), 0)).or_insert(0) |= mask;
+            }
+            let propagation = flags & !INHERIT_ONLY;
+            if propagation != 0 {
+                *rights.entry((sid.to_vec(), propagation)).or_insert(0) |= mask;
+            }
+        }
+    }
+    Ok(rights)
 }
 
-fn project_grants(acl: *mut ACL, mode: RestoreLayout) -> io::Result<()> {
+#[derive(Clone, Copy)]
+pub enum RestoreLayout<'a> {
+    Protected,
+    Legacy(u64, &'a LocatedFile),
+}
+
+#[derive(Clone, Copy)]
+enum Projection {
+    Protected,
+    Legacy(u64),
+}
+
+fn project_grants(acl: *mut ACL, mode: Projection) -> io::Result<()> {
     let inherited = INHERITED_ACE.0 as u8;
     let mut grants = std::collections::HashSet::new();
-    // SAFETY: this is the private copy of a validated DACL. Never keep an
-    // ACE pointer across DeleteAce, which can shift the remaining entries.
+    // SAFETY: only mutate the private copy of a validated DACL. Never keep
+    // an ACE pointer across DeleteAce, which can shift remaining entries.
     unsafe {
-        if let RestoreLayout::Legacy(prefix) = mode
-            && (prefix == 0 || prefix > (*acl).AceCount)
+        let count = (*acl).AceCount;
+        if let Projection::Legacy(mask) = mode
+            && (count > 64 || mask == 0 || mask.checked_shr(count.into()).unwrap_or(0) != 0)
         {
             return Err(permissions());
         }
-        for i in 0..(*acl).AceCount {
+        for i in 0..count {
             let mut raw = std::ptr::null_mut();
             GetAce(acl, i.into(), &mut raw).map_err(|_| permissions())?;
             if (*raw.cast::<ACE_HEADER>()).AceType != 0 {
-                // Deny, conditional and object ACEs must remain untouched.
                 return match mode {
-                    RestoreLayout::Protected => Ok(()),
-                    RestoreLayout::Legacy(_) => Err(permissions()),
+                    Projection::Protected => Ok(()),
+                    Projection::Legacy(_) => Err(permissions()),
                 };
             }
+            if let Projection::Legacy(mask) = mode {
+                let flags = &mut (*raw.cast::<ACE_HEADER>()).AceFlags;
+                if mask & (1 << i) != 0 {
+                    *flags &= !inherited;
+                } else {
+                    *flags |= inherited;
+                }
+            }
+        }
+        if matches!(mode, Projection::Legacy(_)) {
+            return Ok(());
         }
         let mut index = 0u16;
         while index < (*acl).AceCount {
@@ -119,15 +169,8 @@ fn project_grants(acl: *mut ACL, mode: RestoreLayout) -> io::Result<()> {
             let mut bytes =
                 std::slice::from_raw_parts(raw.cast::<u8>(), head.AceSize as usize).to_vec();
             bytes[1] &= !inherited;
-            let explicit = match mode {
-                RestoreLayout::Protected => head.AceFlags & inherited == 0,
-                RestoreLayout::Legacy(prefix) => index < prefix,
-            };
-            if explicit {
-                (*raw.cast::<ACE_HEADER>()).AceFlags &= !inherited;
+            if head.AceFlags & inherited == 0 {
                 grants.insert(bytes);
-            } else if head.AceFlags & inherited == 0 {
-                return Err(permissions());
             } else if grants.contains(&bytes) {
                 DeleteAce(acl, index.into()).map_err(|_| permissions())?;
                 continue;
@@ -140,8 +183,8 @@ fn project_grants(acl: *mut ACL, mode: RestoreLayout) -> io::Result<()> {
 
 fn descriptor(
     handle: &File,
-    layout: Option<RestoreLayout>,
-) -> io::Result<(Descriptor, [u8; 32], bool, bool, u16)> {
+    layout: Option<Projection>,
+) -> io::Result<(Descriptor, [u8; 32], bool, bool, u64)> {
     let mut security = PSECURITY_DESCRIPTOR::default();
     let mut owner = PSID::default();
     let mut group = PSID::default();
@@ -164,6 +207,8 @@ fn descriptor(
         let mut owned = Descriptor {
             ptr: security,
             control: 0,
+            acl,
+            principals: [0; 32],
         };
         if acl.is_null() || !IsValidAcl(acl).as_bool() || (*acl).AceCount == 0 {
             return Err(permissions());
@@ -172,12 +217,12 @@ fn descriptor(
         GetSecurityDescriptorControl(security, &mut owned.control, &mut revision)
             .map_err(|_| permissions())?;
         if let Some(mode) = layout {
-            if owned.control & SE_DACL_PROTECTED.0 != 0 {
+            if (owned.control & SE_DACL_PROTECTED.0 != 0) != matches!(mode, Projection::Legacy(_)) {
                 return Err(permissions());
             }
             project_grants(acl, mode)?;
             match mode {
-                RestoreLayout::Protected => {
+                Projection::Protected => {
                     let mut bits = SE_DACL_PROTECTED;
                     if owned.control & SE_DACL_AUTO_INHERITED.0 != 0 {
                         bits |= SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
@@ -186,14 +231,14 @@ fn descriptor(
                         .map_err(|_| permissions())?;
                     owned.control |= SE_DACL_PROTECTED.0;
                 }
-                RestoreLayout::Legacy(_) => {
+                Projection::Legacy(_) => {
                     SetSecurityDescriptorControl(
                         owned.ptr,
-                        SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ,
+                        SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ,
                         SE_DACL_AUTO_INHERIT_REQ,
                     )
                     .map_err(|_| permissions())?;
-                    owned.control &= !SE_DACL_AUTO_INHERITED.0;
+                    owned.control &= !(SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED).0;
                 }
             }
         }
@@ -207,8 +252,9 @@ fn descriptor(
                 GetLengthSid(sid) as usize,
             ));
         }
+        owned.principals = hash.clone().finalize().into();
         let mut explicit = false;
-        let mut prefix = 0u16;
+        let mut mask = 0u64;
         let mut legacy_grants = owned.control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED).0 == 0;
         for i in 0..u32::from((*acl).AceCount) {
             let mut ace = std::ptr::null_mut();
@@ -216,11 +262,10 @@ fn descriptor(
             let head = &*ace.cast::<ACE_HEADER>();
             let bytes = std::slice::from_raw_parts(ace.cast::<u8>(), head.AceSize as usize);
             let inherited = INHERITED_ACE.0 as u8;
-            legacy_grants &= head.AceType == 0;
+            legacy_grants &= head.AceType == 0 && i < 64;
             if head.AceFlags & inherited == 0 {
                 explicit = true;
-                legacy_grants &= u32::from(prefix) == i;
-                prefix += 1;
+                mask |= 1u64.checked_shl(i).unwrap_or(0);
             }
             // Windows may turn inherited entries into explicit entries on a
             // protected root. Compare all rights, propagation flags and order.
@@ -233,7 +278,7 @@ fn descriptor(
             hash.finalize().into(),
             protected,
             explicit,
-            if legacy_grants { prefix } else { 0 },
+            if legacy_grants { mask } else { 0 },
         ))
     }
 }
@@ -242,10 +287,7 @@ fn inspect(handle: &File) -> io::Result<(Metadata, Descriptor)> {
     inspect_with(handle, None)
 }
 
-fn inspect_with(
-    handle: &File,
-    layout: Option<RestoreLayout>,
-) -> io::Result<(Metadata, Descriptor)> {
+fn inspect_with(handle: &File, layout: Option<Projection>) -> io::Result<(Metadata, Descriptor)> {
     let facts = source_snapshot::read(handle)?;
     if facts.attributes & !(BASIC | DIRECTORY | FILE_ATTRIBUTE_NORMAL.0) != 0 {
         return Err(io::Error::other(SPECIAL));
@@ -253,7 +295,7 @@ fn inspect_with(
     if facts.attributes & DIRECTORY == 0 && facts.links != 1 {
         return Err(io::Error::other(LINKS));
     }
-    let (security, access, protected, explicit, legacy_prefix) = descriptor(handle, layout)?;
+    let (security, access, protected, explicit, legacy_explicit) = descriptor(handle, layout)?;
     Ok((
         Metadata {
             created: facts.created_100ns,
@@ -262,7 +304,7 @@ fn inspect_with(
             access,
             protected,
             explicit,
-            legacy_prefix,
+            legacy_explicit,
         },
         security,
     ))
@@ -288,9 +330,30 @@ pub fn parent_access(path: &Path) -> io::Result<[u8; 32]> {
     Ok(descriptor(&handle, None)?.1)
 }
 
+fn projection(handle: &File, mode: RestoreLayout<'_>) -> io::Result<(Metadata, Descriptor)> {
+    let RestoreLayout::Legacy(mask, peer) = mode else {
+        return inspect_with(handle, Some(Projection::Protected));
+    };
+    // The other copy is still present. Take the original ordered grants
+    // from its protected DACL, never from the journal or the recycle bin.
+    let (mut actual, current) = inspect(handle)?;
+    let (template, sd) = inspect_with(&open(peer, false)?, Some(Projection::Legacy(mask)))?;
+    if actual.protected
+        || current.principals != sd.principals
+        || grants(&current)? != grants(&sd)?
+        || template.legacy_explicit != mask
+    {
+        return Err(permissions());
+    }
+    actual.access = template.access;
+    actual.explicit = template.explicit;
+    actual.legacy_explicit = mask;
+    Ok((actual, sd))
+}
+
 /// Preview just the Shell's reversible changes in a private descriptor.
-pub fn project_restore(file: &LocatedFile, mode: RestoreLayout) -> io::Result<Metadata> {
-    inspect_with(&open(file, false)?, Some(mode)).map(|(m, _)| m)
+pub fn project_restore(file: &LocatedFile, mode: RestoreLayout<'_>) -> io::Result<Metadata> {
+    projection(&open(file, false)?, mode).map(|(m, _)| m)
 }
 
 /// Apply the projection only if both reads match the verified tree proof.
@@ -298,17 +361,13 @@ pub fn restore_layout(
     file: &LocatedFile,
     verified: Metadata,
     expected: Metadata,
+    mode: RestoreLayout<'_>,
 ) -> io::Result<()> {
-    let mode = if expected.protected {
-        RestoreLayout::Protected
-    } else {
-        RestoreLayout::Legacy(expected.legacy_prefix)
-    };
     let handle = open_with(file, WRITE_DAC.0).map_err(|_| permissions())?;
     if inspect(&handle)?.0 != verified {
         return Err(io::Error::other(CHANGED));
     }
-    let (projected, sd) = inspect_with(&handle, Some(mode))?;
+    let (projected, sd) = projection(&handle, mode)?;
     if projected != expected {
         return Err(permissions());
     }

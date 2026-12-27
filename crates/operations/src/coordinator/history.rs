@@ -1084,7 +1084,7 @@ impl Coordinator {
                     // occupant's value. Never apply the recycle bin's ACL.
                     let verify = || -> io::Result<()> {
                         platform::move_metadata::restore_created(&restored, meta.created)?;
-                        proof.verify_restored(restored.id, &stamp)
+                        proof.verify_restored(tx, restored.id, &stamp)
                     };
                     if verify().is_err() {
                         // Keep the reciprocal action even on a post-restore mismatch.
