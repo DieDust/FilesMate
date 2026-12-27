@@ -104,6 +104,33 @@ pub(super) fn resolve_visual_selected(
         .map(|c| c.key.clone())
 }
 
+// The editor keeps real focus for text input. Its default highlight is an
+// Enter/arrow anchor, not an explicit selection for the Space preview.
+fn result_target(
+    key: &str,
+    focused: Option<usize>,
+    len: usize,
+    page_size: usize,
+    openable: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let focused = focused.filter(|&index| index < len);
+    let current = || focused.or_else(|| (0..len).find(|&index| openable(index)));
+    match key {
+        "enter" | "right" | "menu" | "f10" => current(),
+        "space" => focused,
+        "down" => {
+            let start = current()?;
+            (start + 1..len).find(|&index| openable(index)).or(Some(start))
+        }
+        "up" if focused.is_none() => (0..len).rfind(|&index| openable(index)),
+        "up" => {
+            let start = focused?;
+            (0..start).rfind(|&index| openable(index)).or(Some(start))
+        }
+        _ => crate::views::navigation::destination(key, focused, len, 1, page_size),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Interaction {
     pub rows: Vec<ResultRow>,
@@ -567,15 +594,14 @@ impl SearchPanel {
 
         if !editor && focused.is_none() { return; }
         let rows = &self.quick_interaction.rows;
-        let first = rows.iter().position(|row| row.open.is_some());
-        let current = focused.or(first);
+        let target = result_target(key, focused, rows.len(), self.quick_page_size, |i| rows[i].open.is_some());
         match key {
             "enter" => {
-                let Some(row) = current.and_then(|i| rows.get(i)).filter(|row| row.open.is_some()).cloned() else { return; };
+                let Some(row) = target.and_then(|i| rows.get(i)).filter(|row| row.open.is_some()).cloned() else { return; };
                 if !e.is_held { self.run_quick_item(&row.key, ItemAction::Open, w, cx); }
             }
             "space" => {
-                let Some(row) = focused.and_then(|i| rows.get(i)).filter(|row| row.open.is_some()).cloned() else {
+                let Some(row) = target.and_then(|i| rows.get(i)).filter(|row| row.open.is_some()).cloned() else {
                     return;
                 };
                 if !e.is_held && !self.close_quick_side(w, cx) {
@@ -584,7 +610,7 @@ impl SearchPanel {
             }
             "right" | "menu" | "f10" if !editing => {
                 if !e.is_held {
-                    if let Some(row) = current.and_then(|i| rows.get(i)).cloned() {
+                    if let Some(row) = target.and_then(|i| rows.get(i)).cloned() {
                         self.quick_side_for(&row.key, SideMode::Actions, w, cx);
                     }
                 }
@@ -596,12 +622,7 @@ impl SearchPanel {
                 }
             }
             "up" | "down" | "pageup" | "pagedown" | "home" | "end" if !editing || !matches!(key, "home" | "end") => {
-                let destination = match (editing, key) {
-                    (true, "down") => first,
-                    (true, "up") => rows.iter().rposition(|row| row.open.is_some()),
-                    _ => crate::views::navigation::destination(key, focused, rows.len(), 1, self.quick_page_size),
-                };
-                let Some(index) = destination else { return; };
+                let Some(index) = target else { return; };
                 let Some(row) = rows.get(index).cloned() else { return; };
                 if self.quick_interaction.side.as_ref().is_some_and(|side| side.mode == SideMode::Preview) {
                     self.quick_side_for(&row.key, SideMode::Preview, w, cx);
@@ -743,6 +764,54 @@ mod tests {
         for text in ["0", "10", "q", " "] { assert_eq!(shortcut(ctrl, text), None); }
         assert_eq!(shortcut(Modifiers { platform: true, ..Default::default() }, "2"), None);
         assert_eq!(shortcut(Modifiers { alt: true, ..ctrl }, "2"), None);
+    }
+
+    #[test]
+    fn launcher_first_down_advances_from_the_implicit_enter_target() {
+        let rows = [true, true, true];
+        let key = |key, focused| result_target(key, focused, rows.len(), 2, |i| rows[i]);
+        assert_eq!(key("enter", None), Some(0));
+        let second = key("down", None);
+        assert_eq!(second, Some(1));
+        assert_eq!(key("enter", second), Some(1));
+        assert_eq!(key("down", second), Some(2));
+        assert_eq!(key("down", Some(2)), Some(2));
+        assert_eq!(key("up", second), Some(0));
+        assert_eq!(key("up", None), Some(2));
+    }
+
+    #[test]
+    fn launcher_space_requires_an_explicit_row_even_with_a_default_highlight() {
+        let key = |key, focused| result_target(key, focused, 3, 2, |_| true);
+        assert_eq!(key("space", None), None);
+        assert_eq!(key("space", key("down", None)), Some(1));
+        // Editing again clears the explicit row, including after a query change.
+        assert_eq!(key("space", None), None);
+        assert_eq!(key("down", None), Some(1));
+        assert_eq!(key("space", Some(9)), None);
+    }
+
+    #[test]
+    fn launcher_arrows_follow_rendered_order_and_skip_unavailable_rows() {
+        let rows = [false, true, false, true, false];
+        let key = |key, focused| result_target(key, focused, rows.len(), 3, |i| rows[i]);
+        assert_eq!(key("enter", None), Some(1));
+        assert_eq!(key("down", None), Some(3));
+        assert_eq!(key("up", Some(3)), Some(1));
+        assert_eq!(key("down", Some(3)), Some(3));
+        assert_eq!(key("up", Some(1)), Some(1));
+        assert_eq!(key("down", Some(9)), Some(3));
+        assert_eq!(key("pagedown", Some(1)), Some(4));
+        assert_eq!(key("pageup", Some(3)), Some(0));
+    }
+
+    #[test]
+    fn launcher_empty_and_single_result_never_move_outside_the_list() {
+        for key in ["up", "down", "enter"] {
+            assert_eq!(result_target(key, None, 0, 3, |_| panic!("empty list")), None);
+            assert_eq!(result_target(key, None, 2, 3, |_| false), None);
+            assert_eq!(result_target(key, None, 1, 3, |_| true), Some(0));
+        }
     }
 
     #[test]
