@@ -318,13 +318,20 @@ fn protected_stage_preserves_inheritance_for_nested_files_and_directories() {
     let staged = platform::locate(&stage).unwrap();
     expected.prepare_stage(&staged, true).unwrap();
     assert!(expected.matches_access(native::read(&staged).unwrap(), true));
-    fs::create_dir_all(stage.join("nested/empty")).unwrap();
-    fs::write(stage.join("nested/data.bin"), b"data").unwrap();
+    // Use the same per-entry policy as a real move. On older volumes a
+    // child can already have explicit entries even in a newly created tree.
     for relative in ["nested", "nested/empty", "nested/data.bin"] {
-        let meta =
-            |dir: &Path| native::read(&platform::locate(&dir.join(relative)).unwrap()).unwrap();
-        let original = meta(&source);
-        let actual = meta(&stage);
+        let file = platform::locate(&source.join(relative)).unwrap();
+        let original = native::read(&file).unwrap();
+        let dest = stage.join(relative);
+        let output = original.create(&file, &dest, false).unwrap();
+        let copy = platform::locate(&dest).unwrap();
+        original.prepare_stage(&copy, false).unwrap();
+        if let Some(mut writer) = output {
+            writer.write_all(b"data").unwrap();
+        }
+        assert_eq!(native::read(&file).unwrap(), original);
+        let actual = native::read(&copy).unwrap();
         assert!(
             original.matches_access(actual, false),
             "{relative}: {original:?} vs {actual:?}"
