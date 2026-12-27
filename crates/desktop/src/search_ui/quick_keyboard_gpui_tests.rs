@@ -37,7 +37,7 @@ impl Render for LauncherKeys {
                     open: Some(Rc::new(move |_, _| {
                         assert!(opened.replace(Some(i)).is_none());
                     })),
-                    select: None,
+                    select: Some(Rc::new(|_, _| {})),
                     excerpt: None,
                     context: None,
                     narrow: None,
@@ -134,7 +134,7 @@ fn launcher_first_down_and_editor_space_in_real_quick_card() {
                     theme.clone(),
                     ops,
                     None,
-                    true,
+                    false, // The launcher owns an independent, global search panel.
                     None,
                     Some(directories),
                     Some(initial),
@@ -180,6 +180,8 @@ fn launcher_first_down_and_editor_space_in_real_quick_card() {
                             let highlighted: Vec<_> = (0..3)
                                 .filter(|i| p.quick_visual_selected(&format!("result-{i}")))
                                 .collect();
+                            assert_eq!(p.committed.as_ref(), Some(&p.snapshot(cx)));
+                            assert_eq!(p.quick_interaction.rows.len(), 3);
                             assert_eq!(highlighted, vec![index]);
                             assert_eq!(p.quick_list_active(w, cx), active);
                             assert_eq!(p.quick_side_open(cx), preview);
