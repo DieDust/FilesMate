@@ -83,28 +83,47 @@ fn open_with(file: &LocatedFile, extra: u32) -> io::Result<File> {
 // marker. Shell restore can append inherited duplicates of these grants.
 // Project only the original explicit prefix on our private descriptor. Any
 // other change in access rights or order must fail the whole-tree proof.
-fn legacy_dacl(acl: *mut ACL, prefix: u16) -> io::Result<()> {
+#[derive(Clone, Copy)]
+pub enum RestoreLayout {
+    Protected,
+    Legacy(u16),
+}
+
+fn project_grants(acl: *mut ACL, mode: RestoreLayout) -> io::Result<()> {
     let inherited = INHERITED_ACE.0 as u8;
     let mut grants = std::collections::HashSet::new();
-    // SAFETY: the caller verified this ACL. GetAce pointers are not kept
-    // across DeleteAce, which can shift entries inside the allocation.
+    // SAFETY: this is the private copy of a validated DACL. Never keep an
+    // ACE pointer across DeleteAce, which can shift the remaining entries.
     unsafe {
-        if prefix == 0 || prefix > (*acl).AceCount {
+        if let RestoreLayout::Legacy(prefix) = mode
+            && (prefix == 0 || prefix > (*acl).AceCount)
+        {
             return Err(permissions());
+        }
+        for i in 0..(*acl).AceCount {
+            let mut raw = std::ptr::null_mut();
+            GetAce(acl, i.into(), &mut raw).map_err(|_| permissions())?;
+            if (*raw.cast::<ACE_HEADER>()).AceType != 0 {
+                // Deny, conditional and object ACEs must remain untouched.
+                return match mode {
+                    RestoreLayout::Protected => Ok(()),
+                    RestoreLayout::Legacy(_) => Err(permissions()),
+                };
+            }
         }
         let mut index = 0u16;
         while index < (*acl).AceCount {
             let mut raw = std::ptr::null_mut();
             GetAce(acl, index.into(), &mut raw).map_err(|_| permissions())?;
-            let head = &*raw.cast::<ACE_HEADER>();
-            if head.AceType != 0 {
-                // ACCESS_ALLOWED_ACE_TYPE only
-                return Err(permissions());
-            }
+            let head = raw.cast::<ACE_HEADER>().read();
             let mut bytes =
                 std::slice::from_raw_parts(raw.cast::<u8>(), head.AceSize as usize).to_vec();
             bytes[1] &= !inherited;
-            if index < prefix {
+            let explicit = match mode {
+                RestoreLayout::Protected => head.AceFlags & inherited == 0,
+                RestoreLayout::Legacy(prefix) => index < prefix,
+            };
+            if explicit {
                 (*raw.cast::<ACE_HEADER>()).AceFlags &= !inherited;
                 grants.insert(bytes);
             } else if head.AceFlags & inherited == 0 {
@@ -121,7 +140,7 @@ fn legacy_dacl(acl: *mut ACL, prefix: u16) -> io::Result<()> {
 
 fn descriptor(
     handle: &File,
-    legacy: Option<u16>,
+    layout: Option<RestoreLayout>,
 ) -> io::Result<(Descriptor, [u8; 32], bool, bool, u16)> {
     let mut security = PSECURITY_DESCRIPTOR::default();
     let mut owner = PSID::default();
@@ -152,18 +171,31 @@ fn descriptor(
         let mut revision = 0;
         GetSecurityDescriptorControl(security, &mut owned.control, &mut revision)
             .map_err(|_| permissions())?;
-        if let Some(prefix) = legacy {
+        if let Some(mode) = layout {
             if owned.control & SE_DACL_PROTECTED.0 != 0 {
                 return Err(permissions());
             }
-            legacy_dacl(acl, prefix)?;
-            SetSecurityDescriptorControl(
-                owned.ptr,
-                SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ,
-                SE_DACL_AUTO_INHERIT_REQ,
-            )
-            .map_err(|_| permissions())?;
-            owned.control &= !SE_DACL_AUTO_INHERITED.0;
+            project_grants(acl, mode)?;
+            match mode {
+                RestoreLayout::Protected => {
+                    let mut bits = SE_DACL_PROTECTED;
+                    if owned.control & SE_DACL_AUTO_INHERITED.0 != 0 {
+                        bits |= SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+                    }
+                    SetSecurityDescriptorControl(owned.ptr, bits, bits)
+                        .map_err(|_| permissions())?;
+                    owned.control |= SE_DACL_PROTECTED.0;
+                }
+                RestoreLayout::Legacy(_) => {
+                    SetSecurityDescriptorControl(
+                        owned.ptr,
+                        SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ,
+                        SE_DACL_AUTO_INHERIT_REQ,
+                    )
+                    .map_err(|_| permissions())?;
+                    owned.control &= !SE_DACL_AUTO_INHERITED.0;
+                }
+            }
         }
         let mut hash = Sha256::new();
         for sid in [owner, group] {
@@ -210,7 +242,10 @@ fn inspect(handle: &File) -> io::Result<(Metadata, Descriptor)> {
     inspect_with(handle, None)
 }
 
-fn inspect_with(handle: &File, legacy: Option<u16>) -> io::Result<(Metadata, Descriptor)> {
+fn inspect_with(
+    handle: &File,
+    layout: Option<RestoreLayout>,
+) -> io::Result<(Metadata, Descriptor)> {
     let facts = source_snapshot::read(handle)?;
     if facts.attributes & !(BASIC | DIRECTORY | FILE_ATTRIBUTE_NORMAL.0) != 0 {
         return Err(io::Error::other(SPECIAL));
@@ -218,7 +253,7 @@ fn inspect_with(handle: &File, legacy: Option<u16>) -> io::Result<(Metadata, Des
     if facts.attributes & DIRECTORY == 0 && facts.links != 1 {
         return Err(io::Error::other(LINKS));
     }
-    let (security, access, protected, explicit, legacy_prefix) = descriptor(handle, legacy)?;
+    let (security, access, protected, explicit, legacy_prefix) = descriptor(handle, layout)?;
     Ok((
         Metadata {
             created: facts.created_100ns,
@@ -253,21 +288,27 @@ pub fn parent_access(path: &Path) -> io::Result<[u8; 32]> {
     Ok(descriptor(&handle, None)?.1)
 }
 
-/// Preview an exact legacy grant layout without writing to disk.
-pub fn project_legacy(file: &LocatedFile, prefix: u16) -> io::Result<Metadata> {
-    inspect_with(&open(file, false)?, Some(prefix)).map(|(m, _)| m)
+/// Preview just the Shell's reversible changes in a private descriptor.
+pub fn project_restore(file: &LocatedFile, mode: RestoreLayout) -> io::Result<Metadata> {
+    inspect_with(&open(file, false)?, Some(mode)).map(|(m, _)| m)
 }
 
-pub fn restore_legacy(
+/// Apply the projection only if both reads match the verified tree proof.
+pub fn restore_layout(
     file: &LocatedFile,
     verified: Metadata,
     expected: Metadata,
 ) -> io::Result<()> {
+    let mode = if expected.protected {
+        RestoreLayout::Protected
+    } else {
+        RestoreLayout::Legacy(expected.legacy_prefix)
+    };
     let handle = open_with(file, WRITE_DAC.0).map_err(|_| permissions())?;
     if inspect(&handle)?.0 != verified {
         return Err(io::Error::other(CHANGED));
     }
-    let (projected, sd) = inspect_with(&handle, Some(expected.legacy_prefix))?;
+    let (projected, sd) = inspect_with(&handle, Some(mode))?;
     if projected != expected {
         return Err(permissions());
     }
@@ -285,44 +326,7 @@ pub fn restore_legacy(
     Ok(())
 }
 
-/// Shell restoration can strip protection from a descendant. Reapply just
-/// that bit on the same object and its current DACL. The caller has already
-/// verified the full tree against the pre-recycle proof.
-pub fn restore_protection(file: &LocatedFile, verified: Metadata) -> io::Result<()> {
-    if verified.protected {
-        return Err(permissions());
-    }
-    let handle = open_with(file, WRITE_DAC.0).map_err(|_| permissions())?;
-    let (before, sd) = inspect(&handle)?;
-    if before != verified {
-        return Err(io::Error::other(CHANGED));
-    }
-    let mut bits = SE_DACL_PROTECTED;
-    if sd.control & SE_DACL_AUTO_INHERITED.0 != 0 {
-        bits |= SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
-    }
-    unsafe {
-        SetSecurityDescriptorControl(sd.ptr, bits, bits).map_err(|_| permissions())?;
-        SetKernelObjectSecurity(
-            HANDLE(handle.as_raw_handle()),
-            DACL_SECURITY_INFORMATION,
-            sd.ptr,
-        )
-        .map_err(|_| permissions())?;
-    }
-    if inspect(&handle)?.0
-        != (Metadata {
-            protected: true,
-            ..before
-        })
-    {
-        return Err(permissions());
-    }
-    Ok(())
-}
-
-/// A restored item keeps its own ACL, which may include explicit, inheritable
-/// entries. Only repair the creation time and let the history proof check it.
+/// Only repair the creation time here. Access checks use the complete history proof.
 pub fn restore_created(file: &LocatedFile, created: u64) -> io::Result<()> {
     let handle = open(file, true)?;
     if source_snapshot::read(&handle)?.created_100ns != created {

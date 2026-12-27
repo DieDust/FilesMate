@@ -387,10 +387,14 @@ impl Receipt {
             let mut projected = meta;
             if let Some((_, count)) = legacy.next_if(|(i, _)| *i == index) {
                 if count != meta.legacy_prefix {
-                    projected = native::project_legacy(&stamps[index].file, count)?;
+                    projected = native::project_restore(
+                        &stamps[index].file,
+                        native::RestoreLayout::Legacy(count),
+                    )?;
                 }
-            } else if protected {
-                projected.protected = true;
+            } else if protected && !meta.protected {
+                projected =
+                    native::project_restore(&stamps[index].file, native::RestoreLayout::Protected)?;
             }
             if projected != meta {
                 fixes.push((index, meta, projected));
@@ -409,11 +413,7 @@ impl Receipt {
         }
         for (index, meta, projected) in fixes {
             let file = &stamps[index].file;
-            if projected.protected {
-                native::restore_protection(file, meta)?;
-            } else {
-                native::restore_legacy(file, meta, projected)?;
-            }
+            native::restore_layout(file, meta, projected)?;
         }
         self.verify(id, stamps, &Cancel::default())
     }
