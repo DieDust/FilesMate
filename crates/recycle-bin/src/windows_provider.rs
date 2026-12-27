@@ -316,10 +316,32 @@ fn original_path(directory: Vec<u16>, name: Vec<u16>) -> Result<PathBuf, Failure
     }
     Ok(directory.join(OsString::from_wide(&name)))
 }
+// System.FileName is independent of the Explorer "hide extensions" setting.
+// A provider can also return its internal storage name. Only accept an
+// expanded name when the entire editing name matches its stem.
+fn original_name(item: &IShellItem2) -> Result<Vec<u16>, Failure> {
+    const FILE_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0x41cf5ae0_f75a_4806_bd87_59c7d9248eb9),
+        pid: 100,
+    };
+    let editing = shell_name(item, SIGDN_PARENTRELATIVEEDITING)?;
+    let matches = |full: &Vec<u16>| {
+        !editing.is_empty()
+            && full.starts_with(&editing)
+            && full.get(editing.len()) == Some(&(b'.' as u16))
+            && full.len() > editing.len() + 1
+            && !full[editing.len() + 1..].iter().any(|u| matches!(*u, 0 | 46 | 47 | 58 | 92))
+    };
+    if let Some(full) = unsafe { item.GetString(&FILE_NAME) }.ok().map(text).filter(matches) {
+        return Ok(full);
+    }
+    Ok(shell_name(item, SIGDN_PARENTRELATIVEPARSING)
+        .ok().filter(matches).unwrap_or(editing))
+}
 fn read_entry(item: &IShellItem2) -> (RecycleEntry, Option<LocatedFile>) {
     let mut errors = Vec::new();
     let name_units = property(
-        shell_name(item, SIGDN_PARENTRELATIVEEDITING),
+        original_name(item),
         &mut errors,
         "Original filename",
     );

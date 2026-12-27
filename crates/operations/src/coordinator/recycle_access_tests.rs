@@ -221,6 +221,10 @@ fn permission_retry_missing_receipt_reconciles_three_recycled_files_on_restart()
                 || entry.original_path.as_ref()==Some(&src.path)) {
                 matched+=1;
                 let src=&req.captured.sources[index];
+                if let Some(id) = entry.identity.as_ref().filter(|id|id.file_id==src.id) {
+                    eprintln!("fixture {index} leaf={:?} parse_ext={:?}",id.original_path.file_name(),
+                        std::path::Path::new(&String::from_utf16_lossy(&id.parsing_name)).extension());
+                }
                 eprintln!("fixture {index} identity={:?} name_ok={} parent_ok={} deleted={:?} metadata_errors={}",
                     entry.identity.as_ref().map(|id|id.file_id==src.id),
                     entry.original_path.as_ref().and_then(|p|p.file_name())==src.path.file_name(),
