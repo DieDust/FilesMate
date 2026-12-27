@@ -215,6 +215,7 @@ impl Browser {
         let enabled = state.ready(generation);
         let selected = state.selected().count();
         let eligible = state.owners().iter().filter(|owner| owner.can_end).count();
+        let recycle = state.recycle.is_some();
         let end_all = selected > 1 && selected == state.owners().len();
         let report = state.report.as_ref().filter(|_| state.error.is_empty());
         let count = state.owners().len();
@@ -240,17 +241,24 @@ impl Browser {
         } else if state.show_diagnostics && can_show_details || !state.action_note.is_empty() || state.busy && count > 0 {
             line * 2. + gap * 2.
         } else { 0. };
-        let toolbar_height = if !show_toolbar { 0. }
+        let toolbar_height = if recycle {
+            let buttons = if count > 0 && compact { 2. } else { 1. };
+            let message = if count > 0 { line * if compact { 4. } else { 2. } + gap } else { 0. };
+            message + (control + gap) * buttons
+        } else if !show_toolbar { 0. }
             else if width < 270. * scale { control * 2. + gap }
             else { control };
         let path_height = if show_pathbar { control + 4. } else { 0. };
         let preferred_height = padding * 2. + gap * 5. + control * 2. + path_height
             + toolbar_height + 4. + rows_height + footer_height;
         let height = preferred_height.min(available_height);
+        let caption = tr(if !recycle { "谁在占用" } else if count > 0 { "lock.recycle.title" } else { "未移到回收站" });
+        let heading = div().min_w_0().flex_1().truncate().text_size(px(t.font_size * 1.14))
+            .font_weight(FontWeight::SEMIBOLD).child(caption);
         let title = div().flex_shrink_0().w_full().flex().items_center().justify_between()
-            .child(div().min_w_0().flex_1().truncate().text_size(px(t.font_size * 1.14)).font_weight(FontWeight::SEMIBOLD)
-                .child(tr("谁在占用")))
-            .when(can_show_details && state.confirm_end.is_none(), |d| {
+            .child(semantic::element(heading, 71619, 1, Role::Label, caption,
+                None, None, self.accessibility_frame.as_ref().expect("frame before owner title")))
+            .when(can_show_details && state.confirm_end.is_none() && !(recycle && compact), |d| {
                 let copied = state.copied(71614);
                 d.child(self.lock_owner_button(71614, 71614,
                     tr(if copied { "已复制" } else { "lock.owner.copy_report" }),
@@ -319,7 +327,7 @@ impl Browser {
                     cx.notify();
                 }
             }, cx));
-        let commands = (show_toolbar && count > 0).then(|| div().w_full().min_w_0().flex_shrink_0().flex().flex_wrap().items_center().gap(px(gap))
+        let commands = (!recycle && show_toolbar && count > 0).then(|| div().w_full().min_w_0().flex_shrink_0().flex().flex_wrap().items_center().gap(px(gap))
             .child(self.lock_owner_button(71604, 71604, tr("lock.owner.release"), Some(tr("lock.owner.release_help")), Some(Glyph::Unlock), false,
                 enabled && selected != 0 && state.confirm_end.is_none(), Tone::Primary,
                 move |host, cx| host.run_lock_owner_action(generation, process::Action::Release, None, cx), cx))
@@ -382,7 +390,7 @@ impl Browser {
             .child(title).when(show_pathbar, |d| d.child(pathbar))
             .children(commands)
             .when(count > 0, |d| d.child(scope)).child(tree)
-            .when_some(details_button.filter(|_| count == 0), |d, button| {
+            .when_some(details_button.filter(|_| count == 0 && !recycle), |d, button| {
                 d.child(div().w_full().flex().justify_center().child(button))
             });
         if let Some(confirm) = &state.confirm_end {
@@ -394,10 +402,38 @@ impl Browser {
             let details = report.filter(|_| state.show_diagnostics && can_show_details).map(report_details);
             let footer = [status, details].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
             if !footer.is_empty() {
-                panel = panel.child(div().id("lock-owner-status").w_full().flex_none().min_w_0().max_h(px(line * 2. + 7.))
+                let status = div().id("lock-owner-status").w_full().flex_none().min_w_0().max_h(px(line * 2. + 7.))
                     .overflow_y_scroll().pt(px(4.)).px(px(4.)).border_t_1().border_color(rgb(t.border))
-                    .text_color(rgb(t.muted)).text_size(px(t.details_font_size)).child(footer));
+                    .text_color(rgb(t.muted)).text_size(px(t.details_font_size)).child(footer.clone());
+                panel = panel.child(semantic::element(status, 71620, 1, Role::Label, footer,
+                    None, None, self.accessibility_frame.as_ref().expect("frame before owner status")));
             }
+        }
+        if recycle {
+            let question = tr("lock.recycle.question");
+            let close = self.lock_owner_button(71617, 71617, tr("取消"), None, None, false, true, Tone::Ghost,
+                move |host, cx| {
+                    if host.lock_owners.as_ref().is_some_and(|s| s.generation == generation) {
+                        host.lock_owners = None;
+                        cx.notify();
+                    }
+                }, cx);
+            let retry = self.lock_owner_button(71616, 71616, tr("lock.recycle.retry"), None, None, false,
+                !state.busy && !state.acting && query_error_key(&state.error) != "lock.owner.target_changed",
+                if count == 0 { Tone::Primary } else { Tone::Secondary },
+                move |host, cx| host.retry_locked_recycle(generation, cx), cx);
+            let release = (count > 0 && eligible > 0).then(|| self.lock_owner_button(
+                71615, 71615, tr("lock.recycle.release"), Some(question), Some(Glyph::Unlock), false,
+                enabled && selected > 0, Tone::Primary,
+                move |host, cx| host.run_lock_owner_action(generation, process::Action::Release, None, cx), cx));
+            if release.is_some() {
+                let hint = div().w_full().min_w_0().flex_none().whitespace_normal().text_color(rgb(t.muted))
+                    .text_size(px(t.details_font_size)).line_height(px(line)).child(question);
+                panel = panel.child(semantic::element(hint, 71618, 1, Role::Label, question,
+                    None, None, self.accessibility_frame.as_ref().expect("frame before owner question")));
+            }
+            panel = panel.child(div().w_full().flex_none().flex().flex_wrap().items_center().justify_end()
+                .gap(px(gap)).child(close).child(retry).children(release));
         }
         Some(div().absolute().inset_0().occlude().p(px(12.)).flex().items_center().justify_center().bg(rgba(0x00000045))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

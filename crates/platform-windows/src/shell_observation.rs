@@ -12,6 +12,7 @@ pub struct ShellObservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecycleRefusal {
     AccessDenied,
+    InUse,
     Unavailable,
     Aborted,
     Cancelled,
@@ -21,6 +22,7 @@ impl RecycleRefusal {
     pub fn retained_error(self) -> io::Error {
         match self {
             Self::AccessDenied => io::Error::new(io::ErrorKind::PermissionDenied, RECYCLE_ACCESS_DENIED),
+            Self::InUse => io::Error::new(io::ErrorKind::WouldBlock, RECYCLE_IN_USE),
             Self::Unavailable => io::Error::new(io::ErrorKind::Unsupported, RECYCLE_UNAVAILABLE),
             Self::Aborted => io::Error::other(RECYCLE_ABORTED),
             Self::Cancelled => io::ErrorKind::Interrupted.into(),
@@ -30,6 +32,7 @@ impl RecycleRefusal {
 
 // Emitted only after the coordinator verifies the original at the captured location.
 pub const RECYCLE_ACCESS_DENIED: &str = "Windows refused recycle access; original retained";
+pub const RECYCLE_IN_USE: &str = "Windows reported a sharing violation while recycling; original retained";
 pub const RECYCLE_UNAVAILABLE: &str = "Windows did not offer recycling for this item; original retained";
 pub const RECYCLE_ABORTED: &str = "Windows aborted recycling this item (0x80004004); original retained";
 impl ShellObservation {

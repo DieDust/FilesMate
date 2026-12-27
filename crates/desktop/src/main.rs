@@ -447,6 +447,12 @@ impl OperationHub {
         self.delete_feedback.finish(&report, submitted_request.as_ref(),
             operation_preferences_host::snapshot(cx).operations.notify);
         self.history = Some(history);
+        if !from_mcp && attachment_staging.is_none() && self.pending_elevation.is_none()
+            && self.history.as_ref().is_some_and(|h| !h.outcome_unknown)
+            && let Some(request) = &submitted_request
+        {
+            self.delete_feedback.locked_recycle = host_lock_owners::recycle::retry_request(request, &report);
+        }
         // Only a local interactive request can offer a separate irreversible action.
         // A recycle approval (especially one from MCP) never authorizes deletion.
         if !from_mcp && attachment_staging.is_none() && self.pending_elevation.is_none()
@@ -6632,6 +6638,7 @@ impl Render for Browser {
         let context_popup = self.render_file_context(w, &frame, cx);
         let chrome_popup = self.render_chrome_overlay(&frame, w, cx);
         self.accessibility_frame = Some(frame.clone());
+        self.present_recycle_owners(w, cx);
         let lock_owners_popup = self.render_lock_owners(w,cx);
         let properties_popup = self.render_properties(w,cx);
         let command_palette_popup = self.render_command_palette(w, cx);

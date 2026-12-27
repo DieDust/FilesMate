@@ -174,6 +174,11 @@ impl ReadTree<'_> {
     }
 
     fn named(self, path: &Path, e: io::Error) -> io::Error {
+        // The coordinator already knows the selected path. Preserve the native
+        // code for a root sharing conflict, but keep naming blocked descendants.
+        if self.recycle && path == self.root.path && matches!(e.raw_os_error(), Some(32 | 33)) {
+            return e;
+        }
         if self.recycle && matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
             io::Error::new(e.kind(), format!("{}: {}", path.display(), e))
         } else {

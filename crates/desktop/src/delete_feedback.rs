@@ -109,6 +109,7 @@ pub(super) struct State {
     temporary: Option<Notice>,
     cards: Vec<Notice>,
     active: Option<u64>,
+    pub(super) locked_recycle: Option<FileRequest>,
     // Map the initial recycle check to its confirmation. None means the
     // user cancelled. Only the UI copy of history uses this association.
     choices: std::collections::HashMap<u64, Option<u64>>,
@@ -166,7 +167,15 @@ impl State {
         });
     }
 
+    pub(super) fn take_locked_recycle(&mut self) -> Option<FileRequest> {
+        let request = self.locked_recycle.take()?;
+        // The dialog replaces the toast, never its durable history entry.
+        self.cards.retain(|card| card.id != request.captured.id);
+        Some(request)
+    }
+
     pub(super) fn started(&mut self, request: &FileRequest) {
+        self.locked_recycle = None;
         self.start(request.captured.id, &request.command, Some(request.captured.sources.len() as u64),
             request.captured.sources.first().map(target));
         if matches!(request.command, FileCommand::Transfer(OperationKind::Move))
@@ -394,15 +403,18 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
         let mut retry=false;let mut details=String::new();
         let path = bad.and_then(|item| item.source.as_ref()).map(target);
         if let Some(i)=bad {
-            if !i.source_removed && matches!(&i.state, ItemState::Failed(e) if lock(e)) {
-                details.push_str(busy_hint()); details.push('\n');
-            }
             match &i.state {
+                ItemState::Failed(e) if crate::operation_feedback_model::recycle_in_use(i)
+                    || (!i.source_removed && lock(e)) => {
+                    details.push_str(busy_hint());
+                    // Keep the original identity and require an explicit, single-item retry.
+                    retry = total == 1 && matches_selection && r.operation == request.captured.id
+                        && matches!(request.command, FileCommand::Recycle) && matches!(r.command, FileCommand::Recycle)
+                        && !i.undoable && i.destination.is_none() && i.source.as_ref().is_some_and(confirmed_identity);
+                }
                 ItemState::Failed(e)=>{
                     if i.source_removed{details.push_str(unknown_hint());details.push('\n');}
-                    else if lock(e) {
-                        retry=total==1&&r.items.len()==1&&i.item==0&&i.source.is_some()&&i.source.as_ref()==request.captured.sources.first() && i.source.as_ref().is_some_and(|f|f.id.volume!=0&&f.id.object!=0);
-                    } else if denied(e) {details.push_str(access_hint());details.push('\n');}
+                    else if denied(e) {details.push_str(access_hint());details.push('\n');}
                     let friendly=crate::operation_feedback_model::recycle_error_details(r);
                     if let Some(reason) = crate::operation_feedback_model::retained_message(i) {
                         details.push_str(reason);
@@ -410,7 +422,9 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
                         details.push_str(if friendly.len() == 1 { &friendly[0] } else { e });
                     }
                 }
-                ItemState::OutcomeUnknown(_)=>details.push_str(unknown_hint()),
+                ItemState::OutcomeUnknown(e) => details.push_str(
+                    crate::operation_feedback_model::unconfirmed_recycle_message(e).unwrap_or_else(unknown_hint)
+                ),
                 ItemState::Cancelled=>details.push_str(tr("已取消")),
                 ItemState::Skipped=>details.push_str(tr("已跳过")),
                 ItemState::Complete=>details.push_str(unknown_hint()),
@@ -424,6 +438,7 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
         if matches_selection {
             let files: Vec<_> = r.items.iter()
                 .filter(|item| crate::operation_feedback_model::recycle_native_refusal(item)
+                    || crate::operation_feedback_model::recycle_in_use(item)
                     || crate::operation_feedback_model::recycle_failure(item).is_some())
                 .filter_map(|item| item.source.as_ref().filter(|file| confirmed_identity(file)).cloned())
                 .collect();
@@ -646,12 +661,13 @@ impl Browser {
         }
         let can_retry = n.retry.is_some();
         if can_retry {
-            let allowed=self.operations.read(cx).settings_delete_available() && self.operations.read(cx).operation_policy.pending_delete().is_none();
+            let allowed = n.retry.as_ref().is_some_and(|request| self.operations.read(cx).allows_recycle_retry(request, cx));
             actions = actions.child(operation_dialog::button(self, Action { key: "file-notice-retry", node: node + 8 },
                 tr("重试"), Tone::Neutral, allowed, move |host, cx| {
                 host.operations.update(cx,|h,cx|{
-                    if !h.settings_delete_available() || h.operation_policy.pending_delete().is_some() { return; }
-                    if let Some(mut request) = h.delete_feedback.take_retry(order) {
+                    if let Some(mut request) = h.delete_feedback.take_retry(order)
+                        && h.allows_recycle_retry(&request, cx)
+                    {
                         request.captured.id = next();
                         h.request(request, cx);
                     }

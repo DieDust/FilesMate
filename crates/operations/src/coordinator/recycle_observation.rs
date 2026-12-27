@@ -130,7 +130,7 @@ impl Coordinator {
                     .is_ok_and(|now| same_tree(stamp, &now, true)),
             };
             if retained {
-                self.recovery[slot].view.phase = "recycle refused; original identity and content verified".into();
+                self.recovery[slot].view.phase = recovery_state::RETAINED.into();
                 self.log_observation(slot)?;
                 return Err(refusal.retained_error());
             }

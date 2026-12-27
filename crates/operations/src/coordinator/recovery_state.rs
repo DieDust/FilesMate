@@ -24,6 +24,16 @@ pub struct ShellRecoveryObservation {
     pub issue: Option<String>,
 }
 
+pub(super) const RETAINED: &str = "recycle refused; original identity and content verified";
+
+impl ShellRecoveryObservation {
+    /// A settled refusal has no destination to locate. This only controls display.
+    pub fn verified_recycle_refusal(&self) -> bool {
+        self.kind == "recycle" && self.phase == RETAINED && !self.frozen && self.issue.is_none()
+            && self.observed.is_none() && self.resolved.is_none()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub view: ShellRecoveryObservation,

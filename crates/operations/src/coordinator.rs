@@ -1007,8 +1007,17 @@ impl Coordinator {
                         phase: RECYCLE_VERIFY.into(),
                     });
                 }
+                // A writer may deny the read lease before the Shell is even called.
+                // Only these read-only checks can classify a sharing error this way.
+                let read_error = |error: io::Error| {
+                    if matches!(error.raw_os_error(), Some(32 | 33)) && platform::verify(source).is_ok() {
+                        mutations::RecycleRefusal::InUse.retained_error()
+                    } else {
+                        error
+                    }
+                };
                 let pinned = if self.user_captured {
-                    pinned_file::PinnedFile::for_recycle(source)?
+                    pinned_file::PinnedFile::for_recycle(source).map_err(read_error)?
                 } else {
                     None
                 };
@@ -1017,7 +1026,7 @@ impl Coordinator {
                 } else {
                     tree_manifest::Reader::default()
                 };
-                let stamp = reader.recycle(source, cancel, pinned.as_ref().map(|p| &p.input))?;
+                let stamp = reader.recycle(source, cancel, pinned.as_ref().map(|p| &p.input)).map_err(read_error)?;
                 let bytes = tree_bytes(&stamp);
                 let metadata = metadata_bytes(&stamp)?;
                 self.budget(bytes + tx.retained)?;

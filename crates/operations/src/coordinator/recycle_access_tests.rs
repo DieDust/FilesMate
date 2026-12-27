@@ -39,6 +39,83 @@ impl Drop for DenyDelete {
     }
 }
 
+// A reader such as a game or an indexer can deny FILE_SHARE_DELETE while
+// another file in the same folder is being received. No administrator token.
+#[test]
+#[ignore = "Windows NTFS integration, uses only fixture files and the current user's Recycle Bin"]
+fn recycle_access_denied_by_sharing_does_not_pause_writes_or_replay_on_unlock() {
+    use std::{io::Write, os::windows::fs::OpenOptionsExt};
+    for (size, direct) in [(37, false), (27_300_000, true)] {
+        let mut f = Fixture::new();
+        f.c().direct_recycle_test_enabled = direct;
+        let parent = f.root.join("src");
+        let source = parent.join("mod-old.jar");
+        let incoming = parent.join("mod-new.jar");
+        fs::write(&source, vec![0x51u8; size]).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(3).open(&source).unwrap();
+        let mut receive = fs::File::create_new(&incoming).unwrap();
+        receive.write_all(b"part one").unwrap();
+        let request = f.request(FileCommand::Recycle, std::slice::from_ref(&source), &parent);
+        let report = f.run(&request);
+        let item = &report.items[0];
+        eprintln!("sharing conflict ({size} bytes): {:?}, Shell: {:?}, paused: {}",
+            item.state, f.c().recovery.last().and_then(|e| e.view.aggregate_failure.clone()),
+            f.c().history_snapshot().outcome_unknown);
+        assert_eq!(platform::locate(&source).unwrap(), request.captured.sources[0]);
+        assert!(!f.c().history_snapshot().outcome_unknown);
+        assert!(matches!(&item.state, ItemState::Failed(reason) if reason == mutations::RECYCLE_IN_USE));
+        assert!(!item.source_removed && !item.undoable && item.destination.is_none());
+        assert!(!permission_history::denied(item, &report.command));
+        assert!(f.c().recovery.iter().all(|entry| !entry.view.frozen));
+        let next = f.request(FileCommand::Create { name: "still-writable".into(), directory: false }, &[], &parent);
+        complete(&f.run(&next));
+        receive.write_all(b" and two").unwrap();
+        drop(receive);
+        drop(lock);
+        f.coordinator = None;
+        f.coordinator = Some(Coordinator::resume_for_scope(ExecutionScope::UserCaptured, &f.root.join("history.jsonl")).unwrap());
+        assert!(!f.c().history_snapshot().outcome_unknown);
+        assert_eq!(platform::locate(&source).unwrap(), request.captured.sources[0]);
+        assert_eq!(fs::read(&source).unwrap(), vec![0x51u8; size]);
+        let retry = f.request(FileCommand::Recycle, std::slice::from_ref(&source), &parent);
+        complete(&f.run(&retry));
+        assert!(!source.exists());
+        complete(&f.history(FileCommand::Undo));
+        assert_eq!(platform::locate(&source).unwrap(), request.captured.sources[0]);
+        assert_eq!(fs::read(&incoming).unwrap(), b"part one and two");
+    }
+}
+
+#[test]
+#[ignore = "Windows NTFS integration using only test files and the current user's Recycle Bin"]
+fn recycle_access_denied_by_sharing_preserves_the_locked_items_only() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut f = Fixture::new();
+    f.c().direct_recycle_test_enabled = true;
+    let parent = f.root.join("src");
+    let paths = ["locked.jar", "ordinary.jar", "exclusive.jar"].map(|name| parent.join(name));
+    for path in &paths {
+        fs::write(path, b"original").unwrap();
+    }
+    let request = f.request(FileCommand::Recycle, &paths, &parent);
+    let _reader = fs::OpenOptions::new().read(true).share_mode(3).open(&paths[0]).unwrap();
+    let _writer = fs::OpenOptions::new().write(true).share_mode(0).open(&paths[2]).unwrap();
+    let report = f.run(&request);
+    eprintln!("mixed recycle: {:?}", report.items);
+    for index in [0, 2] {
+        let item = &report.items[index];
+        assert!(matches!(&item.state, ItemState::Failed(e) if e == mutations::RECYCLE_IN_USE));
+        assert!(!item.source_removed && !item.undoable && !permission_history::denied(item, &report.command));
+        assert_eq!(platform::locate(&paths[index]).unwrap(), request.captured.sources[index]);
+    }
+    assert!(matches!(report.items[1].state, ItemState::Complete));
+    assert!(report.items[1].source_removed && report.items[1].undoable && !paths[1].exists());
+    assert!(!f.c().history_snapshot().outcome_unknown);
+    complete(&f.history(FileCommand::Undo));
+    assert_eq!(platform::locate(&paths[1]).unwrap(), request.captured.sources[1]);
+    assert_eq!(fs::read(&paths[1]).unwrap(), b"original");
+}
+
 #[test]
 #[ignore = "Windows NTFS integration, requires icacls and a current-user Recycle Bin"]
 fn recycle_access_denied_three_files_retained_without_pausing_writes() {

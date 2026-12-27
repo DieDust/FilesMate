@@ -596,6 +596,11 @@ fn state_label(entry: &HistoryEntry) -> (&'static str, bool) {
     if items.iter().any(|i| matches!(i.state, ItemState::OutcomeUnknown(_))) {
         return (fm_settings::localization::tr("结果待核对"), true);
     }
+    if matches!(entry.report.command, FileCommand::Recycle)
+        && items.iter().all(crate::operation_feedback_model::recycle_in_use)
+    {
+        return (fm_settings::localization::tr("文件正被占用"), true);
+    }
     // Older journals and interrupted prompts can contain the capacity check
     // without a later deletion. It never implies that deletion failed.
     if matches!(entry.report.command, FileCommand::Recycle)

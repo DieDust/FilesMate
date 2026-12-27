@@ -15,7 +15,7 @@ mod shell_progress;
 use shell_progress::{shell_step, with_global_progress};
 #[path = "shell_observation.rs"]
 mod shell_observation;
-pub use shell_observation::{RECYCLE_ABORTED, RECYCLE_ACCESS_DENIED, RECYCLE_UNAVAILABLE, RecycleRefusal, ShellObservation};
+pub use shell_observation::{RECYCLE_ABORTED, RECYCLE_ACCESS_DENIED, RECYCLE_IN_USE, RECYCLE_UNAVAILABLE, RecycleRefusal, ShellObservation};
 
 pub fn mutation_lease(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -452,6 +452,13 @@ fn recycle_refusal(hr: HRESULT, attempted: bool, cancelled: bool) -> Option<Recy
         } else {
             RecycleRefusal::AccessDenied
         }),
+        // COPYENGINE_E_SHARING_VIOLATION_SRC and HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION).
+        // A sharing conflict is not an access denial. Never retry it elevated.
+        0x80270027 | 0x80070020 if attempted => Some(if cancelled {
+            RecycleRefusal::Cancelled
+        } else {
+            RecycleRefusal::InUse
+        }),
         0x80270036 | 0x80270037 | 0x80270038 | 0x8027003a => Some(RecycleRefusal::Unavailable),
         0x80270000 | 0x800704c7 => Some(RecycleRefusal::Cancelled),
         0x80004004 if cancelled => Some(RecycleRefusal::Cancelled),
@@ -469,7 +476,14 @@ fn recycle_access_hresult_requires_attempt_and_respects_cancellation() {
         assert_eq!(recycle_refusal(hr, true, true), Some(Cancelled));
         assert_eq!(recycle_refusal(hr, false, false), None);
     }
-    for code in [0x80270027u32, 0x80070020, 0x80270023, 0x80004005, 0] {
+    for code in [0x80270027u32, 0x80070020] {
+        let hr = HRESULT(code as i32);
+        assert_eq!(recycle_refusal(hr, true, false), Some(InUse));
+        assert_eq!(recycle_refusal(hr, true, true), Some(Cancelled));
+        assert_eq!(recycle_refusal(hr, false, false), None);
+        assert!(!permission_denied(&io::Error::other(windows::core::Error::from_hresult(hr))));
+    }
+    for code in [0x80270028u32, 0x80270023, 0x80004005, 0] {
         assert_eq!(recycle_refusal(HRESULT(code as i32), true, false), None);
     }
 }

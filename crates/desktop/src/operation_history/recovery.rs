@@ -13,7 +13,7 @@ impl HistoryPanel {
             content=content.child(div().text_color(rgb(t.danger)).child(tr("history.recovery.frozen")))
                 .child(div().text_color(rgb(t.muted)).child(tr("history.recovery.uncertain")));
         }
-        let records=view.shell_recovery.iter().rev().filter(|r|r.frozen||r.latest_for_identity).take(limit.min(4));
+        let records=view.shell_recovery.iter().rev().filter(|r|r.frozen || (r.latest_for_identity && (view.outcome_unknown || !r.verified_recycle_refusal()))).take(limit.min(4));
         for (index,record) in records.enumerate() {
             let mut row=div().w_full().min_w_0().p(px(t.gap)).rounded(px(crate::ui_style::Metrics::new(t).card_radius)).border_1().border_color(rgb(t.border))
                 .flex().flex_col().gap(px(t.gap*0.5)).text_size(px(t.details_font_size))

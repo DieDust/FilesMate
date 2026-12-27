@@ -4,6 +4,7 @@ mod modules;
 pub(crate) mod native;
 mod path_policy;
 mod process;
+pub(crate) mod recycle;
 mod report_copy;
 mod row236;
 mod view;
@@ -38,6 +39,7 @@ pub struct State {
     has_result: bool,
     copied_item: Option<(u64, std::time::Instant)>,
     confirm_end: Option<EndRequest>,
+    recycle: Option<FileRequest>,
     acting: bool,
     action_note: String,
     show_diagnostics: bool,
@@ -62,6 +64,7 @@ impl State {
             has_result: false,
             copied_item: None,
             confirm_end: None,
+            recycle: None,
             acting: false,
             action_note: String::new(),
             show_diagnostics: false,
@@ -114,7 +117,8 @@ impl State {
         self.confirm_end = None;
         if !report.cancelled {
             self.chosen = report.owners.iter()
-                .filter(|owner| owner.can_end && (!self.has_result || self.chosen.contains(&owner.key())))
+                .filter(|owner| owner.can_end && (self.chosen.contains(&owner.key())
+                    || (!self.has_result && (self.recycle.is_none() || report.owners.len() == 1))))
                 .map(native::Owner::key)
                 .collect();
             self.has_result = true;
@@ -219,6 +223,9 @@ fn act_on_scope(
     let owners: Vec<_> = before.owners.into_iter()
         .filter(|owner| owner.can_end && captured.contains(&owner.key()))
         .collect();
+    if cancel.is_cancelled() {
+        return Err(fm_settings::localization::tr("查询已取消").to_owned());
+    }
     let results = process::act_many(&owners, action);
     let mut pending = 0;
     let mut no_window = 0;
@@ -345,6 +352,7 @@ impl Browser {
 
     fn request_lock_owner_end(&mut self, generation: u64, cx: &mut Context<Self>) {
         let Some(state) = self.lock_owners.as_mut().filter(|state| state.ready(generation)) else { return; };
+        if state.recycle.is_some() { return; }
         let owners: BTreeSet<_> = state.selected().map(native::Owner::key).collect();
         if !owners.is_empty() {
             state.confirm_end = Some(EndRequest { token: next(), owners });
@@ -355,6 +363,14 @@ impl Browser {
 
     fn run_lock_owner_action(&mut self, generation: u64, action: process::Action, confirmation: Option<u64>, cx: &mut Context<Self>) {
         let Some(state) = self.lock_owners.as_mut().filter(|state| state.ready(generation)) else { return; };
+        if let Some(request) = state.recycle.as_ref() {
+            if action != process::Action::Release { return; }
+            if !self.operations.read(cx).allows_recycle_retry(request, cx) {
+                state.action_note = fm_settings::localization::tr("lock.recycle.unavailable").into();
+                cx.notify();
+                return;
+            }
+        }
         let captured: BTreeSet<_> = match action {
             process::Action::Release if state.confirm_end.is_none() => state.selected().map(native::Owner::key).collect(),
             process::Action::End => {
@@ -377,6 +393,15 @@ impl Browser {
             let _ = host.update(cx, |host, cx| {
                 let Some(state) = host.lock_owners.as_mut().filter(|state| state.generation == generation && state.acting) else { return; };
                 state.acting = false;
+                // Dismissal drops the query lifetime. A late result, failed close or
+                // incomplete follow-up must never trigger a recycle.
+                if action == process::Action::Release && !state.lifetime.0.is_cancelled()
+                    && let (Some(request), Ok(done)) = (&state.recycle, &result)
+                    && done.released_for_recycle(request)
+                {
+                    host.retry_locked_recycle(generation, cx);
+                    return;
+                }
                 match result {
                     Ok(result) => {
                         state.action_note = result.describe();
