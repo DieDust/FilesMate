@@ -9,7 +9,7 @@ use windows::{
         Security::{
             ACE_HEADER, ACL,
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-            DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetAce, GetLengthSid,
+            DACL_SECURITY_INFORMATION, DeleteAce, GROUP_SECURITY_INFORMATION, GetAce, GetLengthSid,
             GetSecurityDescriptorControl, INHERITED_ACE, IsValidAcl, IsValidSid,
             OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERIT_REQ,
             SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
@@ -40,6 +40,8 @@ pub struct Metadata {
     pub access: [u8; 32],
     pub protected: bool,
     explicit: bool,
+    /// Prefix of explicit allow entries in an older non-auto-inheriting DACL.
+    pub legacy_prefix: u16,
 }
 
 struct Descriptor {
@@ -77,7 +79,50 @@ fn open_with(file: &LocatedFile, extra: u32) -> io::Result<File> {
     Ok(handle)
 }
 
-fn descriptor(handle: &File) -> io::Result<(Descriptor, [u8; 32], bool, bool)> {
+// Some older NTFS trees have explicit grants but no auto-inheritance
+// marker. Shell restore can append inherited duplicates of these grants.
+// Project only the original explicit prefix on our private descriptor. Any
+// other change in access rights or order must fail the whole-tree proof.
+fn legacy_dacl(acl: *mut ACL, prefix: u16) -> io::Result<()> {
+    let inherited = INHERITED_ACE.0 as u8;
+    let mut grants = std::collections::HashSet::new();
+    // SAFETY: the caller verified this ACL. GetAce pointers are not kept
+    // across DeleteAce, which can shift entries inside the allocation.
+    unsafe {
+        if prefix == 0 || prefix > (*acl).AceCount {
+            return Err(permissions());
+        }
+        let mut index = 0u16;
+        while index < (*acl).AceCount {
+            let mut raw = std::ptr::null_mut();
+            GetAce(acl, index.into(), &mut raw).map_err(|_| permissions())?;
+            let head = &*raw.cast::<ACE_HEADER>();
+            if head.AceType != 0 {
+                // ACCESS_ALLOWED_ACE_TYPE only
+                return Err(permissions());
+            }
+            let mut bytes =
+                std::slice::from_raw_parts(raw.cast::<u8>(), head.AceSize as usize).to_vec();
+            bytes[1] &= !inherited;
+            if index < prefix {
+                (*raw.cast::<ACE_HEADER>()).AceFlags &= !inherited;
+                grants.insert(bytes);
+            } else if head.AceFlags & inherited == 0 {
+                return Err(permissions());
+            } else if grants.contains(&bytes) {
+                DeleteAce(acl, index.into()).map_err(|_| permissions())?;
+                continue;
+            }
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+fn descriptor(
+    handle: &File,
+    legacy: Option<u16>,
+) -> io::Result<(Descriptor, [u8; 32], bool, bool, u16)> {
     let mut security = PSECURITY_DESCRIPTOR::default();
     let mut owner = PSID::default();
     let mut group = PSID::default();
@@ -107,6 +152,19 @@ fn descriptor(handle: &File) -> io::Result<(Descriptor, [u8; 32], bool, bool)> {
         let mut revision = 0;
         GetSecurityDescriptorControl(security, &mut owned.control, &mut revision)
             .map_err(|_| permissions())?;
+        if let Some(prefix) = legacy {
+            if owned.control & SE_DACL_PROTECTED.0 != 0 {
+                return Err(permissions());
+            }
+            legacy_dacl(acl, prefix)?;
+            SetSecurityDescriptorControl(
+                owned.ptr,
+                SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ,
+                SE_DACL_AUTO_INHERIT_REQ,
+            )
+            .map_err(|_| permissions())?;
+            owned.control &= !SE_DACL_AUTO_INHERITED.0;
+        }
         let mut hash = Sha256::new();
         for sid in [owner, group] {
             if sid.is_invalid() || !IsValidSid(sid).as_bool() {
@@ -118,24 +176,41 @@ fn descriptor(handle: &File) -> io::Result<(Descriptor, [u8; 32], bool, bool)> {
             ));
         }
         let mut explicit = false;
+        let mut prefix = 0u16;
+        let mut legacy_grants = owned.control & (SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED).0 == 0;
         for i in 0..u32::from((*acl).AceCount) {
             let mut ace = std::ptr::null_mut();
             GetAce(acl, i, &mut ace).map_err(|_| permissions())?;
             let head = &*ace.cast::<ACE_HEADER>();
             let bytes = std::slice::from_raw_parts(ace.cast::<u8>(), head.AceSize as usize);
             let inherited = INHERITED_ACE.0 as u8;
-            explicit |= head.AceFlags & inherited == 0;
+            legacy_grants &= head.AceType == 0;
+            if head.AceFlags & inherited == 0 {
+                explicit = true;
+                legacy_grants &= u32::from(prefix) == i;
+                prefix += 1;
+            }
             // Windows may turn inherited entries into explicit entries on a
             // protected root. Compare all rights, propagation flags and order.
             hash.update([head.AceType, head.AceFlags & !inherited]);
             hash.update(&bytes[2..]);
         }
         let protected = owned.control & SE_DACL_PROTECTED.0 != 0;
-        Ok((owned, hash.finalize().into(), protected, explicit))
+        Ok((
+            owned,
+            hash.finalize().into(),
+            protected,
+            explicit,
+            if legacy_grants { prefix } else { 0 },
+        ))
     }
 }
 
 fn inspect(handle: &File) -> io::Result<(Metadata, Descriptor)> {
+    inspect_with(handle, None)
+}
+
+fn inspect_with(handle: &File, legacy: Option<u16>) -> io::Result<(Metadata, Descriptor)> {
     let facts = source_snapshot::read(handle)?;
     if facts.attributes & !(BASIC | DIRECTORY | FILE_ATTRIBUTE_NORMAL.0) != 0 {
         return Err(io::Error::other(SPECIAL));
@@ -143,7 +218,7 @@ fn inspect(handle: &File) -> io::Result<(Metadata, Descriptor)> {
     if facts.attributes & DIRECTORY == 0 && facts.links != 1 {
         return Err(io::Error::other(LINKS));
     }
-    let (security, access, protected, explicit) = descriptor(handle)?;
+    let (security, access, protected, explicit, legacy_prefix) = descriptor(handle, legacy)?;
     Ok((
         Metadata {
             created: facts.created_100ns,
@@ -152,6 +227,7 @@ fn inspect(handle: &File) -> io::Result<(Metadata, Descriptor)> {
             access,
             protected,
             explicit,
+            legacy_prefix,
         },
         security,
     ))
@@ -174,7 +250,39 @@ pub fn parent_access(path: &Path) -> io::Result<[u8; 32]> {
     {
         return Err(io::Error::other(SPECIAL));
     }
-    Ok(descriptor(&handle)?.1)
+    Ok(descriptor(&handle, None)?.1)
+}
+
+/// Preview an exact legacy grant layout without writing to disk.
+pub fn project_legacy(file: &LocatedFile, prefix: u16) -> io::Result<Metadata> {
+    inspect_with(&open(file, false)?, Some(prefix)).map(|(m, _)| m)
+}
+
+pub fn restore_legacy(
+    file: &LocatedFile,
+    verified: Metadata,
+    expected: Metadata,
+) -> io::Result<()> {
+    let handle = open_with(file, WRITE_DAC.0).map_err(|_| permissions())?;
+    if inspect(&handle)?.0 != verified {
+        return Err(io::Error::other(CHANGED));
+    }
+    let (projected, sd) = inspect_with(&handle, Some(expected.legacy_prefix))?;
+    if projected != expected {
+        return Err(permissions());
+    }
+    unsafe {
+        SetKernelObjectSecurity(
+            HANDLE(handle.as_raw_handle()),
+            DACL_SECURITY_INFORMATION,
+            sd.ptr,
+        )
+        .map_err(|_| permissions())?;
+    }
+    if inspect(&handle)?.0 != expected {
+        return Err(permissions());
+    }
+    Ok(())
 }
 
 /// Shell restoration can strip protection from a descendant. Reapply just

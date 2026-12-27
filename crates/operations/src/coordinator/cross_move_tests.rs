@@ -341,6 +341,48 @@ fn protected_stage_preserves_inheritance_for_nested_files_and_directories() {
 }
 
 #[test]
+fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions() {
+    let mut f = Fixture::new();
+    // Create a protected parent in the same way as legacy NTFS clients.
+    // Its children may have unmarked grants despite a shared parent ACL.
+    let parent = f.src.join("old-parent");
+    let template = platform::locate(&f.src).unwrap();
+    native::read(&template)
+        .unwrap()
+        .create(&template, &parent, true)
+        .unwrap();
+    let tree = parent.join("tree");
+    fs::create_dir_all(tree.join("sub/empty")).unwrap();
+    fs::write(tree.join("sub/data.bin"), b"private").unwrap();
+    let snapshot = || {
+        ["", "sub", "sub/empty", "sub/data.bin"].map(|rel| {
+            let item = platform::locate(&tree.join(rel)).unwrap();
+            let meta = native::read(&item).unwrap();
+            (
+                item.id,
+                meta.created,
+                meta.modified,
+                meta.attributes,
+                meta.access,
+                meta.protected,
+                meta.legacy_prefix,
+            )
+        })
+    };
+    let before = snapshot();
+    let req = f.moving(&[&tree]);
+    complete(&f.run(&req));
+    f.restart();
+    complete(&f.history(FileCommand::Undo));
+    assert_eq!(snapshot(), before);
+    complete(&f.history(FileCommand::Redo));
+    complete(&f.history(FileCommand::Undo));
+    assert_eq!(snapshot(), before);
+    assert_eq!(fs::read(tree.join("sub/data.bin")).unwrap(), b"private");
+    f.no_stage();
+}
+
+#[test]
 fn protected_directory_with_empty_file_survives_restart_undo_redo() {
     let mut f = Fixture::new();
     let source = f.src.join("protected");
