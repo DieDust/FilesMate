@@ -439,7 +439,7 @@ fn permission_retry_requires_a_native_denial() {
     for code in [2, 32, 112, 1223, 0x80270027u32 as i32] {
         assert!(!permission_denied(&io::Error::from_raw_os_error(code)));
     }
-    assert!(!permission_denied(&io::Error::other(r"C:ccess denied x80270021")));
+    assert!(!permission_denied(&io::Error::other(r"C:\access denied\0x80270021")));
 }
 
 // RecycleItem can fail without returning an IShellItem. These HRESULTs are
