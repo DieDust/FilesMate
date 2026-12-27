@@ -118,6 +118,15 @@ fn owners(file: &LocatedFile) -> Result<Vec<u32>, String> {
     buffer[1..1 + count].iter().map(|&pid| u32::try_from(pid).map_err(|_| "Invalid owner PID".into())).collect()
 }
 
+pub(super) fn file_pids(files: &[LocatedFile]) -> Option<std::collections::BTreeSet<u32>> {
+    let mut pids = std::collections::BTreeSet::new();
+    for file in files {
+        let (bound, false, false) = normalized(file).ok()? else { return None; };
+        pids.extend(owners(&bound).ok()?.into_iter().filter(|pid| *pid != std::process::id()));
+    }
+    Some(pids)
+}
+
 fn inspect_process(pid: u32) -> Owner {
     let unknown = || "Process details unavailable".to_owned();
     if let Ok(handle) = process::open(pid, 0) {
@@ -232,6 +241,7 @@ mod target_tests {
         assert_eq!(normalized(&captured).unwrap_err(), "Owner target changed");
         std::fs::write(&path, b"replacement").unwrap();
         assert_eq!(normalized(&captured).unwrap_err(), "Owner target changed");
+        assert!(file_pids(std::slice::from_ref(&captured)).is_none());
         let cancelled = Cancel::default();
         cancelled.cancel();
         assert!(query(&[captured], &cancelled).unwrap().cancelled);

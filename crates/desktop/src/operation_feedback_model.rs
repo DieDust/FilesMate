@@ -6,6 +6,7 @@ pub(crate) fn feedback(message:&str,terminal:Option<&str>,active:bool,show_progr
     let kind=if active {Kind::Active} else if message.is_empty()||fm_settings::localization::has_prefix("专用样本", message)||fm_settings::localization::has_prefix("已就绪", message)||fm_settings::localization::has_prefix("隔离测试", message) {Kind::Idle}
         else if is_clipboard_prepared(message)
             || fm_settings::localization::is_text("正在核对选择，尚未移到回收站", message)
+            || fm_settings::localization::is_text("lock.recycle.released", message)
             || fm_settings::localization::is_text("operation.permanent_delete_cancelled", message) {Kind::Prepared}
         else if terminal==Some(message) {Kind::Completion} else {Kind::Notice};
     let label=match kind {
@@ -465,7 +466,7 @@ mod recycle_feedback_tests {
         use fm_settings::localization::{Language, lookup, tr};
         for lang in Language::ALL {
             for key in ["文件正被占用", "operation.recycle.in_use_unconfirmed", "lock.recycle.title",
-                "lock.recycle.question", "lock.recycle.release", "lock.recycle.retry", "lock.recycle.unavailable",
+                "lock.recycle.question", "lock.recycle.release", "lock.recycle.retry", "lock.recycle.unavailable", "lock.recycle.released",
                 "文件或文件夹被占用。请关闭正在使用它的程序后重试。", "取消"]
             {
                 assert!(lookup(lang, key).is_some(), "{lang:?} {key}");

@@ -3225,6 +3225,7 @@
   "lock.recycle.question": "Save your work first. Ask the selected apps to close, then retry moving the items to the Recycle Bin?",
   "lock.recycle.release": "Close selected apps and retry",
   "lock.recycle.retry": "Retry recycling",
+  "lock.recycle.released": "File released. You can retry recycling.",
   "lock.recycle.unavailable": "Cannot retry now. Check your deletion settings or wait for other operations to finish.",
   "lock.owner.end_selected": "Close process…",
   "lock.owner.end_all": "Close all processes…",

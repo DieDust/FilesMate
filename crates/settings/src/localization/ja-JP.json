@@ -3225,6 +3225,7 @@
   "lock.recycle.question": "選択したアプリに終了を要求し、使用が解除されたらごみ箱に移動しますか？先に作業内容を保存してください。",
   "lock.recycle.release": "選択したアプリを閉じて再試行",
   "lock.recycle.retry": "ごみ箱への移動を再試行",
+  "lock.recycle.released": "使用が解除されました。再試行できます",
   "lock.recycle.unavailable": "今は再試行できません。削除設定を確認するか、ほかの操作が終わるまでお待ちください。",
   "lock.owner.end_selected": "プロセスを閉じる…",
   "lock.owner.end_all": "すべてのプロセスを閉じる…",

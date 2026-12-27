@@ -41,6 +41,12 @@ impl Browser {
             feedback.label.clear();
             feedback.details = None;
         }
+        if feedback.kind == operation_feedback_model::Kind::Notice
+            && hub.delete_feedback.recycle_status.as_ref().is_some_and(|(_, original)| original == &hub.message)
+        {
+            feedback.label = fm_settings::localization::tr("文件正被占用").into();
+            return feedback;
+        }
         if feedback.kind==operation_feedback_model::Kind::Notice {
             if let Some(label)=crate::directory_read_status::native_operation_notice(&hub.message){
                 feedback.label=label;

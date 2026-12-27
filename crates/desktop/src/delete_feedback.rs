@@ -110,6 +110,7 @@ pub(super) struct State {
     cards: Vec<Notice>,
     active: Option<u64>,
     pub(super) locked_recycle: Option<FileRequest>,
+    pub(super) recycle_status: Option<(u64, String)>,
     // Map the initial recycle check to its confirmation. None means the
     // user cancelled. Only the UI copy of history uses this association.
     choices: std::collections::HashMap<u64, Option<u64>>,
@@ -187,6 +188,7 @@ impl State {
     }
 
     pub(super) fn start(&mut self, id: u64, command: &FileCommand, total: Option<u64>, path: Option<String>) {
+        self.recycle_status = None;
         let Some(title) = stage_title(command) else { return; };
         self.hide_preflight(id);
         self.active = Some(id);

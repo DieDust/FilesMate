@@ -3225,6 +3225,7 @@
   "lock.recycle.question": "要請求關閉所選程式，待檔案不再使用後移至資源回收筒嗎？請先儲存工作。",
   "lock.recycle.release": "關閉所選程式並重試",
   "lock.recycle.retry": "重試移至資源回收筒",
+  "lock.recycle.released": "占用已解除，可重試移至資源回收筒",
   "lock.recycle.unavailable": "目前無法重試。請檢查刪除設定，或等候其他操作完成。",
   "lock.owner.end_selected": "關閉程序…",
   "lock.owner.end_all": "關閉所有程序…",

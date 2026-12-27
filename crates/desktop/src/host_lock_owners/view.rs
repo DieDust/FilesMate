@@ -365,6 +365,7 @@ impl Browser {
                 else if state.busy { "正在检查占用…" }
                 else if !state.error.is_empty() { query_error_key(&state.error) }
                 else if report.is_some_and(|report| report.cancelled) { "lock.owner.cancelled" }
+                else if recycle && report.is_some_and(|r| live_recycle::released(r, &state.files)) { "lock.recycle.released" }
                 else if partial { "可检查范围内未发现占用进程" }
                 else { "当前检查范围内未发现占用进程" };
             let label = tr(key);

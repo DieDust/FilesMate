@@ -1,5 +1,6 @@
 //! Read-only queries and user-directed actions on the resulting process instances.
 mod cancel_identity;
+mod live_recycle;
 mod modules;
 pub(crate) mod native;
 mod path_policy;
@@ -48,6 +49,7 @@ pub struct State {
     drive: Option<PathBuf>,
     first_is_folder: Option<bool>,
     report: Option<native::Report>,
+    report_serial: u64,
     resources: Vec<Vec<row236::Resource>>,
     busy: bool,
     error: String,
@@ -73,6 +75,7 @@ impl State {
             drive,
             first_is_folder: None,
             report: None,
+            report_serial: 0,
             resources: Vec::new(),
             busy: false,
             error: String::new(),
@@ -97,6 +100,7 @@ impl State {
     }
 
     fn fail_query(&mut self, error: String) {
+        self.report_serial += 1;
         // A later retry clears the error before it starts. Never show stale
         // processes during that retry, and free any cached paths immediately.
         self.copied_item = None;
@@ -107,6 +111,7 @@ impl State {
     }
 
     fn set_report(&mut self, report: native::Report) {
+        self.report_serial += 1;
         self.error.clear();
         self.copied_item = None;
         let keys: BTreeSet<_> = report.owners.iter().map(native::Owner::key).collect();
@@ -320,6 +325,7 @@ impl Browser {
                         }
                     }
                 }
+                host.sync_recycle_lock(cx);
                 cx.notify();
             });
         }).detach();
@@ -415,6 +421,7 @@ impl Browser {
                         state.action_note = fm_settings::localization::tr("lock.owner.action_recheck_failed").to_owned();
                     }
                 }
+                host.sync_recycle_lock(cx);
                 cx.notify();
             });
         }).detach();

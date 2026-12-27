@@ -3225,6 +3225,7 @@
   "lock.recycle.question": "请先保存工作。要关闭所选程序，在解除占用后重试回收吗？",
   "lock.recycle.release": "关闭所选程序并重试",
   "lock.recycle.retry": "重试回收",
+  "lock.recycle.released": "占用已解除，可重试回收",
   "lock.recycle.unavailable": "现在无法重试。请检查删除设置，或等待其他操作完成。",
   "lock.owner.end_selected": "关闭进程…",
   "lock.owner.end_all": "关闭全部进程…",

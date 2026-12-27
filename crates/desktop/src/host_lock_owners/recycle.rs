@@ -37,10 +37,7 @@ pub(crate) fn retry_request(request: &FileRequest, report: &FileReport) -> Optio
 impl ActionReport {
     pub(super) fn released_for_recycle(&self, request: &FileRequest) -> bool {
         self.failed == 0 && self.touched > 0 && self.after.as_ref().is_ok_and(|report| {
-            !report.cancelled && !report.partial && !report.coverage.truncated
-                && !report.coverage.references_limited && report.coverage.unresolved_handles == 0
-                && report.owners.is_empty() && report.notices.is_empty()
-                && report.targets == request.captured.sources
+            live_recycle::released(report, &request.captured.sources)
         })
     }
 }
@@ -59,6 +56,7 @@ impl Browser {
         }
         let request = self.operations.update(cx, |hub, _| hub.delete_feedback.take_locked_recycle());
         if let Some(request) = request {
+            self.watch_recycle_lock(request.captured.id, request.captured.sources.clone(), cx);
             self.open_lock_owners(request.captured.sources.clone(), cx);
             if let Some(state) = &mut self.lock_owners {
                 state.recycle = Some(request);
@@ -148,9 +146,13 @@ mod tests {
         let mut state = delete_feedback::State::default();
         state.started(&request);
         state.finish(&report, Some(&request), true);
+        state.recycle_status = Some((request.captured.id, "busy".into()));
         state.locked_recycle = Some(retry);
         assert!(state.take_locked_recycle().is_some());
         assert!(state.take_locked_recycle().is_none());
+        assert!(state.recycle_status.is_some());
+        state.started(&request);
+        assert!(state.recycle_status.is_none());
 
         let reject = |change: fn(&mut ItemReceipt)| {
             let mut altered = report.clone();

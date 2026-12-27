@@ -452,6 +452,9 @@ impl OperationHub {
             && let Some(request) = &submitted_request
         {
             self.delete_feedback.locked_recycle = host_lock_owners::recycle::retry_request(request, &report);
+            if self.delete_feedback.locked_recycle.is_some() && attention.is_empty() {
+                self.delete_feedback.recycle_status = Some((report.operation, self.message.clone()));
+            }
         }
         // Only a local interactive request can offer a separate irreversible action.
         // A recycle approval (especially one from MCP) never authorizes deletion.
