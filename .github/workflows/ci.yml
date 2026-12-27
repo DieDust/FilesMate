@@ -33,6 +33,13 @@ jobs:
           if ($peer) {
             $env:FM_CROSS_TEST_BASE = Join-Path $peer.RootDirectory.FullName ('fm-cross-ci-' + [Guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $env:FM_CROSS_TEST_BASE -ErrorAction Stop | Out-Null
+            $env:FM_V82_FIXTURE_ROOT = Join-Path $testTemp ('history-' + [Guid]::NewGuid().ToString('N'))
+            $env:FM_V82_PEER_ROOT = Join-Path $peer.RootDirectory.FullName ('fm-history-' + [Guid]::NewGuid().ToString('N'))
+            $env:FM_NATIVE_MOVE_PREP_CROSS_FIXTURES = $env:FM_V82_PEER_ROOT
+            foreach ($root in ($env:FM_V82_FIXTURE_ROOT, $env:FM_V82_PEER_ROOT)) {
+              New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+              Set-Content -LiteralPath (Join-Path $root 'OWNED-V82-FIXTURE.json') -Value '{"filesmate_v82_owned_fixture":true}' -Encoding ascii
+            }
             Write-Host "Testing across $($local.Name) and $($peer.Name) with isolated NTFS fixtures"
             Set-Content -LiteralPath (Join-Path $env:FM_CROSS_TEST_BASE '.filesmate-test-root') -Value 'filesmate-cross-move' -Encoding ascii
           } else {
@@ -52,6 +59,10 @@ jobs:
           if errorlevel 1 exit /b 1
           if defined FM_CROSS_TEST_BASE (
             cargo test --locked -p fm-operations --lib two_real_volumes_both_directions -- --ignored --test-threads=1
+            if errorlevel 1 exit /b 1
+            cargo test --locked -p fm-operations --lib -- --test-threads=1 --skip redo_proof_real_v80_failed_move_shape ::recovery_restart_tests:: ::inbound_cross_tests::
+            if errorlevel 1 exit /b 1
+            cargo test --locked -p fm-operations --lib mixed_real_source_volumes_are_rejected_without_moving_either_file -- --ignored --test-threads=1
             if errorlevel 1 exit /b 1
             cargo test --locked -p fm-application --lib incoming_move_real_second_volume_capture -- --ignored --test-threads=1
             if errorlevel 1 exit /b 1

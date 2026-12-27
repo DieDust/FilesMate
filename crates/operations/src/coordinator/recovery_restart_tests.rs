@@ -166,7 +166,7 @@ fn redo_proof_refused_everywhere(f:&mut Fixture,label:&str) {
     for entrypoint in 0..3 {
         let request=redo_proof_request(f,FileCommand::Redo);
         let report=match entrypoint {
-            0=>f.c.redo(&request,&Cancel::default(),|_|panic!("unproven Redo must not report progress")),
+            0=>f.c.redo(&request,&Cancel::default(),|_|panic!("{label}: unproven Redo must not report progress")),
             1=>f.c.run(&request,&Cancel::default(),|_|panic!(),|_|panic!()),
             _=>{let mut p=crate::preferences::Preferences::default();p.file_backup.enabled=true;
                 f.c.run_with_preferences(&request,&p,None,&Cancel::default(),|_|panic!(),|_|panic!()).report}
@@ -254,7 +254,13 @@ fn redo_proof_unknown_origins_and_inconsistent_parent_or_relocation_evidence_are
         let undo=redo_proof_request(&f,FileCommand::Undo);complete(&f.run(&undo));
         let tx=f.c.redo.last_mut().unwrap();
         match case {
-            0=>{if let Inverse::MoveBack{parent,..}=&mut tx.inverse[0]{parent.path=f.root.join("dst");}},
+            0=>match &mut tx.inverse[0] {
+                Inverse::MoveBack{parent,..}|Inverse::MoveBackIdentity{parent,..}=>{
+                    assert_ne!(path_key(&parent.path),path_key(&f.root.join("dst")));
+                    parent.path=f.root.join("dst");
+                }
+                _=>panic!("expected a same-volume rename receipt"),
+            },
             1=>{tx.authority.retain(|p|path_key(&p.path)==path_key(&f.root));},
             _=>{tx.relocations[0].destination.path=f.root.join("other.txt");},
         }
