@@ -28,7 +28,7 @@ use windows::{
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
         System::Threading::{
-            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
+            GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
             WaitForSingleObject,
         },
         UI::{
@@ -347,6 +347,38 @@ pub struct ElevatedOutcome {
     pub failed: Vec<String>,
 }
 
+// A normal process exit (including zero) is never a file receipt. Only the
+// one-shot worker returns this acknowledgement after verifying every item.
+// Unlike a file under TEMP, its exit status crosses the token boundary even
+// when the caller cannot read a receipt created by the elevated account.
+const VERIFIED_BATCH: i32 = 0x464d4254;
+
+#[derive(Serialize, Deserialize)]
+struct HelperReceipt {
+    request: String,
+    outcome: ElevatedOutcome,
+}
+
+fn worker_result(
+    op: &ElevatedOp, digest: &str, exit: Option<u32>, receipt: Option<&[u8]>,
+) -> Result<ElevatedOutcome, String> {
+    if exit == Some(VERIFIED_BATCH as u32)
+        && let Some(sources) = op.batch()
+        && !sources.is_empty()
+    {
+        return Ok(ElevatedOutcome { succeeded: sources.len(), failed: vec![] });
+    }
+    let entry = receipt.and_then(|bytes| serde_json::from_slice::<HelperReceipt>(bytes).ok())
+        .filter(|entry| entry.request == digest && match exit {
+            None => true,
+            Some(0) => entry.outcome.failed.is_empty(),
+            Some(1) => !entry.outcome.failed.is_empty(),
+            _ => false,
+        })
+        .ok_or("operation.permission.unconfirmed")?;
+    Ok(entry.outcome)
+}
+
 fn request_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -417,10 +449,11 @@ pub fn run_elevated_op(owner_hwnd: isize, op: &ElevatedOp) -> Result<ElevatedOut
     let _cleanup = TempCleanup(op_path.clone(), out_path.clone());
 
     // Bind the approved operation to the arguments passed through the UAC prompt.
+    let digest = request_digest(&bytes);
     let params = format!(
         "--elevated-file-op {} {}",
         quote_arg(&op_path.to_string_lossy()),
-        request_digest(&bytes)
+        digest
     );
     let exe_w = wide_null(exe.as_os_str());
     let params_w = wide_null(OsStr::new(&params));
@@ -454,15 +487,14 @@ pub fn run_elevated_op(owner_hwnd: isize, op: &ElevatedOp) -> Result<ElevatedOut
         return Err("operation.permission.unconfirmed".into());
     }
     let status = unsafe { WaitForSingleObject(proc_handle, u32::MAX) };
+    let mut code = 0;
+    let exit = unsafe { GetExitCodeProcess(proc_handle, &mut code) }.ok().map(|_| code);
     let _ = unsafe { CloseHandle(proc_handle) };
     if status != WAIT_OBJECT_0 {
         return Err("operation.permission.unconfirmed".into());
     }
-    let out_bytes = read_exchange_file(&out_path)
-        .map_err(|_| "管理员执行进程未返回结果，请检查目标位置".to_string())?;
-    let outcome: ElevatedOutcome =
-        serde_json::from_slice(&out_bytes).map_err(|e| format!("无法解析管理员执行结果：{e}"))?;
-    Ok(outcome)
+    let receipt = read_exchange_file(&out_path).ok();
+    worker_result(op, &digest, exit, receipt.as_deref())
 }
 
 /// Early CLI entry point for `--elevated-file-op <op_path> <request_sha256>`.
@@ -487,21 +519,18 @@ pub fn run_helper_if_requested(transfer: TransferExecutor) -> Option<i32> {
 pub type TransferExecutor = fn(OperationKind, &[LocatedFile], &LocatedFile) -> ElevatedOutcome;
 
 fn execute_helper(op_path: &Path, digest: &str, transfer: TransferExecutor) -> i32 {
-    let outcome = match read_exchange_file(op_path)
-        .map_err(|e| format!("无法读取已授权的文件操作：{e}"))
-        .and_then(|bytes| approved_operation(&bytes, digest))
-    {
-        Ok(op) => dispatch_authorized(&op, transfer),
-        Err(error) => ElevatedOutcome {
-            succeeded: 0,
-            failed: vec![error],
-        },
-    };
-    let Ok(bytes) = serde_json::to_vec(&outcome) else { return 2 };
-    if write_exchange_file(&op_path.with_extension("receipt"), &bytes).is_err() {
-        return 2;
-    }
-    if outcome.failed.is_empty() { 0 } else { 1 }
+    let Some(op) = read_exchange_file(op_path).ok()
+        .and_then(|bytes| approved_operation(&bytes, digest).ok())
+    else { return 2; };
+    let outcome = dispatch_authorized(&op, transfer);
+    let complete = outcome.failed.is_empty();
+    let verified = complete && op.batch().is_some_and(|batch| {
+        !batch.is_empty() && outcome.succeeded == batch.len()
+    });
+    let receipt = HelperReceipt { request: digest.to_owned(), outcome };
+    let written = serde_json::to_vec(&receipt).ok().is_some_and(|bytes|
+        write_exchange_file(&op_path.with_extension("receipt"), &bytes).is_ok());
+    if verified { VERIFIED_BATCH } else if !written { 2 } else if complete { 0 } else { 1 }
 }
 
 fn valid_leaf_name(name: &str) -> Result<(), String> {
@@ -629,6 +658,44 @@ pub fn dispatch_authorized(op: &ElevatedOp, transfer: TransferExecutor) -> Eleva
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_retry_worker_can_confirm_success_if_it_cannot_write_the_receipt() {
+        let root=std::env::temp_dir().join(format!("fm-ack-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let req=root.join("job.json");
+        let receipt=req.with_extension("receipt");
+        let path=root.join("owned-file.txt");
+        std::fs::write(&path,b"only this fixture").unwrap();
+        let op=ElevatedOp::DeletePermanent {sources:vec![crate::locate(&path).unwrap()]};
+        let bytes=serde_json::to_vec(&op).unwrap();
+        let digest=request_digest(&bytes);
+        write_exchange_file(&req,&bytes).unwrap();
+        write_exchange_file(&receipt,b"preexisting").unwrap();
+        let code=execute_helper(&req,&digest,|_,_,_|panic!());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&receipt).unwrap(),b"preexisting");
+        assert_eq!(worker_result(&op,&digest,Some(code as u32),None).unwrap().succeeded,1);
+        std::fs::remove_file(receipt).unwrap();
+        std::fs::remove_file(req).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn permission_retry_worker_acknowledgement_is_not_an_ordinary_exit() {
+        let source = LocatedFile { path: r"C:\sample.txt".into(), id: fm_contracts::FileId { volume: 1, object: 2 } };
+        let op = ElevatedOp::Recycle { sources: vec![source] };
+        for code in [None, Some(0), Some(1), Some(2), Some(0xc0000005)] {
+            assert!(worker_result(&op, "request", code, None).is_err());
+        }
+        let confirmed = worker_result(&op, "request", Some(VERIFIED_BATCH as u32), None).unwrap();
+        assert_eq!(confirmed.succeeded, 1);
+        assert!(confirmed.failed.is_empty());
+        let record = serde_json::to_vec(&HelperReceipt { request: "request".into(), outcome: confirmed }).unwrap();
+        assert!(worker_result(&op, "other", None, Some(&record)).is_err());
+        assert!(worker_result(&op, "request", Some(1), Some(&record)).is_err());
+        assert_eq!(worker_result(&op, "request", None, Some(&record)).unwrap().succeeded, 1);
+    }
 
     #[test]
     fn permission_retry_batch_requires_bound_local_identities() {

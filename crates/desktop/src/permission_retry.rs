@@ -2,10 +2,32 @@
 //! A displayed message, affected path, or the name of a missing file is never
 //! sufficient authority to start another operation.
 use fm_contracts::{FileCommand, FileReport, FileRequest, ItemState, OperationKind};
-use fm_platform_windows::{
-    elevation::ElevatedOp,
-    mutations::{FILE_ACCESS_DENIED, RECYCLE_ACCESS_DENIED},
-};
+use fm_operations::coordinator::permission_history::{self, PermissionUpdate};
+use fm_platform_windows::elevation::{ElevatedOp, ElevatedOutcome};
+
+pub(super) struct Completion {
+    pub result: Result<ElevatedOutcome, String>,
+    pub history: Option<PermissionUpdate>,
+    pub saved: bool,
+}
+
+impl Completion {
+    pub fn settle(
+        id: u64,
+        op: &ElevatedOp,
+        mut result: Result<ElevatedOutcome, String>,
+        start: std::time::SystemTime,
+        record: impl FnOnce(&PermissionUpdate) -> bool,
+    ) -> Self {
+        let history = PermissionUpdate::resolve(id, op, &mut result, start);
+        let saved = history.as_ref().is_none_or(record);
+        Self {
+            result,
+            history,
+            saved,
+        }
+    }
+}
 
 pub(super) fn retry(request: &FileRequest, report: &FileReport) -> Option<ElevatedOp> {
     use FileCommand::{DeletePermanent, Recycle, Transfer};
@@ -34,10 +56,7 @@ pub(super) fn retry(request: &FileRequest, report: &FileReport) -> Option<Elevat
         {
             return None;
         }
-        if let ItemState::Failed(error) = &item.state
-            && (error == FILE_ACCESS_DENIED
-                || (matches!(request.command, Recycle) && error == RECYCLE_ACCESS_DENIED))
-        {
+        if permission_history::denied(item, &request.command) {
             // A published destination or rollback receipt means this is no
             // longer an untouched item. Do not repeat a partially committed move.
             if item.undoable || item.destination.is_some() {
@@ -63,7 +82,7 @@ pub(super) fn retry(request: &FileRequest, report: &FileReport) -> Option<Elevat
 }
 
 /// Only a complete worker receipt can settle this attempt. A lost receipt
-/// requires a refresh, never automatic resubmission. Original history is kept.
+/// requires a refresh, never automatic resubmission.
 pub(super) fn feedback(
     label: &'static str,
     count: usize,
@@ -112,6 +131,7 @@ mod tests {
     use fm_contracts::{
         CommandOrigin, FileId, ItemReceipt, LocatedFile, OperationIntent, OperationKind,
     };
+    use fm_platform_windows::mutations::{FILE_ACCESS_DENIED, RECYCLE_ACCESS_DENIED};
 
     #[test]
     fn recycle_access_cancellation_partial_and_missing_receipts_never_report_success() {
@@ -177,6 +197,63 @@ mod tests {
                 .collect(),
         };
         (request, report)
+    }
+
+    #[test]
+    fn permission_retry_banner_and_history_use_the_same_verified_result() {
+        let (req, report) = batch();
+        let op = retry(&req, &report).unwrap();
+        let mut snapshot = fm_operations::coordinator::history::HistorySnapshot {
+            recent: vec![fm_operations::coordinator::history::HistoryEntry {
+                recorded_at_ms: Some(17),
+                direction: None,
+                relocations: vec![],
+                report,
+            }],
+            undo: vec![],
+            redo: vec![],
+            preserved: vec![],
+            can_undo: false,
+            can_redo: false,
+            retained_bytes: 0,
+            outcome_unknown: false,
+            next_operation_id: Some(514),
+            completed_move: None,
+            shell_recovery: vec![],
+            checks: Default::default(),
+        };
+        let mut recorded = false;
+        let completion = Completion::settle(
+            req.captured.id,
+            &op,
+            Ok(ElevatedOutcome {
+                succeeded: 3,
+                failed: vec![],
+            }),
+            std::time::SystemTime::now(),
+            |_| {
+                recorded = true;
+                true
+            },
+        );
+        assert!(recorded && completion.saved);
+        assert!(feedback(op.action_label(), 3, &completion.result).1);
+        assert!(completion.history.unwrap().update_view(&mut snapshot));
+        assert_eq!(snapshot.recent.len(), 1);
+        assert!(snapshot.recent[0].report.items.iter().all(|item| matches!(
+            item.state,
+            ItemState::Complete
+        ) && item.source_removed
+            && !item.undoable
+            && crate::operation_feedback_model::file_failure(item).is_none()));
+        let cancelled = Completion::settle(
+            req.captured.id,
+            &op,
+            Err("已取消管理员授权".into()),
+            std::time::SystemTime::now(),
+            |_| panic!("cancellation must not commit a result"),
+        );
+        assert!(cancelled.history.is_none());
     }
 
     #[test]

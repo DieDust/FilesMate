@@ -22,6 +22,7 @@ mod recycle_observation;
 mod recycle_budget;
 mod cross_admission;
 mod cross_move;
+pub mod permission_history;
 mod permission_transfer;
 pub use permission_transfer::run_permission_transfer;
 #[cfg(test)]

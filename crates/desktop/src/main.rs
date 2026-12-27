@@ -323,7 +323,7 @@ struct OperationHub {
     attachment_staging: Option<tempfile::TempDir>,
     pending_elevation: Option<PendingElevation>,
     elevation_running: Option<(
-        std::sync::mpsc::Receiver<Result<fm_platform_windows::elevation::ElevatedOutcome, String>>,
+        std::sync::mpsc::Receiver<permission_retry::Completion>,
         PendingElevation,
     )>,
     inbound_moves: std::collections::HashMap<u64,host_collection::inbound_move::PendingMove>,
@@ -496,12 +496,15 @@ impl OperationHub {
             return;
         }
         let op = pending.op.clone();
+        let record = self.runtime.permission_history_writer();
         let label = fm_settings::localization::tr(op.action_label());
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("fm-uac-elevation".into())
             .spawn(move || {
-                let _ = tx.send(fm_platform_windows::elevation::run_elevated_op(owner_hwnd, &op));
+                let start = std::time::SystemTime::now();
+                let result = fm_platform_windows::elevation::run_elevated_op(owner_hwnd, &op);
+                let _ = tx.send(permission_retry::Completion::settle(id, &op, result, start, record));
             })
         {
             Ok(_) => {
@@ -532,10 +535,13 @@ impl OperationHub {
 
     fn poll_elevation(&mut self) -> bool {
         let Some((rx, ..)) = self.elevation_running.as_ref() else { return false; };
-        let result = match rx.try_recv() {
+        let permission_retry::Completion { result, history, saved } = match rx.try_recv() {
             Ok(res) => res,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err(fm_settings::localization::tr("管理员操作线程意外结束，请检查目标位置").into())
+                permission_retry::Completion {
+                    result: Err(fm_settings::localization::tr("管理员操作线程意外结束，请检查目标位置").into()),
+                    history: None, saved: false,
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
         };
@@ -544,8 +550,19 @@ impl OperationHub {
         let affected = pending.op.affected_paths();
         let label = fm_settings::localization::tr(pending.op.action_label());
         if let Some(sources) = pending.op.batch() {
-            let (message, success, refresh) =
+            let (mut message, success, refresh) =
                 permission_retry::feedback(pending.op.action_label(), sources.len(), &result);
+            if let Some(update) = history {
+                let displayed = self.history.as_mut().is_some_and(|snapshot| update.update_view(snapshot));
+                if !success && !update.has_unconfirmed() && let Ok(receipt) = &result {
+                    message = fm_settings::localization::format("operation.permission.completed_retained",
+                        &[("done", receipt.succeeded.to_string()), ("kept", receipt.failed.len().to_string())]);
+                }
+                if !saved || !displayed {
+                    message.push_str(" · ");
+                    message.push_str(fm_settings::localization::tr("operation.permission.history_unsaved"));
+                }
+            }
             if refresh {
                 // Even a missing receipt can mean a partial move. Refresh both
                 // endpoints but never automatically resubmit a batch.

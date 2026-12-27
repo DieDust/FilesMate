@@ -589,11 +589,12 @@ fn state_label(entry: &HistoryEntry) -> (&'static str, bool) {
     if items.is_empty() {
         return (fm_settings::localization::tr("history.card.no_details"), false);
     }
-    if items
-        .iter()
-        .any(|i| matches!(i.state, ItemState::OutcomeUnknown(_)))
-    {
+    if items.iter().any(|i| matches!(&i.state, ItemState::OutcomeUnknown(reason)
+        if reason != fm_operations::coordinator::permission_history::RETRY_UNKNOWN)) {
         return (fm_settings::localization::tr("结果不明 · 已暂停"), true);
+    }
+    if items.iter().any(|i| matches!(i.state, ItemState::OutcomeUnknown(_))) {
+        return (fm_settings::localization::tr("结果待核对"), true);
     }
     // Older journals and interrupted prompts can contain the capacity check
     // without a later deletion. It never implies that deletion failed.

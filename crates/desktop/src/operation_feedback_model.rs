@@ -220,6 +220,7 @@ fn retained_key(error: &str) -> Option<&'static str> {
         RECYCLE_HISTORY_REFUSAL => "operation.recycle.history_capacity",
         fm_platform_windows::mutations::RECYCLE_ACCESS_DENIED => "operation.recycle.access_denied",
         fm_platform_windows::mutations::FILE_ACCESS_DENIED => "operation.permission.denied",
+        fm_operations::coordinator::permission_history::RETRY_RETAINED => "operation.permission.retained",
         fm_platform_windows::direct_recycle::OVER_CAPACITY => "operation.recycle.too_large",
         fm_platform_windows::direct_recycle::INSUFFICIENT_SPACE => "operation.recycle.no_space",
         "encrypted files need security-preserving transfer receipts; original retained" => "operation.history.encrypted",
@@ -258,6 +259,9 @@ pub(crate) fn cross_move_message(raw: &str) -> Option<&'static str> {
 // Older clients paused on this precise Shell diagnostic. Translate it for
 // display only. Never treat a historical or unresolved error as a verified refusal.
 fn unconfirmed_recycle_message(message: &str) -> Option<&'static str> {
+    if message == fm_operations::coordinator::permission_history::RETRY_UNKNOWN {
+        return Some(fm_settings::localization::tr("operation.permission.unconfirmed"));
+    }
     let raw = message.strip_prefix("Shell aggregate outcome: ")?;
     ["0x80270002", "0x80270021", "0x80270022", "0x80070005", "0x800702E4"].iter().any(|code| {
         raw.strip_prefix(code).is_some_and(|rest| rest.starts_with(

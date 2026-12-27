@@ -129,6 +129,11 @@ fn permission_retry_permanent_delete_requires_approval_and_never_reruns_complete
     let batch = ElevatedOp::DeletePermanent { sources: vec![request.captured.sources[0].clone()] };
     let receipt = dispatch_authorized(&batch, run_permission_transfer);
     assert_eq!(receipt.succeeded, 1, "{receipt:?}");
+    let update = permission_history::PermissionUpdate::resolve(request.captured.id,&batch,
+        &mut Ok(receipt),std::time::SystemTime::now()).unwrap();
+    f.c().record_permission_update(&update).unwrap();
+    let view = f.c().history_snapshot();
+    assert!(view.recent.last().unwrap().report.items.iter().all(|r| matches!(r.state, ItemState::Complete) && r.source_removed && !r.undoable));
     assert!(!paths[0].exists());
     assert_eq!(fs::read(&paths[1]).unwrap(), b"another file");
 }
@@ -163,9 +168,95 @@ fn permission_retry_copy_and_move_denied_then_continue_a_whole_batch() {
         };
         let completed = dispatch_authorized(&op, run_permission_transfer);
         assert_eq!(completed.succeeded, 3, "{completed:?}");
+        let update = permission_history::PermissionUpdate::resolve(report.operation,&op,
+            &mut Ok(completed),std::time::SystemTime::now()).unwrap();
+        f.c().record_permission_update(&update).unwrap();
+        let view = f.c().history_snapshot();
+        assert!(view.recent.last().unwrap().report.items.iter().all(|r| matches!(r.state, ItemState::Complete)
+            && r.source_removed == (kind == OperationKind::Move) && !r.undoable));
         for path in &files {
             assert_eq!(path.exists(), kind == OperationKind::Copy);
             assert_eq!(fs::read(dst.join(path.file_name().unwrap())).unwrap(), b"sample");
         }
     }
+}
+
+// Reproduce denied -> authorized -> receipt unreadable with three real files.
+// Drop the test-only denial to exercise the destructive step without UAC.
+#[test]
+#[ignore = "Windows NTFS, uses icacls and the current user's Shell Recycle Bin"]
+fn permission_retry_missing_receipt_reconciles_three_recycled_files_on_restart() {
+    use platform::elevation::ElevatedOp;
+    use permission_history::PermissionUpdate;
+    let mut f = Fixture::new();
+    let dir = f.root.join("src");
+    let paths = ["portable.zip","setup.exe","setup-network.exe"].map(|name| dir.join(name));
+    for path in &paths { fs::write(path, b"isolated receipt").unwrap(); }
+    let guard = DenyDelete::new(&dir, &paths);
+    let req = f.request(FileCommand::Recycle,&paths,&dir);
+    let report = f.run(&req);
+    assert_eq!(report.items.len(),3);
+    assert!(report.items.iter().all(|r| permission_history::denied(r,&report.command)));
+    let mut view = f.c().history_snapshot();
+    let op = ElevatedOp::Recycle { sources: req.captured.sources.clone() };
+    drop(guard);
+    let start = std::time::SystemTime::now();
+    let mut recycled = Vec::new();
+    for src in &req.captured.sources {
+        recycled.push(mutations::recycle(src,&Cancel::default()).unwrap());
+    }
+    let mut lost = Err("receipt unavailable".to_string());
+    let update = PermissionUpdate::resolve(report.operation,&op,&mut lost,start).unwrap();
+    // Restore every owned object before making assertions about reconciliation.
+    for (item,source) in recycled.iter().zip(&req.captured.sources) {
+        let restored = mutations::restore_recycled(item,&source.path,&Cancel::default()).unwrap();
+        assert_eq!(restored.id,source.id);
+    }
+    assert_eq!(lost.unwrap().succeeded,3);
+    assert!(update.update_view(&mut view));
+    assert!(!update.update_view(&mut view));
+    f.c().record_permission_update(&update).unwrap();
+    assert!(f.c().record_permission_update(&update).is_err());
+    let journal = f.root.join("history.jsonl");
+    f.coordinator = None;
+    f.coordinator = Some(Coordinator::resume_for_scope(ExecutionScope::UserCaptured,&journal).unwrap());
+    for snapshot in [view, f.c().history_snapshot()] {
+        assert_eq!(snapshot.recent.len(),1);
+        assert_eq!(snapshot.recent[0].report.operation,report.operation);
+        assert_eq!(snapshot.recent[0].report.items.len(),3);
+        assert!(snapshot.recent[0].report.items.iter().all(|r|
+            matches!(r.state,ItemState::Complete) && r.source_removed && !r.undoable));
+        assert!(!snapshot.can_undo && !snapshot.outcome_unknown);
+    }
+}
+
+#[test]
+#[ignore = "Windows NTFS, uses icacls only in the fixture"]
+fn permission_retry_replaced_missing_and_retained_items_are_distinct() {
+    use permission_history::PermissionUpdate;
+    use platform::elevation::ElevatedOp;
+    let mut f = Fixture::new();
+    let dir = f.root.join("src");
+    let paths = ["retained.txt","missing.txt","replaced.txt"].map(|name| dir.join(name));
+    for path in &paths { fs::write(path,b"fixture").unwrap(); }
+    let guard = DenyDelete::new(&dir,&paths);
+    let req = f.request(FileCommand::Recycle,&paths,&dir);
+    let report = f.run(&req);
+    drop(guard);
+    let start = std::time::SystemTime::now();
+    fs::rename(&paths[1],dir.join("moved.txt")).unwrap();
+    fs::rename(&paths[2],dir.join("original.txt")).unwrap();
+    fs::write(&paths[2],b"different file").unwrap();
+    let op = ElevatedOp::Recycle {sources:req.captured.sources};
+    let mut result = Err("lost".into());
+    let update = PermissionUpdate::resolve(report.operation,&op,&mut result,start).unwrap();
+    assert_eq!(result.unwrap().succeeded,0);
+    assert!(update.has_unconfirmed());
+    f.c().record_permission_update(&update).unwrap();
+    let history = f.c().history_snapshot();
+    let items = &history.recent[0].report.items;
+    assert!(matches!(&items[0].state,ItemState::Failed(msg) if msg == permission_history::RETRY_RETAINED));
+    assert!(items[1..].iter().all(|r|matches!(r.state, ItemState::OutcomeUnknown(_)) && !r.undoable));
+    assert!(!history.outcome_unknown);
+    assert_eq!(fs::read(&paths[2]).unwrap(),b"different file");
 }

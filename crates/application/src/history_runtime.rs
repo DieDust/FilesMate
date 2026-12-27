@@ -61,6 +61,15 @@ pub(crate) fn read_history_directory(
     Ok(reviews)
 }
 impl Runtime {
+    /// Capture only the writer for this history session, before the UAC wait.
+    /// The blocking journal commit is performed by the worker, never the UI.
+    pub fn permission_history_writer(&self) -> impl FnOnce(&fm_operations::coordinator::permission_history::PermissionUpdate) -> bool + Send + 'static {
+        let current = self.coordinator.clone();
+        move |result| {
+            current.is_some_and(|writer| writer.lock().is_ok_and(|mut c| c.record_permission_update(result).is_ok()))
+        }
+    }
+
     pub fn review_owned_history(&mut self, generation: u64) -> Result<(), String> {
         if self.operation.is_some() {
             return Err("Operation gate is busy".into());
