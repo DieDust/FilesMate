@@ -3,7 +3,6 @@ use super::*;
 
 struct Fixture {
     root: PathBuf,
-    second: Option<PathBuf>,
     coordinator: Option<Coordinator>,
 }
 impl Fixture {
@@ -19,7 +18,6 @@ impl Fixture {
             Coordinator::new(vec![root.clone()], &root.join("history.jsonl")).unwrap();
         Self {
             root,
-            second: None,
             coordinator: Some(coordinator),
         }
     }
@@ -108,11 +106,6 @@ impl Drop for Fixture {
         self.coordinator = None;
         assert_eq!(self.root.parent(), Some(std::env::temp_dir().as_path()));
         let _ = fs::remove_dir_all(&self.root);
-        if let Some(second) = &self.second {
-            let base = PathBuf::from(std::env::var_os("FM_M3_CROSS_SAMPLE").unwrap());
-            assert_eq!(second.parent(), Some(base.as_path()));
-            let _ = fs::remove_dir_all(second);
-        }
     }
 }
 fn complete(report: FileReport) {
@@ -572,11 +565,11 @@ fn history_cross_volume_refusal_keeps_existing_undo() {
     let mut f=Fixture::new();fs::write(f.root.join("src/a"),b"existing same-volume history").unwrap();
     let prior=f.request(FileCommand::Transfer(OperationKind::Copy),&["src/a"],"dst");complete(f.run(&prior));
     let before=f.coordinator.as_ref().unwrap().history_snapshot();let journal=fs::read(f.root.join("history.jsonl")).unwrap();
-    let base=PathBuf::from(std::env::var_os("FM_M3_CROSS_SAMPLE").expect("Explicit cross-volume fixture required"));
-    let second=base.join(f.root.file_name().unwrap());fs::create_dir(&second).unwrap();f.second=Some(second.clone());
-    let mut r=f.request(FileCommand::Transfer(OperationKind::Move),&["src/a"],"dst");r.captured.target=platform::locate(&second).unwrap();
-    assert_ne!(r.captured.sources[0].id.volume,r.captured.target.id.volume);let report=f.run(&r);
-    assert!(matches!(&report.items[0].state,ItemState::Failed(m) if m.contains("Cross-volume MOVE disabled")));
+    let r=f.request(FileCommand::Transfer(OperationKind::Move),&["src/a"],"dst");
+    f.coordinator.as_mut().unwrap().exercise_cross_move=Some(r.captured.sources[0].id);
+    f.coordinator.as_mut().unwrap().available_space=Some(0);
+    let report=f.run(&r);
+    assert!(matches!(&report.items[0].state,ItemState::Failed(m) if m=="cross_move.capacity"),"{report:?}");
     assert_eq!(fs::read(f.root.join("history.jsonl")).unwrap(),journal);assert_eq!(f.coordinator.as_ref().unwrap().history_snapshot().undo.len(),before.undo.len());
     f.restart();complete(f.history(HistoryDirection::Undo));assert_eq!(fs::read(f.root.join("src/a")).unwrap(),b"existing same-volume history");assert!(!f.root.join("dst/a").exists());
 
@@ -728,11 +721,11 @@ fn history_cross_volume_refusal_preserves_resumable_checkpoint() {
     let mut f=Fixture::new();fs::write(f.root.join("src/a"),b"existing same-volume history").unwrap();
     let prior=f.request(FileCommand::Transfer(OperationKind::Copy),&["src/a"],"dst");complete(f.run(&prior));
     let before=f.coordinator.as_ref().unwrap().history_snapshot();let journal=fs::read(f.root.join("history.jsonl")).unwrap();
-    let base=PathBuf::from(std::env::var_os("FM_M3_CROSS_SAMPLE").expect("Explicit cross-volume fixture required"));
-    let second=base.join(f.root.file_name().unwrap());fs::create_dir(&second).unwrap();f.second=Some(second.clone());
-    let mut r=f.request(FileCommand::Transfer(OperationKind::Move),&["src/a"],"dst");r.captured.target=platform::locate(&second).unwrap();
-    assert_ne!(r.captured.sources[0].id.volume,r.captured.target.id.volume);let report=f.run(&r);
-    assert!(matches!(&report.items[0].state,ItemState::Failed(m) if m.contains("Cross-volume MOVE disabled")));
+    let r=f.request(FileCommand::Transfer(OperationKind::Move),&["src/a"],"dst");
+    f.coordinator.as_mut().unwrap().exercise_cross_move=Some(r.captured.sources[0].id);
+    fs::hard_link(f.root.join("src/a"),f.root.join("src/alias")).unwrap();
+    let report=f.run(&r);
+    assert!(matches!(&report.items[0].state,ItemState::Failed(m) if m==platform::move_metadata::LINKS),"{report:?}");
     assert_eq!(fs::read(f.root.join("history.jsonl")).unwrap(),journal);assert_eq!(f.coordinator.as_ref().unwrap().history_snapshot().undo.len(),before.undo.len());
     f.restart();complete(f.history(HistoryDirection::Undo));assert_eq!(fs::read(f.root.join("src/a")).unwrap(),b"existing same-volume history");assert!(!f.root.join("dst/a").exists());
 

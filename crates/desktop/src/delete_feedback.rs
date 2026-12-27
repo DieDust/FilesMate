@@ -169,6 +169,12 @@ impl State {
     pub(super) fn started(&mut self, request: &FileRequest) {
         self.start(request.captured.id, &request.command, Some(request.captured.sources.len() as u64),
             request.captured.sources.first().map(target));
+        if matches!(request.command, FileCommand::Transfer(OperationKind::Move))
+            && request.captured.sources.iter().any(|s| s.id.volume != request.captured.target.id.volume)
+            && let Some(card) = self.cards.last_mut().filter(|card| card.id == request.captured.id)
+        {
+            card.title = tr("cross_move.checking").into();
+        }
     }
 
     pub(super) fn start(&mut self, id: u64, command: &FileCommand, total: Option<u64>, path: Option<String>) {
@@ -308,13 +314,19 @@ fn finish_operation(card: &mut Notice, report: &FileReport) {
     let completed = report.items.iter()
         .filter(|item| matches!(item.state, ItemState::Complete) && (!deletion || item.source_removed))
         .count() as u64;
+    // The coordinator returns a single, unbound failure when it rejects
+    // the entire selection before admission. No member is unaccounted for.
+    let rejected = matches!(report.command, FileCommand::Transfer(OperationKind::Move))
+        && report.changed.is_empty() && matches!(report.items.as_slice(), [item]
+            if !item.source_removed && !item.undoable && item.source.is_none()
+                && item.destination.is_none() && matches!(&item.state, ItemState::Failed(_) | ItemState::Cancelled));
     let unknown = report.items.iter().any(|item| matches!(item.state, ItemState::OutcomeUnknown(_))
         || (deletion && matches!(item.state, ItemState::Complete) && !item.source_removed))
-        || report.items.len() as u64 != total || total == 0;
-    let error = report.items.iter().find_map(|item| match &item.state {
-        ItemState::Failed(message) | ItemState::OutcomeUnknown(message) => Some(message.as_str()),
-        _ => None,
-    });
+        || (!rejected && report.items.len() as u64 != total) || total == 0;
+    let error = report.items.iter().find_map(crate::operation_feedback_model::file_failure);
+    let retained = matches!(report.command, FileCommand::Transfer(OperationKind::Move))
+        && report.items.iter().any(|item| matches!(item.state, ItemState::Cancelled)
+            && !item.source_removed && item.destination.is_some() && item.undoable);
     let state = if unknown { tr("结果待核对") }
         else if completed == total { tr("已完成") }
         else if completed > 0 { tr("部分完成") }
@@ -330,7 +342,9 @@ fn finish_operation(card: &mut Notice, report: &FileReport) {
         card.path = report.items.iter().find(|item| matches!(item.state, ItemState::Failed(_) | ItemState::OutcomeUnknown(_)))
             .and_then(|item| item.source.as_ref()).map(target);
     }
-    card.result(title, error.unwrap_or_default().to_owned(), unknown || error.is_some());
+    let detail = error.map(|s| crate::operation_feedback_model::display_file_errors(s).into_owned())
+        .unwrap_or_else(|| if retained { tr("cross_move.retained").into() } else { String::new() });
+    card.result(title, detail, unknown || error.is_some() || retained);
     card.complete = !unknown && completed == total;
     card.completed_items = completed_items;
 }
@@ -520,7 +534,9 @@ impl Browser {
         let title = match live.map(|p| p.status) {
             Some(FileProgressStatus::Paused) => tr("已暂停").into(),
             Some(FileProgressStatus::CancelRequested) => tr("history.card.cancelling").into(),
+            _ if live.is_some_and(|p| p.phase == "cross-verify") => tr("cross_move.verifying").into(),
             _ if finishing => tr("正在校验并保存…").into(),
+            _ if n.kind == Some(FileOperationKind::Move) && live.is_some_and(|p|p.current_index.is_some()) => tr("正在移动").into(),
             _ => live.and_then(crate::operation_feedback_model::recycle_stage).map(String::from).unwrap_or(n.title),
         };
         let counts = if let Some(OperationProgressDetail::Steps { completed, total, .. }) =
@@ -652,6 +668,45 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_move_rejection_is_localized_for_a_whole_selection() {
+        use fm_settings::localization::{Language, lookup};
+        let keys = [
+            "cross_move.checking", "cross_move.verifying", "cross_move.volume",
+            "cross_move.special", "cross_move.hard_links", "cross_move.permissions",
+            "cross_move.metadata_changed", "cross_move.budget", "cross_move.capacity",
+            "cross_move.stage", "cross_move.verify", "cross_move.retained",
+            "cross_move.history", "cross_move.legacy",
+        ];
+        for language in Language::ALL {
+            for key in keys {
+                let message = lookup(language, key).unwrap();
+                assert!(!message.trim().is_empty() && !message.contains("cross_move."));
+            }
+        }
+        let mut card = Notice::new(100, String::new(), String::new(), false);
+        card.total = Some(3);
+        let mut report = FileReport {
+            operation: 100, command: FileCommand::Transfer(OperationKind::Move),
+            items: vec![fm_contracts::ItemReceipt {
+                item: 0, source: None, destination: None, source_removed: false, undoable: false,
+                state: ItemState::Failed("cross_move.hard_links".into()),
+            }],
+            undo_depth: 0, changed: vec![],
+        };
+        finish_operation(&mut card, &report);
+        assert!(card.error && !card.complete && card.title.contains(tr("失败")));
+        assert_eq!(card.details, tr("cross_move.hard_links"));
+        report.items[0].state = ItemState::Failed(
+            "Cross-volume MOVE disabled: complete-tree attributes, compression, sparse extents, hard links and ACL fidelity are not implemented and verified; entire batch refused before admission".into()
+        );
+        finish_operation(&mut card, &report);
+        assert_eq!(card.details, tr("cross_move.legacy"));
+        report.items[0].state = ItemState::Cancelled;
+        finish_operation(&mut card, &report);
+        assert!(card.title.contains(tr("已取消")) && !card.complete && !card.error);
+    }
 
     #[test]
     fn capacity_check_yields_one_visible_outcome_without_editing_the_receipt() {

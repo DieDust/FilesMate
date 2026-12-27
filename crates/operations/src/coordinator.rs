@@ -21,6 +21,9 @@ mod retirement;
 mod recycle_observation;
 mod recycle_budget;
 mod cross_admission;
+mod cross_move;
+#[cfg(test)]
+mod cross_move_tests;
 pub mod recovery_state;
 mod recovery_store;
 mod stamp_receipt;
@@ -132,6 +135,8 @@ struct Transaction {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     authority: Vec<LocatedFile>,
     relocations: Vec<history::HistoryRelocation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cross_moves: Vec<cross_move::Receipt>,
     command: FileCommand,
     completed: Vec<Inverse>,
     batch: bool,
@@ -154,6 +159,8 @@ pub struct Coordinator {
     shell_failure_after_receipt: bool,
     #[cfg(test)]
     direct_recycle_test_enabled: bool,
+    #[cfg(test)]
+    exercise_cross_move: Option<FileId>,
     #[cfg(test)]
     terminal_probe: Option<Box<dyn FnMut(&FileReport)+Send>>,
     #[cfg(test)]
@@ -401,6 +408,8 @@ impl Coordinator {
             #[cfg(test)]
             direct_recycle_test_enabled: false,
             #[cfg(test)]
+            exercise_cross_move: None,
+            #[cfg(test)]
             terminal_probe: None,
             user_captured, capture: None, journal_path: journal_path.to_owned(),
             archived_transactions: 0, history_notice: None, active_history_limit: UNDO_LIMIT,
@@ -546,6 +555,7 @@ impl Coordinator {
         cancel: &Cancel,
         mut progress: impl FnMut(OperationProgress),
         mut conflict: impl FnMut(FileConflict) -> ConflictChoice,
+        mut moves: cross_move::Plan,
     ) -> FileReport {
         let mut read_scope = if matches!(request.command, FileCommand::BatchRename { .. }) {
             let mut parents = request
@@ -674,6 +684,7 @@ impl Coordinator {
         let mut tx = Transaction {
             authority: self.captured_authority(),
             relocations: Vec::new(),
+            cross_moves: Vec::new(),
             batch: false,
             command: request.command.clone(),
             completed: Vec::new(),
@@ -700,7 +711,8 @@ impl Coordinator {
                 continue;
             }
             let before = tx.inverse.len();
-            let outcome = self.one(request, content, item, cancel, &mut progress, &mut conflict, &mut tx);
+            let cross = moves.take(source.as_ref());
+            let outcome = self.one(request, content, item, cancel, &mut progress, &mut conflict, &mut tx, cross.as_ref());
             let receipt = match outcome {
                 Ok((destination, removed, state)) => ItemReceipt {
                     item,
@@ -854,6 +866,15 @@ impl Coordinator {
                     tx,
                     metadata_bytes(&stamp)?.saturating_add(reserved_metadata),
                 )?;
+                if matches!(request.command, FileCommand::Transfer(OperationKind::Move))
+                    && self.across(source, &request.captured.target)
+                {
+                    // A cancelled copy or an incompatible target must not displace
+                    // the existing item. Revalidate this exact receipt at commit.
+                    let mut destination = copy_name::Destination::fixed(path);
+                    destination.replace_after_copy = Some((existing, stamp));
+                    return Ok(Some(destination));
+                }
                 self.backup_before_replace(&existing, &stamp, reserved, cancel)?;
                 let retired = self.saved(&existing, stamp, cancel)?;
                 tx.retained += bytes;
@@ -872,6 +893,7 @@ impl Coordinator {
         progress: &mut impl FnMut(OperationProgress),
         conflict: &mut impl FnMut(FileConflict) -> ConflictChoice,
         tx: &mut Transaction,
+        cross: Option<&cross_move::Tree>,
     ) -> io::Result<(Option<LocatedFile>, bool, ItemState)> {
         let intent = &request.captured;
         progress(OperationProgress {
@@ -1030,7 +1052,10 @@ impl Coordinator {
                 {
                     return self.move_by_identity(request, source, destination, cancel, progress, tx);
                 }
-                if self.user_captured && transfer == Some(OperationKind::Move)
+                if (transfer == Some(OperationKind::Move) && self.across(source, &intent.target)) != cross.is_some() {
+                    return Err(error(cross_move::VERIFY));
+                }
+                if cross.is_none() && self.user_captured && transfer == Some(OperationKind::Move)
                     && intent.origin != CommandOrigin::ExternalDrop
                     && let Some(destination) = identity_move::plan(source, &intent.target, &source_path, &target_path, &name)?
                 {
@@ -1053,7 +1078,7 @@ impl Coordinator {
                 let initial = reader.read(source, cancel, None, false)?;
                 let bytes = tree_bytes(&initial);
                 // Check real execution capacity before any conflicting object is recycled.
-                let same_volume_move = (transfer.is_none() || transfer == Some(OperationKind::Move))
+                let same_volume_move = cross.is_none() && (transfer.is_none() || transfer == Some(OperationKind::Move))
                     && source.id.volume == intent.target.id.volume;
                 if !same_volume_move {
                     if initial.iter().any(|entry| !entry.streams.is_empty())
@@ -1066,8 +1091,12 @@ impl Coordinator {
                 // Isolated tests keep their historic safety budget; product execution does not use Undo bytes as copy capacity.
                 self.budget(bytes + tx.retained)?;
                 let metadata = metadata_bytes(&initial)?;
+                if let Some(tree) = cross {
+                    tree.source(&initial, cancel)?;
+                    self.recycle_lifecycle_budget(request, tx, metadata.saturating_mul(2))?;
+                }
                 self.metadata_budget(tx, metadata.saturating_mul(3))?;
-                let Some(copy_name::Destination { path: mut destination, mut suffix }) = self.destination(
+                let Some(copy_name::Destination { path: mut destination, mut suffix, replace_after_copy }) = self.destination(
                     request,
                     item,
                     source,
@@ -1085,7 +1114,7 @@ impl Coordinator {
                 progress(OperationProgress { operation: intent.id, completed_bytes: 0, total_bytes: 0,
                     phase: "destination-bound".into(), detail: Some(OperationProgressDetail::Destination { path: destination.clone() }) });
                 let is_move = transfer.is_none() || transfer == Some(OperationKind::Move);
-                if is_move && source.id.volume == intent.target.id.volume {
+                if same_volume_move {
                     let parent = platform::locate(
                         source
                             .path
@@ -1131,15 +1160,35 @@ impl Coordinator {
                 }
                 let stage = unique(&intent.target.path, "stage", intent.id);
                 let staged =
-                    self.copy_stage(source, &initial, &stage, intent.id, cancel, progress)?;
+                    self.copy_stage(source, &initial, &stage, intent.id, cancel, progress, cross)?;
                 let commit = (|| -> io::Result<Vec<Stamp>> {
                     check(cancel)?;
                     platform::verify(&intent.target)?;
+                    if cross.is_some() {
+                        progress(OperationProgress {operation:intent.id, detail:None, completed_bytes:bytes,
+                            total_bytes:bytes, phase:"cross-verify".into()});
+                    }
                     if !same_tree(&initial, &reader.read(source, cancel, None, false)?, true) {
                         return Err(error("source tree changed before publication"));
                     }
                     let verified = reader.read(&staged, cancel, None, false)?;
                     verify_copied_tree(&initial, &verified, &intent.target.path)?;
+                    if let Some(tree) = cross {
+                        tree.source(&initial, cancel)?;
+                        tree.destination(&initial, &verified, cancel)?;
+                        if let Some((existing, previous)) = replace_after_copy {
+                            self.sample(&existing)?;
+                            if !verify_receipt(&existing, &previous, cancel, None)? {
+                                return Err(error(cross_move::VERIFY));
+                            }
+                            self.backup_before_replace(&existing, &previous, 0, cancel)?;
+                            let previous_bytes = tree_bytes(&previous);
+                            let retired = self.saved(&existing, previous, cancel)?;
+                            tx.retained += previous_bytes;
+                            tx.inverse.push(Inverse::Restore(retired.saved));
+                            if let Some(message) = retired.failure { return Err(error(message)); }
+                        }
+                    }
                     loop {
                         self.log(serde_json::json!({"event":"before_publish","source":source,"stage":staged,"destination":destination}))?;
                         match copy_stage::publish_staged_copy(&stage, &destination, cancel, || {
@@ -1164,6 +1213,7 @@ impl Coordinator {
                 let verified = match commit {
                     Ok(stamp) => stamp,
                     Err(e) => {
+                        if let Some(tree) = cross { tree.rollback_attributes(&initial, &staged); }
                         self.cleanup_stage(&staged)?;
                         return Err(e);
                     }
@@ -1178,6 +1228,9 @@ impl Coordinator {
                     file: file.clone(),
                     stamp: stamp.clone(),
                 });
+                if let Some(tree) = cross {
+                    tree.published(&initial[0], &file)?;
+                }
                 progress(OperationProgress {
                     operation: intent.id,
                     detail: Some(OperationProgressDetail::Bytes { completed: bytes, total: Some(bytes) }),
@@ -1185,21 +1238,26 @@ impl Coordinator {
                     total_bytes: bytes,
                     phase: "verified publication".into(),
                 });
-                if is_move {
+                if let Some(tree) = cross {
                     // Cross-volume source retires into the real recycle bin only after full verification.
                     // Cancellation after publication leaves the original plus an undoable published copy.
                     check(cancel)?;
                     // Publication exposes a writable destination. Recheck its actual
                     // content before retiring the only original source location.
-                    if !same_tree(&stamp,&manifest(&file,cancel)?,true) {
-                        return Err(error("published destination changed; original source retained"));
-                    }
-                    if !same_tree(&initial, &manifest(source, cancel)?, true) {
-                        return Err(error("source changed after publication; both retained"));
-                    }
-                    let retired = self.saved(source, initial, cancel)?;
+                    let mut proof = None;
+                    let retired = self.saved_guarded(source, initial, cancel, |original| {
+                        platform::verify(&intent.target)?;
+                        if !same_tree(&stamp, &manifest(&file, cancel)?, true) {
+                            return Err(error(cross_move::VERIFY));
+                        }
+                        tree.destination(original, &stamp, cancel)?;
+                        tree.source(original, cancel)?;
+                        proof = Some(cross_move::Receipt::capture(original, &stamp, cancel)?);
+                        check(cancel)
+                    })?;
                     tx.inverse.push(Inverse::Restore(retired.saved));
                     if let Some(message)=retired.failure { return Err(error(message)); }
+                    tx.cross_moves.push(proof.ok_or_else(||error(cross_move::VERIFY))?);
                     tx.relocations.push(history::HistoryRelocation {
                         source: source.clone(),
                         destination: file.clone(),

@@ -418,7 +418,7 @@ impl Coordinator {
         )?;
         ledger.reserve(&self.backup_run.as_ref().unwrap().artifacts[index])?;
         let stage = unique(&version, "stage", operation);
-        let staged = self.copy_stage(&canonical, stamp, &stage, operation, cancel, &mut |_| {})?;
+        let staged = self.copy_stage(&canonical, stamp, &stage, operation, cancel, &mut |_| {}, None)?;
         if !same_tree(stamp, &manifest(&staged, cancel)?, false)
             || !same_tree(stamp, &manifest(&canonical, cancel)?, true)
         {

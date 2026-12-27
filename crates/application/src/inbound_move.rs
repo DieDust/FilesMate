@@ -11,11 +11,10 @@ pub fn capture(id:u64, origin:CommandOrigin, sources:Vec<LocatedFile>, target:&L
     }
     if !target.path.is_absolute() || !platform::source_snapshot::local_fixed_path(&target.path)
         || sources.iter().any(|s|!s.path.is_absolute()||!platform::source_snapshot::local_fixed_path(&s.path)) {
-        return Err("系统入站移动仅支持本地固定磁盘目录；未执行操作".into());
+        return Err("cross_move.volume".into());
     }
-    if sources.iter().any(|source| source.id.volume != target.id.volume) {
-        return Err("Cross-volume MOVE disabled until complete-tree filesystem fidelity is supported; entire batch refused".into());
-    }
+    // The worker validates the entire cross-volume batch before it admits the
+    // operation. Native MOVE still requires its live, durable completion proof.
     platform::native_drag::validate_transfer(&sources,target)?;
     crate::file_drop::capture(id,origin,OperationKind::Move,sources,&target.path,Some(target.id))
 }
@@ -145,12 +144,19 @@ mod tests {
         assert_eq!(fs::read(f.root.join("source/a")).unwrap(),b"owned A");assert_eq!(fs::read(f.root.join("target/a")).unwrap(),b"occupied target");
     }
     #[test]
-    fn incoming_move_real_second_volume_is_rejected_without_mutation() {
-        let Some(base)=std::env::var_os("FM_V77_CROSS_ROOT").filter(|p|!p.is_empty()).map(PathBuf::from) else{
-            eprintln!("v77 cross-volume negative fixture omitted: FM_V77_CROSS_ROOT not supplied");return;
+    #[ignore = "Needs a marked second NTFS fixture volume"]
+    fn incoming_move_real_second_volume_capture_does_not_mutate() {
+        let base = if let Some(base) = std::env::var_os("FM_CROSS_TEST_BASE") {
+            let base = PathBuf::from(base);
+            assert_eq!(fs::read_to_string(base.join(".filesmate-test-root")).unwrap().trim(), "filesmate-cross-move");
+            base
+        } else {
+            let base = PathBuf::from(std::env::var_os("FM_V77_CROSS_ROOT").expect("second fixture root"));
+            let marker:serde_json::Value=serde_json::from_slice(&fs::read(base.join("OWNED-FIXTURE-BASE.json")).unwrap()).unwrap();
+            assert_eq!(marker["filesmate_v77_owned_cross_fixture"],true);
+            base
         };
-        let marker:serde_json::Value=serde_json::from_slice(&fs::read(base.join("OWNED-FIXTURE-BASE.json")).unwrap()).unwrap();
-        assert_eq!(marker["filesmate_v77_owned_cross_fixture"],true);
+        assert!(base.is_absolute() && !fs::symlink_metadata(&base).unwrap().is_symlink());
         let f=Fixture::new();let second=base.join(f.root.file_name().unwrap());fs::create_dir(&second).unwrap();
         struct Second{root:PathBuf,base:PathBuf}
         impl Drop for Second{fn drop(&mut self){assert_eq!(self.root.canonicalize().unwrap().parent(),Some(self.base.canonicalize().unwrap().as_path()));
@@ -158,7 +164,9 @@ mod tests {
         let second=Second{root:second,base};let path=second.root.join("owned");fs::write(&path,b"owned second volume").unwrap();
         let source=platform::locate(&path).unwrap();let target=platform::locate(&f.root.join("target")).unwrap();
         assert_ne!(source.id.volume,target.id.volume);
-        assert!(capture(771,CommandOrigin::List,vec![source.clone()],&target).is_err());
+        let intent=capture(771,CommandOrigin::List,vec![source.clone()],&target).unwrap();
+        assert_eq!(intent.kind,OperationKind::Move);
+        assert_eq!(intent.sources,[source.clone()]);
         assert_eq!(platform::locate(&path).unwrap(),source);assert_eq!(fs::read(&path).unwrap(),b"owned second volume");assert!(!target.path.join("owned").exists());
     }
 }

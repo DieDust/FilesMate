@@ -24,7 +24,7 @@ impl Fixture {
     }
 }
 fn tx(id:u64)->Transaction {
-    Transaction{authority:vec![],relocations:vec![],command:FileCommand::Recycle,completed:vec![],batch:false,id,inverse:vec![],retained:0,blocked:false}
+    Transaction{cross_moves: Vec::new(), authority:vec![],relocations:vec![],command:FileCommand::Recycle,completed:vec![],batch:false,id,inverse:vec![],retained:0,blocked:false}
 }
 
 #[test]

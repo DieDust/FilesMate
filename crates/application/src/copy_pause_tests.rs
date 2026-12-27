@@ -273,7 +273,11 @@ fn copy_pause_coordinator_repeated_checkpoints_partial_cancel_and_tree_integrity
         std::fs::create_dir(root.join(name)).unwrap();
     }
     let src = root.join("source/chunks.bin");
-    let data = (0..4 * 1024 * 1024)
+    // Progress is coalesced at 4 MiB or 50 ms. A fast disk can finish a
+    // 4 MiB sample with only one intermediate checkpoint. Leave room for
+    // three distinct partial writes without relying on timer ticks.
+    const SAMPLE_BYTES: usize = 16 * 1024 * 1024;
+    let data = (0..SAMPLE_BYTES)
         .map(|i| (i % 239) as u8)
         .collect::<Vec<_>>();
     std::fs::write(&src, &data).unwrap();
@@ -299,7 +303,7 @@ fn copy_pause_coordinator_repeated_checkpoints_partial_cancel_and_tree_integrity
                 &fixture_root.join(format!("journal/{id}.jsonl")),
             )
             .unwrap();
-            let mut next = 128 * 1024;
+            let mut pauses = 0;
             let outcome = coordinator.run_with_preferences_controlled(
                 &req,
                 &Default::default(),
@@ -311,12 +315,12 @@ fn copy_pause_coordinator_repeated_checkpoints_partial_cancel_and_tree_integrity
                     if let Some(OperationProgressDetail::CopyCheckpoint { completed, .. }) =
                         &p.detail
                     {
-                        if *completed >= next && next <= 3 * 128 * 1024 {
+                        if *completed > 0 && *completed < SAMPLE_BYTES as u64 && pauses < 3 {
                             worker_control.request_pause().unwrap();
                             paused_tx
                                 .send((*completed, thread::current().id()))
                                 .unwrap();
-                            next += 128 * 1024;
+                            pauses += 1;
                         }
                     }
                     if matches!(&p.detail, Some(OperationProgressDetail::CopyPhaseEnded)) {
@@ -337,6 +341,7 @@ fn copy_pause_coordinator_repeated_checkpoints_partial_cancel_and_tree_integrity
                 assert_eq!(old, tid);
             }
             worker_id = Some(tid);
+            assert!(offsets.last().is_none_or(|previous| *previous < offset));
             offsets.push(offset);
             let files = std::fs::read_dir(root.join(target))
                 .unwrap()

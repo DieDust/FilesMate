@@ -3,6 +3,8 @@ pub mod directory_snapshot;
 #[cfg(windows)]
 pub mod source_snapshot;
 #[cfg(windows)]
+pub mod move_metadata;
+#[cfg(windows)]
 pub mod private_directory;
 pub mod media_preview;
 pub mod shell_inventory;

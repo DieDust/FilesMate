@@ -109,7 +109,7 @@ impl Coordinator {
         match result {
             Ok(locations) => {
                 let mut transaction = Transaction {
-                    authority: self.captured_authority(),
+                    cross_moves: Vec::new(), authority: self.captured_authority(),
                     relocations: Vec::new(),
                     batch: true,
                     command: request.command.clone(),
@@ -271,7 +271,7 @@ impl Coordinator {
         })?;
         self.budget(bytes)?;
         let transaction = Transaction {
-            authority: self.captured_authority(),
+            cross_moves: Vec::new(), authority: self.captured_authority(),
             relocations: Vec::new(),
             batch: true,
             command: request.command.clone(),

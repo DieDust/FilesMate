@@ -493,11 +493,7 @@ impl HistoryPanel {
             .report
             .items
             .iter()
-            .filter_map(|i| match &i.state {
-                ItemState::Failed(e) => Some(crate::operation_feedback_model::retained_message(i).unwrap_or(e)),
-                ItemState::OutcomeUnknown(e) => Some(e.as_str()),
-                _ => None,
-            })
+            .filter_map(crate::operation_feedback_model::file_failure)
             .take(3)
             .collect::<Vec<_>>()
             .join(" · ");

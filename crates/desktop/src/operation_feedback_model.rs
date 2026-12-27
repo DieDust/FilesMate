@@ -18,13 +18,16 @@ pub(crate) fn feedback(message:&str,terminal:Option<&str>,active:bool,show_progr
 // Localize only the exact system error for display. Keep raw diagnostics for
 // authorization checks, and preserve paths and context in other messages.
 pub(crate) fn display_file_errors(errors: &str) -> std::borrow::Cow<'_, str> {
-    if !cfg!(windows) || !errors.contains("(os error 5)") {
+    if let Some(message) = cross_move_message(errors) {
+        return std::borrow::Cow::Borrowed(message);
+    }
+    if !cfg!(windows) || !errors.contains("(os error 5)") && !errors.contains("cross_move.") {
         return std::borrow::Cow::Borrowed(errors);
     }
     let denied = std::io::Error::from_raw_os_error(5).to_string();
     let translated = fm_settings::localization::tr("operation.windows_access_denied");
     std::borrow::Cow::Owned(errors.split(" · ")
-        .map(|part| if part == denied { translated } else { part })
+        .map(|part| if part == denied { translated } else { cross_move_message(part).unwrap_or(part) })
         .collect::<Vec<_>>().join(" · "))
 }
 #[cfg(test)] mod tests {
@@ -223,6 +226,40 @@ fn retained_key(error: &str) -> Option<&'static str> {
             | "reparse points and special files require a separate explicit policy" => "operation.history.special_link",
         _ => return None,
     })
+}
+
+/// Stable failure IDs stay in the journal. Translate them at display time
+/// so a language switch also updates old operation cards.
+pub(crate) fn cross_move_message(raw: &str) -> Option<&'static str> {
+    let raw=raw.strip_prefix("request rejected before admission; no file mutation: ").unwrap_or(raw);
+    if raw.starts_with("Move terminal verification failed: cross_move.")
+        && raw.ends_with("; recovery receipts retained")
+    {
+        return Some(fm_settings::localization::tr("cross_move.history"));
+    }
+    if raw.starts_with("cross_move.") {
+        return fm_settings::localization::lookup(fm_settings::localization::current(), raw);
+    }
+    let key=match raw {
+        _ if raw.starts_with("Cross-volume MOVE disabled: entire legacy Redo") => "cross_move.history",
+        _ if raw.starts_with("Cross-volume MOVE disabled: complete-tree ")
+            || raw.starts_with("Cross-volume MOVE disabled until complete-tree ") => "cross_move.legacy",
+        _ => return None,
+    };
+    Some(fm_settings::localization::tr(key))
+}
+
+pub(crate) fn file_failure(item:&fm_contracts::ItemReceipt) -> Option<&str> {
+    use fm_contracts::ItemState;
+    match &item.state {
+        ItemState::Failed(_) if item.undoable && recycle_native_refusal(item)
+            && matches!((&item.source, &item.destination), (Some(s), Some(d)) if s.id.volume != d.id.volume)
+            => Some(fm_settings::localization::tr("cross_move.retained")),
+        ItemState::Failed(message) => Some(cross_move_message(message)
+            .or_else(||retained_message(item)).unwrap_or(message)),
+        ItemState::OutcomeUnknown(message) => Some(message.as_str()),
+        _ => None,
+    }
 }
 
 pub(crate) fn retained_message(item: &fm_contracts::ItemReceipt) -> Option<&'static str> {

@@ -1,20 +1,12 @@
-//! Closed until full-tree filesystem semantics can be preserved and verified.
+//! New verified copy/retire transactions and legacy same-volume replay.
 use super::*;
-
-pub(super) fn check(request: &FileRequest) -> io::Result<()> {
-    if matches!(request.command, FileCommand::Transfer(OperationKind::Move))
-        && request.captured.sources.iter().any(|source| source.id.volume != request.captured.target.id.volume)
-    {
-        return Err(error("Cross-volume MOVE disabled: complete-tree attributes, compression, sparse extents, hard links and ACL fidelity are not implemented and verified; entire batch refused before admission"));
-    }
-    Ok(())
-}
 
 /// Relocations are optional success metadata, not a complete forward capture.
 /// Prove replay from the action roles and captured parents instead. The normal
 /// history preflight still verifies actual paths/identities on the worker.
 pub(super) fn redo(transaction: Option<&Transaction>) -> io::Result<()> {
     let Some(tx)=transaction.filter(|tx|matches!(tx.command,FileCommand::Transfer(OperationKind::Move))) else{return Ok(());};
+    if !tx.cross_moves.is_empty() { return verified_redo(tx); }
     prove_same_volume(tx).map_err(|reason|error(format!("Cross-volume MOVE disabled: entire legacy Redo transaction refused before admission; same-volume provenance unproven: {reason}; Undo remains available for recovery")))
 }
 
@@ -114,6 +106,135 @@ fn prove_same_volume(tx:&Transaction)->Result<(),&'static str> {
         if r.source.id!=r.destination.id||path_key(&r.source.path)!=path_key(rename.source)||path_key(&r.destination.path)!=path_key(rename.destination) {
             return Err("relocation and rename provenance differ");
         }
+    }
+    Ok(())
+}
+
+// Reconstruct forward order even if Redo stopped between the two actions
+// of a copy/retire pair. No extra recycle actions may hitch a ride on a
+// matching relocation. No disk I/O from snapshot/can_redo.
+fn verified_redo(tx: &Transaction) -> io::Result<()> {
+    let invalid = || error(cross_move::HISTORY);
+    if tx.batch
+        || tx.inverse.is_empty()
+        || tx.relocations.is_empty()
+        || tx.relocations.len() > DIRECTORY_OPERATION_LIMIT
+    {
+        return Err(invalid());
+    }
+    let mut actions = tx
+        .completed
+        .iter()
+        .map(|v| (false, v))
+        .chain(tx.inverse.iter().rev().map(|v| (true, v)))
+        .peekable();
+    let mut proofs = tx.cross_moves.iter();
+    let mut ids = std::collections::HashSet::new();
+    let mut endpoints = BTreeSet::new();
+    let parent = |file: &LocatedFile| {
+        file.path.is_absolute()
+            && file.path.parent().is_some_and(|dir| {
+                tx.authority.is_empty()
+                    || tx.authority.iter().any(|p| {
+                        p.id.volume == file.id.volume && path_key(&p.path) == path_key(dir)
+                    })
+            })
+    };
+    let saved = |s: &Saved, file: &LocatedFile| {
+        s.shell.file.id == file.id
+            && s.original == file.path
+            && s.original.parent() == Some(s.parent.path.as_path())
+            && s.parent.id.volume == file.id.volume
+            && (tx.authority.is_empty() || tx.authority.contains(&s.parent))
+            && !s.shell.parsing.is_empty()
+    };
+    for r in &tx.relocations {
+        let (a, b) = (&r.source, &r.destination);
+        if !parent(a)
+            || !parent(b)
+            || !endpoints.insert(path_key(&a.path))
+            || !endpoints.insert(path_key(&b.path))
+            || !ids.insert(a.id)
+        {
+            return Err(invalid());
+        }
+        // A replacement can first move an unrelated occupant out of the way.
+        let replacement = match actions.peek().copied() {
+            Some((true, Inverse::Remove { file, .. })) if file.path == b.path => Some(file.id),
+            Some((false, Inverse::Restore(s)))
+                if s.original == b.path
+                    && saved(
+                        s,
+                        &LocatedFile {
+                            id: s.shell.file.id,
+                            path: b.path.clone(),
+                        },
+                    ) =>
+            {
+                Some(s.shell.file.id)
+            }
+            _ => None,
+        };
+        if let Some(id) = replacement {
+            if id == b.id || id.volume != b.id.volume || !ids.insert(id) {
+                return Err(invalid());
+            }
+            actions.next();
+        }
+        let next = actions.next().ok_or_else(invalid)?;
+        if a.id == b.id {
+            match next {
+                (
+                    pending,
+                    Inverse::MoveBack {
+                        file,
+                        original,
+                        parent,
+                        ..
+                    }
+                    | Inverse::MoveBackIdentity {
+                        file,
+                        original,
+                        parent,
+                    },
+                ) => {
+                    let (from, to) = if pending { (a, b) } else { (b, a) };
+                    if file != from
+                        || original != &to.path
+                        || original.parent() != Some(parent.path.as_path())
+                        || parent.id.volume != file.id.volume
+                        || (!tx.authority.is_empty() && !tx.authority.contains(parent))
+                    {
+                        return Err(invalid());
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+        } else {
+            if !ids.insert(b.id)
+                || proofs
+                    .next()
+                    .is_none_or(|p| p.source != a.id || p.destination != b.id)
+            {
+                return Err(invalid());
+            }
+            let copy = match next {
+                (true, Inverse::Restore(s)) if saved(s, b) => &s.stamp,
+                (false, Inverse::Remove { file, stamp }) if file == b => stamp,
+                _ => return Err(invalid()),
+            };
+            let original = match actions.next() {
+                Some((true, Inverse::Remove { file, stamp })) if file == a => stamp,
+                Some((false, Inverse::Restore(s))) if saved(s, a) => &s.stamp,
+                _ => return Err(invalid()),
+            };
+            if original.is_empty() || !same_tree(original, copy, false) {
+                return Err(invalid());
+            }
+        }
+    }
+    if actions.next().is_some() || proofs.next().is_some() {
+        return Err(invalid());
     }
     Ok(())
 }

@@ -599,25 +599,38 @@ fn production_stream_cancel_removes_only_owned_stage_and_retains_source() {
 }
 
 #[test]
-fn production_cross_volume_move_refused_before_recycle() {
-
+#[ignore = "Requires FM_OPERATION_CROSS_FIXTURES on another fixed NTFS volume"]
+fn production_cross_volume_move_verifies_before_recycle_and_can_undo() {
     let mut f=Fixture::new();let source=f.cross_source();let before=digest(&source);let target=f.root.join("dst");
-    let r=f.request(FileCommand::Transfer(OperationKind::Move),&[source.clone()],&target);let original=r.captured.sources[0].clone();
-    let report=f.c().run(&r,&Cancel::default(),|_|panic!("no admitted progress"),|_|panic!("no conflict"));
-    assert!(matches!(&report.items[0].state,ItemState::Failed(m) if m.contains("Cross-volume MOVE disabled")));
-    assert_eq!(platform::locate(&source).unwrap(),original);assert_eq!(digest(&source),before);assert!(!target.join("cross.bin").exists());assert!(f.c().seen.is_empty());
-
+    let mut r=f.request(FileCommand::Transfer(OperationKind::Move),&[source.clone()],&target);
+    r.captured.kind=OperationKind::Move;
+    let original=r.captured.sources[0].clone();
+    let report=f.c().run(&r,&Cancel::default(),|progress| {
+        if progress.phase=="verified publication" {
+            assert_eq!(digest(&source),before);
+            assert_eq!(digest(&target.join("cross.bin")),before);
+        }
+    },|_|panic!("no conflict"));
+    assert!(matches!(report.items[0].state,ItemState::Complete),"{report:?}");
+    assert!(report.items[0].source_removed && !source.exists());
+    assert!(f.c().history_snapshot().completed_move.unwrap().matches(&r.captured,&report));
+    let undo=f.history(FileCommand::Undo);
+    assert!(undo.items.iter().all(|i|matches!(i.state,ItemState::Complete)),"{undo:?}");
+    assert_eq!(platform::locate(&source).unwrap(),original);
+    assert_eq!(digest(&source),before);
+    assert!(!target.join("cross.bin").exists());
 }
 
 #[test]
-fn production_cross_volume_move_refused_before_progress() {
-
+#[ignore = "Requires FM_OPERATION_CROSS_FIXTURES on another fixed NTFS volume"]
+fn production_cross_volume_cancel_before_publication() {
     let mut f=Fixture::new();let source=f.cross_source();let before=digest(&source);let target=f.root.join("dst");
     let r=f.request(FileCommand::Transfer(OperationKind::Move),&[source.clone()],&target);let original=r.captured.sources[0].clone();
-    let report=f.c().run(&r,&Cancel::default(),|_|panic!("no admitted progress"),|_|panic!("no conflict"));
-    assert!(matches!(&report.items[0].state,ItemState::Failed(m) if m.contains("Cross-volume MOVE disabled")));
-    assert_eq!(platform::locate(&source).unwrap(),original);assert_eq!(digest(&source),before);assert!(!target.join("cross.bin").exists());assert!(f.c().seen.is_empty());
-
+    let cancel=Cancel::default();
+    let report=f.c().run(&r,&cancel,|p|if p.phase=="copy"{cancel.cancel()},|_|panic!("no conflict"));
+    assert!(matches!(report.items[0].state,ItemState::Cancelled),"{report:?}");
+    assert_eq!(platform::locate(&source).unwrap(),original);assert_eq!(digest(&source),before);
+    assert_eq!(fs::read_dir(&target).unwrap().count(),0);
 }
 
 #[test]

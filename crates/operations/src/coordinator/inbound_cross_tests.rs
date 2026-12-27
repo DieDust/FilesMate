@@ -33,10 +33,10 @@ impl Fixture {
     }
 }
 fn complete(r:&FileReport){assert!(!r.items.is_empty());assert!(r.items.iter().all(|i|matches!(i.state,ItemState::Complete)),"{r:?}");}
-fn rejected(r:&FileReport){assert!(matches!(&r.items[0].state,ItemState::Failed(m) if m.contains("Cross-volume MOVE disabled")),"{r:?}");assert!(r.changed.is_empty());}
+fn rejected(r:&FileReport){assert!(matches!(&r.items[0].state,ItemState::Failed(m) if m==platform::move_metadata::LINKS),"{r:?}");assert!(r.changed.is_empty());}
 
 #[test]
-fn entire_cross_batch_refused_both_directions_before_conflict_or_backup() {
+fn hard_link_cross_batch_refused_both_directions_before_conflict_or_backup() {
     for reverse in [false,true] {
         let mut f=Fixture::new();let (src,dst)=if reverse{(f.peer.join("src"),f.root.join("dst"))}else{(f.root.join("src"),f.peer.join("dst"))};
         fs::create_dir_all(src.join("tree/sub/empty")).unwrap();fs::write(src.join("tree/sub/data"),b"tree payload").unwrap();
@@ -53,16 +53,18 @@ fn entire_cross_batch_refused_both_directions_before_conflict_or_backup() {
     }
 }
 #[test]
-fn mixed_batch_refuses_same_volume_item_before_any_mutation() {
+fn mixed_batch_with_hard_link_refuses_same_volume_item_before_any_mutation() {
     let mut f=Fixture::new();let a=f.root.join("src/same");let b=f.peer.join("src/cross");fs::write(&a,b"same").unwrap();fs::write(&b,b"cross").unwrap();
+    fs::hard_link(&b,f.peer.join("src/alias")).unwrap();
     let r=f.request(FileCommand::Transfer(OperationKind::Move),&[a.clone(),b.clone()],&f.root.join("dst"));rejected(&f.run(&r));
     for source in r.captured.sources{assert_eq!(platform::locate(&source.path).unwrap(),source);}
     assert_eq!(fs::read_dir(f.root.join("dst")).unwrap().count(),0);assert!(f.c.undo.is_empty()&&f.c.seen.is_empty());
 }
 #[test]
-fn cross_move_with_backup_enabled_refuses_before_backup_or_replacement() {
+fn cross_hard_link_with_backup_enabled_refuses_before_backup_or_replacement() {
     let mut f=Fixture::new();let source=f.root.join("src/conflict");let target=f.peer.join("dst");
     fs::write(&source,b"owned source").unwrap();fs::write(target.join("conflict"),b"foreign destination").unwrap();
+    fs::hard_link(&source,f.root.join("src/alias")).unwrap();
     let r=f.request(FileCommand::Transfer(OperationKind::Move),&[source.clone()],&target);
     let mut prefs=crate::preferences::Preferences::default();prefs.file_backup.enabled=true;
     let outcome=f.c.run_with_preferences(&r,&prefs,None,&Cancel::default(),|_|panic!("no admitted progress"),|_|panic!("no conflict"));

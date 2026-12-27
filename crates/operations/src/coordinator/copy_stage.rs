@@ -84,6 +84,7 @@ pub(super) fn publish_staged_copy(
 
 #[derive(Clone, Copy)]
 struct Stage<'a> {
+    cross: Option<&'a cross_move::Tree>,
     source: &'a Path,
     target: &'a Path,
     cancel: &'a Cancel,
@@ -218,6 +219,7 @@ impl Coordinator {
         operation: u64,
         cancel: &Cancel,
         report: &mut impl FnMut(OperationProgress),
+        cross: Option<&cross_move::Tree>,
     ) -> io::Result<LocatedFile> {
         let mut owned = None;
         let result = (|| {
@@ -234,6 +236,7 @@ impl Coordinator {
                 report,
             };
             let copy = Stage {
+                cross,
                 source: &source.path,
                 target: stage,
                 cancel,
@@ -244,13 +247,21 @@ impl Coordinator {
             } else {
                 copy.serial(tree, &mut owned, &mut progress)?;
             }
-            platform::locate(stage)
+            if let Some(movement) = cross {
+                movement.finish(tree, stage, cancel)?;
+            }
+            let staged = platform::locate(stage)?;
+            if owned.as_ref().is_none_or(|created| created.id != staged.id) {
+                return Err(error("staged root changed during copy"));
+            }
+            Ok(staged)
         })();
         finish_copy_phase(operation, report);
         if result.is_err()
             && let Some(file) = owned
         {
             // All writers have stopped. Delete only the exclusively created stage.
+            if let Some(movement) = cross { movement.rollback_attributes(tree, &file); }
             self.cleanup_stage(&file)?;
         }
         result
@@ -389,9 +400,16 @@ impl Stage<'_> {
         advance: impl FnMut(u64),
     ) -> io::Result<()> {
         let path = tree_path(self.target, &stamp.relative.path);
-        fs::create_dir(&path)?;
+        if let Some(movement) = self.cross {
+            movement.create(stamp, &path)?;
+        } else {
+            fs::create_dir(&path)?;
+        }
         if owned.is_none() {
             *owned = Some(platform::locate(self.target)?);
+        }
+        if let Some(movement) = self.cross {
+            movement.bind(stamp, &path, platform::locate(&path)?.id)?;
         }
         if !stamp.streams.is_empty() {
             let original = tree_path(self.source, &stamp.relative.path);
@@ -422,9 +440,13 @@ impl Stage<'_> {
         if platform::identity(&input)? != stamp.file.id {
             return Err(error("source changed during staged copy"));
         }
-        let mut output = platform::staging(&path)?;
+        let mut output = match self.cross {
+            Some(movement) => movement.create(stamp, &path)?.ok_or_else(||error(cross_move::VERIFY))?,
+            None => platform::staging(&path)?,
+        };
         let id = platform::identity(&output)?;
         created(id);
+        if let Some(movement)=self.cross { movement.bind(stamp, &path, id)?; }
         if copy_bytes(&mut input, &mut output, buffer, self.cancel, &mut advance)? != stamp.digest {
             return Err(error("source content changed during copy"));
         }

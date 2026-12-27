@@ -9,10 +9,11 @@ use std::{
 pub(super) struct Destination {
     pub(super) path: PathBuf,
     pub(super) suffix: Option<u16>,
+    pub(super) replace_after_copy: Option<(super::LocatedFile, Vec<super::Stamp>)>,
 }
 
 impl Destination {
-    pub(super) fn fixed(path: PathBuf) -> Self { Self { path, suffix: None } }
+    pub(super) fn fixed(path: PathBuf) -> Self { Self { path, suffix: None, replace_after_copy: None } }
 }
 
 fn split(name: &OsStr, directory: bool) -> (&OsStr, &OsStr) {
@@ -53,7 +54,7 @@ pub(super) fn numbered(
         let path = parent.join(candidate);
         match fs::symlink_metadata(&path) {
             Ok(_) => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Destination { path, suffix: Some(suffix) }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Destination { path, suffix: Some(suffix), replace_after_copy: None }),
             Err(e) => return Err(e),
         }
     }

@@ -38,7 +38,7 @@ impl Coordinator {
                 || !tx.relocations.iter().any(|r|r.source==*source&&r.destination==*destination) {
                 return Err(error("move source/destination/retirement pairing differs"));
             }
-            if source.id.volume==intent.target.id.volume {
+            if !self.across(source,&intent.target) {
                 let by_identity=tx.inverse.iter().any(|a|matches!(a,
                     Inverse::MoveBackIdentity{file,original,..} if file==destination&&original==&source.path));
                 let intact=if by_identity {platform::verify(destination).is_ok()} else {
@@ -55,6 +55,10 @@ impl Coordinator {
                     .ok_or_else(||error("cross-volume publication proof missing"))?;
                 let saved=tx.inverse.iter().find_map(|a|match a {Inverse::Restore(s) if s.original==source.path&&s.shell.file.id==source.id=>Some(s),_=>None})
                     .ok_or_else(||error("cross-volume source recovery receipt missing"))?;
+                let proof = cross_move::Receipt::find(tx, source.id)
+                    .filter(|proof| proof.destination == destination.id).ok_or_else(|| error(cross_move::VERIFY))?;
+                proof.check_metadata(source.id, &saved.stamp, true, cancel)?;
+                proof.verify(destination.id, &current, cancel)?;
                 if destination.id.volume!=intent.target.id.volume || !same_tree(published,&current,true)
                     || !same_tree(&saved.stamp,&manifest(&saved.shell.file,cancel)?,true)
                     || !same_copied_tree(&saved.stamp, &current, &intent.target.path)

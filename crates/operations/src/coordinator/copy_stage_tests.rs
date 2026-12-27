@@ -87,6 +87,7 @@ fn parallel_stage_waits_for_writers_at_a_checkpoint_and_preserves_streams() {
         });
         let cancel = Cancel::default();
         let stage = Stage {
+            cross: None,
             source: &source,
             target: &target,
             cancel: &cancel,

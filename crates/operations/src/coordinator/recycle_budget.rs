@@ -83,6 +83,7 @@ impl Coordinator {
             return Ok(());
         }
         let tx = Transaction {
+            cross_moves: Vec::new(),
             id: request.captured.id,
             command: request.command.clone(),
             authority: self.captured_authority(),

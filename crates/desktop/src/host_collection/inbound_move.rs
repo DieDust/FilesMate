@@ -37,7 +37,7 @@ impl Browser {
                             s.pending_folder_drop = folder_selection;
                         }
                     },
-                    Err(error)=>s.operation_error(error,cx),
+                    Err(error)=>s.operation_error(operation_feedback_model::cross_move_message(&error).unwrap_or(&error).to_owned(),cx),
                 }
                 cx.notify();
             });

@@ -546,6 +546,8 @@ impl Coordinator {
             #[cfg(test)]
             direct_recycle_test_enabled: false,
             #[cfg(test)]
+            exercise_cross_move: None,
+            #[cfg(test)]
             terminal_probe: None,
             user_captured, capture: None, journal_path: path.to_owned(),
             archived_transactions: state.archived_transactions, history_notice: None, active_history_limit: UNDO_LIMIT,
@@ -691,6 +693,12 @@ impl Coordinator {
         request: &FileRequest,
         direction: Option<HistoryDirection>,
     ) -> io::Result<()> {
+        self.begin_with_moves(request, direction, &Cancel::default()).map(|_| ())
+    }
+
+    fn begin_with_moves(
+        &mut self, request: &FileRequest, direction: Option<HistoryDirection>, cancel: &Cancel,
+    ) -> io::Result<cross_move::Plan> {
         self.history_relocations.clear();
         self.completed_move=None;
         if let Some(guard)=&self.provenance {
@@ -722,6 +730,9 @@ impl Coordinator {
                 "duplicate operation id rejected; never replay a request",
             ));
         }
+        // Authorize all endpoints before traversing any selected tree. No history,
+        // backup or conflict action may precede the whole-batch safety check.
+        let moves = self.plan_moves(request, cancel)?;
         if direction.is_none() { self.prepare_active_history(self.active_history_limit)?; }
         self.reserve_history_space()?;
         if direction.is_none() {
@@ -730,7 +741,7 @@ impl Coordinator {
         self.log(serde_json::json!({"event":"history_begin","schema":HISTORY_SCHEMA,"request":request,"direction":direction}))?;
         self.seen.insert(request.captured.id);
         self.active_operation = Some(request.captured.id);
-        Ok(())
+        Ok(moves)
     }
     fn finish_history(
         &mut self,
@@ -841,19 +852,19 @@ impl Coordinator {
         {
             return self.admission_failure(request, error("Invalid clipboard file payload"));
         }
-        if let Err(e) = cross_admission::check(request) {
-            return self.admission_failure(request, e);
-        }
         if matches!(request.command, FileCommand::Redo) {
             return self.redo(request, cancel, progress);
         }
         let direction =
             matches!(request.command, FileCommand::Undo).then_some(HistoryDirection::Undo);
-        if let Err(e) = self.begin_history(request, direction) {
-            self.capture = None;
-            return self.admission_failure(request, e);
-        }
-        let mut report = self.run_inner(request, content, cancel, progress, conflict);
+        let moves = match self.begin_with_moves(request, direction, cancel) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.capture = None;
+                return self.admission_failure(request, e);
+            }
+        };
+        let mut report = self.run_inner(request, content, cancel, progress, conflict, moves);
         #[cfg(test)]
         if let Some(probe)=self.terminal_probe.as_mut(){probe(&report);}
         let proof=match self.checked_move_proof(request,&report,cancel) {
@@ -931,6 +942,9 @@ impl Coordinator {
         }
         for action in tx.inverse.iter().chain(&tx.completed) {
             let (file, stamp) = current(action);
+            if let Some(proof) = cross_move::Receipt::find(tx, file.id) {
+                proof.check_metadata(file.id, stamp, matches!(action, Inverse::Restore(_)), cancel)?;
+            }
             if !matches!(action, Inverse::MoveBackIdentity { .. } | Inverse::RecycleIdentity { .. } | Inverse::RestoreDirect { .. })
                 && !verify_receipt(file, stamp, cancel, None)? {
                 return Err(error(
@@ -981,7 +995,13 @@ impl Coordinator {
             Inverse::Remove { file, stamp } => {
                 self.sample(file)?;
                 // Preserves a verified reciprocal receipt rather than losing Undo's result.
-                let retired = self.saved(file, stamp.clone(), cancel)?;
+                let retired = if let Some(proof) = cross_move::Receipt::find(tx, file.id) {
+                    self.saved_guarded(file, stamp.clone(), cancel, |tree| {
+                        proof.guard_retirement(tx, file.id, tree, cancel)
+                    })?
+                } else {
+                    self.saved(file, stamp.clone(), cancel)?
+                };
                 Ok((retired.saved.shell.file.clone(), Inverse::Restore(retired.saved), retired.failure))
             }
             Inverse::MoveBack {
@@ -1053,7 +1073,24 @@ impl Coordinator {
                     return Err(error("recycle receipt changed; retained"));
                 }
                 self.log(serde_json::json!({"event":"before_history_restore","file":saved.shell.file,"destination":saved.original}))?;
-                let (restored,stamp,failure)=self.restore_saved(saved,cancel)?;
+                let proof = cross_move::Receipt::find(tx, saved.shell.file.id);
+                let meta = proof.map(|p| {
+                    p.check_metadata(saved.shell.file.id, &saved.stamp, true, cancel)?;
+                    platform::move_metadata::read(&saved.shell.file)
+                }).transpose()?;
+                let (restored,stamp,mut failure)=self.restore_saved(saved,cancel)?;
+                if let (Some(meta), Some(proof)) = (meta, proof) {
+                    // Restore the exact creation time if NTFS reused the old
+                    // occupant's value. Never apply the recycle bin's ACL.
+                    let verify = || -> io::Result<()> {
+                        platform::move_metadata::restore_created(&restored, meta.created)?;
+                        proof.verify(restored.id, &stamp, &Cancel::default())
+                    };
+                    if verify().is_err() {
+                        // Keep the reciprocal action even on a post-restore mismatch.
+                        failure = Some(cross_move::HISTORY.into());
+                    }
+                }
                 Ok((restored.clone(), Inverse::Remove {file:restored,stamp}, failure))
             }
             Inverse::RestoreDirect { record, parent } => self.restore_direct(record, parent, cancel),

@@ -57,9 +57,25 @@ For upgrade testing, use the preceding distributed installer to seed a disposabl
 
 ```powershell
 cargo test --locked -p fm-settings localization::
+cargo test --locked -p fm-operations --lib cross_move_tests:: history_cross_volume_refusal -- --test-threads=1
+cargo test --locked -p fm-application --lib inbound_move::tests:: file_drop:: operation_progress:: copy_pause_runtime::tests:: -- --test-threads=1
+cargo test --locked -p fm-platform-windows --lib native_drag::tests::p0_ native_drag::inbound_receipt_tests:: -- --test-threads=1
 cargo test --locked --manifest-path installer/setup/Cargo.toml
 cargo test --locked --release -p fm-index --features experimental-native-filename-index --lib native_filename_index::
 cargo test --locked --release -p filesmate-rust --features "native-search-default,experimental-compact-hot-display,c-folder-cover-v4" --test bookmark_mixed_order
 ```
 
 Use a disposable profile and sample files for manual UI checks. Test translated labels at narrow widths, test keyboard navigation, and keep settings, indexes, and screenshots with personal data out of Git.
+
+### Moving between drives
+
+Windows CI exercises staging, verification, cancellation, conflicts, Recycle Bin receipts and history on NTFS. The single-drive tests select the cross-volume branch inside the test binary. The two-drive tests use real routing and need another fixed NTFS volume with a working Recycle Bin. Report their results separately.
+
+For a manual run, set `FM_CROSS_TEST_BASE` to a newly created, empty test directory on a different volume from `TEMP`. Put a plain ASCII file called `.filesmate-test-root` containing `filesmate-cross-move` in that directory. The cases verify distinct volume IDs before moving any sample. Keep failed fixtures for inspection. No test needs to empty the Recycle Bin.
+
+```powershell
+cargo test --locked -p fm-operations --lib two_real_volumes_both_directions -- --ignored --test-threads=1
+cargo test --locked -p fm-application --lib incoming_move_real_second_volume_capture -- --ignored --test-threads=1
+```
+
+In the portable build, check cut and paste and Shift-drag in both directions. A plain drag across drives should copy. Verify the source still exists after a refused move. For successful moves, check contents, alternate streams, permissions and empty folders, then restart and try Undo and Redo. Check the progress and failure cards in all four languages.

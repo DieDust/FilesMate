@@ -18,6 +18,17 @@ impl Coordinator {
 
     pub(super) fn saved_with_proof(&mut self, file: &LocatedFile, stamp: Vec<Stamp>,
         pinned: Option<&PinnedFile>, reader: Reader, cancel: &Cancel) -> io::Result<Retired> {
+        self.retire_checked(file, stamp, pinned, reader, cancel, |_| Ok(()))
+    }
+
+    pub(super) fn saved_guarded(&mut self, file:&LocatedFile, stamp:Vec<Stamp>, cancel:&Cancel,
+        guard:impl FnOnce(&[Stamp])->io::Result<()>) -> io::Result<Retired> {
+        self.retire_checked(file, stamp, None, Reader::default(), cancel, guard)
+    }
+
+    fn retire_checked(&mut self, file: &LocatedFile, stamp: Vec<Stamp>,
+        pinned: Option<&PinnedFile>, reader: Reader, cancel: &Cancel,
+        guard: impl FnOnce(&[Stamp]) -> io::Result<()>) -> io::Result<Retired> {
         let parent = platform::locate(file.path.parent().ok_or_else(|| error("source parent missing"))?)?;
         let _parent = self.target(&parent)?;
         check(cancel)?;
@@ -28,6 +39,7 @@ impl Coordinator {
         if !unchanged {
             return Err(error("object changed immediately before recycling; no mutation performed"));
         }
+        guard(&stamp)?;
         self.log_recycle_before(file, &stamp)?;
         let slot = self.reserve_recovery("recycle", file, &file.path, None, None, &stamp)?;
         let observation = mutations::recycle_observed(file, cancel);

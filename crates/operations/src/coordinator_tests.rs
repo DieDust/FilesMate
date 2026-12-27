@@ -386,15 +386,19 @@ fn m3_root_overlap_name_and_descendant_boundaries() {
     assert!(f.root.exists());
 }
 #[test]
-fn m3_cross_volume_tree_is_refused_before_mutation() {
+#[ignore = "Requires FM_M3_CROSS_SAMPLE on a second NTFS volume"]
+fn m3_cross_volume_tree_move_is_undoable() {
 
     let mut f=Fixture::new();let second=f.second.clone().expect("Explicit cross-volume fixture required");let dst=second.join("dst");
     fs::create_dir_all(f.root.join("src/tree/sub")).unwrap();fs::write(f.root.join("src/tree/sub/data"),b"owned tree").unwrap();
     let r=f.request(FileCommand::Transfer(OperationKind::Move),&["src/tree"],&dst);let original=r.captured.sources[0].clone();
     assert_ne!(original.id.volume,r.captured.target.id.volume);let report=f.run(&r);
-    assert!(matches!(&report.items[0].state,ItemState::Failed(m) if m.contains("Cross-volume MOVE disabled")));assert!(report.changed.is_empty());
-    assert_eq!(platform::locate(&original.path).unwrap(),original);assert!(!dst.join("tree").exists());assert_eq!(f.coordinator.undo_depth(),0);
-
+    completed(&report);
+    assert!(!original.path.exists());
+    assert_eq!(fs::read(dst.join("tree/sub/data")).unwrap(),b"owned tree");
+    completed(&f.undo());
+    assert_eq!(platform::locate(&original.path).unwrap(),original);
+    assert!(!dst.join("tree").exists());
 }
 #[test]
 fn m3_alternate_streams_case_rename_and_conflict_edit_guard() {
@@ -666,13 +670,15 @@ fn m3_regular_file_move_undo_all_rename_buffer_alignments() {
     }
 }
 #[test]
-fn m3_cross_volume_refused_before_progress_or_publication() {
+#[ignore = "Requires FM_M3_CROSS_SAMPLE on a second NTFS volume"]
+fn m3_cross_volume_hard_link_refused_before_publication() {
 
     let mut f=Fixture::new();let second=f.second.clone().expect("Explicit cross-volume fixture required");let dst=second.join("dst");
     fs::create_dir_all(f.root.join("src/tree/sub")).unwrap();fs::write(f.root.join("src/tree/sub/data"),b"owned tree").unwrap();
+    fs::hard_link(f.root.join("src/tree/sub/data"),f.root.join("src/alias")).unwrap();
     let r=f.request(FileCommand::Transfer(OperationKind::Move),&["src/tree"],&dst);let original=r.captured.sources[0].clone();
     assert_ne!(original.id.volume,r.captured.target.id.volume);let report=f.run(&r);
-    assert!(matches!(&report.items[0].state,ItemState::Failed(m) if m.contains("Cross-volume MOVE disabled")));assert!(report.changed.is_empty());
+    assert!(matches!(&report.items[0].state,ItemState::Failed(m) if m==platform::move_metadata::LINKS));assert!(report.changed.is_empty());
     assert_eq!(platform::locate(&original.path).unwrap(),original);assert!(!dst.join("tree").exists());assert_eq!(f.coordinator.undo_depth(),0);
 
 }
