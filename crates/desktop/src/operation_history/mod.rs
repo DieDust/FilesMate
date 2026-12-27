@@ -215,6 +215,11 @@ impl HistoryPanel {
             });
         }).detach();
     }
+    pub(crate) fn clear_matching_feedback(&mut self, original: &str, cx: &mut Context<Self>) {
+        if self.feedback.as_deref() == Some(original) {
+            self.feedback(None, cx);
+        }
+    }
     pub(crate) fn feedback(&mut self,feedback:Option<String>,cx:&mut Context<Self>) {
         self.feedback=feedback;cx.notify();
     }

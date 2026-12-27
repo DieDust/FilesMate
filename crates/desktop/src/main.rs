@@ -1875,6 +1875,14 @@ impl Browser {
         cx.observe(&operations, |s, hub, cx| {
             s.poll_operation_focus(cx);
             s.poll_folder_drop_selection(cx);
+            // A history popup opened before manual release holds a copy of
+            // the previous error. Retire only that copy, not a newer notice.
+            if s.show_history && let Some((_, original)) = &hub.read(cx).delete_feedback.recycle_status
+                && hub.read(cx).message == fm_settings::localization::tr("lock.recycle.released")
+            {
+                let original = original.clone();
+                s.history_panel.update(cx, |panel, cx| panel.clear_matching_feedback(&original, cx));
+            }
             let rev = hub.read(cx).revision;
             if rev != s.seen_revision {
                 let installations = if rev == s.seen_revision.wrapping_add(1) && !hub.read(cx).resync_required {
