@@ -352,6 +352,9 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
         .create(&template, &parent, true)
         .unwrap();
     let tree = parent.join("tree");
+    let control = parent.join("control");
+    fs::create_dir_all(control.join("sub/empty")).unwrap();
+    fs::write(control.join("sub/data.bin"), b"private").unwrap();
     fs::create_dir_all(tree.join("sub/empty")).unwrap();
     fs::write(tree.join("sub/data.bin"), b"private").unwrap();
     let snapshot = || {
@@ -373,11 +376,19 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
     let req = f.moving(&[&tree]);
     complete(&f.run(&req));
     f.restart();
-    complete(&f.history(FileCommand::Undo));
-    assert_eq!(snapshot(), before);
-    complete(&f.history(FileCommand::Redo));
-    complete(&f.history(FileCommand::Undo));
-    assert_eq!(snapshot(), before);
+    for cycle in 0..2 {
+        if cycle != 0 {
+            complete(&f.history(FileCommand::Redo));
+        }
+        let undo = f.history(FileCommand::Undo);
+        if tree.join("sub/data.bin").is_file() {
+            for (actual, expected) in snapshot().into_iter().zip(before) {
+                assert_eq!(actual, expected, "Legacy undo cycle {cycle}");
+            }
+        }
+        complete(&undo);
+        assert_eq!(snapshot(), before);
+    }
     assert_eq!(fs::read(tree.join("sub/data.bin")).unwrap(), b"private");
     f.no_stage();
 }

@@ -59,7 +59,19 @@ jobs:
           >"$finished" echo passed
           "@ | Set-Content -LiteralPath $batch -Encoding ascii
           & cmd.exe /d /c $batch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $finished)) {
+            # Only report permissions on the disposable regression fixtures.
+            foreach ($testDir in Get-ChildItem -LiteralPath $testTemp -Directory -Filter 'fm-cross-*') {
+              foreach ($item in @('old-parent','old-parent\control','old-parent\control\sub','old-parent\control\sub\data.bin','old-parent\tree','old-parent\tree\sub','old-parent\tree\sub\data.bin')) {
+                $sample = Join-Path $testDir.FullName "source\$item"
+                if (Test-Path -LiteralPath $sample) {
+                  $acl = (Get-Acl -LiteralPath $sample).Sddl -replace 'S-1-5-21-(\d+-){3}', 'Local-'
+                  Write-Host "$item $acl"
+                }
+              }
+            }
+            throw 'NTFS regression failed.'
+          }
           if (!(Test-Path -LiteralPath $finished -PathType Leaf)) { throw 'The Windows test batch stopped early.' }
           Remove-Item -LiteralPath $finished -ErrorAction Stop
           "FM_VSDEVCMD=$devcmd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
