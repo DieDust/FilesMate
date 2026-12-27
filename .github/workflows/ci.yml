@@ -119,7 +119,7 @@ jobs:
           if errorlevel 1 exit /b 1
           cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --test bookmark_mixed_order
           if errorlevel 1 exit /b 1
-          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust -- --test-threads=1 cross_move_rejection_is_localized clipboard_transfer:: drag_destination:: recycle_access_ permission_retry_
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust -- --test-threads=1 cross_move_rejection_is_localized clipboard_transfer:: drag_destination:: recycle_access_ permission_retry_ quick_interaction::tests:: quick_navigation::tests::
           if errorlevel 1 exit /b 1
           >"$finished" echo passed
           "@ | Set-Content -LiteralPath $batch -Encoding ascii
