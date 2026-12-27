@@ -177,6 +177,42 @@ pub fn parent_access(path: &Path) -> io::Result<[u8; 32]> {
     Ok(descriptor(&handle)?.1)
 }
 
+/// Shell restoration can strip protection from a descendant. Reapply just
+/// that bit on the same object and its current DACL. The caller has already
+/// verified the full tree against the pre-recycle proof.
+pub fn restore_protection(file: &LocatedFile, verified: Metadata) -> io::Result<()> {
+    if verified.protected {
+        return Err(permissions());
+    }
+    let handle = open_with(file, WRITE_DAC.0).map_err(|_| permissions())?;
+    let (before, sd) = inspect(&handle)?;
+    if before != verified {
+        return Err(io::Error::other(CHANGED));
+    }
+    let mut bits = SE_DACL_PROTECTED;
+    if sd.control & SE_DACL_AUTO_INHERITED.0 != 0 {
+        bits |= SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+    }
+    unsafe {
+        SetSecurityDescriptorControl(sd.ptr, bits, bits).map_err(|_| permissions())?;
+        SetKernelObjectSecurity(
+            HANDLE(handle.as_raw_handle()),
+            DACL_SECURITY_INFORMATION,
+            sd.ptr,
+        )
+        .map_err(|_| permissions())?;
+    }
+    if inspect(&handle)?.0
+        != (Metadata {
+            protected: true,
+            ..before
+        })
+    {
+        return Err(permissions());
+    }
+    Ok(())
+}
+
 /// A restored item keeps its own ACL, which may include explicit, inheritable
 /// entries. Only repair the creation time and let the history proof check it.
 pub fn restore_created(file: &LocatedFile, created: u64) -> io::Result<()> {

@@ -295,12 +295,24 @@ pub(super) struct Receipt {
 struct MetadataProof {
     attributes: [u8; 32],
     permissions: [u8; 32],
+    // One bit per tree entry. Old receipts remain strict, with no repairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    protected: Vec<u8>,
 }
 
 fn metadata_digest(stamps: &[Stamp], cancel: &Cancel) -> io::Result<MetadataProof> {
+    project_metadata(stamps, cancel, |_, meta| meta.protected)
+}
+
+fn project_metadata(
+    stamps: &[Stamp],
+    cancel: &Cancel,
+    mut projection: impl FnMut(usize, native::Metadata) -> bool,
+) -> io::Result<MetadataProof> {
     let mut sum = Sha256::new();
     let mut rights = Sha256::new();
-    for stamp in stamps {
+    let mut protected = Vec::new();
+    for (index, stamp) in stamps.iter().enumerate() {
         check(cancel)?;
         let meta = native::read(&stamp.file)?;
         sum.update(stamp.file.id.volume.to_le_bytes());
@@ -309,11 +321,17 @@ fn metadata_digest(stamps: &[Stamp], cancel: &Cancel) -> io::Result<MetadataProo
         sum.update(meta.modified.to_le_bytes());
         sum.update(meta.attributes.to_le_bytes());
         rights.update(meta.access);
-        rights.update([meta.protected as u8]);
+        let flag = projection(index, meta);
+        if flag {
+            protected.resize(index / 8 + 1, 0);
+            protected[index / 8] |= 1 << (index % 8);
+        }
+        rights.update([flag as u8]);
     }
     Ok(MetadataProof {
         attributes: sum.finalize().into(),
         permissions: rights.finalize().into(),
+        protected,
     })
 }
 
@@ -335,6 +353,46 @@ impl Receipt {
 
     pub(super) fn verify(&self, id: FileId, stamps: &[Stamp], cancel: &Cancel) -> io::Result<()> {
         self.check_metadata(id, stamps, false, cancel)
+    }
+
+    /// Only entered for the exact item just returned by the Shell. Neither
+    /// preflight nor normal history validation is permitted to repair changes.
+    pub(super) fn verify_restored(&self, id: FileId, stamps: &[Stamp]) -> io::Result<()> {
+        let expected = if id == self.source {
+            &self.source_meta
+        } else if id == self.destination {
+            &self.destination_meta
+        } else {
+            return Err(error(HISTORY));
+        };
+        if stamps.first().is_none_or(|s| s.file.id != id) {
+            return Err(error(HISTORY));
+        }
+        let mut fixes = Vec::new();
+        let projected = project_metadata(stamps, &Cancel::default(), |index, meta| {
+            let protected = expected
+                .protected
+                .get(index / 8)
+                .is_some_and(|byte| byte & (1 << (index % 8)) != 0);
+            if protected && !meta.protected {
+                fixes.push((index, meta));
+            }
+            protected || meta.protected
+        })?;
+        // Never accept a changed ACE, owner, group, timestamp, ID, or a
+        // newly protected item. No ACL bytes are loaded from the journal.
+        if projected.attributes != expected.attributes
+            || projected.permissions != expected.permissions
+        {
+            return Err(error(HISTORY));
+        }
+        if fixes.is_empty() {
+            return Ok(());
+        }
+        for (index, meta) in fixes {
+            native::restore_protection(&stamps[index].file, meta)?;
+        }
+        self.verify(id, stamps, &Cancel::default())
     }
 
     pub(super) fn check_metadata(
