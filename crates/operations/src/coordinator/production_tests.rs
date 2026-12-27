@@ -887,5 +887,8 @@ fn shell_summary_intent_write_failure_keeps_the_whole_folder() {
     assert_eq!(fs::read(folder.join("511.txt")).unwrap(), b"intact");
 }
 
+#[path = "recycle_access_tests.rs"]
+mod recycle_access_tests;
+
 #[path = "recycle_link_tests.rs"]
 mod recycle_link_tests;

@@ -28,6 +28,37 @@ fn tx(id:u64)->Transaction {
 }
 
 #[test]
+fn recycle_access_denial_never_unfreezes_changed_missing_or_observed_items() {
+    for case in ["verified", "changed", "missing", "replaced", "observed"] {
+        let mut f = Fixture::new();
+        let path = f.root.join("protected.txt");
+        fs::write(&path, "original").unwrap();
+        let source = platform::locate(&path).unwrap();
+        let stamp = manifest(&source, &Cancel::default()).unwrap();
+        let slot = f.c.reserve_recovery("recycle", &source, &path, None, None, &stamp).unwrap();
+        match case {
+            "changed" => fs::write(&path, "different").unwrap(),
+            "missing" => fs::rename(&path, f.root.join("moved.txt")).unwrap(),
+            "replaced" => {
+                fs::rename(&path, f.root.join("original.txt")).unwrap();
+                fs::write(&path, "original").unwrap();
+            }
+            _ => {}
+        }
+        let observation = mutations::ShellObservation {
+            completed: None,
+            observed: (case == "observed").then(|| ("unresolved".into(), f.root.join("observed"))),
+            failure: Some("Shell aggregate outcome: 0x80270021".into()),
+            recycle_refusal: Some(mutations::RecycleRefusal::AccessDenied),
+        };
+        let err = f.c.settle_recycle_observation(slot, observation, &source, &stamp, None, Default::default()).unwrap_err();
+        assert_eq!(err.kind() == io::ErrorKind::PermissionDenied, case == "verified", "{case}");
+        assert_eq!(f.c.history_snapshot().outcome_unknown, case != "verified", "{case}");
+        assert_eq!(f.c.recovery[slot].view.frozen, case != "verified", "{case}");
+    }
+}
+
+#[test]
 fn aborted_recycle_does_not_pause_mutations_when_the_original_verifies() {
     for original_intact in [true, false] {
         let mut f = Fixture::new();

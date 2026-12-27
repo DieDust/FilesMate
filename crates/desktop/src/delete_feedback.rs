@@ -214,6 +214,13 @@ impl State {
         }
     }
 
+    pub(super) fn recycle_retry_result(&mut self, id: u64, message: &str, success: bool) {
+        // Retain independent warnings (e.g. a second item too large for the bin).
+        self.cards.retain(|card| card.id != id || card.active || card.retained.is_some()
+            || card.retry.is_some() || card.explorer.is_some());
+        self.cards.push(Notice::new(id, message.to_owned(), String::new(), !success));
+    }
+
     pub(super) fn settings_result(&mut self, title: String, details: String, error: bool) {
         self.temporary = Some(Notice::new(next(), title, details, error));
     }

@@ -55,7 +55,9 @@ jobs:
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-operations --lib -- --test-threads=1 cross_move_tests:: history_cross_volume_refusal
+          cargo test --locked -p fm-operations --lib -- --test-threads=1 cross_move_tests:: history_cross_volume_refusal recycle_access_ aborted_recycle_does_not_pause
+          if errorlevel 1 exit /b 1
+          cargo test --locked -p fm-operations --lib recycle_access_denied_ -- --ignored --test-threads=1
           if errorlevel 1 exit /b 1
           if defined FM_CROSS_TEST_BASE (
             cargo test --locked -p fm-operations --lib two_real_volumes_both_directions -- --ignored --test-threads=1
@@ -105,7 +107,9 @@ jobs:
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests::
+          cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests:: elevation::tests:: recycle_access_ shell_observation::tests::
+          if errorlevel 1 exit /b 1
+          cargo test --locked -p fm-platform-windows --lib recycle_access_worker_checks -- --ignored --test-threads=1
           if errorlevel 1 exit /b 1
           cargo test --locked -p fm-application --lib -- --test-threads=1 inbound_move::tests:: file_drop:: operation_progress:: copy_pause_runtime::tests::
           if errorlevel 1 exit /b 1
@@ -115,7 +119,7 @@ jobs:
           if errorlevel 1 exit /b 1
           cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --test bookmark_mixed_order
           if errorlevel 1 exit /b 1
-          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust -- --test-threads=1 cross_move_rejection_is_localized clipboard_transfer:: drag_destination::
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust -- --test-threads=1 cross_move_rejection_is_localized clipboard_transfer:: drag_destination:: recycle_access_
           if errorlevel 1 exit /b 1
           >"$finished" echo passed
           "@ | Set-Content -LiteralPath $batch -Encoding ascii

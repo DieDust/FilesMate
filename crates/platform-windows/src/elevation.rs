@@ -5,6 +5,7 @@
 //!   a normal-token operation fails with `Access Denied`, without running the
 //!   main UI process elevated by default.
 
+use fm_contracts::LocatedFile;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -182,7 +183,8 @@ pub enum ElevatedOp {
         target_dir: PathBuf,
     },
     Recycle {
-        sources: Vec<PathBuf>,
+        // Keep the pre-prompt identities in the digest-bound request.
+        sources: Vec<LocatedFile>,
     },
     DeletePermanent {
         sources: Vec<PathBuf>,
@@ -216,8 +218,8 @@ impl ElevatedOp {
         match self {
             Self::Copy { sources, .. }
             | Self::Move { sources, .. }
-            | Self::Recycle { sources }
             | Self::DeletePermanent { sources } => sources.len(),
+            Self::Recycle { sources } => sources.len(),
             Self::Rename { .. } | Self::Create { .. } => 1,
         }
     }
@@ -227,7 +229,9 @@ impl ElevatedOp {
             Self::Copy { target_dir, .. } | Self::Move { target_dir, .. } => {
                 target_dir.display().to_string()
             }
-            Self::Recycle { sources } | Self::DeletePermanent { sources } => sources
+            Self::Recycle { sources } => sources.first()
+                .map(|file| file.path.display().to_string()).unwrap_or_default(),
+            Self::DeletePermanent { sources } => sources
                 .first()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
@@ -250,7 +254,15 @@ impl ElevatedOp {
                     out.push(s.clone());
                 }
             }
-            Self::Recycle { sources } | Self::DeletePermanent { sources } => {
+            Self::Recycle { sources } => {
+                for file in sources {
+                    if let Some(parent) = file.path.parent() {
+                        out.push(parent.to_path_buf());
+                    }
+                    out.push(file.path.clone());
+                }
+            }
+            Self::DeletePermanent { sources } => {
                 for s in sources {
                     if let Some(p) = s.parent() {
                         out.push(p.to_path_buf());
@@ -370,12 +382,11 @@ pub fn run_elevated_op(owner_hwnd: isize, op: &ElevatedOp) -> Result<ElevatedOut
         ..Default::default()
     };
 
-    if unsafe { ShellExecuteExW(&mut sei) }.is_err() {
-        let last = std::io::Error::last_os_error();
-        if last.raw_os_error() == Some(ERROR_CANCELLED.0 as i32) {
+    if let Err(error) = unsafe { ShellExecuteExW(&mut sei) } {
+        if error.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0) {
             return Err("已取消管理员授权".into());
         }
-        return Err(format!("管理员授权失败：{last}"));
+        return Err(format!("管理员授权失败：{error}"));
     }
 
     let proc_handle = sei.hProcess;
@@ -489,11 +500,19 @@ fn move_entry(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-fn recycle_with_shell(path: &Path) -> Result<(), String> {
-    let file = crate::locate(path).map_err(|error| error.to_string())?;
-    crate::mutations::recycle(&file, &fm_contracts::Cancel::default())
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+// Do not locate a new object by name after the UAC prompt. RecycleItem
+// checks the captured identity again immediately before the Shell call.
+fn recycle_with_shell(file: &LocatedFile) -> Option<crate::mutations::Recycled> {
+    if !file.path.is_absolute() || file.path.parent().is_none()
+        || file.id.volume == 0 || file.id.object == 0
+        || crate::verify(file).is_err()
+    {
+        return None;
+    }
+    let item = crate::mutations::recycle(file, &fm_contracts::Cancel::default()).ok()?;
+    (item.file.id == file.id && crate::verify(&item.file).is_ok()
+        && matches!(std::fs::symlink_metadata(&file.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        .then_some(item)
 }
 
 pub(crate) fn execute_op(op: &ElevatedOp) -> ElevatedOutcome {
@@ -527,9 +546,12 @@ pub(crate) fn execute_op(op: &ElevatedOp) -> ElevatedOutcome {
         }
         ElevatedOp::Recycle { sources } => {
             for src in sources {
-                match recycle_with_shell(src) {
-                    Ok(()) => out.succeeded += 1,
-                    Err(e) => out.failed.push(format!("{}：{e}", src.display())),
+                if recycle_with_shell(src).is_some() {
+                    out.succeeded += 1;
+                } else {
+                    // The host localizes the result. Do not imply a missing
+                    // receipt means that the operation can safely be replayed.
+                    out.failed.push(src.path.display().to_string());
                 }
             }
         }
@@ -594,6 +616,51 @@ mod tests {
         assert!(is_access_denied_error("权限不足，无法删除"));
         assert!(!is_access_denied_error("The process cannot access the file because it is being used by another process. (os error 32)"));
         assert!(!is_access_denied_error("已取消"));
+    }
+
+    #[test]
+    fn recycle_access_retry_binds_the_approved_identity_and_refuses_a_replacement() {
+        let root = std::env::temp_dir().join(format!("fm-uac-recycle-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("sample.exe");
+        let original = root.join("original.exe");
+        std::fs::write(&path, b"selected").unwrap();
+        let source = crate::locate(&path).unwrap();
+        let request = ElevatedOp::Recycle { sources: vec![source.clone()] };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let digest = request_digest(&bytes);
+        assert_eq!(approved_operation(&bytes, &digest).unwrap(), request);
+        assert_eq!(request.item_count(), 1);
+        assert_eq!(request.affected_paths(), [root.clone(), path.clone()]);
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let other = ElevatedOp::Recycle { sources: vec![crate::locate(&path).unwrap()] };
+        assert!(approved_operation(&serde_json::to_vec(&other).unwrap(), &digest).is_err());
+        let outcome = execute_op(&request);
+        assert_eq!(outcome.succeeded, 0);
+        assert_eq!(outcome.failed, [path.display().to_string()]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&original).unwrap(), b"selected");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&original).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Windows integration, exercises the worker without requesting UAC"]
+    fn recycle_access_worker_checks_a_real_shell_receipt_and_restores_exact_item() {
+        let root = std::env::temp_dir().join(format!("fm-recycle-retry-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("authorized.exe");
+        std::fs::write(&path, b"isolated").unwrap();
+        let source = crate::locate(&path).unwrap();
+        let item = recycle_with_shell(&source).unwrap();
+        assert!(!path.exists());
+        let restored = crate::mutations::restore_recycled(&item, &path, &fm_contracts::Cancel::default()).unwrap();
+        assert_eq!(restored.id, source.id);
+        assert_eq!(std::fs::read(&path).unwrap(), b"isolated");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

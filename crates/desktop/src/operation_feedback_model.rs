@@ -217,6 +217,7 @@ fn retained_key(error: &str) -> Option<&'static str> {
         TREE_LIMIT => "operation.history.tree_limit",
         TREE_PATH_LIMIT | TREE_RECEIPT_LIMIT => "operation.history.tree_size",
         RECYCLE_HISTORY_REFUSAL => "operation.recycle.history_capacity",
+        fm_platform_windows::mutations::RECYCLE_ACCESS_DENIED => "operation.recycle.access_denied",
         fm_platform_windows::direct_recycle::OVER_CAPACITY => "operation.recycle.too_large",
         fm_platform_windows::direct_recycle::INSUFFICIENT_SPACE => "operation.recycle.no_space",
         "encrypted files need security-preserving transfer receipts; original retained" => "operation.history.encrypted",
@@ -249,6 +250,17 @@ pub(crate) fn cross_move_message(raw: &str) -> Option<&'static str> {
     Some(fm_settings::localization::tr(key))
 }
 
+// Older clients paused on this precise Shell diagnostic. Translate it for
+// display only. Never treat a historical or unresolved error as a verified refusal.
+fn unconfirmed_recycle_message(message: &str) -> Option<&'static str> {
+    let raw = message.strip_prefix("Shell aggregate outcome: ")?;
+    ["0x80270021", "0x80270022", "0x80070005"].iter().any(|code| {
+        raw.strip_prefix(code).is_some_and(|rest| rest.starts_with(
+            "; Shell omitted the per-item receipt; frozen recovery observation retained: resolved=None, raw=None,"
+        ))
+    }).then(|| fm_settings::localization::tr("operation.recycle.access_unconfirmed"))
+}
+
 pub(crate) fn file_failure(item:&fm_contracts::ItemReceipt) -> Option<&str> {
     use fm_contracts::ItemState;
     match &item.state {
@@ -257,7 +269,7 @@ pub(crate) fn file_failure(item:&fm_contracts::ItemReceipt) -> Option<&str> {
             => Some(fm_settings::localization::tr("cross_move.retained")),
         ItemState::Failed(message) => Some(cross_move_message(message)
             .or_else(||retained_message(item)).unwrap_or(message)),
-        ItemState::OutcomeUnknown(message) => Some(message.as_str()),
+        ItemState::OutcomeUnknown(message) => Some(unconfirmed_recycle_message(message).unwrap_or(message)),
         _ => None,
     }
 }
@@ -370,11 +382,12 @@ pub(crate) fn recycle_error_details(report: &fm_contracts::FileReport) -> Vec<St
                 streams += 1;
                 continue;
             }
-            ItemState::Failed(error) | ItemState::OutcomeUnknown(error) => error,
+            ItemState::Failed(error) => error.as_str(),
+            ItemState::OutcomeUnknown(error) => unconfirmed_recycle_message(error).unwrap_or(error),
             _ => continue,
         };
-        if !details.contains(message) && details.len() < 3 {
-            details.push(message.clone());
+        if details.len() < 3 && !details.iter().any(|s| s == message) {
+            details.push(message.to_owned());
         }
     }
     if streams > 0 {
@@ -397,6 +410,9 @@ pub(crate) fn recycle_attention_is_localized(report:&fm_contracts::FileReport, n
     }
     if matches!(notice, fm_platform_windows::mutations::RECYCLE_UNAVAILABLE | fm_platform_windows::mutations::RECYCLE_ABORTED) {
         return report.items.iter().any(recycle_native_refusal);
+    }
+    if unconfirmed_recycle_message(notice).is_some() {
+        return report.items.iter().any(|i| matches!(&i.state, ItemState::OutcomeUnknown(e) if e == notice));
     }
     if notice != STREAM_REFUSAL && retained_key(notice).is_none() { return false; }
     let mut has_proven_retained=false;
@@ -423,6 +439,33 @@ mod recycle_feedback_tests {
     }
     fn report(items:Vec<ItemReceipt>)->FileReport {
         FileReport { operation:1, command:FileCommand::Recycle, items, undo_depth:0, changed:vec![] }
+    }
+    #[test]
+    fn recycle_access_verified_and_unresolved_have_separate_messages() {
+        use fm_platform_windows::mutations::RECYCLE_ACCESS_DENIED;
+        use fm_settings::localization::{Language, lookup, tr};
+        for lang in Language::ALL {
+            for key in ["operation.recycle.access_denied", "operation.recycle.access_unconfirmed",
+                "operation.recycle.retry_unconfirmed", "以管理员权限重试", "已取消管理员授权"]
+            {
+                assert!(lookup(lang, key).is_some(), "{lang:?} {key}");
+            }
+        }
+        let verified = item(ItemState::Failed(RECYCLE_ACCESS_DENIED.into()), false);
+        let stale = r#"Shell aggregate outcome: 0x80270021; Shell omitted the per-item receipt; frozen recovery observation retained: resolved=None, raw=None, intended="C:\\file"; no retry"#;
+        let unknown = item(ItemState::OutcomeUnknown(stale.into()), false);
+        let uncertain = tr("operation.recycle.access_unconfirmed");
+        let retained = tr("operation.recycle.access_denied");
+        assert_ne!(retained, uncertain);
+        assert_eq!(file_failure(&verified), Some(retained));
+        assert_eq!(file_failure(&unknown), Some(uncertain));
+        assert!(retained_message(&unknown).is_none());
+        assert!(recycle_failure(&verified).is_none());
+        let r = report(vec![verified.clone(), verified, unknown]);
+        assert_eq!(recycle_error_details(&r), [retained, uncertain]);
+        assert!(recycle_attention_is_localized(&r, RECYCLE_ACCESS_DENIED));
+        assert!(recycle_attention_is_localized(&r, stale));
+        assert!(!recycle_attention_is_localized(&r, "0x80270021"));
     }
     #[test]
     fn queued_capture_is_a_prepared_label_not_a_notice_or_receipt() {
