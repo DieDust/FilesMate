@@ -1097,3 +1097,52 @@ fn two_real_volumes_permission_retry_move_then_recycle() {
     assert_eq!(peer.canonicalize().unwrap().parent(), Some(base.canonicalize().unwrap().as_path()));
     fs::remove_dir_all(peer).unwrap();
 }
+
+// Run explicitly on a standard Windows account to check actual drive-root
+// behavior. Do not modify ACLs, accept elevation, or reuse any existing name.
+#[test]
+#[ignore = "Manual standard-token test, requires C: root to deny adding files"]
+fn denied_windows_drive_root_keeps_source_and_returns_a_retryable_result() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = Path::new(r"C:\");
+    let denied = || {
+        // OPEN_EXISTING on the directory itself. FILE_ADD_FILE is 0x2.
+        let probe = fs::OpenOptions::new()
+            .access_mode(2)
+            .share_mode(7)
+            .custom_flags(0x0200_0000 | 0x0020_0000)
+            .open(root);
+        assert_eq!(probe.unwrap_err().raw_os_error(), Some(5));
+    };
+    assert!(!platform::elevation::is_elevated());
+    denied();
+    let mut f = Fixture::new();
+    let target = platform::locate(root).unwrap();
+    let name = format!("{}.txt", f.root.file_name().unwrap().to_string_lossy());
+    let path = f.src.join(&name);
+    let destination = root.join(&name);
+    let source_bytes = b"FilesMate drive-root denial probe";
+    fs::write(&path, source_bytes).unwrap();
+    let source = platform::locate(&path).unwrap();
+    for (kind, cross) in [
+        (OperationKind::Copy, false),
+        (OperationKind::Move, false),
+        (OperationKind::Move, true),
+    ] {
+        denied();
+        assert_eq!(fs::symlink_metadata(&destination).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let mut request = f.request(FileCommand::Transfer(kind), &[&path]);
+        request.captured.kind = kind;
+        request.captured.target = target.clone();
+        f.c().exercise_cross_move = cross.then_some(source.id);
+        let report = f.run(&request);
+        let item = &report.items[0];
+        eprintln!("Windows root {kind:?} cross={cross}: {item:?}");
+        assert!(matches!(&item.state, ItemState::Failed(e) if e == mutations::FILE_ACCESS_DENIED));
+        assert!(!item.source_removed && !item.undoable && item.destination.is_none());
+        assert!(platform::verify(&source).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), source_bytes);
+        assert_eq!(fs::symlink_metadata(&destination).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!f.c().history_snapshot().outcome_unknown);
+    }
+}
