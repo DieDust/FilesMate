@@ -21,7 +21,8 @@ pub(crate) fn display_file_errors(errors: &str) -> std::borrow::Cow<'_, str> {
     if let Some(message) = cross_move_message(errors) {
         return std::borrow::Cow::Borrowed(message);
     }
-    if !cfg!(windows) || !errors.contains("(os error 5)") && !errors.contains("cross_move.") {
+    if !cfg!(windows) || !errors.contains("(os error 5)") && !errors.contains("cross_move.")
+        && !errors.contains(fm_platform_windows::mutations::FILE_ACCESS_DENIED) {
         return std::borrow::Cow::Borrowed(errors);
     }
     let denied = std::io::Error::from_raw_os_error(5).to_string();
@@ -218,6 +219,7 @@ fn retained_key(error: &str) -> Option<&'static str> {
         TREE_PATH_LIMIT | TREE_RECEIPT_LIMIT => "operation.history.tree_size",
         RECYCLE_HISTORY_REFUSAL => "operation.recycle.history_capacity",
         fm_platform_windows::mutations::RECYCLE_ACCESS_DENIED => "operation.recycle.access_denied",
+        fm_platform_windows::mutations::FILE_ACCESS_DENIED => "operation.permission.denied",
         fm_platform_windows::direct_recycle::OVER_CAPACITY => "operation.recycle.too_large",
         fm_platform_windows::direct_recycle::INSUFFICIENT_SPACE => "operation.recycle.no_space",
         "encrypted files need security-preserving transfer receipts; original retained" => "operation.history.encrypted",
@@ -232,6 +234,9 @@ fn retained_key(error: &str) -> Option<&'static str> {
 /// Stable failure IDs stay in the journal. Translate them at display time
 /// so a language switch also updates old operation cards.
 pub(crate) fn cross_move_message(raw: &str) -> Option<&'static str> {
+    if raw == fm_platform_windows::mutations::FILE_ACCESS_DENIED {
+        return Some(fm_settings::localization::tr("operation.permission.denied"));
+    }
     let raw=raw.strip_prefix("request rejected before admission; no file mutation: ").unwrap_or(raw);
     if raw.starts_with("Move terminal verification failed: cross_move.")
         && raw.ends_with("; recovery receipts retained")
@@ -254,7 +259,7 @@ pub(crate) fn cross_move_message(raw: &str) -> Option<&'static str> {
 // display only. Never treat a historical or unresolved error as a verified refusal.
 fn unconfirmed_recycle_message(message: &str) -> Option<&'static str> {
     let raw = message.strip_prefix("Shell aggregate outcome: ")?;
-    ["0x80270021", "0x80270022", "0x80070005"].iter().any(|code| {
+    ["0x80270002", "0x80270021", "0x80270022", "0x80070005", "0x800702E4"].iter().any(|code| {
         raw.strip_prefix(code).is_some_and(|rest| rest.starts_with(
             "; Shell omitted the per-item receipt; frozen recovery observation retained: resolved=None, raw=None,"
         ))

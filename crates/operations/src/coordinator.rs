@@ -22,6 +22,8 @@ mod recycle_observation;
 mod recycle_budget;
 mod cross_admission;
 mod cross_move;
+mod permission_transfer;
+pub use permission_transfer::run_permission_transfer;
 #[cfg(test)]
 mod cross_move_tests;
 pub mod recovery_state;
@@ -392,6 +394,9 @@ impl Coordinator {
         Self::create(roots, false, journal_path)
     }
     fn create(roots: Vec<PathBuf>, user_captured: bool, journal_path: &Path) -> io::Result<Self> {
+        Self::create_journal(roots, user_captured, journal_path, 0)
+    }
+    fn create_journal(roots: Vec<PathBuf>, user_captured: bool, journal_path: &Path, flags: u32) -> io::Result<Self> {
         let parent = journal_path
             .parent()
             .ok_or_else(|| error("journal directory missing"))?;
@@ -400,6 +405,7 @@ impl Coordinator {
             .create_new(true)
             .write(true)
             .share_mode(1)
+            .custom_flags(flags)
             .open(journal_path)?;
         Ok(Self {
             provenance: None,
@@ -743,6 +749,11 @@ impl Coordinator {
                             ItemState::OutcomeUnknown(e.to_string())
                         } else if e.kind() == io::ErrorKind::Interrupted {
                             ItemState::Cancelled
+                        } else if tx.inverse.len() == before
+                            && matches!(request.command, FileCommand::Transfer(_) | FileCommand::DeletePermanent | FileCommand::Recycle)
+                            && mutations::permission_denied(&e)
+                        {
+                            ItemState::Failed(mutations::FILE_ACCESS_DENIED.into())
                         } else {
                             ItemState::Failed(e.to_string())
                         },

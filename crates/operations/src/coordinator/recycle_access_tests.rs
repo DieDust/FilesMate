@@ -104,3 +104,68 @@ fn recycle_access_denied_mixed_batch_keeps_completed_item_undoable() {
         assert_eq!(fs::read(path).unwrap(), b"owned");
     }
 }
+
+#[test]
+#[ignore = "Windows NTFS integration, applies delete restrictions only to synthetic test files"]
+fn permission_retry_permanent_delete_requires_approval_and_never_reruns_completed_files() {
+    use platform::elevation::{ElevatedOp, dispatch_authorized};
+    let mut f = Fixture::new();
+    let parent = f.root.join("src");
+    let paths = [parent.join("blocked.txt"), parent.join("normal.txt")];
+    for path in &paths { fs::write(path, b"test only").unwrap(); }
+    let guard = DenyDelete::new(&parent, &paths[..1]);
+    let request = f.request(FileCommand::DeletePermanent, &paths, &parent);
+    let prefs = Preferences::default();
+    let approval = prefs.deletion_prompt(&request).unwrap().unwrap().confirm();
+    let out = f.c().run_with_preferences(&request, &prefs, Some(&approval), &Cancel::default(), |_| {}, |_| panic!());
+    eprintln!("permanent: {:?}", out.report.items);
+    assert!(matches!(&out.report.items[0].state, ItemState::Failed(e) if e == mutations::FILE_ACCESS_DENIED));
+    assert!(matches!(out.report.items[1].state, ItemState::Complete));
+    assert!(!out.history.outcome_unknown && !out.report.items[0].source_removed);
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"test only");
+    assert!(!paths[1].exists());
+    drop(guard);
+    fs::write(&paths[1], b"another file").unwrap();
+    let batch = ElevatedOp::DeletePermanent { sources: vec![request.captured.sources[0].clone()] };
+    let receipt = dispatch_authorized(&batch, run_permission_transfer);
+    assert_eq!(receipt.succeeded, 1, "{receipt:?}");
+    assert!(!paths[0].exists());
+    assert_eq!(fs::read(&paths[1]).unwrap(), b"another file");
+}
+
+#[test]
+#[ignore = "Windows NTFS integration, applies write restrictions only to the synthetic target"]
+fn permission_retry_copy_and_move_denied_then_continue_a_whole_batch() {
+    use platform::elevation::{ElevatedOp, dispatch_authorized};
+    for kind in [OperationKind::Copy, OperationKind::Move] {
+        let mut f = Fixture::new();
+        let dst = f.root.join("dst");
+        let files: Vec<_> = (0..3).map(|i| f.root.join(format!("src/item{i}"))).collect();
+        for path in &files { fs::write(path, b"sample").unwrap(); }
+        DenyDelete::apply(&dst, &["/deny", "*S-1-1-0:(WD,AD)"]);
+        let guard = DenyDelete(vec![dst.clone()]);
+        let req = f.request(FileCommand::Transfer(kind), &files, &dst);
+        let report = f.run(&req);
+        eprintln!("{kind:?} denied: {:?}", report.items);
+        assert_eq!(report.items.len(), 3);
+        for receipt in &report.items {
+            assert!(matches!(&receipt.state, ItemState::Failed(e) if e == mutations::FILE_ACCESS_DENIED));
+            assert!(!receipt.source_removed && !receipt.undoable && receipt.destination.is_none());
+        }
+        assert!(!f.c().history_snapshot().outcome_unknown);
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+        drop(guard);
+        let sources = req.captured.sources;
+        let target_dir = req.captured.target;
+        let op = match kind {
+            OperationKind::Copy => ElevatedOp::Copy { sources, target_dir },
+            OperationKind::Move => ElevatedOp::Move { sources, target_dir },
+        };
+        let completed = dispatch_authorized(&op, run_permission_transfer);
+        assert_eq!(completed.succeeded, 3, "{completed:?}");
+        for path in &files {
+            assert_eq!(path.exists(), kind == OperationKind::Copy);
+            assert_eq!(fs::read(dst.join(path.file_name().unwrap())).unwrap(), b"sample");
+        }
+    }
+}

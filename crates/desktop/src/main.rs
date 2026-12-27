@@ -16,7 +16,8 @@ mod chrome;
 mod hidden_files;
 mod hidden_visibility;
 mod operation_feedback_model;
-mod recycle_access;
+mod permission_retry;
+mod permission_card;
 mod operation_dialog;
 mod delete_feedback;
 mod notification_card;
@@ -265,7 +266,10 @@ actions!(
 #[derive(Clone, Debug)]
 pub(crate) struct PendingElevation {
     pub id: u64,
-    pub op: fm_platform_windows::elevation::ElevatedOp,
+    pub op: std::sync::Arc<fm_platform_windows::elevation::ElevatedOp>,
+    pub completed: usize,
+    pub total: usize,
+    cut: Option<(u32, isize)>,
     pub reason: String,
 }
 
@@ -274,8 +278,8 @@ fn elevated_op_from_request(
     report: Option<&FileReport>,
 ) -> Option<fm_platform_windows::elevation::ElevatedOp> {
     use fm_platform_windows::elevation::ElevatedOp;
-    if matches!(req.command, FileCommand::Recycle) {
-        return recycle_access::retry(req, report?);
+    if matches!(req.command, FileCommand::Recycle | FileCommand::DeletePermanent | FileCommand::Transfer(_)) {
+        return permission_retry::retry(req, report?);
     }
     let sources: Vec<PathBuf> = if let Some(report) = report {
         let mut denied = report.items.iter().filter(|item| {
@@ -292,18 +296,6 @@ fn elevated_op_from_request(
         req.captured.sources.iter().map(|file| file.path.clone()).collect()
     };
     match &req.command {
-        FileCommand::Transfer(OperationKind::Copy) if !sources.is_empty() => {
-            Some(ElevatedOp::Copy {
-                sources,
-                target_dir: req.captured.target.path.clone(),
-            })
-        }
-        FileCommand::Transfer(OperationKind::Move) if !sources.is_empty() => {
-            Some(ElevatedOp::Move {
-                sources,
-                target_dir: req.captured.target.path.clone(),
-            })
-        }
         FileCommand::Rename { name } if !sources.is_empty() => Some(ElevatedOp::Rename {
             source: sources[0].clone(),
             new_name: name.clone(),
@@ -332,9 +324,7 @@ struct OperationHub {
     pending_elevation: Option<PendingElevation>,
     elevation_running: Option<(
         std::sync::mpsc::Receiver<Result<fm_platform_windows::elevation::ElevatedOutcome, String>>,
-        Vec<PathBuf>,
-        &'static str,
-        Option<(u64, usize)>,
+        PendingElevation,
     )>,
     inbound_moves: std::collections::HashMap<u64,host_collection::inbound_move::PendingMove>,
     inbound_receipts: std::collections::HashMap<u64,(gpui::ExternalMove,bool)>,
@@ -397,6 +387,8 @@ impl OperationHub {
         self.finish_native_move(&report,&history);
         self.operation_completions.push_back(clipboard_paste::Completion::from_report(&report));
         while self.operation_completions.len()>16 {self.operation_completions.pop_front();}
+        let cut_owner = self.cut_paste.filter(|(id, _, _)| *id == report.operation)
+            .map(|(_, _, owner)| owner);
         self.finish_cut_paste(&report);
         self.busy=false;self.conflict=None;self.runtime.operation_finished();self.undo_depth=report.undo_depth;
         if operation_history::recycle_view_changed(&report) {
@@ -437,13 +429,17 @@ impl OperationHub {
             if !from_mcp && attachment_staging.is_none() && !fm_platform_windows::elevation::is_elevated()
                 && !history.outcome_unknown
                 && let Some(req) = &submitted_request
-                && (matches!(req.command, FileCommand::Recycle)
+                && (matches!(req.command, FileCommand::Recycle | FileCommand::Transfer(_) | FileCommand::DeletePermanent)
                     || fm_platform_windows::elevation::is_access_denied_error(&errors))
                 && let Some(op) = elevated_op_from_request(req, Some(&report))
             {
                 self.pending_elevation = Some(PendingElevation {
                     id: report.operation,
-                    op,
+                    completed: complete,
+                    total: report.items.len(),
+                    cut: cut_owner.and_then(|owner| self.clipboard.as_ref()
+                        .filter(|p| p.is_cut()).map(|p| (p.sequence, owner))),
+                    op: op.into(),
                     reason: errors.clone(),
                 });
             }
@@ -491,16 +487,16 @@ impl OperationHub {
             cx.notify();
             return;
         }
-        if self.busy || self.elevation_running.is_some() {
+        if !self.settings_delete_available() || self.elevation_running.is_some()
+            || self.operation_policy.pending_delete_operation().is_some()
+        {
+            self.pending_elevation = Some(pending);
             self.message = fm_settings::localization::tr("请等待当前文件操作结束").into();
             cx.notify();
             return;
         }
-        let op = pending.op;
+        let op = pending.op.clone();
         let label = fm_settings::localization::tr(op.action_label());
-        let affected = op.affected_paths();
-        let recycle = matches!(op, fm_platform_windows::elevation::ElevatedOp::Recycle { .. })
-            .then(|| (id, op.item_count()));
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("fm-uac-elevation".into())
@@ -510,7 +506,7 @@ impl OperationHub {
         {
             Ok(_) => {
                 self.busy = true;
-                self.elevation_running = Some((rx, affected, label, recycle));
+                self.elevation_running = Some((rx, pending));
                 self.message = fm_settings::localization::format("正在请求管理员权限以{label}…", &[("label", label.to_string())]);
             }
             Err(e) => {
@@ -523,6 +519,11 @@ impl OperationHub {
 
     pub(crate) fn cancel_elevation_retry(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.pending_elevation.as_ref().is_some_and(|p| p.id == id) {
+            if self.pending_elevation.as_ref().is_some_and(|p| p.op.batch().is_some()) {
+                self.message = fm_settings::localization::tr("operation.permission.skipped").into();
+                self.terminal_message = None;
+                self.delete_feedback.permission_retry_result(id, &self.message, false);
+            }
             self.pending_elevation = None;
             self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
             cx.notify();
@@ -538,18 +539,28 @@ impl OperationHub {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
         };
-        let (_, affected, label, recycle) = self.elevation_running.take().unwrap();
+        let (_, pending) = self.elevation_running.take().unwrap();
         self.busy = false;
-        if let Some((id, count)) = recycle {
-            let (message, success, refresh) = recycle_access::feedback(count, &result);
+        let affected = pending.op.affected_paths();
+        let label = fm_settings::localization::tr(pending.op.action_label());
+        if let Some(sources) = pending.op.batch() {
+            let (message, success, refresh) =
+                permission_retry::feedback(pending.op.action_label(), sources.len(), &result);
             if refresh {
-                // An incomplete helper response can also mean a partial move.
+                // Even a missing receipt can mean a partial move. Refresh both
+                // endpoints but never automatically resubmit a batch.
                 self.recycle.invalidate();
                 self.changed_paths = affected;
                 self.resync_required = true;
                 self.revision = self.revision.wrapping_add(1);
+                if matches!(pending.op.as_ref(), fm_platform_windows::elevation::ElevatedOp::Move { .. })
+                    && let Some((sequence, owner)) = pending.cut
+                    && let Ok(receipt) = &result
+                {
+                    self.finish_permission_cut(sequence, owner, sources, receipt);
+                }
             }
-            self.delete_feedback.recycle_retry_result(id, &message, success);
+            self.delete_feedback.permission_retry_result(pending.id, &message, success);
             self.terminal_message = success.then(|| message.clone());
             self.message = message;
             self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
@@ -8689,7 +8700,7 @@ fn main() {
         std::process::exit(media_controls::waveform_worker());
     }
     #[cfg(windows)]
-    if let Some(code) = fm_platform_windows::elevation::run_helper_if_requested() {
+    if let Some(code) = fm_platform_windows::elevation::run_helper_if_requested(fm_operations::coordinator::run_permission_transfer) {
         std::process::exit(code);
     }
     if let Some(code) = fm_platform_windows::shell_commands::handoff::run_helper_if_requested() {

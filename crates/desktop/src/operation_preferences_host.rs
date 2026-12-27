@@ -52,7 +52,10 @@ impl OperationHub {
             {
                 self.pending_elevation = Some(PendingElevation {
                     id: fallback_request.captured.id,
-                    op,
+                    completed: 0,
+                    total: op.item_count(),
+                    cut: None,
+                    op: op.into(),
                     reason: error.clone(),
                 });
             }

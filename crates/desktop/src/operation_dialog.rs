@@ -141,7 +141,9 @@ impl Browser {
         {
             return Some(Decision::Recycle(operation));
         }
-        if let Some(pending) = &self.operations.read(cx).pending_elevation {
+        if let Some(pending) = &self.operations.read(cx).pending_elevation
+            && pending.op.batch().is_none()
+        {
             return Some(Decision::Elevation(pending.id));
         }
         crate::host_recycle_page::empty_entry::pending(self, cx).map(Decision::Empty)

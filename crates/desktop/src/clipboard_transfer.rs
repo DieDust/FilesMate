@@ -110,6 +110,20 @@ impl Published {
 }
 
 impl OperationHub {
+    /// A confirmed retry can finish a previously partial cut. Never rewrite a
+    /// new clipboard, or remove an unrelated source just because its name matches.
+    pub(super) fn finish_permission_cut(&mut self, sequence: u32, owner: isize, sources: &[LocatedFile],
+        receipt: &fm_platform_windows::elevation::ElevatedOutcome) {
+        let Some(current) = self.clipboard.as_ref().filter(|p| p.is_cut() && p.sequence == sequence) else { return; };
+        let Some(remaining) = after_permission_cut(&current.files, sources, receipt) else { return; };
+        if remaining.is_empty() {
+            let _ = file_clipboard::clear_if_sequence(owner, sequence);
+            self.clipboard = None;
+        } else if let Ok(next) = file_clipboard::write_if_sequence(owner, &remaining, true, sequence) {
+            self.clipboard = Some(Published::new(next, remaining, true));
+        }
+    }
+
     pub(super) fn finish_cut_paste(&mut self, report: &FileReport) {
         let Some((_, sequence, owner)) = self.cut_paste.filter(|(request, _, _)| *request == report.operation) else {
             return;
@@ -133,6 +147,23 @@ impl OperationHub {
             self.clipboard = Some(Published::new(sequence, remaining, true));
         }
     }
+}
+
+fn after_permission_cut(files: &[LocatedFile], sources: &[LocatedFile],
+    receipt: &fm_platform_windows::elevation::ElevatedOutcome) -> Option<Vec<LocatedFile>> {
+    if receipt.succeeded == 0 || receipt.succeeded.checked_add(receipt.failed.len())? != sources.len() {
+        return None;
+    }
+    let mut failed: std::collections::HashSet<_> = receipt.failed.iter().map(String::as_str).collect();
+    let mut moved = std::collections::HashSet::new();
+    for source in sources {
+        if !failed.remove(source.path.to_str()?) {
+            moved.insert((source.id, &source.path));
+        }
+    }
+    if !failed.is_empty() || moved.len() != receipt.succeeded { return None; }
+    let kept: Vec<_> = files.iter().filter(|file| !moved.contains(&(file.id, &file.path))).cloned().collect();
+    (kept.len() < files.len()).then_some(kept)
 }
 
 fn remaining_cut_files(files: &[LocatedFile], report: &FileReport) -> Option<Vec<LocatedFile>> {
@@ -328,6 +359,23 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_retry_cut_keeps_failed_replaced_and_unrelated_files() {
+        use fm_platform_windows::elevation::ElevatedOutcome;
+        let a = LocatedFile { id: fm_contracts::FileId { volume: 2, object: 13 }, path: r"D:\Docs\one.md".into() };
+        let b = LocatedFile { id: fm_contracts::FileId { volume: 2, object: 14 }, path: r"D:\Docs\two.md".into() };
+        let other = LocatedFile { path: r"D:\Docs\link.md".into(), ..a.clone() };
+        let replaced = LocatedFile { id: fm_contracts::FileId { volume: 2, object: 15 }, ..a.clone() };
+        let sources = [a.clone(), b.clone()];
+        let files = [a.clone(), b.clone(), other.clone(), replaced.clone()];
+        let mut receipt = ElevatedOutcome { succeeded: 1, failed: vec![b.path.display().to_string()] };
+        assert_eq!(after_permission_cut(&files, &sources, &receipt), Some(vec![b, other, replaced]));
+        receipt.failed[0] = "unknown".into();
+        assert!(after_permission_cut(&files, &sources, &receipt).is_none());
+        receipt.failed.clear();
+        assert!(after_permission_cut(&files, &sources, &receipt).is_none());
+    }
 
     #[test]
     fn cut_marks_only_the_selected_names_and_identities_until_replaced() {

@@ -214,7 +214,7 @@ impl State {
         }
     }
 
-    pub(super) fn recycle_retry_result(&mut self, id: u64, message: &str, success: bool) {
+    pub(super) fn permission_retry_result(&mut self, id: u64, message: &str, success: bool) {
         // Retain independent warnings (e.g. a second item too large for the bin).
         self.cards.retain(|card| card.id != id || card.active || card.retained.is_some()
             || card.retry.is_some() || card.explorer.is_some());
@@ -465,6 +465,16 @@ impl Browser {
         let prefs = &self.preferences.read(cx).prefs.operations;
         let (progress, notify, enabled) = (prefs.show_progress, prefs.notify, prefs.show_notification_cards);
         let hub = self.operations.read(cx);
+        // A decision is part of the active operation even with passive notices
+        // disabled. Never replace it with a second "failed" toast.
+        if !self.operation_decision_open(cx)
+            && !(self.show_history && self.file_history_visible(cx))
+            && let Some((decision, running)) = hub.pending_elevation.as_ref().map(|p| (p, false))
+                .or_else(|| hub.elevation_running.as_ref().map(|(_, p)| (p, true)))
+            && decision.op.batch().is_some()
+        {
+            return self.permission_card(&decision.clone(), running, window, frame, cx);
+        }
         let local = hub.delete_feedback.cards.iter().filter(|notice| {
             if notice.active { progress } else { notice.error || notify }
         }).chain(hub.delete_feedback.temporary.iter())

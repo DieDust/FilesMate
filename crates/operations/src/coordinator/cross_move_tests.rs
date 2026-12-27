@@ -1015,3 +1015,85 @@ fn two_real_volumes_both_directions_with_mixed_batch_and_undo() {
         fs::remove_dir_all(&peer).unwrap();
     }
 }
+
+// Simulate only the drive boundary if no second volume is available. A denied
+// parent ACE and an inheritable DELETE denial distinguish preserved security
+// from a newly inherited permission set. Never touch the actual volume root.
+fn protected_transfer_then_recycle(f: &mut Fixture, force_cross: bool) {
+    use std::os::windows::process::CommandExt;
+    let dst = f.dst.clone();
+    let acl = |args: &[&str]| {
+        let exe = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/icacls.exe");
+        let r = std::process::Command::new(exe).arg(&dst).args(args)
+            .creation_flags(0x08000000).output().unwrap();
+        assert!(r.status.success(), "{r:?}");
+    };
+    struct Guard<'a>(&'a dyn Fn(&[&str]));
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) { (self.0)(&["/remove:d", "*S-1-1-0"]); }
+    }
+    let file = f.src.join("setup.exe");
+    fs::write(&file, b"safe test content").unwrap();
+    fs::write(f.src.join("setup.exe:meta"), b"stream").unwrap();
+    let source = platform::locate(&file).unwrap();
+    let meta = native::read(&source).unwrap();
+    let target = platform::locate(&dst).unwrap();
+    let placed = dst.join("setup.exe");
+    assert_eq!(source.id.volume == target.id.volume, force_cross);
+    if force_cross { f.c().exercise_cross_move = Some(source.id); }
+    acl(&["/deny", "*S-1-1-0:(WD,AD,DC)"]);
+    let guard = Guard(&acl);
+    let initial = f.request(FileCommand::Transfer(OperationKind::Move), &[&file]);
+    let denied = f.run(&initial);
+    eprintln!("cross move denied: {:?}", denied.items);
+    assert!(matches!(&denied.items[0].state, ItemState::Failed(e) if e == mutations::FILE_ACCESS_DENIED));
+    assert!(!placed.exists() && platform::verify(&source).is_ok());
+    assert!(!f.c().history_snapshot().outcome_unknown);
+    // Change only the test folder's allowed writes, as a stand-in for an
+    // approved process. Inheritance still denies deletion of ordinary new files.
+    acl(&["/remove:d", "*S-1-1-0"]);
+    acl(&["/deny", "*S-1-1-0:(DC)"]);
+    acl(&["/deny", "*S-1-1-0:(OI)(CI)(IO)(DE)"]);
+    let control = dst.join("inherited.txt");
+    fs::write(&control, b"ordinary new file").unwrap();
+    assert_eq!(fs::remove_file(&control).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    let result = permission_transfer::transfer(f.c(), OperationKind::Move, &[source], &target);
+    assert_eq!(result.succeeded, 1, "{result:?}");
+    assert!(!file.exists());
+    let after = platform::locate(&placed).unwrap();
+    assert!(meta.matches_copy(native::read(&after).unwrap(), true));
+    assert_eq!(fs::read(&placed).unwrap(), b"safe test content");
+    assert_eq!(fs::read(dst.join("setup.exe:meta")).unwrap(), b"stream");
+    let delete = f.request(FileCommand::Recycle, &[&placed]);
+    let receipt = f.run(&delete);
+    eprintln!("recycle without a second permission retry: {:?}", receipt.items);
+    complete(&receipt);
+    assert!(!placed.exists() && receipt.items[0].source_removed);
+    assert!(!f.c().history_snapshot().outcome_unknown);
+    drop(guard);
+    complete(&f.history(FileCommand::Undo));
+    assert_eq!(fs::read(&placed).unwrap(), b"safe test content");
+    assert_eq!(fs::read(dst.join("setup.exe:meta")).unwrap(), b"stream");
+}
+
+#[test]
+#[ignore = "Windows NTFS integration, forces only the drive boundary"]
+fn permission_retry_cross_move_to_restricted_parent_then_recycle() {
+    protected_transfer_then_recycle(&mut Fixture::new(), true);
+}
+
+#[test]
+#[ignore = "Needs FM_CROSS_TEST_BASE on another fixed NTFS volume"]
+fn two_real_volumes_permission_retry_move_then_recycle() {
+    let base = PathBuf::from(std::env::var_os("FM_CROSS_TEST_BASE").unwrap());
+    assert!(base.is_absolute() && !reparse(&fs::symlink_metadata(&base).unwrap()));
+    assert_eq!(fs::read_to_string(base.join(".filesmate-test-root")).unwrap().trim(), "filesmate-cross-move");
+    let mut f = Fixture::new();
+    let peer = base.join(f.root.file_name().unwrap());
+    fs::create_dir(&peer).unwrap();
+    f.src = peer.clone();
+    protected_transfer_then_recycle(&mut f, false);
+    drop(f);
+    assert_eq!(peer.canonicalize().unwrap().parent(), Some(base.canonicalize().unwrap().as_path()));
+    fs::remove_dir_all(peer).unwrap();
+}
