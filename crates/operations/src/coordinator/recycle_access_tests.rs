@@ -207,6 +207,30 @@ fn permission_retry_missing_receipt_reconciles_three_recycled_files_on_restart()
     }
     let mut lost = Err("receipt unavailable".to_string());
     let update = PermissionUpdate::resolve(report.operation,&op,&mut lost,start).unwrap();
+    if lost.as_ref().map(|out| out.succeeded).ok() != Some(3) {
+        // Restrict diagnostic output to these fixtures. Never print unrelated bin entries.
+        use fm_recycle_bin::{Provider, WindowsProvider};
+        let mut seen = 0usize;
+        let mut matched = 0usize;
+        let tick = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()/100+116_444_736_000_000_000;
+        eprintln!("receipt check window {}..{}, paths absent: {:?}",tick(start),tick(std::time::SystemTime::now()),paths.each_ref().map(|p| !p.exists()));
+        let queried=WindowsProvider::new().and_then(|mut bin| bin.enumerate(&Cancel::default(),&mut |entry| {
+            seen+=1;
+            if let Some(index)=req.captured.sources.iter().position(|src|
+                entry.identity.as_ref().is_some_and(|id|id.file_id==src.id)
+                || entry.original_path.as_ref()==Some(&src.path)) {
+                matched+=1;
+                let src=&req.captured.sources[index];
+                eprintln!("fixture {index} identity={:?} name_ok={} parent_ok={} deleted={:?} metadata_errors={}",
+                    entry.identity.as_ref().map(|id|id.file_id==src.id),
+                    entry.original_path.as_ref().and_then(|p|p.file_name())==src.path.file_name(),
+                    entry.original_path.as_ref().and_then(|p|p.parent())==src.path.parent(),
+                    entry.deleted_filetime,entry.errors.len());
+            }
+            seen<10000
+        }));
+        eprintln!("Shell enumeration result: {queried:?} count={seen} matched={matched}");
+    }
     // Restore every owned object before making assertions about reconciliation.
     for (item,source) in recycled.iter().zip(&req.captured.sources) {
         let restored = mutations::restore_recycled(item,&source.path,&Cancel::default()).unwrap();
