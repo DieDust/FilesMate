@@ -297,6 +297,39 @@ struct MetadataProof {
     permissions: [u8; 32],
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Pair {
+    pub record: platform::direct_recycle::Receipt,
+    permissions: [u8; 32],
+}
+
+impl Pair {
+    pub(super) fn bind(
+        record: platform::direct_recycle::Receipt,
+        stamp: &[Stamp],
+    ) -> io::Result<Self> {
+        let permissions = metadata_digest(stamp, &Cancel::default())?.permissions;
+        Ok(Self {
+            record,
+            permissions,
+        })
+    }
+
+    // NTFS may derive a different inherited ACL inside the bin. Compare
+    // against the state observed there, and require the original rights
+    // again at the original path before retiring the other copy.
+    pub(super) fn verify(&self, saved: &Saved, cancel: &Cancel) -> io::Result<()> {
+        if self.record.item != saved.shell.file
+            || self.record.source.path != saved.original
+            || self.record.source.id != saved.shell.file.id
+            || metadata_digest(&saved.stamp, cancel)?.permissions != self.permissions
+        {
+            return Err(error(HISTORY));
+        }
+        self.record.verify()
+    }
+}
+
 fn metadata_digest(stamps: &[Stamp], cancel: &Cancel) -> io::Result<MetadataProof> {
     let mut sum = Sha256::new();
     let mut rights = Sha256::new();
@@ -352,10 +385,6 @@ impl Receipt {
             return Err(error(HISTORY));
         };
         let actual = metadata_digest(stamps, cancel)?;
-        #[cfg(test)]
-        if actual.attributes != expected.attributes || (!in_bin && actual.permissions != expected.permissions) {
-            eprintln!("Metadata comparison: attributes={}, rights={}, recycled={}", actual.attributes==expected.attributes,actual.permissions==expected.permissions,in_bin);
-        }
         if stamps.first().is_none_or(|s| s.file.id != id)
             || actual.attributes != expected.attributes
             || (!in_bin && actual.permissions != expected.permissions)

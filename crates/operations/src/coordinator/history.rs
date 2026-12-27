@@ -961,13 +961,8 @@ impl Coordinator {
                         return Err(error("recycle parsing identity changed; no mutation"));
                     }
                     if let Some(pair) = &s.pair {
-                        let proof = cross_move::Receipt::find(tx, file.id)
-                            .ok_or_else(|| error(cross_move::HISTORY))?;
-                        if pair.item != s.shell.file || pair.source.path != s.original {
-                            return Err(error(cross_move::HISTORY));
-                        }
-                        proof.verify(file.id, stamp, cancel)?;
-                        pair.verify()?;
+                        cross_move::Receipt::find(tx, file.id).ok_or_else(|| error(cross_move::HISTORY))?;
+                        pair.verify(s, cancel)?;
                     }
                     let _ = self.target(&s.parent)?;
                 }
@@ -1090,13 +1085,9 @@ impl Coordinator {
                 // A second trip through the Shell can re-inherit, reorder or merge
                 // permissions. A verified same-volume rename preserves them as-is.
                 let (restored,stamp,mut failure) = if let Some(pair) = &saved.pair {
-                    let proof = proof.ok_or_else(|| error(cross_move::HISTORY))?;
-                    proof.verify(saved.shell.file.id, &saved.stamp, cancel)?;
-                    if pair.source.path != saved.original || pair.item != saved.shell.file
-                        || pair.source.id != saved.shell.file.id {
-                        return Err(error(cross_move::HISTORY));
-                    }
-                    let (file, _, failure) = self.restore_direct(pair, &saved.parent, cancel)?;
+                    proof.ok_or_else(|| error(cross_move::HISTORY))?;
+                    pair.verify(saved, cancel)?;
+                    let (file, _, failure) = self.restore_direct(&pair.record, &saved.parent, cancel)?;
                     let stamp = relocate_manifest(&saved.stamp, &file);
                     (file, stamp, failure)
                 } else {

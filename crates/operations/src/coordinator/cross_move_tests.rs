@@ -123,12 +123,12 @@ impl Drop for Fixture {
                     }
                     let recovered = parent.join(format!("fm-test-recovered-{}", seen.len()));
                     if let Some(pair) = &saved.pair {
-                        let result = pair.leases(true).and_then(|leases| {
+                        let result = pair.record.leases(true).and_then(|leases| {
                             mutations::rename_leased(&leases.item, &recovered)?;
                             platform::direct_recycle::remove_info(&leases.info)
                         });
                         ok &= result.is_ok();
-                        platform::direct_recycle::notify(pair, true);
+                        platform::direct_recycle::notify(&pair.record, true);
                         continue;
                     }
                     ok &= mutations::restore_recycled(&saved.shell, &recovered, &Cancel::default())
@@ -414,8 +414,9 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
 #[test]
 fn changed_recycle_pair_blocks_undo_before_either_copy_moves() {
     let mut f = Fixture::new();
-    let source = f.src.join("original.bin");
-    fs::write(&source, b"keep both").unwrap();
+    let source = f.src.join("original");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("data.bin"), b"keep both").unwrap();
     let req = f.moving(&[&source]);
     complete(&f.run(&req));
     f.restart();
@@ -425,14 +426,17 @@ fn changed_recycle_pair_blocks_undo_before_either_copy_moves() {
         panic!("missing restore receipt");
     };
     let pair = saved.pair.as_mut().unwrap();
-    let actual = pair.clone();
-    pair.info.id = pair.item.id;
+    let actual = pair.record.clone();
+    pair.record.info.id = pair.record.item.id;
     assert!(f.c().preflight_history(&tx, &Cancel::default()).is_err());
     actual.verify().unwrap();
     assert!(!source.exists());
-    assert_eq!(fs::read(f.dst.join("original.bin")).unwrap(), b"keep both");
+    assert_eq!(
+        fs::read(f.dst.join("original/data.bin")).unwrap(),
+        b"keep both"
+    );
     complete(&f.history(FileCommand::Undo));
-    assert_eq!(fs::read(source).unwrap(), b"keep both");
+    assert_eq!(fs::read(source.join("data.bin")).unwrap(), b"keep both");
 }
 
 #[test]

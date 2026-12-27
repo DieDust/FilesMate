@@ -61,8 +61,6 @@ impl Coordinator {
             return Ok(None);
         };
         if rejected(candidate.bin_id()) {
-            #[cfg(test)]
-            eprintln!("Shell did not previously confirm direct recycling on this drive");
             return Ok(None);
         }
         self.budget(candidate.size.saturating_add(tx.retained))?;
@@ -82,8 +80,6 @@ impl Coordinator {
         cancel: &Cancel,
     ) -> io::Result<Option<Receipt>> {
         if rejected(candidate.bin_id()) {
-            #[cfg(test)]
-            eprintln!("Shell did not previously confirm direct recycling on this drive");
             return Ok(None);
         }
         check(cancel)?;
@@ -120,8 +116,6 @@ impl Coordinator {
         drop(candidate);
         native::notify(&record, false);
         if !verify_shell(&record) {
-            #[cfg(test)]
-            eprintln!("Shell declined recycle pair");
             let leases = record
                 .leases(true)
                 .map_err(|e| self.freeze_recovery(slot, e))?;

@@ -1,4 +1,4 @@
-//! The existing Shell mover owns mutation; keep every observed recovery location.
+//! Keep every observed recovery location for Shell and direct NTFS recycling.
 use super::*;
 use super::pinned_file::PinnedFile;
 use super::tree_manifest::Reader;
@@ -23,6 +23,9 @@ impl Coordinator {
 
     pub(super) fn saved_guarded(&mut self, file:&LocatedFile, stamp:Vec<Stamp>, cancel:&Cancel,
         mut guard:impl FnMut(&[Stamp])->io::Result<()>) -> io::Result<Retired> {
+        if !stamp.first().is_some_and(|root| root.directory) {
+            return self.retire_checked(file, stamp, None, Reader::default(), cancel, guard);
+        }
         // The Shell can rewrite inherited permissions as soon as it recycles a
         // directory. Use the existing checked, same-volume NTFS pair when
         // possible. Revalidate both trees if Windows must take over.
@@ -41,15 +44,14 @@ impl Coordinator {
                 parsing: pair.item.path.to_str().expect("validated recycle path").to_owned(),
             };
             let stamp = relocate_manifest(&stamp, &shell.file);
-            let verified = missing(&file.path)
+            let pair = cross_move::Pair::bind(pair, &stamp).ok().map(Box::new);
+            let verified = pair.is_some() && missing(&file.path)
                 && verify_receipt(&shell.file, &stamp, &Cancel::default(), None).unwrap_or(false);
             return Ok(Retired {
-                saved: Saved { pair:Some(Box::new(pair)), shell, stamp, original:file.path.clone(), parent },
+                saved: Saved { pair, shell, stamp, original:file.path.clone(), parent },
                 failure: (!verified).then(|| cross_move::VERIFY.to_owned()),
             });
         }
-        #[cfg(test)]
-        eprintln!("Falling back to Shell for cross-volume recycle");
         self.retire_checked(file, stamp, None, Reader::default(), cancel, guard)
     }
 
