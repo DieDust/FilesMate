@@ -22,16 +22,33 @@ impl Coordinator {
     }
 
     pub(super) fn saved_guarded(&mut self, file:&LocatedFile, stamp:Vec<Stamp>, cancel:&Cancel,
-        guard:impl FnOnce(&[Stamp])->io::Result<()>) -> io::Result<Retired> {
-        let mut retired = self.retire_checked(file, stamp, None, Reader::default(), cancel, guard)?;
-        // Only cross-volume moves need to preserve an entire ACL layout on
-        // restore. Capture the Shell's actual pair while we still own it.
-        if retired.failure.is_none() && let Some(root) = retired.saved.stamp.first() {
-            retired.saved.pair = platform::direct_recycle::Receipt::from_shell(
-                file, &retired.saved.shell.file, root.directory,
-            ).ok().map(Box::new);
+        mut guard:impl FnMut(&[Stamp])->io::Result<()>) -> io::Result<Retired> {
+        // The Shell can rewrite inherited permissions as soon as it recycles a
+        // directory. Use the existing checked, same-volume NTFS pair when
+        // possible. Revalidate both trees if Windows must take over.
+        let parent = platform::locate(file.path.parent().ok_or_else(|| error("source parent missing"))?)?;
+        let _parent = self.target(&parent)?;
+        check(cancel)?;
+        if !verify_receipt(file, &stamp, cancel, None)? {
+            return Err(error(cross_move::VERIFY));
         }
-        Ok(retired)
+        guard(&stamp)?;
+        if let Some(candidate) = platform::direct_recycle::Candidate::prepare_move(file, cancel)?
+            && let Some(pair) = self.place_direct(candidate, cancel)?
+        {
+            let shell = mutations::Recycled {
+                file: pair.item.clone(),
+                parsing: pair.item.path.to_str().expect("validated recycle path").to_owned(),
+            };
+            let stamp = relocate_manifest(&stamp, &shell.file);
+            let verified = missing(&file.path)
+                && verify_receipt(&shell.file, &stamp, &Cancel::default(), None).unwrap_or(false);
+            return Ok(Retired {
+                saved: Saved { pair:Some(Box::new(pair)), shell, stamp, original:file.path.clone(), parent },
+                failure: (!verified).then(|| cross_move::VERIFY.to_owned()),
+            });
+        }
+        self.retire_checked(file, stamp, None, Reader::default(), cancel, guard)
     }
 
     fn retire_checked(&mut self, file: &LocatedFile, stamp: Vec<Stamp>,

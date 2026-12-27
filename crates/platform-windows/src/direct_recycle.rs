@@ -109,6 +109,14 @@ impl Drop for CreatedRecord {
 impl Candidate {
     /// All probes before this returns are read-only. A declined item may use the Shell.
     pub fn prepare(source: &LocatedFile, cancel: &Cancel) -> io::Result<Option<Self>> {
+        Self::probe(source, cancel, false)
+    }
+
+    pub fn prepare_move(source: &LocatedFile, cancel: &Cancel) -> io::Result<Option<Self>> {
+        Self::probe(source, cancel, true)
+    }
+
+    fn probe(source: &LocatedFile, cancel: &Cancel, moving: bool) -> io::Result<Option<Self>> {
         // Unknown limits and unsupported probes can still use Shell. A known
         // shortfall must return to the user before any irreversible operation.
         enum Probe {
@@ -133,7 +141,7 @@ impl Candidate {
             {
                 return Err(unsupported());
             }
-            let max = capacity(&volume.guid)?;
+            let (max, estimate) = capacity(&volume.guid, moving.then_some(root.as_path()))?;
             let lease = mutations::mutation_lease(&source.path)?;
             let facts = source_snapshot::read(&lease)?;
             if facts.id != source.id
@@ -149,7 +157,10 @@ impl Candidate {
                 within_capacity(0, facts.bytes, max)
             };
             cancelled(cancel)?;
-            let Some(size) = size else { return Ok(Probe::TooLarge) };
+            let Some(size) = size else {
+                if estimate { return Err(unsupported()); }
+                return Ok(Probe::TooLarge);
+            };
             let bin = Bin::open(&root)?;
             if bin.file.id.volume != source.id.volume {
                 return Err(unsupported());
@@ -157,6 +168,7 @@ impl Candidate {
             let used = usage::bytes(&bin, cancel)?;
             cancelled(cancel)?;
             if within_capacity(used, size, max).is_none() {
+                if estimate { return Err(unsupported()); }
                 return Ok(Probe::NoRoom);
             }
             Ok(Probe::Ready(Self {
@@ -253,70 +265,6 @@ pub struct RestoreLease {
 }
 
 impl Receipt {
-    /// Bind the v2 pair observed immediately after a successful Shell
-    /// recycle. No lookup by original name or "newest item" is allowed.
-    /// An unknown format stays with the Shell.
-    pub fn from_shell(
-        source: &LocatedFile,
-        item: &LocatedFile,
-        directory: bool,
-    ) -> io::Result<Self> {
-        let root = drive_root(&source.path).ok_or_else(unsupported)?;
-        let bin = Bin::open(&root)?;
-        let path = dos(&item.path).ok_or_else(unsupported)?;
-        let suffix = path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .and_then(|name| name.strip_prefix("$R"))
-            .filter(|suffix| valid_suffix(suffix))
-            .ok_or_else(unsupported)?;
-        if source.id != item.id
-            || item.id.volume != bin.file.id.volume
-            || !path
-                .parent()
-                .and_then(Path::to_str)
-                .zip(bin.file.path.to_str())
-                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-        {
-            return Err(unsupported());
-        }
-        let info_path = bin.file.path.join(format!("$I{suffix}"));
-        let mut handle = OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .custom_flags(BACKUP_NOFOLLOW)
-            .open(&info_path)?;
-        let facts = source_snapshot::read(&handle)?;
-        if facts.attributes & (UNSUPPORTED | 0x10) != 0
-            || facts.links != 1
-            || facts.bytes > MAX_RECORD as u64
-            || !handle_at(&handle, &info_path)
-        {
-            return Err(unsupported());
-        }
-        let mut header = [0u8; 24];
-        handle.read_exact(&mut header)?;
-        let record = Self {
-            source: source.clone(),
-            item: LocatedFile {
-                path: bin.file.path.join(format!("$R{suffix}")),
-                id: item.id,
-            },
-            info: LocatedFile {
-                path: info_path,
-                id: facts.id,
-            },
-            bin: bin.file.clone(),
-            size: u64::from_le_bytes(header[8..16].try_into().unwrap()),
-            deleted: u64::from_le_bytes(header[16..24].try_into().unwrap()),
-            directory,
-        };
-        // Includes the original UTF-16 path, format, both identities and
-        // the complete $I bytes. Keep the info handle until it is checked.
-        record.verify()?;
-        Ok(record)
-    }
-
     pub fn original_dos_path(&self) -> Option<PathBuf> {
         dos(&self.source.path)
     }
@@ -797,7 +745,7 @@ fn policy_allows() -> io::Result<bool> {
     Ok(true)
 }
 
-fn capacity(volume: &str) -> io::Result<u64> {
+fn capacity(volume: &str, moved_on: Option<&Path>) -> io::Result<(u64, bool)> {
     let start = volume.find('{').ok_or_else(unsupported)?;
     let end = volume
         .find('}')
@@ -810,10 +758,20 @@ fn capacity(volume: &str) -> io::Result<u64> {
     if dword(HKEY_CURRENT_USER, &key, "NukeOnDelete")?.unwrap_or(0) != 0 {
         return Err(unsupported());
     }
-    dword(HKEY_CURRENT_USER, &key, "MaxCapacity")?
-        .filter(|size| *size != 0)
-        .map(|size| u64::from(size) * 1024 * 1024)
-        .ok_or_else(unsupported)
+    if let Some(size) = dword(HKEY_CURRENT_USER, &key, "MaxCapacity")? {
+        return (size != 0).then_some((u64::from(size) * 1024 * 1024, false)).ok_or_else(unsupported);
+    }
+    // A new drive can have an existing Windows bin and no custom quota.
+    // Only use the fast path for small moves in this case. Leave all other
+    // decisions to Windows. A disabled bin or failed policy read never gets here.
+    let root = moved_on.ok_or_else(unsupported)?;
+    let mut total = 0;
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            &HSTRING::from(root.as_os_str()), None, Some(&mut total), None,
+        )
+    }.map_err(|_| unsupported())?;
+    (total != 0).then_some(((total / 100).min(64 * 1024 * 1024), true)).ok_or_else(unsupported)
 }
 
 fn dword(hive: HKEY, key: &str, value: &str) -> io::Result<Option<u32>> {

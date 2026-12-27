@@ -960,6 +960,15 @@ impl Coordinator {
                     if platform::locate(Path::new(&s.shell.parsing))?.id != s.shell.file.id {
                         return Err(error("recycle parsing identity changed; no mutation"));
                     }
+                    if let Some(pair) = &s.pair {
+                        let proof = cross_move::Receipt::find(tx, file.id)
+                            .ok_or_else(|| error(cross_move::HISTORY))?;
+                        if pair.item != s.shell.file || pair.source.path != s.original {
+                            return Err(error(cross_move::HISTORY));
+                        }
+                        proof.verify(file.id, stamp, cancel)?;
+                        pair.verify()?;
+                    }
                     let _ = self.target(&s.parent)?;
                 }
                 Inverse::RestoreDirect { record, parent } => {
@@ -1080,10 +1089,10 @@ impl Coordinator {
                 }).transpose()?;
                 // A second trip through the Shell can re-inherit, reorder or merge
                 // permissions. A verified same-volume rename preserves them as-is.
-                let (restored,stamp,mut failure) = if let (Some(pair), Some(proof)) = (&saved.pair, proof)
-                    && proof.verify(saved.shell.file.id, &saved.stamp, cancel).is_ok()
-                {
-                    if pair.source.path != saved.original || pair.item.id != saved.shell.file.id
+                let (restored,stamp,mut failure) = if let Some(pair) = &saved.pair {
+                    let proof = proof.ok_or_else(|| error(cross_move::HISTORY))?;
+                    proof.verify(saved.shell.file.id, &saved.stamp, cancel)?;
+                    if pair.source.path != saved.original || pair.item != saved.shell.file
                         || pair.source.id != saved.shell.file.id {
                         return Err(error(cross_move::HISTORY));
                     }

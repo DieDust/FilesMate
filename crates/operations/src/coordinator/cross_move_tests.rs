@@ -122,6 +122,15 @@ impl Drop for Fixture {
                         continue;
                     }
                     let recovered = parent.join(format!("fm-test-recovered-{}", seen.len()));
+                    if let Some(pair) = &saved.pair {
+                        let result = pair.leases(true).and_then(|leases| {
+                            mutations::rename_leased(&leases.item, &recovered)?;
+                            platform::direct_recycle::remove_info(&leases.info)
+                        });
+                        ok &= result.is_ok();
+                        platform::direct_recycle::notify(pair, true);
+                        continue;
+                    }
                     ok &= mutations::restore_recycled(&saved.shell, &recovered, &Cancel::default())
                         .is_ok();
                 }
@@ -384,7 +393,7 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
         let Inverse::Restore(saved) = tx.inverse.last().unwrap() else {
             panic!("missing source")
         };
-        assert!(saved.pair.is_some(), "no verified v2 pair from Shell");
+        assert!(saved.pair.is_some(), "source did not use direct recycle");
         let proof = cross_move::Receipt::find(tx, saved.shell.file.id).unwrap();
         proof
             .verify(saved.shell.file.id, &saved.stamp, &Cancel::default())
@@ -403,7 +412,7 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
         };
         assert!(
             saved.pair.is_some(),
-            "no verified v2 target pair from Shell"
+            "target did not use direct recycle"
         );
         let proof = cross_move::Receipt::find(tx, saved.shell.file.id).unwrap();
         proof
