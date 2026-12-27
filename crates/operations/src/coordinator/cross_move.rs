@@ -352,6 +352,10 @@ impl Receipt {
             return Err(error(HISTORY));
         };
         let actual = metadata_digest(stamps, cancel)?;
+        #[cfg(test)]
+        if actual.attributes != expected.attributes || (!in_bin && actual.permissions != expected.permissions) {
+            eprintln!("Metadata comparison: attributes={}, rights={}, recycled={}", actual.attributes==expected.attributes,actual.permissions==expected.permissions,in_bin);
+        }
         if stamps.first().is_none_or(|s| s.file.id != id)
             || actual.attributes != expected.attributes
             || (!in_bin && actual.permissions != expected.permissions)

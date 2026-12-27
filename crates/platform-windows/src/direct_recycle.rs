@@ -124,6 +124,7 @@ impl Candidate {
             TooLarge,
             NoRoom,
         }
+        let mut step = "source";
         let prepared = (|| -> io::Result<Probe> {
             cancelled(cancel)?;
             let path = dos(&source.path).ok_or_else(unsupported)?;
@@ -131,6 +132,7 @@ impl Candidate {
                 return Err(unsupported());
             }
             // A leaf link belongs to its parent volume, even for an absent target.
+            step = "volume";
             let volume = ntfs::volume(path.parent().ok_or_else(unsupported)?)?;
             let root = drive_root(&path).ok_or_else(unsupported)?;
             if !source_snapshot::local_fixed_path(&path)
@@ -141,7 +143,9 @@ impl Candidate {
             {
                 return Err(unsupported());
             }
+            step = "capacity";
             let (max, estimate) = capacity(&volume.guid, moving.then_some(root.as_path()))?;
+            step = "lease";
             let lease = mutations::mutation_lease(&source.path)?;
             let facts = source_snapshot::read(&lease)?;
             if facts.id != source.id
@@ -151,6 +155,7 @@ impl Candidate {
                 return Err(unsupported());
             }
             let directory = facts.attributes & 0x10 != 0;
+            step = "size";
             let size = if directory && facts.attributes & REPARSE == 0 {
                 tree_size(&source.path, max, cancel)?
             } else {
@@ -161,10 +166,12 @@ impl Candidate {
                 if estimate { return Err(unsupported()); }
                 return Ok(Probe::TooLarge);
             };
+            step = "bin";
             let bin = Bin::open(&root)?;
             if bin.file.id.volume != source.id.volume || (moving && !trusted_bin(&bin.directory)) {
                 return Err(unsupported());
             }
+            step = "usage";
             let used = usage::bytes(&bin, cancel)?;
             cancelled(cancel)?;
             if within_capacity(used, size, max).is_none() {
@@ -179,6 +186,10 @@ impl Candidate {
                 directory,
             }))
         })();
+        #[cfg(debug_assertions)]
+        if moving && let Err(ref e) = prepared {
+            eprintln!("Recycle eligibility: {step} {:?} {:?}", e.kind(), e.raw_os_error());
+        }
         match prepared {
             Ok(Probe::Ready(value)) => Ok(Some(value)),
             Ok(Probe::TooLarge) => Err(io::Error::new(io::ErrorKind::FileTooLarge, OVER_CAPACITY)),

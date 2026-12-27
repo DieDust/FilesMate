@@ -48,6 +48,8 @@ impl Coordinator {
                 failure: (!verified).then(|| cross_move::VERIFY.to_owned()),
             });
         }
+        #[cfg(test)]
+        eprintln!("Falling back to Shell for cross-volume recycle");
         self.retire_checked(file, stamp, None, Reader::default(), cancel, guard)
     }
 
