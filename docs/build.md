@@ -57,9 +57,9 @@ For upgrade testing, use the preceding distributed installer to seed a disposabl
 
 ```powershell
 cargo test --locked -p fm-settings localization::
-cargo test --locked -p fm-operations --lib cross_move_tests:: history_cross_volume_refusal -- --test-threads=1
-cargo test --locked -p fm-application --lib inbound_move::tests:: file_drop:: operation_progress:: copy_pause_runtime::tests:: -- --test-threads=1
-cargo test --locked -p fm-platform-windows --lib native_drag::tests::p0_ native_drag::inbound_receipt_tests:: -- --test-threads=1
+cargo test --locked -p fm-operations --lib -- --test-threads=1 cross_move_tests:: history_cross_volume_refusal
+cargo test --locked -p fm-application --lib -- --test-threads=1 inbound_move::tests:: file_drop:: operation_progress:: copy_pause_runtime::tests::
+cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests::
 cargo test --locked --manifest-path installer/setup/Cargo.toml
 cargo test --locked --release -p fm-index --features experimental-native-filename-index --lib native_filename_index::
 cargo test --locked --release -p filesmate-rust --features "native-search-default,experimental-compact-hot-display,c-folder-cover-v4" --test bookmark_mixed_order

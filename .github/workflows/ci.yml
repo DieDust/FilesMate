@@ -33,6 +33,7 @@ jobs:
           if ($peer) {
             $env:FM_CROSS_TEST_BASE = Join-Path $peer.RootDirectory.FullName ('fm-cross-ci-' + [Guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $env:FM_CROSS_TEST_BASE -ErrorAction Stop | Out-Null
+            Write-Host "Testing across $($local.Name) and $($peer.Name) with isolated NTFS fixtures"
             Set-Content -LiteralPath (Join-Path $env:FM_CROSS_TEST_BASE '.filesmate-test-root') -Value 'filesmate-cross-move' -Encoding ascii
           } else {
             Write-Warning 'Second fixed NTFS volume unavailable. Only the single-drive protocol tests will run.'
@@ -46,7 +47,7 @@ jobs:
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-operations --lib cross_move_tests:: history_cross_volume_refusal -- --test-threads=1
+          cargo test --locked -p fm-operations --lib -- --test-threads=1 cross_move_tests:: history_cross_volume_refusal
           if errorlevel 1 exit /b 1
           if defined FM_CROSS_TEST_BASE (
             cargo test --locked -p fm-operations --lib two_real_volumes_both_directions -- --ignored --test-threads=1
@@ -54,9 +55,9 @@ jobs:
             cargo test --locked -p fm-application --lib incoming_move_real_second_volume_capture -- --ignored --test-threads=1
             if errorlevel 1 exit /b 1
           )
-          cargo test --locked -p fm-platform-windows --lib native_drag::tests::p0_ native_drag::inbound_receipt_tests:: -- --test-threads=1
+          cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests::
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-application --lib inbound_move::tests:: file_drop:: operation_progress:: copy_pause_runtime::tests:: -- --test-threads=1
+          cargo test --locked -p fm-application --lib -- --test-threads=1 inbound_move::tests:: file_drop:: operation_progress:: copy_pause_runtime::tests::
           if errorlevel 1 exit /b 1
           cargo test --locked -p fm-settings --lib localization::
           if errorlevel 1 exit /b 1
@@ -64,7 +65,7 @@ jobs:
           if errorlevel 1 exit /b 1
           cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --test bookmark_mixed_order
           if errorlevel 1 exit /b 1
-          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust cross_move_rejection_is_localized clipboard_transfer:: drag_destination:: -- --test-threads=1
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust -- --test-threads=1 cross_move_rejection_is_localized clipboard_transfer:: drag_destination::
           "@ | Set-Content -LiteralPath $batch -Encoding ascii
           & cmd.exe /d /c $batch
           $result = $LASTEXITCODE
