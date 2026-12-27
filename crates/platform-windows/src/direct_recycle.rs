@@ -162,7 +162,7 @@ impl Candidate {
                 return Ok(Probe::TooLarge);
             };
             let bin = Bin::open(&root)?;
-            if bin.file.id.volume != source.id.volume {
+            if bin.file.id.volume != source.id.volume || (moving && !trusted_bin(&bin.directory)) {
                 return Err(unsupported());
             }
             let used = usage::bytes(&bin, cancel)?;
@@ -731,6 +731,33 @@ fn user_sid() -> Option<&'static str> {
             .then_some(text)
         })
         .as_deref()
+}
+
+fn trusted_bin(folder: &File) -> bool {
+    use windows::Win32::Security::{
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let mut owner = PSID::default();
+    // Use the leased directory handle, not a new open of the path.
+    unsafe {
+        if GetSecurityInfo(
+            HANDLE(folder.as_raw_handle()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+            Some(&mut owner), None, None, None, Some(&mut sd),
+        ).ok().is_err() {
+            return false;
+        }
+        let _descriptor = Owned::new(HLOCAL(sd.0));
+        let mut sid = PWSTR::null();
+        if owner.is_invalid() || ConvertSidToStringSidW(owner, &mut sid).is_err() {
+            return false;
+        }
+        let _memory = Owned::new(HLOCAL(sid.0.cast()));
+        sid.to_string().is_ok_and(|value| {
+            value == "S-1-5-18" || value == "S-1-5-32-544" || user_sid() == Some(value.as_str())
+        })
+    }
 }
 
 fn policy_allows() -> io::Result<bool> {

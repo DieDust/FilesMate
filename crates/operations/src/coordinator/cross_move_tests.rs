@@ -369,16 +369,7 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
     let snapshot = || {
         ["", "sub", "sub/empty", "sub/data.bin"].map(|rel| {
             let item = platform::locate(&tree.join(rel)).unwrap();
-            let meta = native::read(&item).unwrap();
-            (
-                item.id,
-                meta.created,
-                meta.modified,
-                meta.attributes,
-                meta.access,
-                meta.protected,
-                meta,
-            )
+            (item.id, native::read(&item).unwrap())
         })
     };
     let before = snapshot();
@@ -410,10 +401,7 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
         let Inverse::Restore(saved) = tx.inverse.last().unwrap() else {
             panic!("missing target")
         };
-        assert!(
-            saved.pair.is_some(),
-            "target did not use direct recycle"
-        );
+        assert!(saved.pair.is_some(), "target did not use direct recycle");
         let proof = cross_move::Receipt::find(tx, saved.shell.file.id).unwrap();
         proof
             .verify(saved.shell.file.id, &saved.stamp, &Cancel::default())
@@ -421,6 +409,30 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
     }
     assert_eq!(fs::read(tree.join("sub/data.bin")).unwrap(), b"private");
     f.no_stage();
+}
+
+#[test]
+fn changed_recycle_pair_blocks_undo_before_either_copy_moves() {
+    let mut f = Fixture::new();
+    let source = f.src.join("original.bin");
+    fs::write(&source, b"keep both").unwrap();
+    let req = f.moving(&[&source]);
+    complete(&f.run(&req));
+    f.restart();
+    // Simulate a mismatching record without touching the live Recycle Bin.
+    let mut tx = f.c().undo.last().unwrap().clone();
+    let Inverse::Restore(saved) = tx.inverse.last_mut().unwrap() else {
+        panic!("missing restore receipt");
+    };
+    let pair = saved.pair.as_mut().unwrap();
+    let actual = pair.clone();
+    pair.info.id = pair.item.id;
+    assert!(f.c().preflight_history(&tx, &Cancel::default()).is_err());
+    actual.verify().unwrap();
+    assert!(!source.exists());
+    assert_eq!(fs::read(f.dst.join("original.bin")).unwrap(), b"keep both");
+    complete(&f.history(FileCommand::Undo));
+    assert_eq!(fs::read(source).unwrap(), b"keep both");
 }
 
 #[test]
