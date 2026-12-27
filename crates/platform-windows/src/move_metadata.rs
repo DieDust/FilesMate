@@ -40,16 +40,18 @@ pub struct Metadata {
     pub access: [u8; 32],
     pub protected: bool,
     explicit: bool,
-    auto_inherited: bool,
 }
 
-struct Descriptor(PSECURITY_DESCRIPTOR);
+struct Descriptor {
+    ptr: PSECURITY_DESCRIPTOR,
+    control: u16,
+}
 
 impl Drop for Descriptor {
     fn drop(&mut self) {
         // GetSecurityInfo owns one allocation containing the two SIDs and ACL.
         unsafe {
-            let _ = LocalFree(Some(HLOCAL(self.0.0)));
+            let _ = LocalFree(Some(HLOCAL(self.ptr.0)));
         }
     }
 }
@@ -75,7 +77,7 @@ fn open_with(file: &LocatedFile, extra: u32) -> io::Result<File> {
     Ok(handle)
 }
 
-fn descriptor(handle: &File) -> io::Result<(Descriptor, [u8; 32], bool, bool, bool)> {
+fn descriptor(handle: &File) -> io::Result<(Descriptor, [u8; 32], bool, bool)> {
     let mut security = PSECURITY_DESCRIPTOR::default();
     let mut owner = PSID::default();
     let mut group = PSID::default();
@@ -95,13 +97,15 @@ fn descriptor(handle: &File) -> io::Result<(Descriptor, [u8; 32], bool, bool, bo
         )
         .ok()
         .map_err(|_| permissions())?;
-        let owned = Descriptor(security);
+        let mut owned = Descriptor {
+            ptr: security,
+            control: 0,
+        };
         if acl.is_null() || !IsValidAcl(acl).as_bool() || (*acl).AceCount == 0 {
             return Err(permissions());
         }
-        let mut control = 0;
         let mut revision = 0;
-        GetSecurityDescriptorControl(security, &mut control, &mut revision)
+        GetSecurityDescriptorControl(security, &mut owned.control, &mut revision)
             .map_err(|_| permissions())?;
         let mut hash = Sha256::new();
         for sid in [owner, group] {
@@ -126,13 +130,8 @@ fn descriptor(handle: &File) -> io::Result<(Descriptor, [u8; 32], bool, bool, bo
             hash.update([head.AceType, head.AceFlags & !inherited]);
             hash.update(&bytes[2..]);
         }
-        Ok((
-            owned,
-            hash.finalize().into(),
-            control & SE_DACL_PROTECTED.0 != 0,
-            explicit,
-            control & SE_DACL_AUTO_INHERITED.0 != 0,
-        ))
+        let protected = owned.control & SE_DACL_PROTECTED.0 != 0;
+        Ok((owned, hash.finalize().into(), protected, explicit))
     }
 }
 
@@ -144,7 +143,7 @@ fn inspect(handle: &File) -> io::Result<(Metadata, Descriptor)> {
     if facts.attributes & DIRECTORY == 0 && facts.links != 1 {
         return Err(io::Error::other(LINKS));
     }
-    let (security, access, protected, explicit, auto_inherited) = descriptor(handle)?;
+    let (security, access, protected, explicit) = descriptor(handle)?;
     Ok((
         Metadata {
             created: facts.created_100ns,
@@ -153,7 +152,6 @@ fn inspect(handle: &File) -> io::Result<(Metadata, Descriptor)> {
             access,
             protected,
             explicit,
-            auto_inherited,
         },
         security,
     ))
@@ -214,20 +212,23 @@ impl Metadata {
     /// protected descriptor. Its children would then get explicit ACEs
     /// even though the original children inherited their access rights.
     pub fn prepare_stage(self, stage: &LocatedFile, different_parent: bool) -> io::Result<()> {
-        let current = read(stage)?;
+        let (current, flags) = {
+            let (meta, sd) = inspect(&open(stage, false)?)?;
+            (meta, sd.control)
+        };
         if !self.matches_access(current, different_parent) {
             return Err(permissions());
         }
         if self.attributes & DIRECTORY == 0
             || !current.protected
-            || !self.auto_inherited
-            || current.auto_inherited
+            || flags & SE_DACL_AUTO_INHERITED.0 != 0
         {
             return Ok(());
         }
-        // Only touch the verified, protected stage directory. Request the
-        // original inheritance mode on its own DACL, without reapplying a
-        // parent's permissions or propagating ACLs to an existing tree.
+        // A source ACL may have inherited ACEs even without the automatic
+        // inheritance bit. Enable inheritance on the protected stage using
+        // its verified DACL only. Do not inherit rights from its new parent
+        // or propagate an ACL to an existing tree.
         let handle = open_with(stage, WRITE_DAC.0).map_err(|_| permissions())?;
         let (before, descriptor) = inspect(&handle)?;
         if before != current || before.attributes & DIRECTORY == 0 {
@@ -235,16 +236,18 @@ impl Metadata {
         }
         let bits = SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
         unsafe {
-            SetSecurityDescriptorControl(descriptor.0, bits, bits).map_err(|_| permissions())?;
+            SetSecurityDescriptorControl(descriptor.ptr, bits, bits).map_err(|_| permissions())?;
             SetKernelObjectSecurity(
                 HANDLE(handle.as_raw_handle()),
                 DACL_SECURITY_INFORMATION,
-                descriptor.0,
+                descriptor.ptr,
             )
             .map_err(|_| permissions())?;
         }
-        let after = inspect(&handle)?.0;
-        if !after.auto_inherited || !self.matches_access(after, different_parent) {
+        let (after, updated) = inspect(&handle)?;
+        if updated.control & SE_DACL_AUTO_INHERITED.0 == 0
+            || !self.matches_access(after, different_parent)
+        {
             return Err(permissions());
         }
         Ok(())
@@ -282,11 +285,11 @@ impl Metadata {
         name.push(0);
         // SetSecurityDescriptorControl changes only the in-memory copy.
         unsafe {
-            SetSecurityDescriptorControl(security.0, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+            SetSecurityDescriptorControl(security.ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
                 .map_err(|_| permissions())?;
             let attrs = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: security.0.0,
+                lpSecurityDescriptor: security.ptr.0,
                 ..Default::default()
             };
             if directory {

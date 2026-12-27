@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and test the Rust desktop
+      - name: Verify cross-volume moves on NTFS
         shell: pwsh
         run: |
           # Index fixtures require physical paths rather than the runner profile's 8.3 alias.
@@ -56,6 +56,32 @@ jobs:
             cargo test --locked -p fm-application --lib incoming_move_real_second_volume_capture -- --ignored --test-threads=1
             if errorlevel 1 exit /b 1
           )
+          >"$finished" echo passed
+          "@ | Set-Content -LiteralPath $batch -Encoding ascii
+          & cmd.exe /d /c $batch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path -LiteralPath $finished -PathType Leaf)) { throw 'The Windows test batch stopped early.' }
+          Remove-Item -LiteralPath $finished -ErrorAction Stop
+          "FM_VSDEVCMD=$devcmd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($peer) {
+            $marker = Join-Path $env:FM_CROSS_TEST_BASE '.filesmate-test-root'
+            if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne 'filesmate-cross-move') { throw 'Missing test marker' }
+            Remove-Item -LiteralPath $marker -ErrorAction Stop
+            [System.IO.Directory]::Delete($env:FM_CROSS_TEST_BASE, $false)
+          }
+      - name: Build and test the Rust desktop
+        shell: pwsh
+        run: |
+          $testTemp = Join-Path $env:RUNNER_TEMP 'filesmate-tests'
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
+          $devcmd = $env:FM_VSDEVCMD
+          $batch = Join-Path $env:RUNNER_TEMP 'filesmate-tests.cmd'
+          $finished = Join-Path $env:RUNNER_TEMP ('filesmate-tests-' + [Guid]::NewGuid().ToString('N') + '.ok')
+          @"
+          @echo off
+          call "$devcmd" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
           cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests::
           if errorlevel 1 exit /b 1
           cargo test --locked -p fm-application --lib -- --test-threads=1 inbound_move::tests:: file_drop:: operation_progress:: copy_pause_runtime::tests::
@@ -71,14 +97,6 @@ jobs:
           >"$finished" echo passed
           "@ | Set-Content -LiteralPath $batch -Encoding ascii
           & cmd.exe /d /c $batch
-          $result = $LASTEXITCODE
-          if ($result -ne 0) { exit $result }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path -LiteralPath $finished -PathType Leaf)) { throw 'The Windows test batch stopped early.' }
           Remove-Item -LiteralPath $finished -ErrorAction Stop
-          if ($peer) {
-            $marker = Join-Path $env:FM_CROSS_TEST_BASE '.filesmate-test-root'
-            if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne 'filesmate-cross-move') { throw 'Missing test marker' }
-            Remove-Item -LiteralPath $marker -ErrorAction Stop
-            [System.IO.Directory]::Delete($env:FM_CROSS_TEST_BASE, $false)
-          }
-          exit $result
