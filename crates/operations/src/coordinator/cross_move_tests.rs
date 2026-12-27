@@ -368,7 +368,7 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
                 meta.attributes,
                 meta.access,
                 meta.protected,
-                meta.legacy_explicit,
+                meta,
             )
         })
     };
@@ -380,6 +380,15 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
         if cycle != 0 {
             complete(&f.history(FileCommand::Redo));
         }
+        let tx = f.c().undo.last().unwrap();
+        let Inverse::Restore(saved) = tx.inverse.last().unwrap() else {
+            panic!("missing source")
+        };
+        assert!(saved.pair.is_some(), "no verified v2 pair from Shell");
+        let proof = cross_move::Receipt::find(tx, saved.shell.file.id).unwrap();
+        proof
+            .verify(saved.shell.file.id, &saved.stamp, &Cancel::default())
+            .expect("permissions changed before restore");
         let undo = f.history(FileCommand::Undo);
         if tree.join("sub/data.bin").is_file() {
             for (actual, expected) in snapshot().into_iter().zip(before) {
@@ -388,6 +397,18 @@ fn legacy_parent_with_explicit_child_grants_roundtrips_without_extra_permissions
         }
         complete(&undo);
         assert_eq!(snapshot(), before);
+        let tx = f.c().redo.last().unwrap();
+        let Inverse::Restore(saved) = tx.inverse.last().unwrap() else {
+            panic!("missing target")
+        };
+        assert!(
+            saved.pair.is_some(),
+            "no verified v2 target pair from Shell"
+        );
+        let proof = cross_move::Receipt::find(tx, saved.shell.file.id).unwrap();
+        proof
+            .verify(saved.shell.file.id, &saved.stamp, &Cancel::default())
+            .expect("target permissions changed before restore");
     }
     assert_eq!(fs::read(tree.join("sub/data.bin")).unwrap(), b"private");
     f.no_stage();

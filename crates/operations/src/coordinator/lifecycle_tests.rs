@@ -60,7 +60,7 @@ fn commit_observed_recycle(f:&mut Fixture,request:&FileRequest,tree:Vec<Stamp>,m
     f.c.recovery[slot].view.phase="recycle identity and tree verified".into();
     f.c.log_recycled(&source,&shell,&stamp,&None).unwrap();
     tx.retained=tree_bytes(&stamp);
-    tx.inverse.push(Inverse::Restore(Saved{shell,stamp,original:source.path.clone(),parent:platform::locate(&f.root).unwrap()}));
+    tx.inverse.push(Inverse::Restore(Saved{pair:None,shell,stamp,original:source.path.clone(),parent:platform::locate(&f.root).unwrap()}));
     f.c.retained+=tx.retained;f.c.undo.push(tx);
     let item=ItemReceipt{item:0,source:Some(source),destination:Some(file),state:ItemState::Complete,source_removed:true,undoable:true};
     f.c.log(serde_json::json!({"event":"item","operation":request.captured.id,"receipt":item})).unwrap();

@@ -82,6 +82,8 @@ struct Stamp {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Saved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pair: Option<Box<platform::direct_recycle::Receipt>>,
     #[serde(with = "history::recycled_receipt")]
     shell: mutations::Recycled,
     #[serde(with = "stamp_receipt")]

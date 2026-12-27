@@ -44,7 +44,7 @@ fn reciprocal(action:&Inverse,receipt:&ItemReceipt,operation:u64,state:&DurableS
             let e=state.shell_recovery.iter().find(|e|e.view.operation==Some(operation)&&e.view.kind=="recycle"
                 &&e.view.source==*source&&e.view.intended==source.path&&e.view.resolved.as_ref()==Some(destination)
                 &&e.expected==*stamp).ok_or_else(denied)?;
-            Ok(Inverse::Restore(Saved{shell:mutations::Recycled{file:destination.clone(),parsing:e.view.parsing.clone().ok_or_else(denied)?},
+            Ok(Inverse::Restore(Saved{pair:None,shell:mutations::Recycled{file:destination.clone(),parsing:e.view.parsing.clone().ok_or_else(denied)?},
                 stamp:relocate_manifest(stamp,destination),original:source.path.clone(),parent:platform::locate(source.path.parent().ok_or_else(denied)?)?}))
         },
     }

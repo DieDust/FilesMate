@@ -23,7 +23,15 @@ impl Coordinator {
 
     pub(super) fn saved_guarded(&mut self, file:&LocatedFile, stamp:Vec<Stamp>, cancel:&Cancel,
         guard:impl FnOnce(&[Stamp])->io::Result<()>) -> io::Result<Retired> {
-        self.retire_checked(file, stamp, None, Reader::default(), cancel, guard)
+        let mut retired = self.retire_checked(file, stamp, None, Reader::default(), cancel, guard)?;
+        // Only cross-volume moves need to preserve an entire ACL layout on
+        // restore. Capture the Shell's actual pair while we still own it.
+        if retired.failure.is_none() && let Some(root) = retired.saved.stamp.first() {
+            retired.saved.pair = platform::direct_recycle::Receipt::from_shell(
+                file, &retired.saved.shell.file, root.directory,
+            ).ok().map(Box::new);
+        }
+        Ok(retired)
     }
 
     fn retire_checked(&mut self, file: &LocatedFile, stamp: Vec<Stamp>,
@@ -83,7 +91,7 @@ impl Coordinator {
         let failure = self.recovery[slot].view.aggregate_failure.clone();
         self.log_recycled(file, &shell, &recycled_stamp, &failure)
             .map_err(|e| self.freeze_recovery(slot, e))?;
-        Ok(Retired { saved:Saved {shell,stamp:recycled_stamp,original:file.path.clone(),parent}, failure })
+        Ok(Retired { saved:Saved {pair:None,shell,stamp:recycled_stamp,original:file.path.clone(),parent}, failure })
     }
 
     pub(super) fn settle_recycle_observation(&mut self, slot: usize, observation: mutations::ShellObservation,

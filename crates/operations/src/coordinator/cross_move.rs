@@ -295,52 +295,25 @@ pub(super) struct Receipt {
 struct MetadataProof {
     attributes: [u8; 32],
     permissions: [u8; 32],
-    // One bit per tree entry. Old receipts remain strict, with no repairs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    protected: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    legacy: Vec<(usize, u64)>,
 }
 
 fn metadata_digest(stamps: &[Stamp], cancel: &Cancel) -> io::Result<MetadataProof> {
-    project_metadata(stamps, cancel, |_, meta| Ok(meta))
-}
-
-fn project_metadata(
-    stamps: &[Stamp],
-    cancel: &Cancel,
-    mut projection: impl FnMut(usize, native::Metadata) -> io::Result<native::Metadata>,
-) -> io::Result<MetadataProof> {
     let mut sum = Sha256::new();
     let mut rights = Sha256::new();
-    let mut protected = Vec::new();
-    let mut legacy = Vec::new();
-    for (index, stamp) in stamps.iter().enumerate() {
+    for stamp in stamps {
         check(cancel)?;
-        let meta = projection(index, native::read(&stamp.file)?)?;
+        let meta = native::read(&stamp.file)?;
         sum.update(stamp.file.id.volume.to_le_bytes());
         sum.update(stamp.file.id.object.to_le_bytes());
         sum.update(meta.created.to_le_bytes());
         sum.update(meta.modified.to_le_bytes());
         sum.update(meta.attributes.to_le_bytes());
         rights.update(meta.access);
-        let flag = meta.protected;
-        if meta.legacy_explicit != 0 {
-            legacy.push((index, meta.legacy_explicit));
-            rights.update([2]);
-            rights.update(meta.legacy_explicit.to_le_bytes());
-        }
-        if flag {
-            protected.resize(index / 8 + 1, 0);
-            protected[index / 8] |= 1 << (index % 8);
-        }
-        rights.update([flag as u8]);
+        rights.update([meta.protected as u8]);
     }
     Ok(MetadataProof {
         attributes: sum.finalize().into(),
         permissions: rights.finalize().into(),
-        protected,
-        legacy,
     })
 }
 
@@ -362,77 +335,6 @@ impl Receipt {
 
     pub(super) fn verify(&self, id: FileId, stamps: &[Stamp], cancel: &Cancel) -> io::Result<()> {
         self.check_metadata(id, stamps, false, cancel)
-    }
-
-    /// Only entered for the exact item just returned by the Shell. Neither
-    /// preflight nor normal history validation is permitted to repair changes.
-    pub(super) fn verify_restored(
-        &self,
-        tx: &Transaction,
-        id: FileId,
-        stamps: &[Stamp],
-    ) -> io::Result<()> {
-        let expected = if id == self.source {
-            &self.source_meta
-        } else if id == self.destination {
-            &self.destination_meta
-        } else {
-            return Err(error(HISTORY));
-        };
-        if stamps.first().is_none_or(|s| s.file.id != id) {
-            return Err(error(HISTORY));
-        }
-        let peer = if id == self.source {
-            self.destination
-        } else {
-            self.source
-        };
-        let counterpart = tx.inverse.iter().find_map(|action| match action {
-            Inverse::Remove { file, stamp } if file.id == peer => Some(stamp),
-            _ => None,
-        });
-        let mut fixes = Vec::new();
-        let mut legacy = expected.legacy.iter().copied().peekable();
-        let projected = project_metadata(stamps, &Cancel::default(), |index, meta| {
-            let protected = expected
-                .protected
-                .get(index / 8)
-                .is_some_and(|byte| byte & (1 << (index % 8)) != 0);
-            let mode = if let Some((_, mask)) = legacy.next_if(|(i, _)| *i == index) {
-                if mask == meta.legacy_explicit {
-                    return Ok(meta);
-                }
-                let other = counterpart
-                    .and_then(|tree| tree.get(index))
-                    .filter(|s| s.relative.path == stamps[index].relative.path)
-                    .ok_or_else(|| error(HISTORY))?;
-                native::RestoreLayout::Legacy(mask, &other.file)
-            } else if protected && !meta.protected {
-                native::RestoreLayout::Protected
-            } else {
-                return Ok(meta);
-            };
-            let projected = native::project_restore(&stamps[index].file, mode)?;
-            if projected != meta {
-                fixes.push((index, meta, projected, mode));
-            }
-            Ok(projected)
-        })?;
-        // Never accept a changed ACE, owner, group, timestamp, ID, or a
-        // newly protected item. No ACL bytes are loaded from the journal.
-        if projected.attributes != expected.attributes
-            || projected.permissions != expected.permissions
-        {
-            return Err(error(HISTORY));
-        }
-        if fixes.is_empty() {
-            return Ok(());
-        }
-        for (index, meta, projected, mode) in fixes {
-            let file = &stamps[index].file;
-            native::restore_layout(file, meta, projected, mode)?;
-        }
-        self.verify(id, stamps, &Cancel::default())
     }
 
     pub(super) fn check_metadata(

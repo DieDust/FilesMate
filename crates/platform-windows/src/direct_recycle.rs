@@ -253,6 +253,70 @@ pub struct RestoreLease {
 }
 
 impl Receipt {
+    /// Bind the v2 pair observed immediately after a successful Shell
+    /// recycle. No lookup by original name or "newest item" is allowed.
+    /// An unknown format stays with the Shell.
+    pub fn from_shell(
+        source: &LocatedFile,
+        item: &LocatedFile,
+        directory: bool,
+    ) -> io::Result<Self> {
+        let root = drive_root(&source.path).ok_or_else(unsupported)?;
+        let bin = Bin::open(&root)?;
+        let path = dos(&item.path).ok_or_else(unsupported)?;
+        let suffix = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix("$R"))
+            .filter(|suffix| valid_suffix(suffix))
+            .ok_or_else(unsupported)?;
+        if source.id != item.id
+            || item.id.volume != bin.file.id.volume
+            || !path
+                .parent()
+                .and_then(Path::to_str)
+                .zip(bin.file.path.to_str())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return Err(unsupported());
+        }
+        let info_path = bin.file.path.join(format!("$I{suffix}"));
+        let mut handle = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(BACKUP_NOFOLLOW)
+            .open(&info_path)?;
+        let facts = source_snapshot::read(&handle)?;
+        if facts.attributes & (UNSUPPORTED | 0x10) != 0
+            || facts.links != 1
+            || facts.bytes > MAX_RECORD as u64
+            || !handle_at(&handle, &info_path)
+        {
+            return Err(unsupported());
+        }
+        let mut header = [0u8; 24];
+        handle.read_exact(&mut header)?;
+        let record = Self {
+            source: source.clone(),
+            item: LocatedFile {
+                path: bin.file.path.join(format!("$R{suffix}")),
+                id: item.id,
+            },
+            info: LocatedFile {
+                path: info_path,
+                id: facts.id,
+            },
+            bin: bin.file.clone(),
+            size: u64::from_le_bytes(header[8..16].try_into().unwrap()),
+            deleted: u64::from_le_bytes(header[16..24].try_into().unwrap()),
+            directory,
+        };
+        // Includes the original UTF-16 path, format, both identities and
+        // the complete $I bytes. Keep the info handle until it is checked.
+        record.verify()?;
+        Ok(record)
+    }
+
     pub fn original_dos_path(&self) -> Option<PathBuf> {
         dos(&self.source.path)
     }

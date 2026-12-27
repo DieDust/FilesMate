@@ -1078,13 +1078,30 @@ impl Coordinator {
                     p.check_metadata(saved.shell.file.id, &saved.stamp, true, cancel)?;
                     platform::move_metadata::read(&saved.shell.file)
                 }).transpose()?;
-                let (restored,stamp,mut failure)=self.restore_saved(saved,cancel)?;
+                // A second trip through the Shell can re-inherit, reorder or merge
+                // permissions. A verified same-volume rename preserves them as-is.
+                let (restored,stamp,mut failure) = if let (Some(pair), Some(proof)) = (&saved.pair, proof)
+                    && proof.verify(saved.shell.file.id, &saved.stamp, cancel).is_ok()
+                {
+                    if pair.source.path != saved.original || pair.item.id != saved.shell.file.id
+                        || pair.source.id != saved.shell.file.id {
+                        return Err(error(cross_move::HISTORY));
+                    }
+                    let (file, _, failure) = self.restore_direct(pair, &saved.parent, cancel)?;
+                    let stamp = relocate_manifest(&saved.stamp, &file);
+                    (file, stamp, failure)
+                } else {
+                    self.restore_saved(saved, cancel)?
+                };
                 if let (Some(meta), Some(proof)) = (meta, proof) {
                     // Restore the exact creation time if NTFS reused the old
                     // occupant's value. Never apply the recycle bin's ACL.
                     let verify = || -> io::Result<()> {
                         platform::move_metadata::restore_created(&restored, meta.created)?;
-                        proof.verify_restored(tx, restored.id, &stamp)
+                        if !verify_receipt(&restored, &stamp, &Cancel::default(), None)? {
+                            return Err(error(cross_move::HISTORY));
+                        }
+                        proof.verify(restored.id, &stamp, &Cancel::default())
                     };
                     if verify().is_err() {
                         // Keep the reciprocal action even on a post-restore mismatch.
