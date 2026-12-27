@@ -43,6 +43,7 @@ jobs:
           if (!$installation) { throw 'Visual Studio C++ tools are required' }
           $devcmd = Join-Path $installation 'Common7\Tools\VsDevCmd.bat'
           $batch = Join-Path $env:RUNNER_TEMP 'filesmate-tests.cmd'
+          $finished = Join-Path $env:RUNNER_TEMP ('filesmate-tests-' + [Guid]::NewGuid().ToString('N') + '.ok')
           @"
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
@@ -66,10 +67,15 @@ jobs:
           cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --test bookmark_mixed_order
           if errorlevel 1 exit /b 1
           cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust -- --test-threads=1 cross_move_rejection_is_localized clipboard_transfer:: drag_destination::
+          if errorlevel 1 exit /b 1
+          >"$finished" echo passed
           "@ | Set-Content -LiteralPath $batch -Encoding ascii
           & cmd.exe /d /c $batch
           $result = $LASTEXITCODE
-          if ($peer -and $result -eq 0) {
+          if ($result -ne 0) { exit $result }
+          if (!(Test-Path -LiteralPath $finished -PathType Leaf)) { throw 'The Windows test batch stopped early.' }
+          Remove-Item -LiteralPath $finished -ErrorAction Stop
+          if ($peer) {
             $marker = Join-Path $env:FM_CROSS_TEST_BASE '.filesmate-test-root'
             if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne 'filesmate-cross-move') { throw 'Missing test marker' }
             Remove-Item -LiteralPath $marker -ErrorAction Stop

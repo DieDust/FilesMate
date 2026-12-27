@@ -198,17 +198,13 @@ impl Tree {
         }
         let entry = self.entry(stamp)?;
         entry.created.set(id).map_err(|_| error(STAGE))?;
-        let actual = native::read(&LocatedFile {
-            path: path.to_owned(),
-            id,
-        })?;
-        if !entry
-            .original
-            .matches_access(actual, entry.different_parent)
-        {
-            return Err(error(native::PERMISSIONS));
-        }
-        Ok(())
+        entry.original.prepare_stage(
+            &LocatedFile {
+                path: path.to_owned(),
+                id,
+            },
+            entry.different_parent,
+        )
     }
 
     fn staged(&self, stamp: &Stamp, root: &Path) -> io::Result<LocatedFile> {

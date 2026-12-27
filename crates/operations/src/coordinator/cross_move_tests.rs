@@ -306,6 +306,34 @@ fn protected_root_creation_keeps_owner_group_and_rights_before_payload() {
 }
 
 #[test]
+fn protected_stage_preserves_inheritance_for_nested_files_and_directories() {
+    let f = Fixture::new();
+    let source = f.src.join("tree");
+    let stage = f.dst.join("stage");
+    fs::create_dir_all(source.join("nested/empty")).unwrap();
+    fs::write(source.join("nested/data.bin"), b"data").unwrap();
+    let root = platform::locate(&source).unwrap();
+    let expected = native::read(&root).unwrap();
+    expected.create(&root, &stage, true).unwrap();
+    let staged = platform::locate(&stage).unwrap();
+    expected.prepare_stage(&staged, true).unwrap();
+    assert!(expected.matches_access(native::read(&staged).unwrap(), true));
+    fs::create_dir_all(stage.join("nested/empty")).unwrap();
+    fs::write(stage.join("nested/data.bin"), b"data").unwrap();
+    for relative in ["nested", "nested/empty", "nested/data.bin"] {
+        let meta =
+            |dir: &Path| native::read(&platform::locate(&dir.join(relative)).unwrap()).unwrap();
+        let original = meta(&source);
+        let actual = meta(&stage);
+        assert!(
+            original.matches_access(actual, false),
+            "{relative}: {original:?} vs {actual:?}"
+        );
+    }
+    assert_eq!(native::read(&root).unwrap(), expected);
+}
+
+#[test]
 fn protected_directory_with_empty_file_survives_restart_undo_redo() {
     let mut f = Fixture::new();
     let source = f.src.join("protected");

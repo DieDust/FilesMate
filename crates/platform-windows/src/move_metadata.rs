@@ -11,8 +11,9 @@ use windows::{
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
             DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetAce, GetLengthSid,
             GetSecurityDescriptorControl, INHERITED_ACE, IsValidAcl, IsValidSid,
-            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-            SECURITY_ATTRIBUTES, SetSecurityDescriptorControl,
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERIT_REQ,
+            SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+            SetKernelObjectSecurity, SetSecurityDescriptorControl,
         },
         Storage::FileSystem::*,
     },
@@ -39,6 +40,7 @@ pub struct Metadata {
     pub access: [u8; 32],
     pub protected: bool,
     explicit: bool,
+    auto_inherited: bool,
 }
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
@@ -57,10 +59,11 @@ fn permissions() -> io::Error {
 }
 
 fn open(file: &LocatedFile, write: bool) -> io::Result<File> {
-    let mut access = READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0;
-    if write {
-        access |= FILE_WRITE_ATTRIBUTES.0;
-    }
+    open_with(file, if write { FILE_WRITE_ATTRIBUTES.0 } else { 0 })
+}
+
+fn open_with(file: &LocatedFile, extra: u32) -> io::Result<File> {
+    let access = READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0 | extra;
     let handle = OpenOptions::new()
         .access_mode(access)
         .share_mode(3)
@@ -72,7 +75,7 @@ fn open(file: &LocatedFile, write: bool) -> io::Result<File> {
     Ok(handle)
 }
 
-fn descriptor(handle: &File) -> io::Result<(Descriptor, [u8; 32], bool, bool)> {
+fn descriptor(handle: &File) -> io::Result<(Descriptor, [u8; 32], bool, bool, bool)> {
     let mut security = PSECURITY_DESCRIPTOR::default();
     let mut owner = PSID::default();
     let mut group = PSID::default();
@@ -128,6 +131,7 @@ fn descriptor(handle: &File) -> io::Result<(Descriptor, [u8; 32], bool, bool)> {
             hash.finalize().into(),
             control & SE_DACL_PROTECTED.0 != 0,
             explicit,
+            control & SE_DACL_AUTO_INHERITED.0 != 0,
         ))
     }
 }
@@ -140,7 +144,7 @@ fn inspect(handle: &File) -> io::Result<(Metadata, Descriptor)> {
     if facts.attributes & DIRECTORY == 0 && facts.links != 1 {
         return Err(io::Error::other(LINKS));
     }
-    let (security, access, protected, explicit) = descriptor(handle)?;
+    let (security, access, protected, explicit, auto_inherited) = descriptor(handle)?;
     Ok((
         Metadata {
             created: facts.created_100ns,
@@ -149,6 +153,7 @@ fn inspect(handle: &File) -> io::Result<(Metadata, Descriptor)> {
             access,
             protected,
             explicit,
+            auto_inherited,
         },
         security,
     ))
@@ -202,6 +207,47 @@ impl Metadata {
         self.access == actual.access
             && actual.protected == self.protect(different_parent)
             && (actual.protected || self.explicit == actual.explicit)
+    }
+
+    /// Bind the new object before any children or streams are written. NTFS
+    /// may drop SE_DACL_AUTO_INHERITED when CreateDirectoryW receives a
+    /// protected descriptor. Its children would then get explicit ACEs
+    /// even though the original children inherited their access rights.
+    pub fn prepare_stage(self, stage: &LocatedFile, different_parent: bool) -> io::Result<()> {
+        let current = read(stage)?;
+        if !self.matches_access(current, different_parent) {
+            return Err(permissions());
+        }
+        if self.attributes & DIRECTORY == 0
+            || !current.protected
+            || !self.auto_inherited
+            || current.auto_inherited
+        {
+            return Ok(());
+        }
+        // Only touch the verified, protected stage directory. Request the
+        // original inheritance mode on its own DACL, without reapplying a
+        // parent's permissions or propagating ACLs to an existing tree.
+        let handle = open_with(stage, WRITE_DAC.0).map_err(|_| permissions())?;
+        let (before, descriptor) = inspect(&handle)?;
+        if before != current || before.attributes & DIRECTORY == 0 {
+            return Err(io::Error::other(CHANGED));
+        }
+        let bits = SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+        unsafe {
+            SetSecurityDescriptorControl(descriptor.0, bits, bits).map_err(|_| permissions())?;
+            SetKernelObjectSecurity(
+                HANDLE(handle.as_raw_handle()),
+                DACL_SECURITY_INFORMATION,
+                descriptor.0,
+            )
+            .map_err(|_| permissions())?;
+        }
+        let after = inspect(&handle)?.0;
+        if !after.auto_inherited || !self.matches_access(after, different_parent) {
+            return Err(permissions());
+        }
+        Ok(())
     }
 
     pub fn matches_copy(self, actual: Self, different_parent: bool) -> bool {
