@@ -1,35 +1,10 @@
 //! Accentless full pinyin keys for verified launcher display names only.
-//! Static data: UCD 15.1.0 Unihan kMandarin (see UNICODE-LAUNCHER-PINYIN.txt).
-//! Not a file-search parser, synonym expansion, path lookup, or phrase IME.
+//! Share the directory's Unihan readings, without changing launcher tokenization.
+use fm_application::mandarin_syllable as syllable;
 
-const DATA: &[u8] = include_bytes!("launcher_pinyin_15_1.bin");
-const SPELLINGS: usize = 416;
-const POINTS: usize = 41_419;
-const PREFIX: usize = SPELLINGS * 6;
 const MAX_LABEL_BYTES: usize = 288;
 const MAX_LABEL_CHARS: usize = 96;
 const MAX_QUERY_BYTES: usize = 64;
-
-fn syllable(ch: char) -> Option<&'static [u8]> {
-    let wanted = u32::from(ch);
-    let at = |i: usize| {
-        let start = PREFIX + i * 5;
-        u32::from_le_bytes([DATA[start], DATA[start + 1], DATA[start + 2], 0])
-    };
-    let mut lo = 0;
-    let mut hi = POINTS;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if at(mid) < wanted { lo = mid + 1; } else { hi = mid; }
-    }
-    if lo == POINTS || at(lo) != wanted { return None; }
-    let start = PREFIX + lo * 5 + 3;
-    let id = u16::from_le_bytes([DATA[start], DATA[start + 1]]) as usize;
-    if id >= SPELLINGS { return None; }
-    let fixed = &DATA[id * 6..(id + 1) * 6];
-    let length = fixed.iter().position(|&b| b == 0).unwrap_or(fixed.len());
-    (length != 0).then_some(&fixed[..length])
-}
 
 #[derive(Debug)]
 pub(super) struct Keys {
@@ -109,7 +84,6 @@ mod tests {
     }
     #[test]
     fn baidu_full_pinyin_and_token_boundaries() {
-        assert_eq!(DATA.len(), PREFIX + POINTS * 5);
         assert_eq!(m("baidu", "百度网盘"), Some(Match::Prefix));
         assert_eq!(m("BAI du wang pan", "百度网盘"), Some(Match::Exact));
         assert_eq!(m("baidu wangp", "百度网盘"), Some(Match::Prefix));

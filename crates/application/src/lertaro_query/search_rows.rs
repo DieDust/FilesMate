@@ -569,6 +569,37 @@ mod tests {
     }
 
     #[test]
+    fn mixed_pinyin_search_reverses_names_without_changing_folder_identity() {
+        let options = ViewOptions {
+            search: Some(SearchSnapshot::default()), grouping: EntryGrouping::FoldersFirst,
+            ..Default::default()
+        };
+        let order = fm_index::native_entry_order(&options, &SearchQuery::default()).unwrap();
+        let mut sorter = Sorter::new(&order);
+        for (index, name) in ["上海", "北京", "Apple", "安徽", "Banana", "北京10", "Beijing2", "A.txt"]
+            .into_iter().enumerate()
+        {
+            sorter.push(Entry {
+                file: LocatedFile { path: format!(r"C:\qa\{name}").into(),
+                    id: FileId { volume: 1, object: index as u64 } },
+                name: name.into(), is_dir: !name.ends_with(".txt"), is_link: false,
+                size: 0, modified_ms: 0, details: Default::default(),
+            }).unwrap();
+        }
+        let mut rows = sorter.finish(&Cancel::default()).unwrap();
+        for descending in [false, true] {
+            assert!(rows.set_name_direction(descending));
+            let mut expected = ["安徽", "Apple", "Banana", "北京", "Beijing2", "北京10", "上海", "A.txt"];
+            if descending { expected[..7].reverse(); }
+            let page = rows.page(0, 8).unwrap();
+            assert_eq!(page.iter().map(|row| row.entry.name.as_str()).collect::<Vec<_>>(), expected);
+            assert_eq!(rows.alphabet_sections().positions(Scope::Folders)[1],
+                Some(if descending { 1 } else { 2 }));
+            assert_eq!(rows.alphabet_sections().positions(Scope::Files)[0], Some(7));
+        }
+    }
+
+    #[test]
     fn descending_name_keeps_folder_order_and_equal_name_ties() {
         let entries: Vec<Entry> = [
             ("Alpha.txt", "a", false, 1), ("alpha.txt", "b", false, 5),

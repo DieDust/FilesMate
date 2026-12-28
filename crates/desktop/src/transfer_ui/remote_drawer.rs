@@ -393,7 +393,9 @@ impl Browser {
         entries.sort_by(|a, b| {
             b.is_dir.cmp(&a.is_dir).then_with(|| {
                 let ord = match sort_col {
-                    RemoteSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    RemoteSortCol::Name => fm_application::compare_natural_names(
+                        &a.name.to_lowercase(), &b.name.to_lowercase(),
+                    ),
                     RemoteSortCol::Type => {
                         remote_type_badge_label(a).cmp(&remote_type_badge_label(b))
                     }

@@ -1749,5 +1749,6 @@ mod experimental_session_proposal_tests {
 pub use fm_index::compact_runtime_router::initialize_hot_diagnostics;
 
 pub use fm_directory::alphabet_jump;
+pub use fm_directory::pinyin::syllable as mandarin_syllable;
 pub use fm_directory::catalog::natural as compare_natural_names;
 pub use fm_directory::comparison as directory_comparison;

@@ -1,4 +1,6 @@
 pub mod alphabet_jump;
+pub mod pinyin;
+mod name_order;
 use fm_contracts::*;
 pub mod catalog;
 pub mod entry_predicate;

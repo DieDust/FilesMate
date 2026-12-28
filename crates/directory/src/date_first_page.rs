@@ -126,6 +126,41 @@ mod tests {
     use fm_contracts::EntryVerification;
 
     #[test]
+    fn mixed_pinyin_first_page_catalog_and_jump_share_the_same_order() {
+        use crate::alphabet_jump::{AlphabetPrefix, Scope};
+        let fixture = Fixture::new("pinyin-order");
+        let mut catalog = Catalog::open(Path::new(":memory:")).unwrap();
+        let names = ["上海", "北京", "安徽", "Apple", "广州", "Banana", "重庆", "Beijing2", "北京10"];
+        let entries: Vec<_> = names.iter().enumerate().map(|(i, name)| {
+            let mut item = entry(i as u64 + 2, fixture.0.join(name), true);
+            item.name = name.to_string();
+            item.details.attributes = Some(0x10); // Visible directory, independent of the fixture ID.
+            item
+        }).collect();
+        seed(&catalog, &fixture.0, &entries);
+        for descending in [false, true] {
+            let mut expected = ["安徽", "Apple", "Banana", "北京", "Beijing2", "北京10", "重庆", "广州", "上海"];
+            if descending { expected.reverse(); }
+            let options = ViewOptions { sort: SortKey::Name, descending, show_hidden: false, ..Default::default() };
+            let mut window = Window::new(Order::for_options(&options).unwrap());
+            for item in &entries {
+                window.observe(item, &item.name.to_lowercase());
+            }
+            let first = window.take_rows();
+            assert_eq!(first.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), expected);
+            catalog.project(1, &options, None, 0).unwrap();
+            let page = catalog.page(1, 0).unwrap();
+            assert_eq!(page.iter().map(|r| r.entry.name.as_str()).collect::<Vec<_>>(), expected);
+            let mut prefix = AlphabetPrefix::default();
+            catalog.alphabet_slice(1, &mut prefix, || false).unwrap();
+            let positions = prefix.positions().unwrap().positions(Scope::Folders);
+            assert_eq!(positions[0], Some(if descending { 7 } else { 0 }));
+            assert_eq!(positions[1], Some(if descending { 3 } else { 2 }));
+            assert_eq!(positions[2], Some(if descending { 2 } else { 6 }));
+        }
+    }
+
+    #[test]
     fn first_page_matches_catalog_in_both_directions_with_ties_and_hidden_files() {
         let fixture = Fixture::new("date-prefix");
         let mut catalog = Catalog::open(Path::new(":memory:")).unwrap();
@@ -189,7 +224,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn visible_names_reach_browsing_before_catalog_commit() {
-        check_native_prefix(ViewOptions { show_hidden: false, ..Default::default() }, "item-000.txt");
+        check_native_prefix(ViewOptions { show_hidden: false, ..Default::default() }, "安徽.txt");
     }
 
     #[cfg(windows)]
@@ -202,7 +237,14 @@ mod tests {
         let root = fixture.0.join("source");
         fs::create_dir(&root).unwrap();
         for n in 0..160 {
-            let file = fs::File::create(root.join(format!("item-{n:03}.txt"))).unwrap();
+            // NTFS enumeration order differs from the mixed pinyin view.
+            let name = match n {
+                0 => "上海.txt".to_owned(),
+                1 => "安徽.txt".to_owned(),
+                2 => "Apple.txt".to_owned(),
+                _ => format!("item-{n:03}.txt"),
+            };
+            let file = fs::File::create(root.join(name)).unwrap();
             file.set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + n))).unwrap();
         }
         let (notify, first_page) = mpsc::sync_channel(4);

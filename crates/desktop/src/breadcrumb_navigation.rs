@@ -69,7 +69,10 @@ fn read_children_with(path: &Path, mut inspect_child: impl FnMut(&Path) -> std::
     if fm_platform_windows::locate(path).map_err(|e| ReadFailure::io(ReadStage::RootRevalidate,e))?.id != root.file.id {
         return Err(ReadFailure {stage:Some(ReadStage::RootRevalidate),os_code:None,message:fm_settings::localization::tr("文件夹已发生变化，请重新打开列表。")});
     }
-    entries.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.name.clone()));
+    entries.sort_by(|a, b| {
+        fm_application::compare_natural_names(&a.name.to_lowercase(), &b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok((entries, truncated))
 }
 

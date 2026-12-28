@@ -444,7 +444,7 @@ impl<T: Clone> FirstBatchSession<T> {
                 std::cmp::Ordering::Equal
             };
             dir_order
-                .then_with(|| a.sort_key.cmp(&b.sort_key))
+                .then_with(|| crate::catalog::natural(&a.sort_key, &b.sort_key))
                 .then_with(|| a.member.normalized_absolute_path.cmp(&b.member.normalized_absolute_path))
         })
     }
@@ -792,6 +792,22 @@ mod tests {
             }),
             Ingest::Cancelled
         );
+    }
+
+    #[test]
+    fn provisional_page_interleaves_pinyin_latin_and_numbers() {
+        let (mut producer, rx) =
+            ProgressProducer::channel(2, Duration::from_millis(1), 64, 64, 1, 9, root());
+        let names = ["北京", "上海", "Apple", "安徽", "Banana", "北京10", "北京2"];
+        let rows: Vec<_> = names.iter().enumerate()
+            .map(|(i, name)| entry(&format!(r"C:\r\{name}"), i as u128 + 1, true))
+            .collect();
+        producer.push(&rows, Instant::now()).unwrap();
+        let mut session = FirstBatchSession::new(1, 9, root(), Arc::new(AtomicBool::new(false)));
+        session.ingest(rx.try_recv().unwrap());
+        let page = session.visible_projection(0, 10, true);
+        assert_eq!(page.iter().map(|r| r.entry.name.as_str()).collect::<Vec<_>>(),
+            ["安徽", "Apple", "Banana", "北京", "北京2", "北京10", "上海"]);
     }
 
     #[test]

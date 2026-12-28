@@ -1,17 +1,11 @@
-//! Alphabet navigation, not a sort order.
-#[path="alphabet_pinyin_initials.rs"]mod initials;
+//! Alphabet navigation uses the same initial as the directory name comparator.
 pub const GROUPS: usize = 27;
 const OTHER: u8 = 26;
-pub fn group(name:&str)->u8{
-    let first = name.chars().next().map(|character| match character {
-        'Ａ'..='Ｚ' | 'ａ'..='ｚ' => char::from_u32(character as u32 - 0xFEE0).unwrap_or(character),
-        _ => character,
-    });
-    match first {
-        Some(c) if c.is_ascii_alphabetic()=>c.to_ascii_uppercase() as u8-b'A',
-        Some(c)=>initials::letter(c).map_or(OTHER,|b|b-b'A'),
-        None=>OTHER,
-    }
+pub fn group(name: &str) -> u8 {
+    let mut chars = name.chars();
+    let Some(ch) = chars.next() else { return OTHER };
+    let (first, _) = crate::pinyin::spelling(ch, chars.as_str());
+    if first.is_ascii_alphabetic() { first.to_ascii_lowercase() as u8 - b'a' } else { OTHER }
 }
 pub fn label(group:u8)->String{
     match group {0..=25=>char::from(b'A'+group).to_string(),_=>"#".into()}
@@ -75,7 +69,7 @@ impl AlphabetPrefix {
     use super::*;
     #[test]fn default_mandarin_readings_share_ascii_groups(){
         for (name,want) in [("Alpha",0),("zulu",25),("7.zip",26),("0.txt",26),("０",26),("５.txt",26),("8.txt",26),("Ａ",0),("中文",25),("历史",11),
-            ("檔案",3),("行程",23),("重庆",25),("𠀀.txt",7),(".git",26),("éclair",26),("🗃️",26),("",26)]{
+            ("檔案",3),("行程",23),("重庆",2),("重阳",2),("重量",25),("長沙",2),("厦门",23),("𠀀.txt",7),(".git",26),("éclair",26),("🗃️",26),("",26)]{
             assert_eq!(group(name),want,"{name}");
         }
         assert_eq!(GROUPS,27);assert_eq!(label(OTHER),"#");

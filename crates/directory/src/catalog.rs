@@ -7,10 +7,8 @@ use fm_contracts::*;
 #[path="metadata_reads.rs"]
 mod metadata_reads;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{
-    cmp::Ordering,
-    path::{Path, PathBuf},
-};
+pub use crate::name_order::natural;
+use std::path::{Path, PathBuf};
 #[path="snapshot_scan.rs"] mod snapshot_scan;
 #[path = "snapshot_stage_row.rs"] mod snapshot_stage_row;
 #[path="inline_scan231.rs"]mod inline_scan231;
@@ -138,34 +136,6 @@ fn encode_path(path: &Path, bytes: &mut Vec<u8>) {
 #[cfg(not(windows))]
 pub(crate) fn path(bytes: Vec<u8>) -> PathBuf {
     String::from_utf8_lossy(&bytes).into_owned().into()
-}
-/// Natural ordering without integer parsing/overflow, including arbitrarily long digit runs.
-pub fn natural(a: &str, b: &str) -> Ordering {
-    fn digits(bytes: &[u8]) -> (&[u8], usize) {
-        let length = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        let run = &bytes[..length];
-        let zeroes = run.iter().take_while(|&&byte| byte == b'0').count();
-        (&run[zeroes..], length)
-    }
-
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let shared = a.iter().zip(b).take_while(|(left, right)| left == right).count();
-    let (Some(left), Some(right)) = (a.get(shared), b.get(shared)) else {
-        return a.len().cmp(&b.len());
-    };
-    let (left_digit, right_digit) = (left.is_ascii_digit(), right.is_ascii_digit());
-    // The first difference can be inside a shared digit run, as in 12a and 123.
-    if !(left_digit && right_digit
-        || (left_digit || right_digit) && shared > 0 && a[shared - 1].is_ascii_digit())
-    {
-        return left.cmp(right);
-    }
-    let start = a[..shared]
-        .iter()
-        .rposition(|byte| !byte.is_ascii_digit())
-        .map_or(0, |index| index + 1);
-    let ((left, left_count), (right, right_count)) = (digits(&a[start..]), digits(&b[start..]));
-    left.len().cmp(&right.len()).then_with(|| left.cmp(right)).then(left_count.cmp(&right_count))
 }
 /// Four bounded stages. Complete native membership can use the inline carrier
 /// within its row and byte limits. The remaining scans stream to disk stages.
