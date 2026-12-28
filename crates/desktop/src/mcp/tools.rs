@@ -266,8 +266,8 @@ pub(crate) fn list_tools() -> Value {
         space::search::schema(true),
         {
             "name":"release_snapshot",
-            "description":"Free one search_id or snapshot_id. Files are unaffected.",
-            "inputSchema":{"type":"object","properties":{"snapshot_id":{"type":"string"},"search_id":{"type":"string"}},"additionalProperties":false}
+            "description":"Release one search_id or snapshot_id, or cancel an unfinished space scan by scan_id. Files are unaffected.",
+            "inputSchema":{"type":"object","properties":{"snapshot_id":{"type":"string"},"search_id":{"type":"string"},"scan_id":{"type":"string"}},"additionalProperties":false}
         },
         {
             "name": "get_file_info",
@@ -284,12 +284,14 @@ pub(crate) fn list_tools() -> Value {
         },
         {
             "name": "analyze_space",
-            "description": "Scan once. Reuse snapshot.id for descendants. Set include_cleanup for both, view=cleanup for candidates only.",
+            "description": "Scan once. While status=scanning, call again with continue_with on the same connection to wait for that scan. Reuse snapshot.id for descendants. Set include_cleanup for both, view=cleanup for candidates only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "view":{"type":"string","enum":["summary","cleanup"]},
+                    "scan_id": {"type":"string","description":"Continue the original scan and its filters. Omit refresh and snapshot_id."},
+                    "wait_ms": {"type":"integer","minimum":0,"maximum":45000,"description":"Wait for this call in milliseconds. Defaults to 15000 initially and 45000 on continuation. Zero returns progress immediately."},
                     "snapshot_id": {"type":"string","description":"Stale ID fails without rescanning."},
                     "refresh": {"type":"boolean","default":false,"description":"New scan. Omit snapshot_id."},
                     "include_cleanup": {"type":"boolean","default":false},
@@ -325,12 +327,14 @@ pub(crate) fn list_tools() -> Value {
         },
         {
             "name": "find_cleanup_candidates",
-            "description": "Filter the existing space inventory for large stale files, temporary files, zero-byte files and empty directories. Supply snapshot_id to avoid another scan. Candidate categories overlap and are not proof of safe deletion.",
+            "description": "Filter cleanup candidates. While status=scanning, call again with continue_with. Supply snapshot_id for a completed inventory. Categories overlap and cannot establish that deletion is safe.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "root": { "type": "string" },
                     "view":{"type":"string","enum":["summary","cleanup"],"description":"Use cleanup with snapshot_id for only the filtered candidates."},
+                    "scan_id": {"type":"string","description":"Continue the original scan and its filters. Omit refresh and snapshot_id."},
+                    "wait_ms": {"type":"integer","minimum":0,"maximum":45000,"description":"Wait for this call in milliseconds. Defaults to 15000 initially and 45000 on continuation. Zero returns progress immediately."},
                     "snapshot_id": {"type":"string","description":"Use a previous snapshot.id for this root or a subfolder. A stale or mismatched ID fails without rescanning."},
                     "refresh": {"type":"boolean","default":false,"description":"Only request a new inventory when data changed or the user asks. Omit snapshot_id."},
                     "large_min_mb": { "type": "number", "minimum": 0.1, "default": 50 },
@@ -603,7 +607,7 @@ pub(crate) fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
         "clean_disk_space" => (
             "Guided safe disk space cleanup with FilesMate",
             format!(
-                "Call analyze_space once on {target} with include_cleanup=true. Use the returned data, not polling. Pass snapshot.id as snapshot_id for specific follow-up questions. Report skipped items and overlapping categories. Do not scan for duplicates, launch UI, or modify files unless requested."
+                "Call analyze_space once on {target} with include_cleanup=true. While status=scanning, wait by passing continue_with to the same tool. Never start a second scan. Pass snapshot.id as snapshot_id for specific follow-up questions. Report skipped items and overlapping categories. Do not scan for duplicates, launch UI, or modify files unless requested."
             ),
         ),
         "organize_folder" => (

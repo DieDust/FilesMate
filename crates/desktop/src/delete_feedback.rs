@@ -107,6 +107,7 @@ fn stage_title(command: &FileCommand) -> Option<&'static str> {
 #[derive(Default)]
 pub(super) struct State {
     temporary: Option<Notice>,
+    eject: Option<Notice>,
     cards: Vec<Notice>,
     active: Option<u64>,
     pub(super) locked_recycle: Option<FileRequest>,
@@ -236,6 +237,16 @@ impl State {
         self.temporary = Some(Notice::new(next(), title, details, error));
     }
 
+    // Ejection can overlap a file operation. Keep its status separate from
+    // deletion preflight and permission decisions, including on repeated attempts.
+    pub(super) fn eject_status(&mut self, title: String, details: String, success: Option<bool>) {
+        let mut notice = Notice::new(next(), title, details, success == Some(false));
+        notice.complete = success == Some(true);
+        notice.active = success.is_none();
+        if notice.active { notice.expires = Some(Instant::now() + Duration::from_secs(15)); }
+        self.eject = Some(notice);
+    }
+
     pub(super) fn expire(&mut self) -> bool {
         let now = Instant::now();
         let count = self.cards.len();
@@ -243,17 +254,22 @@ impl State {
         let expired_temporary = self.temporary.as_ref().and_then(|notice| notice.expires)
             .is_some_and(|until| now >= until);
         if expired_temporary { self.temporary = None; }
-        expired_temporary || self.cards.len() != count
+        let expired_eject = self.eject.as_ref().and_then(|notice| notice.expires)
+            .is_some_and(|until| now >= until);
+        if expired_eject { self.eject = None; }
+        expired_eject || expired_temporary || self.cards.len() != count
     }
 
     pub(super) fn clear_finished(&mut self) {
         self.cards.retain(|card| card.active);
+        if self.eject.as_ref().is_some_and(|notice| !notice.active) { self.eject = None; }
     }
 
     fn dismiss(&mut self, order: u64) {
         if self.temporary.as_ref().is_some_and(|notice| notice.order == order) {
             self.temporary = None;
         }
+        if self.eject.as_ref().is_some_and(|notice| notice.order == order) { self.eject = None; }
         self.cards.retain(|notice| notice.order != order);
     }
 
@@ -495,6 +511,9 @@ impl Browser {
         let local = hub.delete_feedback.cards.iter().filter(|notice| {
             if notice.active { progress } else { notice.error || notify }
         }).chain(hub.delete_feedback.temporary.iter())
+            .chain(hub.delete_feedback.eject.iter().filter(|notice| {
+                if notice.active { progress } else { notice.error || notify }
+            }))
             .max_by_key(|notice| notice.order).cloned().map(OperationCard::File);
         let latest = local.into_iter().chain(self.history_panel.read(cx).transfer_notifications(progress, notify)
             .map(OperationCard::Transfer)).max_by_key(|card| card.presentation().0);
@@ -634,7 +653,8 @@ impl Browser {
         let accessible = if detail.is_empty() { title } else { format!("{title} · {detail}") };
         let heading = semantic::element(description, node + 1, 1, Role::Label, accessible, None, None, frame);
         let glyph = if n.error { ui_catalog::Glyph::Info } else if n.complete { ui_catalog::Glyph::Check } else {
-            n.kind.map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
+            n.kind.map_or(if n.active { ui_catalog::Glyph::Up } else { ui_catalog::Glyph::Check },
+                crate::operation_history::operation_glyph)
         };
         let badge = notification_card::status_badge(&theme, glyph, accent, 32., n.active.then_some(order));
         let mut body = notification_card::floating(&theme, ("operation-file-notice", order), width)
@@ -703,6 +723,32 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eject_progress_and_retry_replace_only_the_eject_card() {
+        let mut state = State::default();
+        state.preflight(959);
+        let report = |state: &mut State, key, success| {
+            state.eject_status(tr("drive.eject").into(), tr(key).into(), success);
+            let card = state.eject.as_ref().unwrap();
+            assert_eq!(card.details, tr(key));
+            assert_eq!(card.active, success.is_none());
+            assert_eq!(card.complete, success == Some(true));
+            assert_eq!(card.error, success == Some(false));
+            assert_eq!(state.temporary.as_ref().unwrap().id, 959);
+            card.order
+        };
+        report(&mut state, "drive.eject.working", None);
+        let failed = report(&mut state, "drive.eject.unsupported", Some(false));
+        let retry = report(&mut state, "drive.eject.working", None);
+        let success = report(&mut state, "drive.eject.done", Some(true));
+        assert!(success > retry && retry > failed);
+        state.dismiss(failed);
+        assert_eq!(state.eject.as_ref().unwrap().order, success);
+        state.eject.as_mut().unwrap().expires = Some(Instant::now());
+        assert!(state.expire());
+        assert!(state.eject.is_none() && state.temporary.is_some());
+    }
 
     #[test]
     fn cross_move_rejection_is_localized_for_a_whole_selection() {
@@ -863,6 +909,49 @@ mod tests {
     }
 
     #[test]
+    fn recycle_access_usb_retained_card_is_localized_and_has_no_automatic_retry() {
+        use fm_settings::localization::{self, Language};
+        let source = LocatedFile {
+            id: fm_contracts::FileId { volume: 12, object: 56 },
+            path: PathBuf::from(r"H:\Recordings"),
+        };
+        let request = FileRequest {
+            schema: fm_contracts::OPERATION_SCHEMA, command: FileCommand::Recycle,
+            captured: fm_contracts::OperationIntent {
+                id: 23, origin: CommandOrigin::Keyboard, kind: fm_contracts::OperationKind::Copy,
+                target: LocatedFile { id: fm_contracts::FileId { volume: source.id.volume, object: 0 }, path: PathBuf::from(r"H:\") },
+                sources: vec![source.clone()],
+            },
+        };
+        let report = FileReport {
+            operation: 23, command: FileCommand::Recycle,
+            items: vec![fm_contracts::ItemReceipt {
+                item: 0, source: Some(source.clone()), destination: None, source_removed: false,
+                state: ItemState::Failed(fm_platform_windows::mutations::RECYCLE_FAILED.into()),
+                undoable: false,
+            }],
+            undo_depth: 0, changed: Vec::new(),
+        };
+        assert!(crate::operation_feedback_model::permanent_delete_alternative(&request, &report).is_none());
+        // In isolated locale runs the test process has its own localization state.
+        let initial = localization::current();
+        if let Ok(tag) = std::env::var("FM_TEST_RECYCLE_LANGUAGE") {
+            localization::set_current(Language::ALL.into_iter().find(|l| l.tag() == tag).unwrap());
+        }
+        let mut state = State::default();
+        state.started(&request);
+        state.finish(&report, Some(&request), true);
+        let notice = &state.cards[0];
+        assert_eq!(notice.explorer.as_ref(), Some(&source));
+        assert!(notice.retry.is_none() && notice.error && !notice.active);
+        assert_eq!(notice.details, tr("operation.recycle.native_refusal"));
+        assert_eq!(notice.title, tr("未移到回收站"));
+        assert_eq!(notice.path.as_deref(), Some(r"H:\Recordings"));
+        println!("{} {} {}", localization::current().tag(), notice.title, notice.details);
+        localization::set_current(initial);
+    }
+
+    #[test]
     fn confirmed_delete_retires_only_the_recycle_warnings_it_resolves() {
         fn request(id: u64, command: FileCommand, sources: Vec<LocatedFile>) -> FileRequest {
             FileRequest {
@@ -918,3 +1007,7 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+#[path = "removable_recycle_tests.rs"]
+mod removable_recycle_tests;

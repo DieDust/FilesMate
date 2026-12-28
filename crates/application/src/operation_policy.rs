@@ -26,6 +26,7 @@ pub(super) struct ConflictReply {
 pub enum RecycleFailure {
     TooLarge,
     InsufficientSpace,
+    RemovableBin,
     Unavailable,
 }
 

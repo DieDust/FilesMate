@@ -13,9 +13,13 @@ use windows::{
 #[path = "shell_progress.rs"]
 mod shell_progress;
 use shell_progress::{shell_step, with_global_progress};
+#[path = "recycle_probe.rs"]
+mod recycle_probe;
+#[path = "recycle_diagnostics.rs"]
+pub mod recycle_diagnostics;
 #[path = "shell_observation.rs"]
 mod shell_observation;
-pub use shell_observation::{RECYCLE_ABORTED, RECYCLE_ACCESS_DENIED, RECYCLE_IN_USE, RECYCLE_UNAVAILABLE, RecycleRefusal, ShellObservation};
+pub use shell_observation::{RECYCLE_ABORTED, RECYCLE_ACCESS_DENIED, RECYCLE_FAILED, RECYCLE_IN_USE, RECYCLE_REMOVABLE, RECYCLE_UNAVAILABLE, RecycleRefusal, ShellObservation};
 
 pub fn mutation_lease(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -461,6 +465,14 @@ fn recycle_refusal(hr: HRESULT, attempted: bool, cancelled: bool) -> Option<Recy
         }),
         0x80270036 | 0x80270037 | 0x80270038 | 0x8027003a => Some(RecycleRefusal::Unavailable),
         0x80270000 | 0x800704c7 => Some(RecycleRefusal::Cancelled),
+        // ITransferSource::RecycleItem can return E_FAIL without an item on
+        // removable media. This only requests verification of the original.
+        // It cannot establish bin availability, a sharing conflict or access denial.
+        0x80004005 if attempted => Some(if cancelled {
+            RecycleRefusal::Cancelled
+        } else {
+            RecycleRefusal::Unspecified
+        }),
         0x80004004 if cancelled => Some(RecycleRefusal::Cancelled),
         0x80004004 if attempted => Some(RecycleRefusal::Aborted),
         _ => None,
@@ -483,12 +495,19 @@ fn recycle_access_hresult_requires_attempt_and_respects_cancellation() {
         assert_eq!(recycle_refusal(hr, false, false), None);
         assert!(!permission_denied(&io::Error::other(windows::core::Error::from_hresult(hr))));
     }
-    for code in [0x80270028u32, 0x80270023, 0x80004005, 0] {
+    let generic = HRESULT(0x80004005u32 as i32);
+    assert_eq!(recycle_refusal(generic, false, false), None);
+    assert_eq!(recycle_refusal(generic, true, false), Some(Unspecified));
+    assert_eq!(recycle_refusal(generic, true, true), Some(Cancelled));
+    assert!(!permission_denied(&Unspecified.retained_error()));
+    for code in [0x80270028u32, 0x80270023, 0x8000ffff, 0] {
         assert_eq!(recycle_refusal(HRESULT(code as i32), true, false), None);
     }
 }
 
 pub fn recycle_observed(source: &LocatedFile, cancel: &Cancel) -> io::Result<ShellObservation> {
+    use recycle_diagnostics as trace;
+    trace::route("shell_identity");
     let path = source
         .path
         .to_str()
@@ -514,24 +533,26 @@ pub fn recycle_observed(source: &LocatedFile, cancel: &Cancel) -> io::Result<She
             .map_err(io::Error::other)?;
     }
     let _apartment = Apartment;
+    trace::route("transfer_source");
+    let callbacks = trace::Callbacks::capture();
     let mut attempted = false;
     let wide: Vec<_> = path.encode_utf16().chain(Some(0)).collect();
     let result = unsafe {
         (|| -> windows::core::Result<IShellItem> {
-            let item: IShellItem = shell_step("parse_source", ||
-                SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None))?;
-            let parent = item.GetParent()?;
-            let transfer: ITransferSource = parent.BindToHandler(None, &BHID_Transfer)?;
-            let bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
-            let sink: ITransferAdviseSink = RecycleProgress { cancel: cancel.clone() }.into();
-            let cookie = transfer.Advise(&sink)?;
+            let item: IShellItem = trace::step("parse_source", || shell_step("parse_source", ||
+                SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)))?;
+            let parent = trace::step("parent", || item.GetParent())?;
+            let transfer: ITransferSource = trace::step("bind_transfer", || parent.BindToHandler(None, &BHID_Transfer))?;
+            let bin: IShellItem = trace::step("bin_folder", || SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None))?;
+            let sink: ITransferAdviseSink = RecycleProgress { cancel: cancel.clone(), callbacks: callbacks.clone() }.into();
+            let cookie = trace::step("advise", || transfer.Advise(&sink))?;
             let result = if cancel.is_cancelled() || verify(source).is_err() {
                 Err(aborted())
             } else {
                 attempted = true;
-                shell_step("recycle_item", || transfer.RecycleItem(&item, &bin, TSF_NORMAL.0 as u32))
+                trace::step("recycle_item", || shell_step("recycle_item", || transfer.RecycleItem(&item, &bin, TSF_NORMAL.0 as u32)))
             };
-            let _ = transfer.Unadvise(cookie);
+            let _ = trace::step("unadvise", || transfer.Unadvise(cookie));
             result
         })()
     };
@@ -550,6 +571,24 @@ pub fn recycle_observed(source: &LocatedFile, cancel: &Cancel) -> io::Result<She
             (Err(error), None, refusal)
         }
     };
+    // A generic E_FAIL alone is not evidence that a drive lacks a usable bin.
+    // Probe only after a real failed attempt. Never let diagnostic mode decide
+    // whether to offer a separate, user-confirmed action.
+    use recycle_probe::{QueryBin, Volume};
+    let mut refusal = refusal;
+    let candidate = refusal == Some(RecycleRefusal::Unspecified) && callbacks.only_generic_file_failure();
+    let volume = (status.is_err() && attempted && !cancel.is_cancelled()
+        && (candidate || callbacks.tracing()))
+        .then(|| Volume::read(&source.path, if callbacks.tracing() { QueryBin::Local } else { QueryBin::Removable }));
+    if candidate && let Some(Ok(facts)) = &volume
+        && facts.matches_refusal(source) && recycle_probe::Access::read(&source.path).writable()
+    {
+        refusal = Some(RecycleRefusal::RemovableBin);
+    }
+    if cancel.is_cancelled() && matches!(refusal, Some(RecycleRefusal::Unspecified | RecycleRefusal::RemovableBin)) {
+        refusal = Some(RecycleRefusal::Cancelled);
+    }
+    callbacks.record(source, attempted, status.is_ok(), cancel.is_cancelled(), volume.as_ref());
     let mut observation = shell_observation::resolve_observation(status, receipt, |path| {
         let file = locate(path)?;
         if file.id != source.id {
@@ -564,6 +603,7 @@ pub fn recycle_observed(source: &LocatedFile, cancel: &Cancel) -> io::Result<She
 #[implement(ITransferAdviseSink)]
 struct RecycleProgress {
     cancel: Cancel,
+    callbacks: recycle_diagnostics::Callbacks,
 }
 
 impl ITransferAdviseSink_Impl for RecycleProgress_Impl {
@@ -585,15 +625,18 @@ impl ITransferAdviseSink_Impl for RecycleProgress_Impl {
 
     fn FileFailure(&self, _: Ref<'_, IShellItem>, _: &PCWSTR, error: HRESULT,
         _: windows::core::PWSTR, _: u32) -> windows::core::Result<()> {
+        self.callbacks.failure("FileFailure", error);
         error.ok().and_then(|()| Err(aborted()))
     }
 
     fn SubStreamFailure(&self, _: Ref<'_, IShellItem>, _: &PCWSTR, error: HRESULT) -> windows::core::Result<()> {
+        self.callbacks.failure("SubStreamFailure", error);
         error.ok().and_then(|()| Err(aborted()))
     }
 
     fn PropertyFailure(&self, _: Ref<'_, IShellItem>, _: *const windows::Win32::Foundation::PROPERTYKEY,
         error: HRESULT) -> windows::core::Result<()> {
+        self.callbacks.failure("PropertyFailure", error);
         error.ok().and_then(|()| Err(aborted()))
     }
 }

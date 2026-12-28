@@ -15,6 +15,8 @@ description: 通过 FilesMate MCP 在 Windows 上按名称、时间或标签找�
 {"path":"C:\\","include_cleanup":true,"top_folders":8,"top_files":8,"limit_per_category":5}
 ```
 
+如果返回 `status: "scanning"`，当前只有进度。把 `continue_with` 作为下一次 `analyze_space` 的参数，在同一连接等待原扫描完成。只要仍在扫描就沿用返回的参数，不要重新发起扫描。想停止时把 `scan_id` 传给 `release_snapshot`。
+
 2. 先读 `volume_capacity`、`top_entries`、`top_types`、`largest_files` 和 `cleanup`。按 `metric` 区分实际占用和逻辑大小。无法读取的项目和跳过的链接要说明。候选类别可能重叠，空文件、备份和旧日志也可能有用，不能把类别合计当成可释放空间。
 3. 追问子目录时用同一连接，把 `snapshot.id` 作为 `snapshot_id` 传给 `analyze_space`。只改筛选条件时加 `view:"cleanup"`，只取候选。按需选用下面一个示例，不轮询、不开第二次扫描。
 

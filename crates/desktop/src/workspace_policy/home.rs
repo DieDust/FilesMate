@@ -2,6 +2,8 @@
 //! No second collection store, file writer, drive watcher or directory actor.
 #[path = "home_capacity.rs"]
 mod capacity;
+#[path = "home_eject.rs"]
+mod drive_eject;
 #[path = "home_sections.rs"]
 mod sections;
 #[path = "home_interactions.rs"]
@@ -271,45 +273,6 @@ impl Browser {
         home.capacities.drives.iter().find(|drive| drive.path == path)?.eject.clone()
     }
 
-    pub(crate) fn eject_drive(&mut self, path: PathBuf, target: locations::eject::Target, cx: &mut Context<Self>) {
-        use locations::eject::Failure;
-        if self.workspace_policy.home.ejecting { return; }
-        self.workspace_policy.home.ejecting = true;
-        let status = fm_settings::localization::tr("drive.eject.working").to_string();
-        self.operations.update(cx, |hub, cx| { hub.message = status; cx.notify(); });
-        let task = cx.background_executor().spawn(async move {
-            locations::eject::request(&path, &target, fm_application::lertaro_query::release_native_readers_on)
-        });
-        cx.spawn(async move |host, cx| {
-            let result = task.await;
-            let _ = host.update(cx, |host, cx| {
-                host.workspace_policy.home.ejecting = false;
-                let message = match result {
-                    Ok(()) => {
-                        host.refresh_home(cx);
-                        fm_settings::localization::tr("drive.eject.done").to_string()
-                    }
-                    Err(Failure::Changed) => {
-                        host.refresh_home(cx);
-                        fm_settings::localization::tr("drive.eject.changed").to_string()
-                    }
-                    Err(Failure::OwnedBusy(reason)) => {
-                        record(serde_json::json!({"event":"drive_eject_local_busy","reason":reason}));
-                        fm_settings::localization::tr("drive.eject.owned_busy").to_string()
-                    }
-                    Err(Failure::Busy(detail)) => {
-                        record(serde_json::json!({"event":"drive_eject_windows_busy","detail":detail}));
-                        fm_settings::localization::tr("drive.eject.busy").to_string()
-                    }
-                    Err(Failure::Refused { code, detail }) => fm_settings::localization::format(
-                        "drive.eject.refused", &[("code", code.to_string()), ("detail", detail)]),
-                };
-                host.workspace_policy.home.message = message.clone();
-                host.operations.update(cx, |hub, cx| { hub.message = message; cx.notify(); });
-                cx.notify();
-            });
-        }).detach();
-    }
     fn home_owner_current(&self, owner: u64) -> bool {
         self.tabs
             .get(self.active)

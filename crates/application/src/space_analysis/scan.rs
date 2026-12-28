@@ -776,9 +776,18 @@ fn try_mft(
     Ok(None)
 }
 pub fn audited(path: &Path, cancel: &Cancel) -> Result<(Tree, Audit), Failure> {
+    audited_with_progress(path, cancel, &Progress::default())
+}
+
+/// Keep MCP inventories in the caller's security context even on indexed volumes.
+pub fn audited_with_progress(
+    path: &Path,
+    cancel: &Cancel,
+    progress: &Progress,
+) -> Result<(Tree, Audit), Failure> {
     let mut audit = Audit::default();
     audit.modified_ms.push(0);
-    let tree = inventory(path, cancel, &Progress::default(), true, false, Some(&mut audit))?;
+    let tree = inventory(path, cancel, progress, true, false, Some(&mut audit))?;
     debug_assert_eq!(tree.nodes.len(), audit.modified_ms.len());
     Ok((tree, audit))
 }

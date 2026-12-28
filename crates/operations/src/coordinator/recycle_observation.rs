@@ -118,18 +118,29 @@ impl Coordinator {
     pub(super) fn settle_recycle_observation(&mut self, slot: usize, observation: mutations::ShellObservation,
         source: &LocatedFile, stamp: &[Stamp], pinned: Option<&PinnedFile>, reader: Reader,
     ) -> io::Result<mutations::Recycled> {
-        let refusal = observation.recycle_refusal.filter(|_| {
-            observation.completed.is_none() && observation.observed.is_none()
+        let refusal = observation.recycle_refusal.filter(|kind| {
+            // E_FAIL is only evidence of a failed call. Require a non-ambiguous
+            // captured identity and a matching proof before testing retention.
+            let identified = !matches!(kind, mutations::RecycleRefusal::Unspecified | mutations::RecycleRefusal::RemovableBin)
+                || (source.id.volume != 0 && source.id.object != 0
+                    && observation.failure.is_some()
+                    && stamp.first().is_some_and(|root| root.file == *source));
+            identified && observation.completed.is_none() && observation.observed.is_none()
         });
         self.own_observation(slot, observation);
         if let Some(refusal) = refusal {
             // The captured object and its content must still verify in place.
-            let retained = match pinned {
-                Some(pinned) => platform::verify(source).is_ok() && pinned.unchanged().unwrap_or(false),
+            let checked = match pinned {
+                Some(pinned) => platform::verify(source).and_then(|_| pinned.unchanged()),
                 None => reader.reread(source, &Cancel::default(), None, stamp)
-                    .is_ok_and(|now| same_tree(stamp, &now, true)),
+                    .map(|now| same_tree(stamp, &now, true)),
             };
-            if retained {
+            match &checked {
+                Ok(true) => mutations::recycle_diagnostics::original("intact", None),
+                Ok(false) => mutations::recycle_diagnostics::original("changed", None),
+                Err(e) => mutations::recycle_diagnostics::original("read_failed", e.raw_os_error()),
+            }
+            if matches!(checked, Ok(true)) {
                 self.recovery[slot].view.phase = recovery_state::RETAINED.into();
                 self.log_observation(slot)?;
                 return Err(refusal.retained_error());

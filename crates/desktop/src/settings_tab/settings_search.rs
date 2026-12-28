@@ -123,6 +123,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("递归视图", "子文件夹 递归层数 展开 子目录 文件树 recursive tree subfolders", Category::ViewPreview, "settings-recursive", None),
     ("preview.media.autoplay", "媒体 音频 视频 空格预览 自动播放 quick preview media autoplay", Category::ViewPreview, "settings-quick-preview", Some(53989)),
     ("搜索快捷键", "搜索窗口 启动器 全局快捷键 热键 Alt Space launcher search hotkey", Category::SearchIndex, "settings-search-launcher", None),
+    ("settings.search.hotkey.game_mode", "游戏模式 全屏游戏 全屏应用 启动器 免打扰 快捷键 热键 遊戲模式 全螢幕 快速鍵 熱鍵 勿擾 啟動器 ゲームモード 全画面 フルスクリーン ホットキー ランチャー game mode gaming fullscreen full screen launcher hotkey shortcut do not disturb", Category::SearchIndex, "settings-search-launcher", Some(53650)),
     ("关闭启动器时清空搜索框", "清除输入 保留搜索文字 关闭启动器 clear search text keep query on close", Category::SearchIndex, "settings-search-launcher", Some(53649)),
     ("搜索行为", "搜索建议 搜索历史 包含可执行文件 高级查询 区分大小写 匹配完整路径 正则表达式 增强语法 search suggestions history executables case sensitive paths regex", Category::SearchIndex, "settings-query", None),
     ("磁盘索引", "索引位置 索引范围 索引目录 索引文件夹 NTFS 内容索引 排除目录 白名单 追踪白名单 自动降噪 自动排除 高频降噪 重建 索引刷新 NAS SMB UNC 网络盘 网络共享 映射盘 离线索引 disk index locations indexing folders exclusions whitelist allowlist auto mute churn auto pause tracking network share mapped drive 排除資料夾 追蹤白名單 暫停追蹤 フォルダー 除外 許可リスト 一時停止 ネットワーク共有", Category::SearchIndex, "settings-index-locations", None),
@@ -569,6 +570,15 @@ mod tests {
         for query in ["立即更新", "重试下载", "檢查更新", "新版詳情", "update now",
                       "retry download", "今すぐ更新", "更新の詳細"] {
             assert!(results(query).iter().any(|item| item.destination.card == Some("settings-software-update")), "{query}");
+        }
+    }
+
+    #[test]
+    fn launcher_game_mode_points_to_the_actual_toggle_in_every_language() {
+        for query in ["游戏模式", "全螢幕", "遊戲模式", "game mode", "fullscreen", "ゲームモード", "フルスクリーン"] {
+            assert!(results(query).iter().any(|item| item.destination == Destination {
+                category: Category::SearchIndex, card: Some("settings-search-launcher"), control: Some(53650),
+            }), "{query}");
         }
     }
 

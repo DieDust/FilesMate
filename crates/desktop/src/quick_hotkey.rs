@@ -33,7 +33,7 @@ fn start_preferred(preferences: &fm_settings::Preferences) -> (Option<Hotkey>, O
     #[cfg(not(filesmate_private61))]
     {
         let binding = fm_settings::global_hotkey::parse(&preferences.search.global_hotkey).unwrap_or_default();
-        match Hotkey::start_with(binding) {
+        match Hotkey::start_with_game_mode(binding,preferences.search.launcher_game_mode) {
             Ok(native) => (Some(native), None),
             Err(error) => (None, Some(error.to_string())),
         }
@@ -167,6 +167,10 @@ pub(crate) fn poll(cx:&mut App){
  settings::poll_change(cx);
  let changed_preference = refresh_enabled(cx);
  let Some(service)=cx.try_global::<Service>() else{return};
+ let game_mode = crate::settings::entity(cx).read(cx).prefs.search.launcher_game_mode;
+ for native in service.native.iter().chain(service.pending.iter().map(|change| &change.native)) {
+  native.set_game_mode(game_mode);
+ }
  let current=snapshot();let request=service.native.as_ref().and_then(Hotkey::take_invocation);let changed=changed_preference||service.observed!=current;
  if changed {cx.global_mut::<Service>().observed=current.clone();record(serde_json::json!({"event":"quick_hotkey_status","status":current}));for handle in cx.windows(){let _=handle.update(cx,|_,w,_|w.refresh());}lifecycle::refresh_runtime();}
  if let Some(at)=request.filter(|_|launcher && !app_lifecycle::exiting()){toggle_at(at,cx);}
@@ -255,7 +259,7 @@ pub(crate) fn open_at(at:Invocation,cx:&mut App){
 pub(crate) fn stop(cx:&mut App){if cx.try_global::<Service>().is_some(){if let Some(mut pending)=cx.global_mut::<Service>().pending.take(){pending.native.stop();record(serde_json::json!({"event":"quick_hotkey_pending_cleanup","status":pending.native.status().snapshot()}));}if let Some(native)=cx.global_mut::<Service>().native.as_mut(){native.stop();}}record(serde_json::json!({"event":"quick_hotkey_cleanup","status":snapshot()}));}
 pub(crate) fn notice_text(cx:&App)->Option<String> {
  if !enabled(&crate::settings::entity(cx).read(cx).prefs) { return None; }
- if snapshot().is_none_or(|s|!s.registered) || cx.try_global::<Service>().is_some_and(|s|s.error.is_some()) {Some(status_text(cx))} else {None}
+ if snapshot().is_none_or(|s|!s.registered && !s.paused || s.error.is_some()) || cx.try_global::<Service>().is_some_and(|s|s.error.is_some()) {Some(status_text(cx))} else {None}
 }
 
 impl Browser {

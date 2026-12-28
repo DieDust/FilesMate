@@ -15,6 +15,8 @@ Check that the client exposes the filesmate MCP tools. When the user says “her
 {"path":"C:\\","include_cleanup":true,"top_folders":8,"top_files":8,"limit_per_category":5}
 ```
 
+While `status` is `scanning`, only progress is available. Pass `continue_with` as the next `analyze_space` arguments on the same connection to wait for the original result. Repeat only while scanning. Never start a second scan. To stop, pass `scan_id` to `release_snapshot`.
+
 2. Read `volume_capacity`, `top_entries`, `top_types`, `largest_files` and `cleanup`. Check `metric` before interpreting allocated versus logical bytes. Mention unreadable items and skipped links. Candidates can overlap. Backups, logs and empty files may matter. Never add category totals to estimate guaranteed savings.
 3. For subfolders, call `analyze_space` on the same connection with `snapshot.id` as `snapshot_id`. To change filters and retrieve only cleanup candidates use `view:"cleanup"`. Pick one example below. Avoid polling and second scans.
 

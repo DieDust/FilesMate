@@ -225,3 +225,89 @@ fn recent_documents_are_filtered_before_sorting_and_paging() {
     assert_eq!(out["items"][0]["name"], "exam.pdf");
     assert_eq!(out["truncated"], true);
 }
+
+#[test]
+fn space_scan_continuation_returns_original_filters_once_and_keeps_snapshot_semantics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = context(tmp.path(), true);
+    let root = &ctx.allowed_roots[0];
+    let sub = root.join("space-child");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("a.tmp"), b"abc").unwrap();
+    fs::write(sub.join("b.bin"), b"hello").unwrap();
+    let call = |name, args| call_tool(&ctx, name, &args);
+    let first = call("analyze_space", json!({
+        "path":root, "metric":"size", "include_cleanup":true, "top_files":1, "wait_ms":0
+    })).unwrap();
+    assert_eq!(first["status"], "scanning");
+    assert!(first.get("snapshot").is_none() && first.get("cleanup").is_none());
+    assert!(first["progress"]["files"].is_u64());
+    let id = &first["scan_id"];
+    assert!(id.as_str().unwrap().starts_with("scan-"));
+    let state = call("workspace_status",json!({"view":"snapshots"})).unwrap();
+    assert_eq!(state["space_scan"]["scan_id"], *id);
+    assert_eq!(state["space_snapshot"]["active"], false);
+    for bad in [
+        json!({"path":root, "scan_id":"wrong"}),
+        json!({"path":sub, "scan_id":id}),
+        json!({"path":tmp.path(), "scan_id":id}),
+        json!({"path":root, "scan_id":id, "refresh":true}),
+        json!({"path":root, "scan_id":id, "snapshot_id":"wrong"}),
+        json!({"path":root, "wait_ms":0}),
+    ] {
+        assert!(call("analyze_space",bad).is_err());
+    }
+    assert!(call("release_snapshot",json!({"scan_id":id,"search_id":"wrong"})).is_err());
+    let resume = first["continue_with"].clone();
+    assert_eq!(resume["scan_id"], *id);
+    let result = call("analyze_space",resume.clone()).unwrap();
+    assert_eq!(result["files"],2);
+    assert_eq!(result["largest_files"].as_array().unwrap().len(),1);
+    assert_eq!(result["largest_files"][0]["bytes"],5);
+    assert_eq!(result["cleanup"]["temp_and_backup_files"]["total_count"],1);
+    assert_eq!(result["snapshot"]["reused"],false);
+    assert!(call("analyze_space",resume).is_err());
+    let pin = &result["snapshot"]["id"];
+    let inside = call("analyze_space",json!({"path":sub,"snapshot_id":pin})).unwrap();
+    assert_eq!(inside["snapshot"]["id"],*pin);
+    assert_eq!(inside["snapshot"]["reused"],true);
+    assert_eq!(call("release_snapshot",json!({"snapshot_id":pin})).unwrap()["released"],true);
+    assert!(call("analyze_space",json!({"path":sub,"snapshot_id":pin})).is_err());
+}
+
+#[test]
+fn space_scan_release_refresh_cancellation_and_invalidation_discard_late_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = context(tmp.path(), false);
+    let root = ctx.allowed_roots[0].clone();
+    let begin = |ctx: &ToolContext, refresh| {
+        call_tool(ctx,"find_cleanup_candidates",&json!({"root":root,"wait_ms":0,"refresh":refresh})).unwrap()
+    };
+    for invalid in [json!(-1),json!(45_001),json!("10"),Value::Null] {
+        assert!(call_tool(&ctx,"analyze_space",&json!({"path":root,"wait_ms":invalid})).is_err());
+    }
+    let first = begin(&ctx,false);
+    let second = begin(&ctx,true);
+    assert_ne!(first["scan_id"],second["scan_id"]);
+    let resume = |ctx: &ToolContext, ticket: &Value| {
+        call_tool(ctx,"find_cleanup_candidates",&ticket["continue_with"])
+    };
+    assert!(resume(&ctx,&first).is_err());
+    let release = |id:&Value| call_tool(&ctx,"release_snapshot",&json!({"scan_id":id})).unwrap()["released"].clone();
+    assert_eq!(release(&first["scan_id"]),false);
+    assert_eq!(release(&second["scan_id"]),true);
+    assert_eq!(release(&second["scan_id"]),false);
+    assert!(resume(&ctx,&second).is_err());
+    let cancelled = begin(&ctx,false);
+    ctx.cancel.cancel();
+    ctx.cancel = Cancel::default();
+    assert!(resume(&ctx,&cancelled).is_err());
+    let stale = begin(&ctx,false);
+    ctx.space.invalidate();
+    assert!(resume(&ctx,&stale).is_err());
+    let fresh = begin(&ctx,false);
+    let done = resume(&ctx,&fresh).unwrap();
+    assert!(done.get("large_stale_files").is_some());
+    assert!(done.get("top_entries").is_none());
+    assert_eq!(done["snapshot"]["reused"], false);
+}

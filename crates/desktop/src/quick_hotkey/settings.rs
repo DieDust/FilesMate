@@ -7,6 +7,8 @@ pub(crate) fn binding_label(cx:&App)->String {
 fn native_status_text(cx:&App)->String {
     use fm_settings::localization::{format,tr};
     match snapshot() {
+        Some(s) if s.paused && !s.registered => format("settings.search.hotkey.paused",&[("binding",s.binding)]),
+        Some(s) if s.registered && s.paused => format("settings.search.hotkey.release_failed",&[("binding",s.binding)]),
         Some(s) if s.registered => format("settings.search.hotkey.registered",&[("binding",s.binding)]),
         Some(s) if s.error_code==Some(1409) => format("settings.search.hotkey.occupied",&[("binding",s.binding),("code","1409".into())]),
         Some(s) => format("settings.search.hotkey.failed",&[("binding",s.binding),("code",s.error_code.map_or_else(||"unknown".into(),|c|c.to_string()))]),
@@ -242,6 +244,14 @@ impl Browser {
             .gap(px(d.card_gap))
             .child(status_row)
             .child(controls);
+        let game_label = tr("settings.search.hotkey.game_mode");
+        let game_detail = tr("settings.search.hotkey.game_detail");
+        let game_mode = self.preferences.read(cx).prefs.search.launcher_game_mode;
+        let game_toggle = self.settings_toggle_available(53650, game_label, game_mode, available, |host, cx| {
+            host.preferences.update(cx, |state, cx| state.change(|prefs| {
+                prefs.search.launcher_game_mode = !prefs.search.launcher_game_mode;
+            }, cx));
+        }, cx);
         let label = tr("关闭启动器时清空搜索框");
         let clear_query = self.preferences.read(cx).prefs.search.clear_launcher_query_on_close;
         let toggle = self.settings_toggle_available(53649, label, clear_query,
@@ -252,6 +262,8 @@ impl Browser {
             }, cx);
         self.settings_stack(cx).id("global-launcher-content").w(px(width)).max_w_full()
             .child(shortcut)
+            .child(self.settings_divider(cx))
+            .child(self.settings_content_row(game_label, game_detail, width, d.toggle_width, game_toggle, cx))
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(label, "", width, d.toggle_width, toggle, cx))
             .into_any_element()

@@ -43,7 +43,7 @@ fn all_formats_link_and_unlink_in_each_language() {
             assert!(installed.contains("include_cleanup") && installed.contains("snapshot_id"));
             assert!(installed.contains("dry_run") && installed.contains("workspace_status"));
             assert_eq!(installed.matches("```json").count(), 6);
-            for api in ["release_snapshot","refine_search","files_truncated","next_cursor","use_index","content_contains"] {
+            for api in ["continue_with","scan_id","scanning","release_snapshot","refine_search","files_truncated","next_cursor","use_index","content_contains"] {
                 assert!(installed.contains(api),"{api}");
             }
             for block in installed.split("```json\n").skip(1) {

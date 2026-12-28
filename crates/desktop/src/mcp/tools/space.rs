@@ -11,6 +11,7 @@ use std::{
 };
 
 mod expiry;
+mod pending;
 pub(super) mod search;
 
 const MAX_ITEMS: usize = 200;
@@ -30,6 +31,7 @@ pub(crate) struct Session(Arc<Mutex<Cache>>);
 #[derive(Default)]
 struct Cache {
     entry: Option<Snapshot>,
+    pending: Option<pending::Scan>,
     search: Option<search::Results>,
     watch: Option<Arc<expiry::Watch>>,
     serial: u64,
@@ -119,13 +121,31 @@ impl Session {
     pub(super) fn status(&self) -> Value {
         let mut cache = self.0.lock().unwrap();
         cache.prune();
-        json!({
+        let mut value = json!({
             "space_snapshot":cache.entry.as_ref().map_or_else(inactive, Snapshot::status),
             "search_snapshot":cache.search.as_ref().map_or_else(inactive, search::Results::status)
-        })
+        });
+        if let Some(scan) = &cache.pending {
+            value["space_scan"] = scan.status();
+        }
+        value
     }
 
     pub(super) fn release(&self, args: &Value) -> Result<Value, String> {
+        if let Some(scan) = args.get("scan_id") {
+            let id = scan.as_str().filter(|s| !s.is_empty()).ok_or("Invalid scan_id")?;
+            if args.get("snapshot_id").is_some() || args.get("search_id").is_some() {
+                return Err("Pass exactly one scan_id, snapshot_id or search_id".into());
+            }
+            let mut cache = self.0.lock().unwrap();
+            cache.prune();
+            let released = cache.pending.as_ref().is_some_and(|p| p.id == id);
+            if released {
+                cache.pending = None;
+                cache.wake();
+            }
+            return Ok(json!({"released":released,"active":cache.pending.is_some()}));
+        }
         let id = match (args.get("snapshot_id"), args.get("search_id")) {
             (Some(v), None) | (None, Some(v)) => v.as_str().filter(|s| !s.trim().is_empty()),
             _ => None,
@@ -178,61 +198,52 @@ impl Session {
         if refresh && pin.is_some() {
             return Err("Use either refresh or snapshot_id.".into());
         }
+        let ticket = args.get("scan_id").map(|v| {
+            v.as_str().filter(|s| !s.is_empty()).ok_or("Invalid scan_id")
+        }).transpose()?;
+        if ticket.is_some() && (pin.is_some() || refresh) {
+            return Err("Do not combine scan_id with refresh or snapshot_id.".into());
+        }
+        let wait = pending::wait_time(args, ticket.is_some())?;
         let start = Instant::now();
         let mut cache = self.0.lock().unwrap();
         cache.prune();
         let hit = cache
             .entry
             .as_ref()
-            .filter(|s| !refresh && pin.is_none_or(|id| id == s.id))
+            .filter(|s| ticket.is_none() && !refresh && pin.is_none_or(|id| id == s.id))
             .and_then(|s| s.scope(&path));
         if hit.is_none() && pin.is_some() {
             return Err("Snapshot expired, changed or out of scope. No scan performed. Ask before running a new scan.".into());
         }
-        let scope = if let Some(id) = hit {
-            id
-        } else {
-            cache.entry = None;
-            let (tree, audit) = scan::audited(&path, &ctx.cancel)
-                .map_err(|f| format!("Space scan failed: {}", f.label()))?;
-            if ctx.cancel.is_cancelled() {
-                return Err("Cancelled".into());
+        let Some(scope) = hit else {
+            if refresh {
+                cache.pending = None;
             }
-            cache.serial += 1;
-            cache.entry = Some(Snapshot {
-                tree,
-                audit,
-                created: Instant::now(),
-                id: format!("{:x}-{:x}-{:x}", std::process::id(), now_ms(), cache.serial),
-                summaries: VecDeque::new(),
-                candidates: VecDeque::new(),
-            });
-            0
+            if let Some(id) = ticket {
+                if !cache.pending.as_ref().is_some_and(|p| p.id == id && p.path == path) {
+                    return Err("Scan expired, cancelled or out of scope. No scan performed.".into());
+                }
+            } else if cache.pending.is_some() {
+                // A second request might have different filters. Never return
+                // the first caller's results as the answer to a new request.
+                return Err("A space scan is pending. Use its scan_id to continue or release it first.".into());
+            } else {
+                self.start_scan(&mut cache, path, args, cleanup, &ctx.cancel)?;
+            }
+            return self.wait_for_scan(cache, &ctx.cancel, wait, key);
         };
         let snap = cache.entry.as_mut().unwrap();
         let prior_ttl = retention(snap.estimated_bytes());
-        let response = if cleanup {
-            snap.cleanup(scope, args, &ctx.cancel)
-        } else {
-            snap.analyze(scope, args, &ctx.cancel).and_then(|mut out| {
-                if args["include_cleanup"].as_bool() == Some(true) {
-                    out["cleanup"] = snap.cleanup(scope, args, &ctx.cancel)?;
-                }
-                Ok(out)
-            })
-        };
-        let mut result = match response {
-            Ok(out) if !ctx.cancel.is_cancelled() => out,
-            failed => {
-                if hit.is_none() {
-                    cache.entry = None;
-                }
-                return Err(failed.err().unwrap_or_else(|| "Cancelled".into()));
-            }
-        };
-        let rearm = hit.is_none() || retention(snap.estimated_bytes()) != prior_ttl;
+        let result = snap.render(scope, args, cleanup, &ctx.cancel)?;
+        let rearm = retention(snap.estimated_bytes()) != prior_ttl;
+        Ok(self.publish(&mut cache, result, true, rearm, start))
+    }
+
+    fn publish(&self, cache: &mut Cache, mut result: Value, reused: bool, rearm: bool, start: Instant) -> Value {
+        let snap = cache.entry.as_ref().unwrap();
         let mut status = snap.status();
-        status["reused"] = json!(hit.is_some());
+        status["reused"] = json!(reused);
         status["source"] = json!(if snap.tree.physical {
             "directory_metadata"
         } else {
@@ -255,7 +266,7 @@ impl Session {
         }
         result["snapshot"] = status;
         result["elapsed_ms"] = json!((start.elapsed().as_secs_f64() * 10000.0).round() / 10.0);
-        Ok(result)
+        result
     }
 }
 
@@ -267,6 +278,21 @@ fn now_ms() -> u64 {
 }
 
 impl Snapshot {
+    fn render(&mut self, scope: u32, args: &Value, cleanup: bool, cancel: &Cancel) -> Result<Value, String> {
+        let mut out = if cleanup {
+            self.cleanup(scope, args, cancel)?
+        } else {
+            self.analyze(scope, args, cancel)?
+        };
+        if !cleanup && args["include_cleanup"].as_bool() == Some(true) {
+            out["cleanup"] = self.cleanup(scope, args, cancel)?;
+        }
+        if cancel.is_cancelled() {
+            return Err("Cancelled".into());
+        }
+        Ok(out)
+    }
+
     fn scope(&self, path: &Path) -> Option<u32> {
         let tree = &self.tree;
         let mut dir = 0;

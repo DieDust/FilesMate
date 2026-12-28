@@ -3,7 +3,7 @@ use std::{mem::size_of, path::{Path, PathBuf}};
 use windows::{
     Win32::{
         Devices::{DeviceAndDriverInstallation::*, Properties::*},
-        Foundation::{CloseHandle, HANDLE},
+        Foundation::{CloseHandle, HANDLE, MAX_PATH},
         Storage::FileSystem::*,
         System::{IO::DeviceIoControl, Ioctl::*, SystemInformation::GetSystemWindowsDirectoryW},
     },
@@ -15,13 +15,30 @@ pub struct Target {
     volume: Vec<u16>,
     disk: u32,
     instance: Vec<u16>,
+    usb_parent: bool,
 }
 
+impl Target {
+    pub fn uses_usb_parent(&self) -> bool { self.usb_parent }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    PendingClose,
+    InUse,
+    Unsupported,
+    DeviceOrDriver,
+    Power,
+    Denied,
+    Disconnected,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Changed,
-    OwnedBusy(String),
-    Busy(String),
-    Refused { code: u32, detail: String },
+    OwnedBusy(&'static str),
+    Windows { code: u32, veto: Option<i32>, reason: Rejection },
 }
 
 fn drive_letter(root: &Path) -> Option<u8> {
@@ -132,12 +149,6 @@ fn device_property(node: u32, property: u32) -> Option<u32> {
     (status == CR_SUCCESS && bytes as usize == size_of::<u32>()).then_some(value)
 }
 
-fn removable(node: u32) -> bool {
-    let capability = CM_DEVCAP_REMOVABLE.0 | CM_DEVCAP_EJECTSUPPORTED.0;
-    device_property(node, CM_DRP_CAPABILITIES).is_some_and(|value| value & capability != 0)
-        && matches!(device_property(node, CM_DRP_REMOVAL_POLICY), Some(2 | 3))
-}
-
 fn safe_removal_required(node: u32) -> bool {
     let mut property = DEVPROPTYPE(0);
     let mut value = 0u8;
@@ -156,7 +167,11 @@ fn usb_storage(node: u32) -> bool {
         CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_SERVICE, None,
             Some(service.as_mut_ptr().cast()), &mut bytes, 0)
     };
-    status == CR_SUCCESS && ["USBSTOR", "UASPStor"].into_iter().any(|name| from_wide(&service).eq_ignore_ascii_case(name))
+    status == CR_SUCCESS && storage_service(&from_wide(&service))
+}
+
+fn storage_service(service: &str) -> bool {
+    ["USBSTOR", "UASPStor"].into_iter().any(|name| service.eq_ignore_ascii_case(name))
 }
 
 fn from_wide(value: &[u16]) -> String {
@@ -168,25 +183,62 @@ fn parent_of(node: u32) -> Option<u32> {
     (unsafe { CM_Get_Parent(&mut parent, node, 0) } == CR_SUCCESS).then_some(parent)
 }
 
-fn eject_node(disk: u32, hotplug: bool) -> Option<u32> {
-    let mut node = disk;
-    let mut fallback = None;
-    for _ in 0..8 {
-        // A USB mass-storage ancestor may own removal. Never select a USB hub or controller.
-        if node == disk || usb_storage(node) {
-            if safe_removal_required(node) { return Some(node); }
-            if fallback.is_none() && (removable(node) || node == disk && hotplug) {
-                fallback = Some(node);
-            }
-        }
-        let Some(parent) = parent_of(node) else { break; };
-        node = parent;
-    }
-    fallback
+fn device_id(node: u32) -> Option<Vec<u16>> {
+    let mut id = vec![0; 256];
+    (unsafe { CM_Get_Device_IDW(node, &mut id, 0) } == CR_SUCCESS).then_some(id)
 }
 
-fn is_below(node: u32, owner: u32) -> bool {
-    std::iter::successors(Some(node), |&current| parent_of(current)).any(|current| current == owner)
+fn usb_storage_parent(node: u32) -> bool {
+    usb_storage(node) && device_id(node).is_some_and(|id| {
+        id.get(..4).is_some_and(|prefix| from_wide(prefix).eq_ignore_ascii_case("USB\\"))
+    })
+}
+
+fn selectable(node: u32, disk_hotplug: bool) -> bool {
+    let policy = device_property(node, CM_DRP_REMOVAL_POLICY).map(CM_REMOVAL_POLICY);
+    if policy == Some(CM_REMOVAL_POLICY_EXPECT_NO_REMOVAL) { return false; }
+    if disk_hotplug || safe_removal_required(node) { return true; }
+    let capability = CM_DEVCAP_REMOVABLE.0 | CM_DEVCAP_EJECTSUPPORTED.0;
+    matches!(policy, Some(CM_REMOVAL_POLICY_EXPECT_ORDERLY_REMOVAL | CM_REMOVAL_POLICY_EXPECT_SURPRISE_REMOVAL))
+        && device_property(node, CM_DRP_CAPABILITIES).is_some_and(|value| value & capability != 0)
+}
+
+fn choose_node(
+    disk: u32,
+    hotplug: bool,
+    parents: impl Iterator<Item = u32>,
+    storage: impl Fn(u32) -> bool,
+    eligible: impl Fn(u32, bool) -> bool,
+) -> Option<u32> {
+    // The disk PDO can report hotplug / SafeRemovalRequired even though the
+    // USB mass-storage function owns removal. Do not promote a disk's own
+    // flags to a parent, skip past a storage function, or select a hub.
+    if let Some(owner) = parents.take(7).find(|&node| storage(node))
+        && eligible(owner, false)
+    {
+        return Some(owner);
+    }
+    eligible(disk, hotplug).then_some(disk)
+}
+
+fn eject_node(disk: u32, hotplug: bool) -> Option<u32> {
+    let parents = std::iter::successors(Some(disk), |&node| parent_of(node)).skip(1);
+    choose_node(disk, hotplug, parents, usb_storage_parent, selectable)
+}
+
+fn below(node: u32, owner: u32, depth: u32, parent: impl Fn(u32) -> Option<u32>) -> Option<bool> {
+    let mut current = node;
+    for _ in 0..depth {
+        if current == owner { return Some(true); }
+        current = parent(current)?;
+    }
+    Some(current == owner)
+}
+
+fn is_below(node: u32, owner: u32) -> Option<bool> {
+    let mut depth = 0;
+    if unsafe { CM_Get_Depth(&mut depth, node, 0) } != CR_SUCCESS { return None; }
+    below(node, owner, depth, parent_of)
 }
 
 fn local_disk(root: &Path) -> Option<u8> {
@@ -213,7 +265,7 @@ fn roots_to_pause(target: &Target) -> Option<Vec<PathBuf>> {
     let roots = super::logical_drives().ok()?;
     Some(related_roots(roots, target.disk, removal_node,
         |path| local_disk(path).and_then(single_disk),
-        |number, owner| disk_node(number).is_some_and(|node| is_below(node, owner)),
+        |number, owner| disk_node(number).and_then(|node| is_below(node, owner)) == Some(true),
     ))
 }
 
@@ -230,10 +282,9 @@ pub fn detect(root: &Path) -> Option<Target> {
     let node = eject_node(disk_devnode, storage_hotplug(disk))?;
     // An ejectable storage ancestor may also own another disk on a multi-LUN
     // enclosure. Refuse an ancestor that also contains the Windows disk.
-    if node != disk_devnode && is_below(disk_node(system)?, node) { return None; }
-    let mut instance = vec![0; 256];
-    if unsafe { CM_Get_Device_IDW(node, &mut instance, 0) } != CR_SUCCESS { return None; }
-    Some(Target { volume, disk, instance })
+    let usb_parent = node != disk_devnode;
+    if usb_parent && is_below(disk_node(system)?, node)? { return None; }
+    Some(Target { volume, disk, instance: device_id(node)?, usb_parent })
 }
 
 /// A menu refresh must not open a volume that another thread is ejecting.
@@ -247,32 +298,61 @@ pub fn request(
     expected: &Target,
     release_cached_readers: impl FnOnce(&[PathBuf]) -> Result<(), String>,
 ) -> Result<(), Failure> {
-    if detect(root).as_ref() != Some(expected) { return Err(Failure::Changed); }
-    // Release FilesMate's own watched directories and index readers before asking PnP.
-    let roots = roots_to_pause(expected).filter(|roots| {
+    guarded_request(root, expected, release_cached_readers, detect, roots_to_pause,
+        |target| {
+            let node = locate(&target.instance).ok_or(Failure::Changed)?;
+            let mut veto = PNP_VetoTypeUnknown;
+            // Providing a buffer suppresses the OS dialog. Its contents may include
+            // the full serial number. Never use them as UI or diagnostic text.
+            let mut name = [0; MAX_PATH as usize];
+            let status = unsafe { CM_Request_Device_EjectW(node, Some(&mut veto), Some(&mut name), 0) };
+            windows_result(status, veto)
+        })
+}
+
+fn guarded_request(
+    root: &Path,
+    expected: &Target,
+    release_cached_readers: impl FnOnce(&[PathBuf]) -> Result<(), String>,
+    probe: impl Fn(&Path) -> Option<Target>,
+    affected: impl Fn(&Target) -> Option<Vec<PathBuf>>,
+    eject: impl FnOnce(&Target) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    if probe(root).as_ref() != Some(expected) { return Err(Failure::Changed); }
+    let roots = affected(expected).filter(|roots| {
         roots.iter().any(|path| drive_letter(path) == drive_letter(root))
     }).ok_or(Failure::Changed)?;
     let cancel = fm_contracts::Cancel::default();
     let _volumes = fm_contracts::volume_reads().pause(&roots, &cancel)
-        .map_err(Failure::OwnedBusy)?;
+        .map_err(|_| Failure::OwnedBusy("volumes"))?;
     let _pause = fm_contracts::file_reads().pause(&roots, &cancel)
-        .map_err(Failure::OwnedBusy)?;
-    release_cached_readers(&roots).map_err(Failure::OwnedBusy)?;
-    if roots_to_pause(expected).as_ref() != Some(&roots) { return Err(Failure::Changed); }
-    let current = detect(root).filter(|current| current == expected).ok_or(Failure::Changed)?;
-    let node = locate(&current.instance).ok_or(Failure::Changed)?;
-    let mut veto = PNP_VetoTypeUnknown;
-    let mut detail = [0; 256];
-    let status = unsafe { CM_Request_Device_EjectW(node, Some(&mut veto), Some(&mut detail), 0) };
+        .map_err(|_| Failure::OwnedBusy("files"))?;
+    release_cached_readers(&roots).map_err(|_| Failure::OwnedBusy("index"))?;
+    if affected(expected).as_ref() != Some(&roots) { return Err(Failure::Changed); }
+    let current = probe(root).filter(|current| current == expected).ok_or(Failure::Changed)?;
+    // A veto ends this request. Never retry against a broader device subtree.
+    eject(&current)
+}
+
+#[allow(non_upper_case_globals)] // PNP_Veto* constants use Windows SDK spelling.
+fn windows_result(status: CONFIGRET, veto: PNP_VETO_TYPE) -> Result<(), Failure> {
     if status == CR_SUCCESS { return Ok(()); }
-    let detail = from_wide(&detail);
-    if status == CR_REMOVE_VETOED && [
-        PNP_VetoPendingClose, PNP_VetoWindowsApp, PNP_VetoWindowsService,
-        PNP_VetoOutstandingOpen, PNP_VetoDevice, PNP_VetoDriver,
-    ].contains(&veto) {
-        return Err(Failure::Busy(detail));
-    }
-    Err(Failure::Refused { code: status.0, detail })
+    let veto = matches!(status, CR_REMOVE_VETOED | CR_QUERY_VETOED).then_some(veto);
+    let reason = match veto {
+        Some(PNP_VetoPendingClose) => Rejection::PendingClose,
+        Some(PNP_VetoWindowsApp | PNP_VetoWindowsService | PNP_VetoOutstandingOpen) => Rejection::InUse,
+        Some(PNP_VetoLegacyDevice | PNP_VetoIllegalDeviceRequest | PNP_VetoNonDisableable
+            | PNP_VetoLegacyDriver) => Rejection::Unsupported,
+        Some(PNP_VetoDevice | PNP_VetoDriver) => Rejection::DeviceOrDriver,
+        Some(PNP_VetoInsufficientPower) => Rejection::Power,
+        Some(PNP_VetoInsufficientRights) => Rejection::Denied,
+        Some(PNP_VetoAlreadyRemoved) => Rejection::Disconnected,
+        _ if status == CR_ACCESS_DENIED => Rejection::Denied,
+        _ if status == CR_NOT_DISABLEABLE => Rejection::Unsupported,
+        _ if matches!(status, CR_NO_SUCH_DEVNODE | CR_DEVICE_NOT_THERE) => Rejection::Disconnected,
+        _ => Rejection::Other,
+    };
+    Err(Failure::Windows { code: status.0, veto: veto.map(|v| v.0), reason })
 }
 
 #[cfg(test)]
@@ -304,6 +384,113 @@ mod tests {
             |disk, node| disk == 6 && node == 920,
         );
         assert_eq!(pause, ["D:\\", "E:\\", "F:\\"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn usb_function_owns_removal_even_when_disk_also_reports_hotplug_or_safe_removal() {
+        for service in ["USBSTOR", "usbstor", "UASPStor"] { assert!(storage_service(service)); }
+        for service in ["USBHUB3", "USBXHCI", "Disk", "usbccgp", ""] { assert!(!storage_service(service)); }
+        // Disk 1 -> removable storage function 2 -> hub 3 -> controller 4.
+        for hotplug in [false, true] {
+            assert_eq!(choose_node(1, hotplug, 2..=4, |node| node == 2, |_, _| true), Some(2));
+        }
+        // Neither the hub's capability nor the disk's hotplug flag qualifies a storage parent.
+        assert_eq!(choose_node(1, true, 2..=4, |_| false, |n, hot| hot || n == 3), Some(1));
+        assert_eq!(choose_node(1, false, 2..=4, |_| false, |n, _| n == 3), None);
+        assert_eq!(choose_node(1, true, 2..=4, |n| n == 2, |_, hot| hot), Some(1));
+        assert_eq!(choose_node(1, false, 2..=4, |n| n == 2 || n == 4, |n, _| n == 4), None);
+        assert_eq!(choose_node(1, false, 2.., |n| n == 9, |n, _| n == 9), None);
+    }
+
+    #[test]
+    fn do_not_approve_ancestors_of_windows_or_an_incomplete_system_chain() {
+        assert_eq!(below(1, 3, 3, |n| Some(n + 1)), Some(true));
+        assert_eq!(below(1, 9, 3, |n| Some(n + 1)), Some(false));
+        assert_eq!(below(1, 9, 3, |_| None), None);
+        let system = disk_node(system_disk().unwrap()).unwrap();
+        assert_eq!(is_below(system, system), Some(true));
+        assert_eq!(is_below(system, parent_of(system).unwrap()), Some(true));
+        assert_eq!(is_below(system, u32::MAX), Some(false));
+    }
+
+    #[test]
+    fn code_23_distinguishes_all_windows_vetoes_and_never_reports_success() {
+        use Rejection::*;
+        assert_eq!(CR_REMOVE_VETOED.0, 23);
+        for (v, reason) in [Other, Unsupported, PendingClose, InUse, InUse, InUse, DeviceOrDriver,
+            DeviceOrDriver, Unsupported, Power, Unsupported, Unsupported, Denied, Disconnected]
+            .into_iter().enumerate()
+        {
+            let veto = v as i32;
+            assert_eq!(windows_result(CR_REMOVE_VETOED, PNP_VETO_TYPE(veto)),
+                Err(Failure::Windows { code: 23, veto: Some(veto), reason }));
+        }
+        for (status, reason) in [(CR_ACCESS_DENIED, Denied), (CR_NO_SUCH_DEVNODE, Disconnected),
+            (CR_NOT_DISABLEABLE, Unsupported), (CR_FAILURE, Other)] {
+            assert_eq!(windows_result(status, PNP_VetoOutstandingOpen),
+                Err(Failure::Windows { code: status.0, veto: None, reason }));
+        }
+        assert_eq!(windows_result(CR_SUCCESS, PNP_VetoTypeUnknown), Ok(()));
+    }
+
+    fn simulated_target() -> Target {
+        Target { volume: wide("volume-1"), disk: 8, instance: wide("USB\\fixture"), usb_parent: true }
+    }
+
+    #[test]
+    fn veto_is_final_and_both_read_interlocks_resume_for_all_siblings() {
+        let expected = simulated_target();
+        let roots = vec![PathBuf::from("W:\\"), PathBuf::from("X:\\")];
+        let check = |paused| {
+            for root in &roots {
+                for reads in [fm_contracts::volume_reads(), fm_contracts::file_reads()] {
+                    assert_eq!(reads.enter(root, false, &fm_contracts::Cancel::default()).is_err(), paused);
+                }
+            }
+        };
+        let released = std::cell::Cell::new(false);
+        let result = guarded_request(&roots[0], &expected,
+            |paths| { assert_eq!(paths, roots); check(true); released.set(true); Ok(()) },
+            |_| Some(expected.clone()), |_| Some(roots.clone()), |current| {
+                assert!(released.get());
+                assert_eq!(current, &expected);
+                check(true);
+                windows_result(CR_REMOVE_VETOED, PNP_VetoNonDisableable)
+            });
+        assert_eq!(result, Err(Failure::Windows {
+            code: 23, veto: Some(10), reason: Rejection::Unsupported,
+        }));
+        check(false);
+    }
+
+    #[test]
+    fn drive_swap_new_sibling_or_failed_cache_release_never_reaches_pnp() {
+        let expected = simulated_target();
+        let root = PathBuf::from("Y:\\");
+        for change in 0..5 {
+            let released = std::cell::Cell::new(false);
+            let result = guarded_request(&root, &expected, |_| {
+                if change == 4 { return Err("cache busy".to_string()); }
+                released.set(true);
+                Ok(())
+            }, |_| {
+                let mut now = expected.clone();
+                if released.get() {
+                    match change {
+                        0 => now.volume = wide("other volume"),
+                        1 => now.instance = wide("other device"),
+                        2 => now.disk += 1,
+                        _ => {}
+                    }
+                }
+                Some(now)
+            }, |_| {
+                let mut paths = vec![root.clone()];
+                if change == 3 && released.get() { paths.push(PathBuf::from("Z:\\")); }
+                Some(paths)
+            }, |_| panic!("an unverified device must never reach Windows"));
+            assert_eq!(result, Err(if change == 4 { Failure::OwnedBusy("index") } else { Failure::Changed }));
+        }
     }
 
     #[test]

@@ -167,6 +167,10 @@ fn legacy_language(old: &str) -> Option<Language> {
         "582945d139e4d1662682a3c9861c28885cdbbc793fae5c7290f0d1e3b95c4bc3" => Some(Language::ZhTw),
         "bcf1a786e2977c629eea892714d7343ceb12c15c70892cff9a10bd6f2e8d9a28" => Some(Language::En),
         "fde049ec75f018bb3c1b4e7580f3b9246542fef16272d82b34735232f90318cb" => Some(Language::Ja),
+        "2d6e4c1fc840d7c3d79d1ee307dca51ab094f873089bdd1b78d7ecc47fca354e" => Some(Language::ZhCn),
+        "ae57f5ba55a0e6f1ed1b4d2c56caa003cfe38365f930e571e13b97e833fc6a51" => Some(Language::ZhTw),
+        "54e1f9c0cc4e44a45b47f585778cfe748b4c00dfcb01275f350b51e8731afaa9" => Some(Language::En),
+        "63cd7ce28bc895681f5a3727b6d8adbd27e5b1abb3063c2bb990ce8a2baf0c19" => Some(Language::Ja),
         _=>None,
     }
 }

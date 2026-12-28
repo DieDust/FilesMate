@@ -14,6 +14,8 @@ pub enum RecycleRefusal {
     AccessDenied,
     InUse,
     Unavailable,
+    Unspecified,
+    RemovableBin,
     Aborted,
     Cancelled,
 }
@@ -24,6 +26,8 @@ impl RecycleRefusal {
             Self::AccessDenied => io::Error::new(io::ErrorKind::PermissionDenied, RECYCLE_ACCESS_DENIED),
             Self::InUse => io::Error::new(io::ErrorKind::WouldBlock, RECYCLE_IN_USE),
             Self::Unavailable => io::Error::new(io::ErrorKind::Unsupported, RECYCLE_UNAVAILABLE),
+            Self::RemovableBin => io::Error::new(io::ErrorKind::Unsupported, RECYCLE_REMOVABLE),
+            Self::Unspecified => io::Error::other(RECYCLE_FAILED),
             Self::Aborted => io::Error::other(RECYCLE_ABORTED),
             Self::Cancelled => io::ErrorKind::Interrupted.into(),
         }
@@ -34,6 +38,8 @@ impl RecycleRefusal {
 pub const RECYCLE_ACCESS_DENIED: &str = "Windows refused recycle access; original retained";
 pub const RECYCLE_IN_USE: &str = "Windows reported a sharing violation while recycling; original retained";
 pub const RECYCLE_UNAVAILABLE: &str = "Windows did not offer recycling for this item; original retained";
+pub const RECYCLE_REMOVABLE: &str = "Windows could not recycle or query the removable drive bin; original retained";
+pub const RECYCLE_FAILED: &str = "Windows could not recycle this item (0x80004005); original retained";
 pub const RECYCLE_ABORTED: &str = "Windows aborted recycling this item (0x80004004); original retained";
 impl ShellObservation {
     pub fn into_result(self) -> io::Result<Recycled> {

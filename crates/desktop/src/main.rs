@@ -883,6 +883,9 @@ impl OperationHub {
             None
         };
         if let Some((reason, message)) = blocked {
+            if matches!(request.command, FileCommand::Recycle) {
+                debug_console::recycle_gate(request.captured.id, reason);
+            }
             record(serde_json::json!({
                 "event": "file_operation_blocked", "id": request.captured.id, "reason": reason,
                 "shell_phase": format!("{:?}", self.shell.controller.phase()),

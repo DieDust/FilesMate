@@ -312,7 +312,7 @@ fn dispatch_jsonrpc<'a>(
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION
                 },
-                "instructions": if read_only { "Read only. Check coverage and cursors. Reuse IDs, release_snapshot when done. Never poll or execute changes." } else { "Reuse IDs and check coverage. Check workspace_status(view=permissions) before changes. Preview first. A job_id is not success. Tell the user when pending_approval, then use operation_status after their response. Never replay an uncertain write. Only FilesMate can collect user approval. If recycling is disabled relay the settings hint once on request. Never bypass a refusal." }
+                "instructions": if read_only { "Read only. Check coverage and cursors. Reuse IDs, release_snapshot when done. While status=scanning, wait using continue_with. Never execute changes." } else { "Reuse IDs and check coverage. Check workspace_status(view=permissions) before changes. Preview first. A job_id is not success. Tell the user when pending_approval, then use operation_status after their response. Never replay an uncertain write. Only FilesMate can collect user approval. If recycling is disabled relay the settings hint once on request. Never bypass a refusal." }
             }))
         }
         "ping" => Ok(json!({})),

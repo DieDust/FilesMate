@@ -105,7 +105,7 @@ pub(super) fn catalog(mut list: Value) -> Value {
 fn guide(name: &str) -> Option<&'static str> {
     Some(match name {
         "clean_disk_space" => {
-            "Call analyze_space once with include_cleanup=true. Report usage and candidates without deleting files. Reuse snapshot.id for space follow-ups and search_id for paging/refinement. Report incomplete searches and index scope. Call release_snapshot when finished. Do not poll or rescan."
+            "Call analyze_space once with include_cleanup=true. Report usage and candidates without deleting files. Reuse snapshot.id for space follow-ups and search_id for paging/refinement. Report incomplete searches and index scope. While status=scanning, wait using continue_with on the same tool. Call release_snapshot when finished. Never rescan automatically."
         }
         "organize_folder" => "Use batch_organize with dry_run=true to propose a folder layout.",
         "deduplicate_folder" => {

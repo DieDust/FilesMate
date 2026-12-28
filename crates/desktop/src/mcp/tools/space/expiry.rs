@@ -61,6 +61,7 @@ impl Watch {
                     .iter()
                     .map(|s| s.remaining())
                     .chain(cache.search.iter().map(|s| s.remaining()))
+                    .chain(cache.pending.iter().map(|p| p.remaining()))
                     .min();
                 if failed || remaining.is_none() {
                     cache.clear();
@@ -79,6 +80,7 @@ impl Cache {
     pub(super) fn clear(&mut self) {
         self.entry = None;
         self.search = None;
+        self.pending = None;
         self.wake();
     }
 
@@ -89,6 +91,9 @@ impl Cache {
     }
 
     pub(super) fn prune(&mut self) {
+        if self.pending.as_ref().is_some_and(|p| p.remaining().is_zero()) {
+            self.pending = None;
+        }
         if self.entry.as_ref().is_some_and(|s| s.remaining().is_zero()) {
             self.entry = None;
         }

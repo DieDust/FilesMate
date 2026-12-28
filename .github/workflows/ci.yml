@@ -107,7 +107,7 @@ jobs:
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests:: elevation::tests:: recycle_access_ permission_retry_ shell_observation::tests::
+          cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests:: elevation::tests:: recycle_access_ permission_retry_ shell_observation::tests:: home::eject:: recycle_probe:: recycle_diagnostics:: game_mode_compares_client_edges game_mode_skips_shell_surfaces
           if errorlevel 1 exit /b 1
           cargo test --locked -p fm-platform-windows --lib recycle_access_worker_checks -- --ignored --test-threads=1
           if errorlevel 1 exit /b 1
@@ -119,7 +119,9 @@ jobs:
           if errorlevel 1 exit /b 1
           cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --test bookmark_mixed_order
           if errorlevel 1 exit /b 1
-          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust -- --test-threads=1 cross_move_rejection_is_localized clipboard_transfer:: drag_destination:: recycle_access_ permission_retry_ quick_interaction::tests:: quick_navigation::tests::
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust -- --test-threads=1 cross_move_rejection_is_localized clipboard_transfer:: drag_destination:: recycle_access_ permission_retry_ quick_interaction::tests:: quick_navigation::tests:: workspace_policy::home::drive_eject:: eject_progress_and_retry removable_recycle_tests:: space_scan_continuation_ space_scan_release_ notification_card::slot::
+          if errorlevel 1 exit /b 1
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust eject_releases_the_cached_sqlite_reader_only_on_the_target_volume -- --ignored --test-threads=1
           if errorlevel 1 exit /b 1
           >"$finished" echo passed
           "@ | Set-Content -LiteralPath $batch -Encoding ascii

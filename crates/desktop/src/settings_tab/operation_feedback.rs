@@ -166,11 +166,13 @@ impl Browser {
         let permanent = pending.permanent;
         let failure = pending.recycle_failure;
         let t = self.theme.read(cx).clone();
-        let heading = format(if failure.is_some() {
+        let heading = format(if permanent {
             if count == 1 { "operation.recycle.confirm_one" } else { "operation.recycle.confirm_many" }
-        } else if permanent { "operation.permanent_delete_confirm" }
-            else if network > 0 { "operation.network_delete_confirm" }
-            else { "将这 {} 个项目移入回收站？" }, &[("0", count.to_string())]);
+        } else if network > 0 {
+            "operation.network_delete_confirm"
+        } else {
+            "将这 {} 个项目移入回收站？"
+        }, &[("0", count.to_string())]);
         let header = semantic::element(dialog::heading(heading.clone(), crate::ui_catalog::Glyph::Recycle, &t),
             53480, 1, Role::Label, heading, None, None, frame);
         let row_height = (t.details_font_size * 1.25 + 9.).ceil().max(26.);
@@ -191,6 +193,7 @@ impl Browser {
             tr(match reason {
                 RecycleFailure::TooLarge => "operation.recycle.too_large_warning",
                 RecycleFailure::InsufficientSpace => "operation.recycle.space_warning",
+                RecycleFailure::RemovableBin => "operation.recycle.removable_warning",
                 RecycleFailure::Unavailable => "operation.permanent_delete_no_bin",
             }).to_owned()
         } else if permanent {

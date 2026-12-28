@@ -15,6 +15,8 @@ description: Windows の FilesMate MCP でファイル名・日付・タグに�
 {"path":"C:\\","include_cleanup":true,"top_folders":8,"top_files":8,"limit_per_category":5}
 ```
 
+`status` が `scanning` の間は進捗だけが返ります。同じ接続で `continue_with` を次の `analyze_space` の引数として渡し、元のスキャンの完了を待ちます。スキャン中はこの手順を繰り返し、新しいスキャンを開始しないでください。中止するには `scan_id` を `release_snapshot` に渡します。
+
 2. `volume_capacity`、`top_entries`、`top_types`、`largest_files`、`cleanup` を確認します。`metric` でディスク上のサイズと論理サイズを区別します。読み取れなかった項目とスキップしたリンクを明記します。候補には重複があり、空のファイル、バックアップ、古いログも必要な場合があります。カテゴリの合計を削減可能な容量として提示しないでください。
 3. サブフォルダーを調べる際は、同じ接続で `snapshot.id` を `snapshot_id` として `analyze_space` に渡します。整理候補だけを絞り込むには `view:"cleanup"` を指定します。次の例から必要な方を選び、ポーリングや二重スキャンは避けます。
 

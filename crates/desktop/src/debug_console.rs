@@ -146,6 +146,7 @@ pub(crate) struct WindowSnapshot {
 }
 
 struct Recorder {
+    recycle: VecDeque<serde_json::Value>,
     started: Instant,
     next_seq: u64,
     events: VecDeque<DiagEvent>,
@@ -160,6 +161,7 @@ impl Recorder {
             started: APP_STARTED.get().copied().unwrap_or_else(Instant::now),
             next_seq: 1,
             events: VecDeque::with_capacity(512),
+            recycle: VecDeque::new(),
             snapshots: BTreeMap::new(),
             log_path: None,
             log_bytes: 0,
@@ -192,6 +194,36 @@ pub(crate) fn diagnostics_dir() -> PathBuf {
 
 pub(crate) fn init() {
     let _ = APP_STARTED.set(Instant::now());
+    fm_platform_windows::mutations::recycle_diagnostics::register(is_debug_mode, recycle_trace);
+}
+
+// Only generated records from the typed recycle instrumentation reach this
+// channel. Do not copy generic traces, raw failures or request payloads.
+fn recycle_trace(detail: serde_json::Value) {
+    if !is_debug_mode() { return; }
+    let text = detail.to_string();
+    {
+        let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+        if !is_debug_mode() { return; }
+        if rec.recycle.len() == 128 { rec.recycle.pop_front(); }
+        rec.recycle.push_back(detail);
+    }
+    emit(Category::Shell, "recycle_diagnostic", tr("debug.recycle.event"), text, None);
+}
+
+pub(crate) fn recycle_gate(id: u64, reason: &'static str) {
+    if is_debug_mode() {
+        recycle_trace(serde_json::json!({"operation":id,"status":"blocked","reason":reason,"attempted":false}));
+    }
+}
+
+fn recycle_report() -> serde_json::Value {
+    let rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+    serde_json::json!({
+        "schema":1, "version":crate::diagnostics::VERSION,
+        "elevated":is_elevated_safe(), "debug_enabled_at_export":is_debug_mode(),
+        "records":rec.recycle
+    })
 }
 
 fn is_elevated_safe() -> bool {
@@ -545,6 +577,7 @@ pub(crate) fn snapshot_events() -> Vec<DiagEvent> {
 pub(crate) fn clear_events() {
     let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
     rec.events.clear();
+    rec.recycle.clear();
     REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -674,6 +707,13 @@ pub(crate) fn export_report_to(
         .filter(|e| e.category == Category::Anomaly)
         .collect();
 
+    // Independent of the general path-masking option. Even an unmasked
+    // report can be shared by sending just this file.
+    let recycle = recycle_report();
+    let bytes = serde_json::to_vec_pretty(&recycle).map_err(|e| e.to_string())?;
+    fs::write(dir.join("recycle-diagnostics.json"), bytes)
+        .map_err(|e| localize("debug.recycle.export_failed", &[("err", e.to_string())]))?;
+
     // 1. events.jsonl
     let events_path = dir.join("events.jsonl");
     let mut ef = File::create(&events_path).map_err(|e| localize("写入 events.jsonl 失败：{e}", &[("e", e.to_string())]))?;
@@ -713,6 +753,12 @@ pub(crate) fn export_report_to(
     md.push_str(&localize("- **路径隐私脱敏**：{}\n", &[("0", (if mask_paths { tr("已脱敏") } else { tr("保留原始路径") }).to_string())]));
     md.push_str(&localize("- **已记录事件**：{} 条（异常告警 **{}** 条）\n\n", &[("0", (events.len()).to_string()), ("1", (anomalies.len()+stale.len()).to_string())]));
 
+    md.push_str(tr(if recycle["records"].as_array().is_some_and(|r| !r.is_empty()) {
+        "debug.recycle.share"
+    } else {
+        "debug.recycle.empty"
+    }));
+    md.push_str("\n\n");
     md.push_str(tr("## 1. 异常告警汇总\n\n"));
     for tab in &stale {
         let detail=localize("搜索已停止，列表仍保留上一次的 {rows} 项。请重新搜索。",
@@ -1859,3 +1905,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+#[cfg(test)]
+#[path = "recycle_diagnostics_tests.rs"]
+mod recycle_diagnostics_tests;

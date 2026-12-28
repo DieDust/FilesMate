@@ -37,6 +37,55 @@ fn recycle_access_sharing_conflict_requires_an_intact_original_without_a_receipt
     verify_recycle_refusal(mutations::RecycleRefusal::InUse, "0x80270027");
 }
 
+#[test]
+fn recycle_access_unspecified_usb_error_requires_the_entire_original_tree() {
+    verify_generic_recycle_error(mutations::RecycleRefusal::Unspecified, mutations::RECYCLE_FAILED);
+}
+
+#[test]
+fn recycle_access_removable_bin_error_requires_the_entire_original_tree() {
+    verify_generic_recycle_error(mutations::RecycleRefusal::RemovableBin, mutations::RECYCLE_REMOVABLE);
+}
+
+fn verify_generic_recycle_error(reason: mutations::RecycleRefusal, retained_message: &str) {
+    for case in ["intact", "changed", "missing", "replaced", "observed", "ambiguous"] {
+        let mut f = Fixture::new();
+        let path = f.root.join("Recordings");
+        fs::create_dir(&path).unwrap();
+        let child = path.join("recording.ts");
+        fs::write(&child, "original").unwrap();
+        let mut source = platform::locate(&path).unwrap();
+        let stamp = manifest(&source, &Cancel::default()).unwrap();
+        let slot = f.c.reserve_recovery("recycle", &source, &path, None, None, &stamp).unwrap();
+        match case {
+            "changed" => fs::write(&child, "modified").unwrap(),
+            "missing" => fs::rename(&path, f.root.join("moved")).unwrap(),
+            "replaced" => {
+                fs::rename(&path, f.root.join("old")).unwrap();
+                fs::create_dir(&path).unwrap();
+                fs::write(&child, "original").unwrap();
+            }
+            "ambiguous" => source.id.object = 0,
+            _ => {}
+        }
+        let obs = mutations::ShellObservation {
+            completed: None,
+            observed: (case == "observed").then(|| ("unknown".into(), f.root.join("bin"))),
+            failure: Some("Shell aggregate outcome: 0x80004005; Shell omitted the per-item receipt".into()),
+            recycle_refusal: Some(reason),
+        };
+        let err = f.c.settle_recycle_observation(slot, obs, &source, &stamp, None, Default::default()).unwrap_err();
+        let retained = case == "intact";
+        assert_eq!(err.to_string() == retained_message, retained, "{case}");
+        assert_eq!(f.c.history_snapshot().outcome_unknown, !retained, "{case}");
+        assert_eq!(f.c.recovery[slot].view.verified_recycle_refusal(), retained, "{case}");
+        assert_eq!(f.c.recovery[slot].view.frozen, !retained, "{case}");
+        if retained {
+            assert_eq!(fs::read(&child).unwrap(), b"original");
+        }
+    }
+}
+
 fn verify_recycle_refusal(refusal: mutations::RecycleRefusal, code: &str) {
     for case in ["verified", "changed", "missing", "replaced", "observed"] {
         let mut f = Fixture::new();

@@ -50,6 +50,8 @@ pub struct SearchPreferences {
     /// Legacy launcher residency used to migrate the window-close policy.
     pub keep_launcher_after_close: bool,
     pub clear_launcher_query_on_close: bool,
+    /// Suspend only the launcher's system-wide shortcut for foreground fullscreen apps.
+    pub launcher_game_mode: bool,
     /// Preserve the old key when upgrading a profile with the structural-loss guard.
     #[serde(rename = "native_index_low_io")]
     _legacy_native_index_low_io: bool,
@@ -79,6 +81,7 @@ impl Default for SearchPreferences {
             global_hotkey: crate::global_hotkey::default_value(),
             keep_launcher_after_close: true,
             clear_launcher_query_on_close: false,
+            launcher_game_mode: true,
             _legacy_native_index_low_io: false,
             ranking: default_ranking::value(),
             usage: vec![],
@@ -399,4 +402,18 @@ mod resident_pref_tests {
         assert!(!saved.search.keep_launcher_after_close);
         assert_eq!(saved.runtime,old.runtime);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_game_mode_does_not_replace_saved_shortcuts_or_close_policy() {
+    let mut search: SearchPreferences = serde_json::from_str(
+        r#"{"global_hotkey":"Ctrl+Alt+F9","clear_launcher_query_on_close":true}"#
+    ).unwrap();
+    assert!(search.launcher_game_mode);
+    search.launcher_game_mode = false;
+    let loaded: SearchPreferences = serde_json::from_value(serde_json::to_value(search).unwrap()).unwrap();
+    assert!(!loaded.launcher_game_mode);
+    assert_eq!(loaded.global_hotkey, "Ctrl+Alt+F9");
+    assert!(loaded.clear_launcher_query_on_close);
 }
