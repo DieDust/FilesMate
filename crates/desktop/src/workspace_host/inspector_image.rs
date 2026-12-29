@@ -5,7 +5,7 @@ use preview_window::{image_pan as pan,image_wheel as wheel};
 use std::{cell::RefCell,rc::Rc,sync::Arc};
 mod model;
 #[derive(Clone)]struct Cached{view:service::View,image:Arc<RenderImage>,bytes:usize}
-#[derive(Default)]struct Plan{wanted:Option<service::View>,layout:Option<model::Layout>,error:Option<String>}
+#[derive(Default)]struct Plan{base_covers_view:bool,wanted:Option<service::View>,layout:Option<model::Layout>,error:Option<String>}
 pub(super)struct State{
  pub source:Option<service::Source>,ticket:Option<Ticket>,epoch:u64,next:u64,zoom:Option<f32>,pan:Rc<RefCell<pan::State>>,
  plan:Rc<RefCell<Plan>>,ready:Option<Cached>,pending:Option<(u64,service::View,Cancel)>,task:Option<Task<()>>,failed:Option<service::View>,pub base_bytes:usize,
@@ -14,7 +14,7 @@ impl Default for State{fn default()->Self{Self{source:None,ticket:None,epoch:nex
 impl State{
  fn cancel(&mut self){if let Some((_,_,c))=self.pending.take(){c.cancel();}self.task=None;}
  pub(super)fn clear(&mut self,cx:&mut App){self.cancel();if let Some(old)=self.ready.take(){cx.drop_image(old.image,None);}self.source=None;self.ticket=None;self.epoch=next();self.zoom=None;self.pan=Default::default();self.plan=Default::default();self.failed=None;self.base_bytes=0;}
- fn current(&self)->bool{self.ready.as_ref().is_some_and(|r|self.plan.borrow().wanted.as_ref()==Some(&r.view))}
+ fn current(&self)->bool{let p=self.plan.borrow();p.base_covers_view||self.ready.as_ref().is_some_and(|r|p.wanted.as_ref()==Some(&r.view))}
 }
 impl Drop for State{fn drop(&mut self){self.cancel();}}
 pub(super)fn bind(tab:&mut Tab,source:Option<service::Source>,ticket:Ticket,base_bytes:usize,cx:&mut App){
@@ -31,8 +31,21 @@ fn live(s:&Browser,session:u64,ticket:Ticket,source:&service::Source)->bool{
 }
 fn request(s:&mut Browser,session:u64,epoch:u64,ticket:Ticket,view:service::View,cx:&mut Context<Browser>){
  if !live(s,session,ticket,&view.source){return;}
+ let covered = s.tabs[s.active].image.as_ref().is_some_and(|base| {
+  let raster = base.size(0);
+  view.covered_by_fit(raster.width.0 as u32, raster.height.0 as u32)
+ });
  let state=&mut s.tabs[s.active].inspector_pdf.image;
  if state.epoch!=epoch||state.source.as_ref()!=Some(&view.source)||state.plan.borrow().wanted.as_ref()!=Some(&view){return;}
+ state.plan.borrow_mut().base_covers_view = covered;
+ if covered {
+  state.cancel();
+  state.failed = None;
+  if let Some(old) = state.ready.take() { cx.drop_image(old.image,None); }
+  record(serde_json::json!({"event":"inspector_image_reused","session":session,"ticket":ticket,"epoch":epoch,"view":view,"base_pixel_bytes":state.base_bytes}));
+  cx.notify();
+  return;
+ }
  if state.pending.as_ref().is_some_and(|(_,old,_)|old==&view)||state.ready.as_ref().is_some_and(|r|r.view==view)||state.failed.as_ref()==Some(&view){return;}
  state.cancel();state.next=state.next.wrapping_add(1);let id=state.next;let cancel=Cancel::default();state.pending=Some((id,view.clone(),cancel.clone()));state.failed=None;state.plan.borrow_mut().error=None;let executor=cx.background_executor().clone();
  record(serde_json::json!({"event":"inspector_image_queued","session":session,"ticket":ticket,"epoch":epoch,"request":id,"view":view,"old_cache_bytes":state.ready.as_ref().map_or(0,|r|r.bytes)}));
@@ -104,7 +117,7 @@ pub(super)fn body(s:&mut Browser,frame:&semantic::Frame,cx:&mut Context<Browser>
   if layout_changed{record(serde_json::json!({"event":"inspector_image_layout","session":session,"ticket":ticket,"epoch":epoch,"file":source_layout.file,"source_size":[source_layout.width,source_layout.height],"viewport":viewport,"dpi":dpi,"zoom_actual":zoom,"origin":layout.origin,"mode":"viewport-zoom"}));}
   match service::visible(&source_layout,viewport,layout.origin,zoom,dpi){
    Ok(view)=>{let changed=p.wanted.as_ref()!=Some(&view);if changed{p.wanted=Some(view.clone());}p.error=None;drop(p);if changed{let owner=owner.clone();cx.defer(move|cx|{let _=owner.update(cx,|s,cx|request(s,session,epoch,ticket,view,cx));});}}
-   Err(error)=>{let message=error.to_string();let changed=p.error.as_ref()!=Some(&message);p.wanted=None;p.error=Some(message);drop(p);if changed{let owner=owner.clone();cx.defer(move|cx|{let _=owner.update(cx,|_,cx|cx.notify());});}}
+   Err(error)=>{let message=error.to_string();let changed=p.error.as_ref()!=Some(&message);p.wanted=None;p.base_covers_view=false;p.error=Some(message);drop(p);if changed{let owner=owner.clone();cx.defer(move|cx|{let _=owner.update(cx,|_,cx|cx.notify());});}}
   }
   Some((b,g,zoom,dpi))
  },move|_,geometry,w,_|{
@@ -174,14 +187,19 @@ pub(super)fn body(s:&mut Browser,frame:&semantic::Frame,cx:&mut Context<Browser>
   .text_color(rgb(t.text)).hover(|s| s.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover)))
   .on_click(zoom_step(1.25, source.clone()))
   .child("+");
+ // The translated fit label and larger dimensions can exceed the inspector width.
+ // Wrap at field boundaries, keeping the zoom controls and each value with its unit.
+ let zoom_controls = div().flex().flex_none().items_center().gap(px(3.))
+  .whitespace_nowrap().child(zoom_out).child(zoom_reset).child(zoom_in);
+ let field = |label: String| div().flex_none().whitespace_nowrap().child(label);
  let pill = preview_window::floating_capsule::horizontal_shell(&t)
-  .h(px(32.)).rounded(px(16.)).px(px(8.)).gap(px(4.)).max_w_full()
+  .h_auto().min_h(px(32.)).rounded(px(16.)).px(px(8.))
+  .flex_wrap().justify_center().gap_x(px(10.)).gap_y(px(2.))
   .font(ui_style::mono_font(&t)).text_size(px((t.details_font_size - 0.5).max(11.5))).text_color(rgb(muted))
-  .child(zoom_out)
-  .child(zoom_reset)
-  .child(zoom_in)
-  .child(div().w(px(1.)).h(px(14.)).bg(rgba((t.border << 8) | 0x66)))
-  .child(div().min_w_0().px(px(4.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("{} × {} · {bytes}{}", source.width, source.height, if error.is_some(){format!(" · {}",fm_settings::localization::tr("细节受限"))}else{String::new()})));
+  .child(zoom_controls)
+  .child(field(format!("{}×{}", source.width, source.height)))
+  .child(field(bytes))
+  .when(error.is_some(), |pill| pill.child(field(fm_settings::localization::tr("细节受限").to_owned())));
  let body = div().relative().w_full().flex_1().min_w_0().min_h_0().flex().flex_col()
   .bg(rgb(t.canvas))
   .child(semantic::element(content,54024,1,fm_platform_windows::accessibility::Role::Image,picture_label,None,None,frame))

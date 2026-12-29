@@ -27,9 +27,8 @@ impl Coordinator {
         next.external_checkpoint()?;
         Ok(next)
     }
-    fn write_checkpoint(&self, file: &mut File, archive: bool) -> io::Result<()> {
-        let state = self.durable_state()?;
-        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&state).map_err(io::Error::other)?));
+    fn write_checkpoint(state: &history::DurableState, file: &mut File, archive: bool) -> io::Result<()> {
+        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(state).map_err(io::Error::other)?));
         let data = serde_json::to_vec(&serde_json::json!({"event":"history_commit","sha256":digest,"state":state})).map_err(io::Error::other)?;
         if data.len() > 8 * 1024 * 1024 { return Err(error("Checkpoint exceeds record budget")); }
         file.write_all(&data)?; file.write_all(b"\n")?;
@@ -37,18 +36,80 @@ impl Coordinator {
         file.sync_all()
     }
     pub(super) fn rotate_journal(&mut self) -> io::Result<()> {
-        if !self.user_captured || self.uncertain { return Err(error("Cannot rotate unresolved or isolated journal")); }
+        self.rotate_to(self.durable_state()?)
+    }
+
+    // Do not change in-memory history until the successor is durable and the
+    // previous segment is sealed. Its independent recovery store stays beside it.
+    fn rotate_to(&mut self, state: history::DurableState) -> io::Result<()> {
+        if !self.user_captured || self.uncertain || self.provenance.is_some() || self.active_operation.is_some() {
+            return Err(error("Cannot rotate unresolved or isolated journal"));
+        }
         let (path, mut file) = self.archive_file("active")?;
-        self.write_checkpoint(&mut file, false)?;
-        // Seal the previous segment for inspection only. No truncate, rename or delete.
+        Self::write_checkpoint(&state, &mut file, false)?;
         self.log(serde_json::json!({"event":"history_archive","successor":path}))?;
-        self.journal = file; self.journal_path = path;
+        self.journal = file;
+        self.journal_path = path;
+        self.recent = state.recent;
+        self.recovery = state.shell_recovery;
         Ok(())
     }
-    pub(super) fn prepare_active_history(&mut self, limit: usize) -> io::Result<()> {
+
+    pub(super) fn prepare_recycle_segment(
+        &mut self, log_pressure: bool, mut bytes: usize, mut slots: usize,
+    ) -> io::Result<()> {
+        let mut next = self.durable_state()?;
+        // Prefer archiving old display-only feedback to retiring an Undo.
+        // An already undone operation has an independent Redo transaction.
+        // Never archive an unresolved report or one still available for Undo.
+        if bytes > 0 {
+            let mut retained = std::collections::VecDeque::new();
+            for entry in next.recent {
+                let undone = self.redo.iter().any(|tx| tx.id == entry.report.operation
+                    && tx.completed.is_empty() && !tx.blocked);
+                if bytes > 0 && entry.report.items.iter().all(|item| {
+                    (undone || !item.undoable) && !matches!(item.state, ItemState::OutcomeUnknown(_))
+                }) {
+                    let len = serde_json::to_vec(&entry).map_err(io::Error::other)?.len();
+                    bytes = bytes.saturating_sub(len);
+                } else {
+                    retained.push_back(entry);
+                }
+            }
+            next.recent = retained;
+        }
+        // Old observations are diagnostic copies. Undo, Redo and preserved
+        // transactions own their own proofs. Keep all three stacks intact.
+        // Never prune the current segment in place: restart reconciliation
+        // needs every key that has been written to its independent store.
+        if bytes > 0 || slots > 0 {
+            let mut retained = Vec::with_capacity(next.shell_recovery.len());
+            for entry in next.shell_recovery {
+                if (bytes > 0 || slots > 0) && entry.view.can_archive() {
+                    let len = serde_json::to_vec(&entry).map_err(io::Error::other)?.len();
+                    bytes = bytes.saturating_sub(len);
+                    slots = slots.saturating_sub(1);
+                } else {
+                    retained.push(entry);
+                }
+            }
+            next.shell_recovery = retained;
+        }
+        if next.shell_recovery.len() != self.recovery.len() || next.recent.len() != self.recent.len()
+            || log_pressure
+        {
+            self.rotate_to(next)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_active_history(&mut self, limit: usize, request: Option<&FileRequest>) -> io::Result<()> {
         if !self.user_captured { return Ok(()); }
         if self.uncertain || self.undo.iter().chain(&self.redo).chain(&self.preserved).any(|t| !t.completed.is_empty()) {
             return Err(error("Resolve interrupted history before retiring receipts"));
+        }
+        if let Some(request) = request {
+            self.prepare_recycle_journal(request)?;
         }
         let checkpoint = self.checkpoint_size()?;
         if self.journal.metadata()?.len().saturating_add((checkpoint * 3 + MAX_FRAME_BYTES * 2 + 8192) as u64) > 16 * 1024 * 1024 {
@@ -57,7 +118,7 @@ impl Coordinator {
         let count = self.undo.len() + self.redo.len() + self.preserved.len();
         if count >= limit || checkpoint > 2 * 1024 * 1024 {
             let (path, mut archive) = self.archive_file("retired")?;
-            self.write_checkpoint(&mut archive, true)?;
+            Self::write_checkpoint(&self.durable_state()?, &mut archive, true)?;
             self.log(serde_json::json!({"event":"history_retirement","archive":path,"retained_objects_deleted":false}))?;
             while self.undo.len() + self.redo.len() + self.preserved.len() >= limit || self.checkpoint_size()? > 2 * 1024 * 1024 {
                 let retired = if !self.preserved.is_empty() { self.preserved.remove(0) }

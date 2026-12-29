@@ -104,6 +104,7 @@ impl Browser {
                 self.native_drag_capture_failed(binding, error, cx)
             }
             CapturedAction::Execute(r) if matches!(r.command, FileCommand::Recycle) => {
+                let error = crate::operation_feedback_model::recycle_capture_error(error);
                 self.operations.update(cx, |hub, cx| {
                     hub.delete_feedback.error(r.captured.id, error.clone());
                     hub.message = error;

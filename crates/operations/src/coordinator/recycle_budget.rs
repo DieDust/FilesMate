@@ -9,6 +9,14 @@ const ENVELOPES: usize = 8192;
 const JOURNAL_LIMIT: u64 = 16 * 1024 * 1024;
 const RECORD_LIMIT: usize = 8 * 1024 * 1024;
 const CHECKPOINT_ENVELOPE: usize = 128;
+const INVERSE_ENVELOPE: usize = MAX_FRAME_BYTES * 2 + 4096;
+const FRESH_CHECKPOINT_LIMIT: usize =
+    (JOURNAL_LIMIT as usize - CHECKPOINT_ENVELOPE - INVERSE_ENVELOPE) / 4;
+
+fn encoded_len<T: Serialize + ?Sized>(value: &T) -> io::Result<usize> {
+    serde_json::to_vec(value).map(|bytes| bytes.len()).map_err(io::Error::other)
+}
+
 const LIFECYCLE_REFUSED: &str =
     "complete Recycle/Undo lifecycle exceeds durable history reservation; no recycling";
 
@@ -31,13 +39,14 @@ impl Reservation {
         Ok(())
     }
 
-    fn check_rotatable(&self, used: u64) -> io::Result<()> {
+    fn check_rotatable(&self, used: u64, undo_checkpoint: usize) -> io::Result<()> {
         let checkpoint_record = self.checkpoint.saturating_add(CHECKPOINT_ENVELOPE);
         // Product histories can start Undo in a fresh segment. That segment still
         // has to contain the durable forward checkpoint as well as the inverse.
         if checkpoint_record > RECORD_LIMIT
             || used.saturating_add(self.forward as u64) > JOURNAL_LIMIT
-            || (checkpoint_record as u64).saturating_add(self.inverse as u64) > JOURNAL_LIMIT
+            || (undo_checkpoint.saturating_add(CHECKPOINT_ENVELOPE) as u64)
+                .saturating_add(self.inverse as u64) > JOURNAL_LIMIT
         {
             return Err(error(LIFECYCLE_REFUSED));
         }
@@ -71,7 +80,7 @@ impl Coordinator {
         // the future checkpoint, not at the empty/pre-operation checkpoint.
         // It also bounds an unchanged transaction's inverse: one reciprocal tree
         // and one additional recovery tree, step/view events and final checkpoint.
-        let inverse=post.saturating_mul(3).saturating_add(MAX_FRAME_BYTES*2+4096);
+        let inverse=post.saturating_mul(3).saturating_add(INVERSE_ENVELOPE);
         Ok(Reservation{checkpoint:post,forward,inverse})
     }
     pub(super) fn prepare_recycle_journal(&mut self, request: &FileRequest) -> io::Result<()> {
@@ -94,26 +103,119 @@ impl Coordinator {
             blocked: false,
             batch: false,
         };
+        // This is only a rollover hint. The per-item checks below still use
+        // actual manifests, pending actions, journal bytes and recovery slots.
+        // Previously this projected an empty transaction, so a nearly full
+        // segment could accept a prefix and then strand the rest of a batch.
         let reservation = self.recycle_reservation(request, &tx, 0)?;
         let capture = serde_json::to_vec(request).map_err(io::Error::other)?.len();
-        let admission = capture.saturating_mul(2).saturating_add(ENVELOPES) as u64;
-        let used = self.journal.metadata()?.len().saturating_add(admission);
-        let rotated = self.checkpoint_size()?.saturating_add(CHECKPOINT_ENVELOPE) as u64;
-        if reservation.check_rotatable(used).is_err()
-            && reservation.check_rotatable(rotated.saturating_add(admission)).is_ok()
-        {
-            // Rotate before history_begin owns a new operation or the first
-            // item is touched. Old segments and recovery records remain intact.
-            self.rotate_journal()?;
+        let count = request.captured.sources.len();
+        let admission = capture.saturating_mul(2).saturating_add(ENVELOPES);
+        // Allow one observation and its inverse per selection, including the
+        // repeated source/parent paths. Account for both log and checkpoint
+        // copies. Never reject a request on the basis of this estimate.
+        let growth = count.saturating_mul(ENVELOPES).saturating_add(capture.saturating_mul(4));
+        let used = self.journal.metadata()?.len();
+        let forward = admission.saturating_add(reservation.forward)
+            .saturating_add(growth.saturating_mul(2));
+        let log_pressure = used.saturating_add(forward as u64) > JOURNAL_LIMIT
+            && used > self.checkpoint_size()?.saturating_add(CHECKPOINT_ENVELOPE) as u64;
+
+        let bytes = reservation.checkpoint.saturating_add(growth)
+            .saturating_sub(FRESH_CHECKPOINT_LIMIT);
+        let slots = self.recovery.len().saturating_add(count.saturating_mul(2))
+            .saturating_sub(recovery_state::RECOVERY_LIMIT);
+        if log_pressure || bytes != 0 || slots != 0 {
+            self.prepare_recycle_segment(log_pressure, bytes, slots)?;
+        }
+        Ok(())
+    }
+
+    /// The forward log retains every observation. A later Undo may open a
+    /// fresh segment with just the live proofs and the reports. Count the
+    /// actual completed prefix once, not the full selection for every item.
+    fn batch_reservation(
+        &self, request: &FileRequest, tx: &Transaction, tree: usize, report: &FileReport,
+    ) -> io::Result<(Reservation, usize)> {
+        let mut state = self.durable_state()?;
+        let current = encoded_len(&state)?;
+        let pending = encoded_len(tx)?;
+        let recorded = encoded_len(report)?;
+        let remaining = match request.command {
+            // Redo already owns the entire unprocessed suffix in tx.inverse.
+            // Only the current file can add a receipt before the next check.
+            FileCommand::Redo => match tx.inverse.last() {
+                Some(Inverse::RecycleIdentity { file, .. }) => std::slice::from_ref(file),
+                _ => return Err(error("invalid recycle history action")),
+            },
+            _ => request.captured.sources.get(report.items.len()..)
+                .ok_or_else(|| error("invalid recycle report prefix"))?,
+        };
+        // A final report may still need a retained/skipped receipt for each
+        // remaining source. Successful new actions are budgeted before use.
+        let tail = encoded_len(remaining)?.saturating_add(encoded_len(&request.captured.target)?)
+            .saturating_mul(8).saturating_add(remaining.len().saturating_mul(256));
+        let report_bound = recorded.saturating_add(tail).saturating_add(ENVELOPES);
+        let growth = pending.saturating_add(report_bound).saturating_add(tree.saturating_mul(2));
+        let checkpoint = current.saturating_add(growth).saturating_add(PATH_JSON * 10 + ENVELOPES);
+        let forward = checkpoint.saturating_add(report_bound).saturating_add(tree.saturating_mul(2))
+            .saturating_add(PATH_JSON * 12 + ENVELOPES);
+
+        // Only settled diagnostic copies can stay in the sealed journal. All
+        // inverse actions, active reports and unresolved evidence carry over.
+        // Six variable paths cover the current Saved/compact root, the report
+        // destination and changed location, plus a spare. The source, parent
+        // and target are already charged in tail. Keep both tree allowances.
+        let undo_checkpoint = if checkpoint > FRESH_CHECKPOINT_LIMIT {
+            state.shell_recovery.retain(|entry| !entry.view.can_archive());
+            encoded_len(&state)?.saturating_add(growth).saturating_add(PATH_JSON * 6 + ENVELOPES)
+        } else {
+            checkpoint
+        };
+        let inverse = undo_checkpoint.saturating_mul(3).saturating_add(INVERSE_ENVELOPE);
+        Ok((Reservation { checkpoint, forward, inverse }, undo_checkpoint))
+    }
+
+    pub(super) fn prepare_history_segment(&mut self, request: &FileRequest) -> io::Result<()> {
+        if !self.user_captured || self.provenance.is_some() { return Ok(()); }
+        // A Redo of a direct recycle must reserve another Undo. Its source
+        // list lives in the transaction, not the (empty) history request.
+        let redo = self.redo.last().filter(|tx| matches!(request.command, FileCommand::Redo)
+            && matches!(tx.command, FileCommand::Recycle) && tx.inverse.len() > 1
+            && tx.inverse.iter().all(|a| matches!(a, Inverse::RecycleIdentity { .. })));
+        let growth = redo.map_or(0, |tx| tx.inverse.len().saturating_mul(ENVELOPES)
+            .saturating_add(PATH_JSON * 10));
+        let slots = self.recovery.len().saturating_add(redo.map_or(0, |tx| tx.inverse.len() * 2))
+            .saturating_sub(recovery_state::RECOVERY_LIMIT);
+        let bytes = self.checkpoint_size()?.saturating_add(growth).saturating_sub(FRESH_CHECKPOINT_LIMIT);
+        if bytes > 0 || slots > 0 {
+            self.prepare_recycle_segment(false, bytes, slots)?;
         }
         Ok(())
     }
 
     pub(super) fn recycle_lifecycle_budget(&self, request:&FileRequest, tx:&Transaction, tree:usize) -> io::Result<()> {
-        let reservation=self.recycle_reservation(request,tx,tree)?;
+        self.recycle_item_budget(request, tx, tree, None)
+    }
+
+    pub(super) fn recycle_item_budget(
+        &self, request: &FileRequest, tx: &Transaction, tree: usize, report: Option<&FileReport>,
+    ) -> io::Result<()> {
+        let (reservation, undo_checkpoint) = if self.user_captured
+            && (matches!(request.command, FileCommand::Recycle) && request.captured.sources.len() > 1
+                || matches!(request.command, FileCommand::Redo) && matches!(tx.command, FileCommand::Recycle)
+                    && tx.inverse.len() + tx.completed.len() > 1)
+            && let Some(report) = report
+        {
+            self.batch_reservation(request, tx, tree, report)?
+        } else {
+            let reservation = self.recycle_reservation(request, tx, tree)?;
+            let checkpoint = reservation.checkpoint;
+            (reservation, checkpoint)
+        };
         let used = self.journal.metadata()?.len();
         if self.user_captured {
-            reservation.check_rotatable(used)?;
+            reservation.check_rotatable(used, undo_checkpoint)?;
         } else {
             reservation.check(used)?;
         }
@@ -125,7 +227,7 @@ impl Coordinator {
                 e.metadata_len().map(|m|n.saturating_add(m)))?,|n,inverse| {
                 inverse.metadata_len().map(|m|n.saturating_add(m))
             })?;
-        if self.recovery.len().saturating_add(actions).saturating_add(2)>4096 || metadata>UNDO_METADATA_LIMIT {
+        if self.recovery.len().saturating_add(actions).saturating_add(2)>recovery_state::RECOVERY_LIMIT || metadata>UNDO_METADATA_LIMIT {
             return Err(error("complete Recycle/Undo recovery reservation exhausted; no recycling"));
         }
         recovery_store::reserve_lifecycle(&self.journal_path,reservation.checkpoint,actions.saturating_add(2).saturating_mul(3))

@@ -73,6 +73,14 @@ impl Representatives {
 
 /// FilesMate bundled file art, shared by discovery and painting. Input is a lower-case suffix.
 pub fn bundled_file_kind(ext: &str) -> &'static str {
+    use fm_platform_windows::thumbnail_preview::{CadKind, cad_kind};
+    if let Some(kind) = cad_kind(ext) {
+        return match kind {
+            CadKind::Part => "cad-part",
+            CadKind::Assembly => "cad-assembly",
+            CadKind::Drawing => "cad-drawing",
+        };
+    }
     match ext {
             "pdf" => "pdf",
             "doc" | "docx" | "odt" | "rtf" => "word",

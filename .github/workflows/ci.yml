@@ -29,6 +29,7 @@ jobs:
           $peer = [System.IO.DriveInfo]::GetDrives() | Where-Object {
             $_.DriveType -eq 'Fixed' -and $_.IsReady -and $_.DriveFormat -eq 'NTFS' -and $_.Name -ne $local.Name
           } | Select-Object -First 1
+          $env:FM_PRIVATE_READ_TEST_ROOT = $testTemp
           $env:FM_CROSS_TEST_BASE = $null
           if ($peer) {
             $env:FM_CROSS_TEST_BASE = Join-Path $peer.RootDirectory.FullName ('fm-cross-ci-' + [Guid]::NewGuid().ToString('N'))
@@ -55,9 +56,9 @@ jobs:
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-operations --lib -- --test-threads=1 cross_move_tests:: history_cross_volume_refusal recycle_access_ permission_retry_ aborted_recycle_does_not_pause
+          cargo test --locked -p fm-operations --lib -- --test-threads=1 cross_move_tests:: recycle_batch_tests:: batch_recycle_rotates_a_busy_journal history_cross_volume_refusal recycle_access_ permission_retry_ aborted_recycle_does_not_pause
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-operations --lib -- --ignored --test-threads=1 --skip two_real_volumes recycle_access_denied_ permission_retry_
+          cargo test --locked -p fm-operations --lib -- --ignored --test-threads=1 --skip two_real_volumes recycle_access_denied_ permission_retry_ large_recycle_200
           if errorlevel 1 exit /b 1
           if defined FM_CROSS_TEST_BASE (
             cargo test --locked -p fm-operations --lib two_real_volumes_ -- --ignored --test-threads=1
@@ -107,17 +108,17 @@ jobs:
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests:: elevation::tests:: recycle_access_ permission_retry_ shell_observation::tests:: home::eject:: recycle_probe:: recycle_diagnostics:: game_mode_compares_client_edges game_mode_skips_shell_surfaces
+          cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests:: elevation::tests:: recycle_access_ permission_retry_ shell_observation::tests:: home::eject:: recycle_probe:: recycle_diagnostics:: game_mode_compares_client_edges game_mode_skips_shell_surfaces shell_reveal::tests::
           if errorlevel 1 exit /b 1
           cargo test --locked -p fm-platform-windows --lib recycle_access_worker_checks -- --ignored --test-threads=1
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-application --lib -- --test-threads=1 inbound_move::tests:: file_drop:: operation_progress:: copy_pause_runtime::tests::
+          cargo test --locked -p fm-application --lib -- --test-threads=1 inbound_move::tests:: file_drop:: input_path::tests:: operation_progress:: copy_pause_runtime::tests::
           if errorlevel 1 exit /b 1
           cargo test --locked -p fm-settings --lib localization::
           if errorlevel 1 exit /b 1
           cargo test --locked --release --target x86_64-pc-windows-msvc -p fm-index --features experimental-native-filename-index --lib native_filename_index::
           if errorlevel 1 exit /b 1
-          cargo test --locked --release --target x86_64-pc-windows-msvc -p fm-directory -p fm-application --features fm-application/experimental-native-filename-index,fm-application/experimental-compact-hot-display --lib -- --test-threads=1 name_order:: pinyin:: alphabet_jump:: view_projection::tests:: date_first_page:: provisional_page_interleaves_ search_rows::tests::
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p fm-directory -p fm-application --features fm-application/experimental-native-filename-index,fm-application/experimental-compact-hot-display --lib -- --test-threads=1 name_order:: pinyin:: alphabet_jump:: view_projection::tests:: date_first_page:: provisional_page_interleaves_ search_rows::tests:: stable_click_actor_tests::file_focus_
           if errorlevel 1 exit /b 1
           cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --test bookmark_mixed_order
           if errorlevel 1 exit /b 1

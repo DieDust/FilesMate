@@ -129,8 +129,14 @@ pub(super) fn close_connection() {
     }
 }
 
+// A previous version persisted generic white documents as CAD associations.
+// Re-check those few associations once per session, keeping the in-memory broker.
+fn persistent(key: &IconKey) -> bool {
+    !key.is_resource() && fm_platform_windows::thumbnail_preview::cad_kind(&key.extension).is_none()
+}
+
 pub(super) fn load(profile: &Path, key: &IconKey) -> Option<(Pixels, Duration)> {
-    if key.is_resource() { return None; }
+    if !persistent(key) { return None; }
     let time = now();
     let length = i64::from(key.pixels).pow(2) * 4;
     let (saved, bgra) = with_conn(profile, false, |conn| conn.db.query_row(
@@ -166,7 +172,7 @@ pub(super) fn recent(profile: &Path) -> Vec<(IconKey, Pixels, Duration)> {
             let saved: i64 = row.get(3)?;
             let name = format!("file.{extension}");
             let key = IconKey::for_name(&name, directory, f32::from(edge), 1.);
-            if key.extension != extension || key.pixels != edge {
+            if key.extension != extension || key.pixels != edge || !persistent(&key) {
                 continue;
             }
             let cost = usize::from(edge).pow(2) * 4;
@@ -184,7 +190,7 @@ pub(super) fn recent(profile: &Path) -> Vec<(IconKey, Pixels, Duration)> {
 }
 
 pub(super) fn save(profile: &Path, key: &IconKey, pixels: &Pixels) {
-    if key.is_resource() || pixels.edge != key.pixels { return; }
+    if !persistent(key) || pixels.edge != key.pixels { return; }
     let _ = with_conn(profile, true, |conn| {
         let tx = conn.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let time = now();

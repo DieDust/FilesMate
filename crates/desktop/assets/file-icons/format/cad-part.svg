@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs><linearGradient id="paper" x1="30" y1="6" x2="80" y2="122" gradientUnits="userSpaceOnUse"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#DCE5F1"/></linearGradient></defs>
+  <path d="M23 6h50l32 32v67c0 10-8 17-18 17H23c-9 0-16-7-16-17V23C7 14 14 6 23 6Z" fill="url(#paper)" stroke="#9D3328" stroke-opacity=".42" stroke-width="3"/>
+  <path d="M73 6v23a9 9 0 0 0 9 9h23Z" fill="#F96D51" fill-opacity=".66"/>
+  <path d="M22 46 55 28l34 18-34 18Z" fill="#F98065"/>
+<path d="M22 46 55 64v35L22 80Z" fill="#DF492F"/>
+<path d="M55 64 89 46v34L55 99Z" fill="#A32D24"/>
+<ellipse cx="55" cy="46" rx="13" ry="7" fill="#8F2E25"/>
+<path d="M22 46 55 64l34-18M55 64v34" stroke="#FFC7AB" stroke-width="3" stroke-linejoin="round"/>
+  <rect x="19" y="80" width="100" height="40" rx="11" fill="#D54632" stroke="#FFFFFF" stroke-width="3"/>
+  <path d="M39 109V90h7a5 5 0 0 1 0 10h-7 M61 109V90h7a5 5 0 0 1 0 10h-7 M67 100l7 9 M82 90h15m-7.5 0v19" fill="none" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

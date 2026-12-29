@@ -49,6 +49,23 @@ fn resolve_typed(
     }
     resolve_expanded(scope, &expand_with(path, base, lookup)?)
 }
+/// Resolve only immediate children of the already authorized directory.
+/// Do not expand environment variables, navigate into subfolders, or let
+/// a stale callback rebind a tab whose original directory was replaced.
+pub fn shell_selection(parent: &LocatedFile, paths: &[PathBuf]) -> Option<Vec<LocatedFile>> {
+    shell_selection_with(crate::INDEX_READ_SCOPE.get()?, parent, paths)
+}
+fn shell_selection_with(scope: &ReadScope, parent: &LocatedFile, paths: &[PathBuf]) -> Option<Vec<LocatedFile>> {
+    if paths.is_empty() || paths.len() > fm_contracts::DIRECTORY_MARQUEE_LIMIT
+        || paths.iter().any(|path| path.parent() != Some(parent.path.as_path()) || path.file_name().is_none())
+    {
+        return None;
+    }
+    let current = scope.inspect(&parent.path).ok()?;
+    if !current.is_dir || current.file != *parent { return None; }
+    paths.iter().map(|path| scope.inspect(path).ok().map(|entry| entry.file)).collect()
+}
+
 /// For already-expanded IPC/startup paths. Values containing % are literal.
 pub fn resolve_normalized(path: &Path) -> Result<Target, String> {
     resolve_literal(path).map_err(|error| fm_settings::localization::render(&error))
@@ -127,6 +144,14 @@ fn selected_parent(scope:&ReadScope, file:LocatedFile)->Result<Target,UiText>{
    std::fs::write(&literal, b"owned literal percent fixture").unwrap();
    let target = resolve_typed(&scope, &literal, &root, |_| panic!("existing absolute path was expanded")).unwrap();
    assert_eq!(target.selected.unwrap().path, literal);
+   let dir = target.directory;
+   let picked = shell_selection_with(&scope, &dir, &[literal.clone(), file.clone()]).unwrap();
+   assert_eq!(picked[0].path, literal);
+   assert_eq!(picked[1].path, file);
+   assert!(shell_selection_with(&scope, &dir, &[file.clone(), logs.join("gone.txt")]).is_none());
+   assert!(shell_selection_with(&scope, &dir, &[root.join("outside.txt")]).is_none());
+   let other = LocatedFile { path: logs.clone(), id: picked[0].id };
+   assert!(shell_selection_with(&scope, &other, &[file.clone()]).is_none());
    let target = resolve_typed(&scope, &logs.join("%LOGNAME%"), &root, |name| {
        (name == "LOGNAME").then(|| OsString::from("main.log"))
    }).unwrap();

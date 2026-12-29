@@ -550,12 +550,12 @@ fn package_text(
     Ok(out)
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn package(parts: &[(&str, &str)]) -> Vec<u8> {
         package_method(parts, false)
     }
-    fn package_method(parts: &[(&str, &str)], compressed: bool) -> Vec<u8> {
+    pub(crate) fn package_method(parts: &[(&str, &str)], compressed: bool) -> Vec<u8> {
         let mut b = vec![];
         let mut cd = vec![];
         for (name, xml) in parts {

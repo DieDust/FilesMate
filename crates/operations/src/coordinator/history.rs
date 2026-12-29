@@ -115,12 +115,12 @@ pub(super) struct DurableState {
     undo: Vec<Transaction>,
     redo: Vec<Transaction>,
     preserved: Vec<Transaction>,
-    recent: VecDeque<HistoryEntry>,
+    pub(super) recent: VecDeque<HistoryEntry>,
     seen: BTreeSet<u64>,
     retained: u64,
     uncertain: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    shell_recovery: Vec<recovery_state::Entry>,
+    pub(super) shell_recovery: Vec<recovery_state::Entry>,
 }
 pub(super) mod recycled_receipt {
     use super::*;
@@ -733,11 +733,12 @@ impl Coordinator {
         // Authorize all endpoints before traversing any selected tree. No history,
         // backup or conflict action may precede the whole-batch safety check.
         let moves = self.plan_moves(request, cancel)?;
-        if direction.is_none() { self.prepare_active_history(self.active_history_limit)?; }
-        self.reserve_history_space()?;
         if direction.is_none() {
-            self.prepare_recycle_journal(request)?;
+            self.prepare_active_history(self.active_history_limit, Some(request))?;
+        } else {
+            self.prepare_history_segment(request)?;
         }
+        self.reserve_history_space()?;
         self.log(serde_json::json!({"event":"history_begin","schema":HISTORY_SCHEMA,"request":request,"direction":direction}))?;
         self.seen.insert(request.captured.id);
         self.active_operation = Some(request.captured.id);
@@ -994,7 +995,7 @@ impl Coordinator {
         }
         Ok(())
     }
-    fn inverse(&mut self, request: &FileRequest, tx: &Transaction, action: &Inverse, cancel: &Cancel) -> io::Result<(LocatedFile, Inverse, Option<String>)> {
+    fn inverse(&mut self, request: &FileRequest, tx: &Transaction, action: &Inverse, cancel: &Cancel, report: &FileReport) -> io::Result<(LocatedFile, Inverse, Option<String>)> {
         match action {
             Inverse::Remove { file, stamp } => {
                 self.sample(file)?;
@@ -1114,13 +1115,13 @@ impl Coordinator {
             Inverse::RecycleIdentity { file, parent } => {
                 self.recycle_sample(file)?;
                 let _ = self.target(parent)?;
-                if let Some(retired) = self.recycle_direct(request, tx, file, cancel)? {
+                if let Some(retired) = self.recycle_direct(request, tx, file, cancel, report)? {
                     let destination = retired.record.item.clone();
                     return Ok((destination, Inverse::RestoreDirect { record: retired.record, parent: retired.parent }, None));
                 }
                 let reader = tree_manifest::Reader::for_tree(file, &file.path);
                 let stamp = reader.recycle(file, cancel, None)?;
-                self.recycle_lifecycle_budget(request, tx, metadata_bytes(&stamp)?)?;
+                self.recycle_item_budget(request, tx, metadata_bytes(&stamp)?, Some(report))?;
                 let retired = self.saved_with_proof(file, stamp, None, reader, cancel)?;
                 Ok((retired.saved.shell.file.clone(), Inverse::Restore(retired.saved), retired.failure))
             }
@@ -1175,7 +1176,7 @@ impl Coordinator {
                 failure = Some(e);
                 break;
             }
-            match self.inverse(request, &tx, &action, cancel) {
+            match self.inverse(request, &tx, &action, cancel, &report) {
                 Ok((file, reciprocal, warning)) => {
                     report.changed.extend([source.clone(), file.clone()]);
                     report.items.push(ItemReceipt {

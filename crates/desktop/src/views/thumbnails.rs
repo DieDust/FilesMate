@@ -280,7 +280,7 @@ pub(super) fn snapshot(
     fit: ThumbnailFit,
     cx: &App,
 ) -> Option<Snapshot<Picture>> {
-    if !row.available || row.entry.is_link || edge < 32. || (row.entry.is_dir && edge < 48.) {
+    if !row.available || row.entry.is_link || !policy::fits(&row.entry.file.path, row.entry.is_dir, edge) {
         return None;
     }
     let registry = cx.try_global::<Registry>()?;
@@ -329,14 +329,16 @@ impl Browser {
             self.theme.read(cx),
             self.tabs[self.active].geometry.viewport_width,
         );
-        if geometry.icon_size < 32. { return false; }
         let Some(registry) = cx.try_global::<Registry>() else {
             return false;
         };
         let Some(owner) = registry.owners.get(&token.owner) else {
             return false;
         };
-        if owner.model.request_entry(token).is_none_or(|entry| !self.view_thumbnail_allowed(entry, cx)) {
+        if owner.model.request_entry(token).is_none_or(|entry| {
+            !policy::fits(&entry.file.path, entry.is_dir, geometry.icon_size)
+                || !self.view_thumbnail_allowed(entry, cx)
+        }) {
             return false;
         }
         if let Some(row) = self.tabs[self.active].cache.get(&token.index) {
@@ -599,7 +601,8 @@ impl Browser {
             self.flush_view_thumbnail_atlas(window, cx);
             return;
         };
-        if g.icon_size < 32. || !preferences.any_enabled() {
+        let compact = g.icon_size < 32.;
+        if !preferences.any_enabled() || (compact && !preferences.enabled(fm_settings::view_preferences::ThumbnailKind::Document)) {
             let demand = cx.global_mut::<Registry>().owners.get_mut(&owner_id).unwrap().model.suspend();
             dispatch(owner_id, demand, cx);
             self.flush_view_thumbnail_atlas(window, cx);
@@ -609,6 +612,11 @@ impl Browser {
             && self.preferences.read(cx).prefs.view.thumbnail_fit == ThumbnailFit::Cover;
         let request = |index| {
             let row = tab.cache.get(&index);
+            if compact && !row.is_some_and(|row| {
+                policy::fits(&row.entry.file.path, row.entry.is_dir, g.icon_size)
+            }) {
+                return None;
+            }
             if row.is_some_and(|row| {
                 !row.available || row.entry.is_link || !self.view_thumbnail_allowed(&row.entry, cx)
             }) {
@@ -623,7 +631,7 @@ impl Browser {
             })
         };
         let visible = indices.into_iter().filter_map(request).collect();
-        let warmed = nearby.into_iter().filter_map(request).collect();
+        let warmed = if compact { Vec::new() } else { nearby.into_iter().filter_map(request).collect() };
         reconcile(owner_id, scope, visible, warmed, cx);
         self.flush_view_thumbnail_atlas(window, cx);
     }

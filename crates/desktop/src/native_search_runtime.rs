@@ -28,6 +28,9 @@ use std::{
 };
 
 mod storage_usage;
+mod service_probe;
+pub(super) use service_probe::SetupOutcome;
+use service_probe::ServiceProbe;
 
 const NAMESPACE: &str = "native-filenames-v1";
 const ROOTS_PREFERENCE: &str = "native_filename_roots_v1";
@@ -95,13 +98,17 @@ pub(super) enum NtfsServiceMode {
     DirectAdmin,
     Running,
     Stopped,
-    #[default]
     NotInstalled,
+    Unavailable,
+    #[default]
+    Checking,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct NtfsServiceView {
     pub mode: NtfsServiceMode,
+    #[serde(default)]
+    pub setup: SetupOutcome,
     pub busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_pid: Option<u32>,
@@ -112,7 +119,8 @@ pub(super) struct NtfsServiceView {
 impl NtfsServiceView {
     const fn new() -> Self {
         Self {
-            mode: NtfsServiceMode::NotInstalled,
+            mode: NtfsServiceMode::Checking,
+            setup: SetupOutcome::Unknown,
             busy: false,
             service_pid: None,
             error: None,
@@ -403,11 +411,13 @@ fn current_ntfs_service_view() -> NtfsServiceView {
     let (mode, service_pid) = match status {
         ServiceStatus::DirectAdmin => (NtfsServiceMode::DirectAdmin, None),
         ServiceStatus::Running { pid } => (NtfsServiceMode::Running, (pid != 0).then_some(pid)),
+        ServiceStatus::Unavailable => (NtfsServiceMode::Unavailable, None),
         ServiceStatus::Stopped => (NtfsServiceMode::Stopped, None),
         ServiceStatus::NotInstalled => (NtfsServiceMode::NotInstalled, None),
     };
     NtfsServiceView {
         mode,
+        setup: SetupOutcome::Unknown,
         busy: NTFS_CTL_BUSY.load(Ordering::Acquire),
         service_pid,
         error: NTFS_CTL_ERROR
@@ -551,7 +561,8 @@ fn run(
     let mut coverage = false;
     let mut next_usage = Instant::now();
     let mut next_ntfs_probe = Instant::now();
-    let mut cached_ntfs_view = current_ntfs_service_view();
+    let mut service_probe = ServiceProbe::new(data);
+    let mut cached_ntfs_view = NtfsServiceView::new();
     let mut retired_cleanup_started = false;
     let mut measured_usage = BTreeMap::new();
     let mut was_scanning = false;
@@ -565,8 +576,8 @@ fn run(
         }
         if NTFS_PROBE_NOW.swap(false, Ordering::AcqRel) || Instant::now() >= next_ntfs_probe {
             let prev_mode = cached_ntfs_view.mode;
-            cached_ntfs_view = current_ntfs_service_view();
-            next_ntfs_probe = Instant::now() + NTFS_PROBE_INTERVAL;
+            cached_ntfs_view = service_probe.sample(current_ntfs_service_view());
+            next_ntfs_probe = Instant::now() + service_probe.interval();
             if !matches!(prev_mode, NtfsServiceMode::Running | NtfsServiceMode::DirectAdmin)
                 && matches!(
                     cached_ntfs_view.mode,
@@ -772,8 +783,9 @@ fn run(
                     Ok(())
                 })(),
                 Command::ReloadNtfsService => {
-                    cached_ntfs_view = current_ntfs_service_view();
-                    next_ntfs_probe = Instant::now() + NTFS_PROBE_INTERVAL;
+                    service_probe.restart();
+                    cached_ntfs_view = service_probe.sample(current_ntfs_service_view());
+                    next_ntfs_probe = Instant::now() + service_probe.interval();
                     view.ntfs_service = cached_ntfs_view.clone();
                     if matches!(
                         cached_ntfs_view.mode,

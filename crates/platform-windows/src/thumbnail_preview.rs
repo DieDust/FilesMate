@@ -10,6 +10,36 @@ use windows::{
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::HSTRING,
 };
+
+/// Types with a useful type-specific fallback even on a machine without CAD software.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CadKind {
+    Part,
+    Assembly,
+    Drawing,
+}
+
+pub fn cad_kind(extension: &str) -> Option<CadKind> {
+    use CadKind::*;
+    // This runs per visible row as well as on the worker. Avoid a heap
+    // allocation in large directories, including for non-CAD files.
+    let mut buffer = [0u8; 10];
+    let suffix = buffer.get_mut(..extension.len())?;
+    suffix.copy_from_slice(extension.as_bytes());
+    suffix.make_ascii_lowercase();
+    Some(match std::str::from_utf8(suffix).ok()? {
+        "sldprt" | "ipt" | "catpart" | "step" | "stp" | "iges" | "igs" | "stl"
+        | "3mf" | "3dm" | "skp" => Part,
+        "sldasm" | "iam" | "catproduct" => Assembly,
+        "slddrw" | "dwg" | "dxf" | "idw" | "catdrawing" => Drawing,
+        _ => return None,
+    })
+}
+
+#[path = "thumbnail_association.rs"]
+mod association;
+pub use association::has_thumbnail_provider;
+
 /// The shared thumbnail actor uses this once; interactive decoder threads are unaffected.
 pub fn lower_background_priority() -> io::Result<()> {
     use windows::Win32::System::Threading::{

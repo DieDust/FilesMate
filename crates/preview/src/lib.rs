@@ -197,6 +197,27 @@ fn read_at_impl(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if thumbnails::is_cad(&file.path) {
+        drop(source);
+        let edge = pdf.edge.min(DISPLAY_EDGE);
+        let result = if in_decoder_worker {
+            thumbnails::worker_pixels(file, edge)
+        } else {
+            image_decode::thumbnail(file, edge, cancel, observe)
+        };
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        fm_platform_windows::verify(file)?;
+        let pixels = match result {
+            Ok(pixels) => Some(pixels),
+            Err(error) if matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Interrupted) => return Err(error),
+            Err(_) => None,
+        };
+        let key = if pixels.is_some() { "preview.cad.image" } else { "preview.cad.unavailable" };
+        return Ok(Payload { image_source: None, catalog: None, animation: None, pdf_page_size: None,
+            document: None, text: UiText::message(key), pixels, pages: None, page: 0 });
+    }
     if extension == "epub" && !in_decoder_worker {
         let payload = epub::read(&mut source, cancel)?;
         fm_platform_windows::verify(file)?;
@@ -601,6 +622,10 @@ fn decode_poster_scaled(bytes: &[u8], edge: u32, upscale: bool) -> io::Result<Pi
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
     let decoded = reader.decode().map_err(io::Error::other)?;
+    poster_pixels(decoded, edge, upscale)
+}
+
+fn poster_pixels(decoded: image::DynamicImage, edge: u32, upscale: bool) -> io::Result<Pixels> {
     let image = if upscale || decoded.width() > edge || decoded.height() > edge {
         decoded.thumbnail(edge, edge).to_rgba8()
     } else {

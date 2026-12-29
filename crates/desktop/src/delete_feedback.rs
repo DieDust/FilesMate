@@ -1011,3 +1011,7 @@ mod tests {
 #[cfg(test)]
 #[path = "removable_recycle_tests.rs"]
 mod removable_recycle_tests;
+
+#[cfg(test)]
+#[path = "recycle_card_tests.rs"]
+mod recycle_card_tests;

@@ -10,6 +10,8 @@ pub mod media_preview;
 pub mod shell_inventory;
 pub mod program_catalog;
 pub mod system_integration;
+#[cfg(windows)]
+pub mod shell_reveal;
 pub mod quick_hotkey;
 pub mod shell_menu;
 #[cfg(windows)]

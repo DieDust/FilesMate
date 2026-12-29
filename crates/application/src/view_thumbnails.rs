@@ -1,5 +1,5 @@
 //! A separate, process-shared thumbnail actor. No GPUI types or interactive Preview lane.
-pub use fm_preview::thumbnails::{is_image,is_video};
+pub use fm_preview::thumbnails::{Source, is_cad, is_image, is_video, source};
 #[path = "view_thumbnail_discovery.rs"]
 mod discovery;
 #[path = "poster_stat.rs"]
@@ -121,8 +121,14 @@ trait Backend: Send + Sync + 'static {
 struct Native;
 impl Backend for Native {
     fn permits_read(&self, entry: &Entry, limits: fm_settings::view_preferences::ThumbnailPreferences) -> bool {
-        let network = fm_platform_windows::thumbnail_preview::network_volume(&entry.file.path);
-        if entry.is_dir { !network } else { limits.permits_size(entry.size, network) }
+        if !thumbnails::can_read(entry) { return false; }
+        let path = &entry.file.path;
+        let network = fm_platform_windows::thumbnail_preview::network_volume(path);
+        if entry.is_dir { return !network; }
+        if !limits.permits_size(entry.size, network) { return false; }
+        // Unknown extensions never trigger calls into arbitrary providers on remote shares.
+        if network && thumbnails::source(path) == Some(Source::Registered) { return false; }
+        thumbnails::supports_file(path)
     }
     fn folder_stamp(&self, entry: &Entry) -> io::Result<u128> {
         Ok(std::fs::metadata(&entry.file.path)?
@@ -132,10 +138,8 @@ impl Backend for Native {
             .as_nanos())
     }
     fn current(&self, entry: &Entry) -> io::Result<bool> {
-        Ok(thumbnails::same_source(
-            entry,
-            &fm_platform_windows::inspect(&entry.file.path)?,
-        ))
+        let current = fm_platform_windows::inspect(&entry.file.path)?;
+        Ok(thumbnails::can_read(&current) && thumbnails::same_source(entry, &current))
     }
     fn discover(&self, entry: &Entry, cancel: &Cancel) -> io::Result<Vec<Entry>> {
         if cancel.is_cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }

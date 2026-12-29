@@ -10,6 +10,7 @@ use std::{
 };
 pub mod model;
 mod png_integrity;
+mod orientation;
 const MAGIC:&[u8;8]=b"FMREG004";
 const HEADER:usize=8192;
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
@@ -22,6 +23,17 @@ impl Region{fn model(self)->model::Rect{model::Rect{x:self.x,y:self.y,width:self
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct View{pub source:Source,pub region:Region,pub width:u32,pub height:u32}
 impl View{pub fn validate(&self)->io::Result<()>{self.source.validate()?;model::region(self.region.model(),self.source.width,self.source.height)?;model::output_bytes(self.width,self.height)?;Ok(())}}
+impl View {
+    /// Only an uncropped, sufficiently dense fit raster can replace a region.
+    /// Compare both physical axes after orientation and DPI rounding.
+    pub fn covered_by_fit(&self, width: u32, height: u32) -> bool {
+        self.region.x == 0 && self.region.y == 0
+            && self.region.width == self.source.width && self.region.height == self.source.height
+            && width >= self.width && height >= self.height
+    }
+}
+#[cfg(test)]
+mod fit_tests;
 #[derive(Debug)]pub struct Frame{pub source:Source,pub region:Region,pub pixels:Pixels,pub process_read_bytes:u64}
 #[derive(Serialize,Deserialize)]enum Operation{Fit{edge:u32},Region(View)}
 #[derive(Serialize,Deserialize)]struct Request{schema:u32,nonce:u64,file:LocatedFile,operation:Operation}
@@ -110,16 +122,16 @@ fn exchange(file:&LocatedFile,operation:Operation,cancel:&Cancel,observe:&mut im
  let request=Request{schema:4,nonce:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()as u64,file:file.clone(),operation};
  validate_request(&request)?;
  let (bytes,success)=decoder::exchange(serde_json::to_vec(&request).map_err(io::Error::other)?,(model::MAX_OUTPUT_BYTES+HEADER+12)as u64,false,"WIC image region",cancel,observe)?;
- response(&bytes,&request,success)
+ response(bytes,&request,success)
 }
 fn validate_request(r:&Request)->io::Result<()>{
  if r.schema!=4{return Err(invalid("invalid image region request version"));}
  match &r.operation{Operation::Fit{edge}=>{if !(1..=model::MAX_OUTPUT_EDGE).contains(edge){return Err(invalid("invalid fit raster budget"));}},Operation::Region(view)=>{view.validate()?;if view.source.file!=r.file{return Err(invalid("image region source binding differs"));}}}Ok(())
 }
-fn response(bytes:&[u8],request:&Request,success:bool)->io::Result<Frame>{
+fn response(mut bytes: Vec<u8>,request:&Request,success:bool)->io::Result<Frame>{
  if !success{return Err(crate::decoder_failure::process_exit(None,None));}
  if bytes.len()>model::MAX_OUTPUT_BYTES+HEADER+12{return Err(invalid("image region response exceeds budget"));}
- let mut input=Cursor::new(bytes);let mut magic=[0;8];let mut len=[0;4];crate::decoder_failure::read_exact(&mut input,&mut magic,"区域消息标识")?;crate::decoder_failure::read_exact(&mut input,&mut len,"区域消息头长度")?;
+ let mut input=Cursor::new(bytes.as_slice());let mut magic=[0;8];let mut len=[0;4];crate::decoder_failure::read_exact(&mut input,&mut magic,"区域消息标识")?;crate::decoder_failure::read_exact(&mut input,&mut len,"区域消息头长度")?;
  if &magic!=MAGIC{return Err(invalid("invalid image region frame"));}let len=u32::from_le_bytes(len)as usize;if len>HEADER{return Err(invalid("image region header exceeds budget"));}
  let mut header=vec![0;len];crate::decoder_failure::read_exact(&mut input,&mut header,"区域消息头")?;let r:Response=serde_json::from_slice(&header).map_err(|_|invalid("invalid image region metadata"))?;
  if r.schema!=4||r.nonce!=request.nonce||r.file!=request.file{return Err(invalid("obsolete or unbound image region response"));}
@@ -131,7 +143,12 @@ fn response(bytes:&[u8],request:&Request,success:bool)->io::Result<Frame>{
   Operation::Region(view)=>{if source!=view.source||region!=view.region||(r.width,r.height)!=(view.width,view.height){return Err(invalid("obsolete image source or region"));}}
  }
  let count=model::output_bytes(r.width,r.height)?;if r.length!=count||input.position()as usize+count!=bytes.len(){return Err(invalid("image region pixel length differs"));}
- let mut bgra=vec![0;count];crate::decoder_failure::read_exact(&mut input,&mut bgra,"区域像素")?;Ok(Frame{source,region,pixels:Pixels{width:r.width,height:r.height,bgra},process_read_bytes:r.process_read_bytes})
+ // Keep the bounded pipe allocation. Never allocate a second full raster on
+ // the UI side. All metadata and exact pixel length checks precede the move.
+ let offset = input.position() as usize;
+ bytes.copy_within(offset.., 0);
+ bytes.truncate(count);
+ Ok(Frame{source,region,pixels:Pixels{width:r.width,height:r.height,bgra:bytes},process_read_bytes:r.process_read_bytes})
 }
 #[repr(C)]struct Basic{created:i64,accessed:i64,written:i64,changed:i64,attributes:u32}
 #[repr(C)]#[derive(Default)]struct Io{reads:u64,writes:u64,other:u64,read_bytes:u64,write_bytes:u64,other_bytes:u64}
@@ -162,10 +179,16 @@ fn native(request:&Request)->io::Result<Frame>{
   let factory:IWICImagingFactory=CoCreateInstance(&CLSID_WICImagingFactory,None,CLSCTX_INPROC_SERVER).map_err(io::Error::other)?;
   let decoder=factory.CreateDecoderFromFileHandle(lease.as_raw_handle()as usize,std::ptr::null(),WICDecodeMetadataCacheOnDemand).map_err(io::Error::other)?;
   let frame=decoder.GetFrame(0).map_err(io::Error::other)?;let(mut width,mut height)=(0,0);frame.GetSize(&mut width,&mut height).map_err(io::Error::other)?;
+  let rotation = if decoder.GetContainerFormat().ok() == Some(GUID_ContainerFormatJpeg) {
+      crate::thumbnails::jpeg::orientation(&frame)
+  } else { None };
+  let original = (width, height);
+  let (width, height) = orientation::dimensions(original, rotation);
   let source=describe(&request.file,&lease,width,height)?;
-  let plan=match &request.operation{Operation::Fit{edge}=>model::fit(width,height,*edge)?,Operation::Region(view)=>{if source!=view.source{return Err(changed());}model::Plan{rect:view.region.model(),width:view.width,height:view.height}}};
-  model::region(plan.rect,width,height)?;let bytes=model::output_bytes(plan.width,plan.height)?;
-  let bitmap: IWICBitmapSource = if (plan.rect.width, plan.rect.height) == (width, height) {
+  let display=match &request.operation{Operation::Fit{edge}=>model::fit(width,height,*edge)?,Operation::Region(view)=>{if source!=view.source{return Err(changed());}model::Plan{rect:view.region.model(),width:view.width,height:view.height}}};
+  let plan = orientation::source_plan(display, original, rotation)?;
+  let bytes=model::output_bytes(plan.width,plan.height)?;
+  let bitmap: IWICBitmapSource = if (plan.rect.width, plan.rect.height) == original {
       frame.cast().map_err(io::Error::other)?
   } else {
       let clip = factory.CreateBitmapClipper().map_err(io::Error::other)?;
@@ -187,7 +210,8 @@ fn native(request:&Request)->io::Result<Frame>{
   returned.ok().map_err(io::Error::other)?;
   if returned.0!=0{return Err(invalid(&format!("图像区域解码未确认完整：0x{:08X}",returned.0 as u32)));}
   if source!=describe(&request.file,&lease,width,height)?{return Err(changed());}
-  Ok(Frame{source,region:plan.rect.into(),pixels:Pixels{width:plan.width,height:plan.height,bgra},process_read_bytes:read_bytes().saturating_sub(io_before)})
+  let pixels = crate::thumbnails::jpeg::orient(Pixels{width:plan.width,height:plan.height,bgra}, rotation);
+  Ok(Frame{source,region:display.rect.into(),pixels,process_read_bytes:read_bytes().saturating_sub(io_before)})
  }
 }
 pub(crate) fn worker_frame(input: &[u8]) -> io::Result<Vec<u8>> {

@@ -24,9 +24,22 @@ pub struct ShellRecoveryObservation {
     pub issue: Option<String>,
 }
 
+pub(super) const RECOVERY_LIMIT: usize = 4096;
 pub(super) const RETAINED: &str = "recycle refused; original identity and content verified";
 
 impl ShellRecoveryObservation {
+    /// Only settled observations may move to a sealed segment. Neither
+    /// intermediate native receipts nor uncertain outcomes qualify.
+    pub(super) fn can_archive(&self) -> bool {
+        self.operation.is_some() && self.durable_key.is_some() && !self.frozen && self.issue.is_none()
+            && (self.verified_recycle_refusal()
+                || self.aggregate_failure.is_none()
+                    && self.resolved.as_ref().is_some_and(|file| file.id == self.source.id)
+                    && matches!(self.phase.as_str(),
+                        "recycle identity and tree verified" | "restore publication verified"
+                        | "direct recycle object verified" | "direct restore object verified"))
+    }
+
     /// A settled refusal has no destination to locate. This only controls display.
     pub fn verified_recycle_refusal(&self) -> bool {
         self.kind == "recycle" && self.phase == RETAINED && !self.frozen && self.issue.is_none()
@@ -80,7 +93,7 @@ impl Coordinator {
 
     fn reserve_native(&mut self, kind: &str, source: &LocatedFile, intended: &Path, staging: Option<&Path>,
         source_parsing: Option<&str>, expected: Vec<Stamp>, direct: Option<platform::direct_recycle::Receipt>) -> io::Result<usize> {
-        if self.recovery.len() >= 4096 { return Err(error("recovery observation budget exhausted; no eviction or mutation")); }
+        if self.recovery.len() >= RECOVERY_LIMIT { return Err(error("recovery observation budget exhausted; no eviction or mutation")); }
         let entry = Entry { expected, direct, view: ShellRecoveryObservation {
             operation: self.active_operation, durable_key: Some(recovery_store::key()?), kind: kind.into(), source: source.clone(), intended: intended.to_owned(),
             staging: staging.map(Path::to_owned), source_parsing: source_parsing.map(str::to_owned),

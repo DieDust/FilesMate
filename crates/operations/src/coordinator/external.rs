@@ -7,7 +7,7 @@ impl Coordinator {
             return Err(error("External operation is not admissible"));
         }
         if self.user_captured {
-            self.prepare_active_history(UNDO_LIMIT)?;
+            self.prepare_active_history(UNDO_LIMIT, None)?;
             self.capture = Some(authorization::Capture::external(files)?);
         }
         for file in files { self.sample(file)?; }

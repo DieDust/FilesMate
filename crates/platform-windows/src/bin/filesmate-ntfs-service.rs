@@ -32,16 +32,18 @@ fn main() {
             }
         }
         Some("--install-if-needed") => {
-            let Ok(exe) = std::env::current_exe() else {
-                std::process::exit(2);
-            };
-            if !ntfs_service::service_needs_install_or_update(&exe) {
-                return;
-            }
-            if let Err(err) = ntfs_service::install_and_start_elevated(0) {
+            if let Err(err) = ntfs_service::ensure_service(0, false) {
                 eprintln!("{err}");
-                std::process::exit(1);
+                std::process::exit(match err.as_str() {
+                    "已取消管理员授权" => 3,
+                    "NTFS 服务暂未就绪" => 4,
+                    _ => 1,
+                });
             }
+        }
+        Some("--check-install") => {
+            let Ok(exe) = std::env::current_exe() else {std::process::exit(2)};
+            std::process::exit(ntfs_service::check_install(&exe));
         }
         Some("--uninstall") => {
             if let Err(err) = ntfs_service::uninstall_service() {
@@ -50,10 +52,7 @@ fn main() {
             }
         }
         Some("--uninstall-if-installed") => {
-            if matches!(
-                ntfs_service::probe_status(),
-                ntfs_service::ServiceStatus::Running { .. } | ntfs_service::ServiceStatus::Stopped
-            ) {
+            if ntfs_service::service_registered() {
                 let _ = ntfs_service::uninstall_elevated(0);
             }
         }

@@ -70,6 +70,19 @@ fn file_focus_is_in_the_first_open_view_and_tracks_a_create_outside_the_previous
     assert_eq!(view.selected, 1);
     assert!(view.cached_rows.iter().any(|(index, row)|
         Some(*index) == view.primary_index && row.selected && row.entry.file == file));
+    // A multi-file reveal replaces the previous selection atomically and
+    // keeps its first item as the primary, even in a re-sorted directory.
+    let focus = FileFocus::new(created.clone(), Cancel::default(), None).for_projection(7);
+    assert!(focus.clone().with_siblings(vec![created.clone()]).is_none());
+    assert!(focus.clone().with_siblings(vec![root.clone()]).is_none());
+    let focus = focus.with_siblings(vec![file.clone()]).unwrap();
+    client.send(Command::FocusFile { ticket: next, focus }).unwrap();
+    let DirectoryUpdate::View(view) = receive(&rx, |event| matches!(event, DirectoryUpdate::View(view)
+        if view.query_generation == 7 && view.selected == 2
+            && view.primary.as_ref().is_some_and(|(_, entry)| entry.file == created)))
+        else { unreachable!() };
+    assert!(view.cached_rows.iter().any(|(index, row)|
+        Some(*index) == view.primary_index && row.selected && row.entry.file == created));
     client.send(Command::Close(next.session)).unwrap();
 }
 #[test]

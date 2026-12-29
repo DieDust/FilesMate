@@ -33,7 +33,7 @@ pub fn index_text(source: &str) -> UiText {
         "请输入完整的网络路径（如 \\\\NAS\\共享名 或映射盘符 Z:\\）",
         "UNC 路径需包含主机名与共享名（如 \\\\192.168.1.88\\Media）",
         "不支持的路径前缀，请使用 \\\\主机\\共享 或映射盘符",
-        "NTFS 服务操作正在进行中，请稍候", "已取消管理员授权", "NTFS 服务操作超时",
+        "NTFS 服务操作正在进行中，请稍候", "已取消管理员授权", "NTFS 服务操作超时", "NTFS 服务暂未就绪",
         "无法定位程序目录", "不支持的服务控制参数", "Unknown native index source",
     ];
     if let Some(key) = FIXED.iter().find(|key| **key == source) { return UiText::message(key); }

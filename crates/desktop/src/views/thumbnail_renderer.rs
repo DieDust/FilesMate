@@ -180,8 +180,25 @@ fn icon(
             // Contain keeps the complete source (including alpha) visible. The
             // tile owns selection/focus; a square photo frame falsely suggests
             // the image itself is square and clips its corners.
-            Slot::Ready { image, .. } if fit == ThumbnailFit::Contain => body
-                .child(img(image.raw.clone()).absolute().left_0().top_0().size(px(edge)).flex_none().object_fit(ObjectFit::Contain)),
+            Slot::Ready { image, .. } if fit == ThumbnailFit::Contain => {
+                body = body.child(img(image.raw.clone()).absolute().left_0().top_0()
+                    .size(px(edge)).flex_none().object_fit(ObjectFit::Contain));
+                // CAD sheets often have wide white margins. Keep the type visible
+                // at list sizes without obscuring the drawing in a square crop.
+                if edge < 32. {
+                    use fm_platform_windows::thumbnail_preview::{CadKind, cad_kind};
+                    if let Some(kind) = name.rsplit_once('.').and_then(|(_, ext)| cad_kind(ext)) {
+                        let tint = match kind {
+                            CadKind::Part => 0xd54632,
+                            CadKind::Assembly => 0x10846c,
+                            CadKind::Drawing => 0x2466cb,
+                        };
+                        body = body.child(div().absolute().left(px(edge * 0.15)).bottom_0()
+                            .w(px(edge * 0.7)).h(px(2.)).rounded(px(1.)).bg(rgb(tint)));
+                    }
+                }
+                body
+            }
             Slot::Ready { image, .. } => body
                 .flex()
                 .rounded(px(metrics.control_radius.min(edge * 0.15)))

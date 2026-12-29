@@ -80,6 +80,7 @@ impl FolderSizePendingReceipt {
 #[derive(Clone)]
 pub struct FileFocus {
     pub file: LocatedFile,
+    siblings: Vec<LocatedFile>,
     pub cancel: Cancel,
     pub viewport: Option<FocusViewport>,
     query_generation: u64,
@@ -95,8 +96,24 @@ pub struct FocusViewport {
 
 impl FileFocus {
     pub fn new(file: LocatedFile, cancel: Cancel, viewport: Option<FocusViewport>) -> Self {
-        Self { file, cancel, viewport, query_generation: 0, expires: Instant::now() + Duration::from_secs(8) }
+        Self { file, siblings: Vec::new(), cancel, viewport, query_generation: 0, expires: Instant::now() + Duration::from_secs(8) }
     }
+
+    /// A Shell selection is one request. Never apply a partial set if a
+    /// path is outside the folder, duplicated or exceeds the actor budget.
+    pub fn with_siblings(mut self, siblings: Vec<LocatedFile>) -> Option<Self> {
+        if siblings.len() >= DIRECTORY_MARQUEE_LIMIT { return None; }
+        let parent = self.file.path.parent()?;
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(&self.file.path);
+        if siblings.iter().any(|file| file.path.parent() != Some(parent) || !seen.insert(&file.path)) {
+            return None;
+        }
+        self.siblings = siblings;
+        Some(self)
+    }
+
+    pub fn siblings(&self) -> &[LocatedFile] { &self.siblings }
 
     /// An options change advances the generation even on a plain directory.
     /// Match the requesting view instead of assuming it was the initial one.
@@ -1215,7 +1232,7 @@ fn snapshot_pages(c: &Catalog, p: &Panel, focus: Option<usize>, reads:&mut Reads
 
 // This uses the complete visible projection rather than the window's paged
 // cache. Native file actions still resolve and verify the selected identity.
-fn apply_file_focus(catalog: &mut Catalog, panel: &mut Panel, anchor: usize) -> Option<(usize, usize)> {
+fn apply_file_focus(catalog: &mut Catalog, panel: &mut Panel, anchor: usize) -> Option<(usize, usize, usize)> {
     let focus = panel.file_focus.take()?;
     if !focus.accepts_projection(panel.query_generation) || panel.cancel.is_cancelled()
         || panel.options.query.is_some() || panel.options.search.is_some()
@@ -1228,7 +1245,26 @@ fn apply_file_focus(catalog: &mut Catalog, panel: &mut Panel, anchor: usize) -> 
         return None;
     };
     let session = panel.ticket.session;
-    catalog.select(session, SelectionCommand::One { row, toggle: false }).ok()?;
+    let count = focus.siblings.len() + 1;
+    let command = if focus.siblings.is_empty() {
+        SelectionCommand::One { row, toggle: false }
+    } else {
+        let mut indices = vec![index];
+        for file in &focus.siblings {
+            let Some(other) = catalog.memory_node(panel.root, file).ok().flatten()
+                .and_then(|id| catalog.index_of(session, id).ok().flatten()) else {
+                panel.file_focus = Some(focus);
+                return None;
+            };
+            indices.push(other);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.len() != count || !focus.is_live() { return None; }
+        SelectionCommand::Indices { indices, mode: SelectionMode::Replace,
+            expected_selection_revision: panel.selection_revision }
+    };
+    catalog.select(session, command).ok()?;
     panel.selection_revision = panel.selection_revision.wrapping_add(1);
     panel.memory_revision = panel.memory_revision.wrapping_add(1);
     panel.primary = Some(row);
@@ -1241,7 +1277,7 @@ fn apply_file_focus(catalog: &mut Catalog, panel: &mut Panel, anchor: usize) -> 
         anchor_index = panel.anchor.and_then(|row| catalog.index_of(session, row).ok().flatten())
             .unwrap_or(viewport.top);
     }
-    Some((index, anchor_index))
+    Some((index, anchor_index, count))
 }
 fn first_page_order(catalog: &Catalog, panel: &Panel) -> Option<crate::date_first_page::Order> {
     (!panel.watch_recursive).then(|| catalog.native_page_order(&panel.options)).flatten()
@@ -2565,8 +2601,8 @@ fn run(
                     }
                     Ok(Some((rows, total, mut selected, mut anchor_index))) => {
                         let focus_index = apply_file_focus(&mut catalog, p, anchor_index)
-                            .map(|(index, anchor)| {
-                                selected = 1;
+                            .map(|(index, anchor, count)| {
+                                selected = count;
                                 anchor_index = anchor.min(rows.saturating_sub(1));
                                 index
                             });

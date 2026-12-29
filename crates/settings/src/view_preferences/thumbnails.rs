@@ -16,6 +16,7 @@ pub enum ThumbnailKind {
     Folder,
     Image,
     Video,
+    Document,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +25,9 @@ pub struct ThumbnailPreferences {
     pub folders: bool,
     pub images: bool,
     pub videos: bool,
+    /// Profiles created before this switch follow their existing image choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documents: Option<bool>,
     pub persist: bool,
     pub local_max_mib: u32,
     pub network_max_mib: u32,
@@ -31,7 +35,7 @@ pub struct ThumbnailPreferences {
 impl Default for ThumbnailPreferences {
     fn default() -> Self {
         // Missing settings use the product default; serde keeps explicit choices.
-        Self { folders: true, images: true, videos: true, persist: true,
+        Self { folders: true, images: true, videos: true, documents: None, persist: true,
             local_max_mib: u32::MAX, network_max_mib: 8 }
     }
 }
@@ -46,23 +50,42 @@ impl ThumbnailPreferences {
             ThumbnailKind::Folder => self.folders,
             ThumbnailKind::Image => self.images,
             ThumbnailKind::Video => self.videos,
+            ThumbnailKind::Document => self.documents.unwrap_or(self.images),
         }
     }
     pub fn set_enabled(&mut self, kind: ThumbnailKind, enabled: bool) {
         match kind {
             ThumbnailKind::Folder => self.folders = enabled,
-            ThumbnailKind::Image => self.images = enabled,
+            ThumbnailKind::Image => {
+                self.documents.get_or_insert(self.images);
+                self.images = enabled;
+            }
+            ThumbnailKind::Document => self.documents = Some(enabled),
             ThumbnailKind::Video => self.videos = enabled,
         }
     }
     pub fn any_enabled(self) -> bool {
-        self.folders || self.images || self.videos
+        self.folders || self.images || self.videos || self.enabled(ThumbnailKind::Document)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_thumbnail_settings_do_not_reenable_reads_and_new_choices_are_independent() {
+        let mut p: ThumbnailPreferences = serde_json::from_str(
+            r#"{"folders":false,"images":false,"videos":false}"#
+        ).unwrap();
+        assert!(!p.any_enabled());
+        p.set_enabled(ThumbnailKind::Image, true);
+        assert!(!p.enabled(ThumbnailKind::Document));
+        p.set_enabled(ThumbnailKind::Document, true);
+        p.set_enabled(ThumbnailKind::Image, false);
+        let saved: ThumbnailPreferences = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert!(saved.any_enabled() && saved.enabled(ThumbnailKind::Document));
+        assert!(!saved.images && !saved.videos && !saved.folders);
+    }
     #[test]
     fn thumbnail_fit_migrates_to_contain_and_explicit_cover_survives_restart() {
         let legacy:crate::Preferences=serde_json::from_str(r#"{"view":{"thumbnails":{"images":false}}}"#).unwrap();

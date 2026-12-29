@@ -11,6 +11,7 @@ use fm_settings::workspace_policy::{
 #[derive(Default)]
 pub(crate) struct State {
     pub activation: ActivationHistory,
+    pub(crate) shell_reveal: Option<Task<()>>,
     pub home: home::State,
     pub cloud: cloud::State,
     pub(crate) page_search: crate::main_chrome::PageSearch,
@@ -63,6 +64,7 @@ pub(crate) fn install_home_route(route: HomeRoute, cx: &mut App) {
 }
 
 struct Bootstrap<'a, 'b, 'cx> {
+    explicit_path: bool,
     browser: &'a mut Browser,
     default_path: PathBuf,
     cx: &'b mut Context<'cx, Browser>,
@@ -98,13 +100,22 @@ impl StartupConsumer for Bootstrap<'_, '_, '_> {
         let index=self.browser.add_policy_directory(target.directory.clone(),self.cx)?;
         self.browser.active=index;
         self.browser.initialize_navigation(false, self.cx);
-        if target.selected.is_some(){self.browser.navigate_input_target(index,target,self.cx);}
+        if target.selected.is_some() {
+            self.browser.navigate_input_target(index, target, self.cx);
+        } else if self.explicit_path {
+            self.browser.listen_for_shell_selection(target.directory, self.cx);
+        }
         Ok(())
     }
     fn restore_directory(&mut self, path: &std::path::Path) -> Result<(), String> {
         self.browser.initialize_navigation(true, self.cx);
         let file=fm_application::input_path::resolve_normalized(path)?;
-        if self.browser.open_external_input_target(file,self.cx)!=fm_settings::single_instance::activation_reply::Reply::Accepted {
+        let reply = if self.explicit_path {
+            self.browser.open_external_target(ExternalTarget::File(file), self.cx)
+        } else {
+            self.browser.open_external_input_target(file, self.cx)
+        };
+        if reply != Reply::Accepted {
             return Err(fm_settings::localization::tr("标签已达上限，未替换当前页面。").into());
         }
         Ok(())
@@ -127,8 +138,16 @@ pub(crate) enum ExternalTarget {
 
 impl Browser {
     pub(crate) fn open_external_target(&mut self, target: ExternalTarget, cx: &mut Context<Self>) -> Reply {
+        self.workspace_policy.shell_reveal = None;
         match target {
-            ExternalTarget::File(file) => self.open_external_input_target(file, cx),
+            ExternalTarget::File(file) => {
+                let folder = file.selected.is_none().then(|| file.directory.clone());
+                let result = self.open_external_input_target(file, cx);
+                if result == Reply::Accepted && let Some(folder) = folder {
+                    self.listen_for_shell_selection(folder, cx);
+                }
+                result
+            },
             ExternalTarget::ThisPc if self.operations.read(cx).user_operations => self.open_home_page_reason(cx),
             ExternalTarget::ThisPc => Reply::DirectoryRejected,
             ExternalTarget::RecycleBin => {
@@ -142,8 +161,13 @@ impl Browser {
     /// Cold restoration and hot activation share identity reuse and the same bounded admission.
     pub(crate) fn open_external_input_target(&mut self,target:fm_application::input_path::Target,cx:&mut Context<Self>)->fm_settings::single_instance::activation_reply::Reply {
         let reply=self.open_external_directory_reason(target.directory.clone(),cx);
-        if reply==fm_settings::single_instance::activation_reply::Reply::Accepted&&target.selected.is_some(){
-            self.navigate_input_target(self.active,target,cx);
+        if reply == Reply::Accepted && let Some(file) = target.selected.as_ref() {
+            // An already visible tab may have a nonzero sort generation or
+            // manual scroll position. Use the same focus command as a later
+            // Shell callback, keeping the current sort and folder binding.
+            if !self.focus_external_file(&target.directory, file, cx) {
+                self.navigate_input_target(self.active, target, cx);
+            }
         }
         reply
     }
@@ -195,6 +219,7 @@ impl Browser {
         } else {
             None
         };
+        let explicit_path = matches!(&initial, Some(LaunchTarget::Path(_)));
         let recycle = initial == Some(LaunchTarget::RecycleBin);
         let plan = if let Some(explicit) = initial {
             let p = &self.preferences.read(cx).prefs;
@@ -223,6 +248,7 @@ impl Browser {
         };
         self.active = 0;
         let result = plan.consume(&mut Bootstrap {
+            explicit_path,
             browser: self,
             default_path: path.clone(),
             cx,

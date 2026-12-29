@@ -84,8 +84,17 @@ fn resolve(base:&str,href:&str)->Result<String>{
     }
     let path=pieces.join("/");if zip::safe(&path){Ok(path)}else{Err(Error::Invalid)}
 }
-fn preview(input:&mut(impl Read+Seek),c:&Cancel)->Result<Document>{
-    let mut a=zip::Archive::new(input,c)?;
+#[path="epub/thumbnail.rs"]
+mod thumbnail;
+pub(crate) use thumbnail::package_thumbnail;
+
+struct Package {
+    path: String,
+    manifest: String,
+    encrypted: HashSet<String>,
+}
+
+fn package<R:Read+Seek>(a:&mut zip::Archive<'_,R>,c:&Cancel)->Result<Package>{
     if a.read("mimetype",64,c)?!=b"application/epub+zip"{return Err(Error::Invalid)}
     let cont=decoded(a.read("META-INF/container.xml",64*1024,c)?,false)?;let root=xml(&cont)?;let root=root.root_element();
     if !root.has_tag_name((CONTAINER,"container")){return Err(Error::Invalid)}
@@ -102,7 +111,16 @@ fn preview(input:&mut(impl Read+Seek),c:&Cancel)->Result<Document>{
         }
     }
     if encrypted.contains(opf_path){return Err(Error::Protected)}
-    let s=decoded(a.read(opf_path,512*1024,c)?,false)?;let d=xml(&s)?;let pkg=d.root_element();
+    let manifest=decoded(a.read(opf_path,512*1024,c)?,false)?;
+    Ok(Package{path:opf_path.to_owned(),manifest,encrypted})
+}
+
+fn preview(input:&mut(impl Read+Seek),c:&Cancel)->Result<Document>{
+    let mut a=zip::Archive::new(input,c)?;
+    let book=package(&mut a,c)?;
+    let opf_path=book.path.as_str();
+    let encrypted=&book.encrypted;
+    let d=xml(&book.manifest)?;let pkg=d.root_element();
     if !pkg.has_tag_name((OPF,"package")){return Err(Error::Invalid)}
     if !matches!(pkg.attribute("version").and_then(|v|v.split('.').next()),Some("2"|"3")){return Err(Error::Unsupported)}
     let title=child(pkg,OPF,"metadata")?.children().find(|n|n.has_tag_name((DC,"title"))).map(content::label).filter(|s|!s.is_empty()).unwrap_or("EPUB".into());

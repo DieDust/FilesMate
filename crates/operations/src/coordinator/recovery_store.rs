@@ -31,7 +31,9 @@ pub(super) fn record_path(journal:&Path,entry:&Entry,version:u8)->io::Result<Pat
 fn budget(dir:&Path)->io::Result<(u64,usize)> {
     let mut bytes=0u64;let mut count=0usize;
     for item in fs::read_dir(dir)? {
-        let item=item?;let meta=fs::symlink_metadata(item.path())?;
+        // On Windows the directory entry already contains no-follow metadata.
+        // Avoid reopening every previous record for each item in the batch.
+        let item=item?;let meta=item.metadata()?;
         if reparse(&meta)||!meta.is_file(){return Err(error("unexpected recovery store entry; no cleanup"));}
         bytes=bytes.saturating_add(meta.len());count+=1;
         if bytes>STORE_LIMIT||count>COUNT_LIMIT{return Err(error("recovery store budget exceeded; no eviction"));}

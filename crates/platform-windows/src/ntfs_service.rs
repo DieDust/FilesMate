@@ -43,6 +43,8 @@ const OP_QUERY_VOLUME: u8 = 2;
 const OP_ENUM_MFT: u8 = 3;
 const OP_READ_USN: u8 = 4;
 const OP_SPACE: u8 = 5;
+const OP_GENERATION: u8 = 6;
+mod readiness;
 const STATUS_OK: u8 = 0;
 const CHUNK_DATA: u8 = 1;
 const CHUNK_END: u8 = 2;
@@ -59,6 +61,8 @@ pub enum ServiceStatus {
     Running { pid: u32 },
     /// Service is installed in SCM but currently stopped.
     Stopped,
+    /// Transition, query failure or a service whose pipe has not answered yet.
+    Unavailable,
     /// Service is not installed on this machine.
     NotInstalled,
 }
@@ -668,7 +672,7 @@ pub fn run_pipe_server(
     stop: StopSignal,
 ) -> io::Result<()> {
     let owner = crate::private_directory::current_user()?;
-    run_pipe_server_for_owner(pipe_name, provider, stop, &owner, &owner)
+    run_pipe_server_for_owner(pipe_name, provider, stop, &owner, &owner, || {})
 }
 
 fn run_pipe_server_for_owner(
@@ -677,6 +681,7 @@ fn run_pipe_server_for_owner(
     stop: StopSignal,
     owner: &str,
     server_account: &str,
+    on_ready: impl Fn(),
 ) -> io::Result<()> {
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
@@ -724,6 +729,7 @@ fn run_pipe_server_for_owner(
             thread::sleep(Duration::from_millis(50));
             continue;
         }
+        if first { on_ready(); }
         first = false;
 
         let conn_ev = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
@@ -971,6 +977,11 @@ fn handle_client(
         let mut cur = io::Cursor::new(payload.as_slice());
 
         match op {
+            OP_GENERATION => {
+                write_u8(&mut writer, STATUS_OK)?;
+                write_u32(&mut writer, readiness::GENERATION)?;
+                writer.flush()?;
+            }
             OP_PING => {
                 write_u8(&mut writer, STATUS_OK)?;
                 write_u32(&mut writer, PROTOCOL_VERSION)?;
@@ -1490,41 +1501,11 @@ impl NtfsSource {
 // ---------------------------------------------------------------------------
 
 pub fn probe_status() -> ServiceStatus {
-    if let Ok(mut client) = NtfsServiceClient::connect_named(PIPE_NAME, 150)
-        && let Ok((PROTOCOL_VERSION, pid)) = client.ping()
-    {
-        return ServiceStatus::Running { pid };
-    }
-    if crate::elevation::is_elevated() {
-        return ServiceStatus::DirectAdmin;
-    }
-    const SC_MANAGER_CONNECT: u32 = 0x0001;
-    const SERVICE_QUERY_STATUS: u32 = 0x0004;
-    const SERVICE_RUNNING: u32 = 0x0000_0004;
-    let scm = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
-    if scm.is_null() {
-        return ServiceStatus::NotInstalled;
-    }
-    let _scm = ScHandleGuard(scm);
-    let name_w = wide_null(SERVICE_NAME);
-    let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_QUERY_STATUS) };
-    if svc.is_null() {
-        return ServiceStatus::NotInstalled;
-    }
-    let _svc = ScHandleGuard(svc);
-    let mut st = ServiceStatusRaw {
-        service_type: 0,
-        current_state: 0,
-        controls_accepted: 0,
-        win32_exit_code: 0,
-        service_specific_exit_code: 0,
-        check_point: 0,
-        wait_hint: 0,
-    };
-    if unsafe { QueryServiceStatus(svc, &mut st) } != 0 && st.current_state == SERVICE_RUNNING {
-        return ServiceStatus::Running { pid: 0 };
-    }
-    ServiceStatus::Stopped
+    readiness::probe()
+}
+
+pub fn service_registered() -> bool {
+    readiness::registration_present()
 }
 
 /// Locate `filesmate-ntfs-service.exe` beside the current executable.
@@ -1590,7 +1571,7 @@ fn run_elevated_service_cli(owner_hwnd: isize, arg: &str) -> Result<(), String> 
     }
     let proc_handle = sei.hProcess;
     if !proc_handle.is_invalid() {
-        let wait = unsafe { WaitForSingleObject(proc_handle, 20_000) };
+        let wait = unsafe { WaitForSingleObject(proc_handle, 25_000) };
         let mut exit_code = 1u32;
         if wait == WAIT_OBJECT_0 {
             let _ = unsafe { GetExitCodeProcess(proc_handle, &mut exit_code) };
@@ -1608,7 +1589,24 @@ fn run_elevated_service_cli(owner_hwnd: isize, arg: &str) -> Result<(), String> 
 
 /// Prompt UAC once to install and start `FilesMateNtfsService` (`LocalSystem`, auto-start).
 pub fn install_and_start_elevated(owner_hwnd: isize) -> Result<(), String> {
-    run_elevated_service_cli(owner_hwnd, "--install")
+    ensure_service(owner_hwnd, true)
+}
+
+/// Setup never re-prompts on indeterminate status. An explicit repair from
+/// Settings may still request approval after rechecking the live service.
+pub fn ensure_service(owner_hwnd: isize, interactive: bool) -> Result<(), String> {
+    let exe = locate_service_executable()?;
+    match readiness::action(&exe) {
+        readiness::Action::Ready => return Ok(()),
+        readiness::Action::Retry if !interactive => return Err("NTFS 服务暂未就绪".into()),
+        _ => {}
+    }
+    run_elevated_service_cli(owner_hwnd, "--install")?;
+    // Verify again with the caller's token, not just the elevated installer's token.
+    if !readiness::wait_ready(Duration::from_secs(3)) {
+        return Err("NTFS 服务暂未就绪".into());
+    }
+    Ok(())
 }
 
 /// Prompt UAC once to stop and uninstall `FilesMateNtfsService`.
@@ -1722,6 +1720,7 @@ fn stop_existing_service(svc: Handle) -> Result<(), String> {
         check_point: 0,
         wait_hint: 0,
     };
+    let process = readiness::running_process(svc).map_err(|e| format!("无法检查 NTFS 服务状态：{e}"))?;
     unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut st) };
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
@@ -1729,29 +1728,21 @@ fn stop_existing_service(svc: Handle) -> Result<(), String> {
             return Err(format!("无法检查 NTFS 服务状态：{}", io::Error::last_os_error()));
         }
         if st.current_state == SERVICE_STOPPED {
-            return Ok(());
+            // SCM can publish STOPPED while the image and first pipe instance are still in use.
+            return readiness::wait_exit(process.as_ref()).then_some(())
+                .ok_or_else(|| "等待 NTFS 服务停止超时".to_owned());
         }
         thread::sleep(Duration::from_millis(100));
     }
     Err("等待 NTFS 服务停止超时".into())
 }
 
-/// Returns `true` if `FilesMateNtfsService` is not yet running or if the deployed
-/// protected service executable differs from `candidate_exe`.
-pub fn service_needs_install_or_update(candidate_exe: &Path) -> bool {
-    if !matches!(probe_status(), ServiceStatus::Running { .. }) {
-        return true;
-    }
-    let Ok(dir) = installed_service_dir() else {
-        return true;
-    };
-    let deployed = dir.join(SERVICE_EXE_NAME);
-    if !protected_service_path(&dir, true) || !protected_service_path(&deployed, false) {
-        return true;
-    }
-    match (std::fs::read(candidate_exe), std::fs::read(&deployed)) {
-        (Ok(src), Ok(dst)) => src != dst || NtfsServiceClient::connect().is_err(),
-        _ => true,
+/// Read-only preflight, shared by setup checks and the service diagnostics.
+pub fn check_install(candidate_exe: &Path) -> i32 {
+    match readiness::action(candidate_exe) {
+        readiness::Action::Ready => 0,
+        readiness::Action::Install => 1,
+        readiness::Action::Retry => 4,
     }
 }
 
@@ -1763,7 +1754,6 @@ pub fn install_and_start_service(exe_path: &Path, owner: &str) -> Result<(), Str
     const SERVICE_AUTO_START: u32 = 0x0000_0002;
     const SERVICE_ERROR_NORMAL: u32 = 0x0000_0001;
     const SERVICE_CONFIG_DESCRIPTION: u32 = 1;
-    const SERVICE_RUNNING: u32 = 0x0000_0004;
     const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
 
     if !exe_path.is_absolute() || !exe_path.is_file() || !valid_account_sid(owner) {
@@ -1792,9 +1782,13 @@ pub fn install_and_start_service(exe_path: &Path, owner: &str) -> Result<(), Str
         // Apply account access changes and the new image only after the old process exits.
         stop_existing_service(existing)?;
     }
-    if needs_copy {
-        deploy_service_image(&target_exe, &image)
-            .map_err(|e| format!("部署服务程序至 {} 失败：{e}", target_exe.display()))?;
+    if needs_copy && let Err(error) = deploy_service_image(&target_exe, &image) {
+        // The staged rename failed. Restore availability only for the verified
+        // old service path and account, never start an unrelated registration.
+        if !existing.is_null() && readiness::can_restart(existing, &target_exe) {
+            unsafe { StartServiceW(existing, 0, ptr::null()) };
+        }
+        return Err(format!("部署服务程序至 {} 失败：{error}", target_exe.display()));
     }
 
     let bin_cmd = format!("\"{}\" --service {owner}", target_exe.display());
@@ -1866,23 +1860,8 @@ pub fn install_and_start_service(exe_path: &Path, owner: &str) -> Result<(), Str
         }
     }
 
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        let mut st = ServiceStatusRaw {
-            service_type: 0,
-            current_state: 0,
-            controls_accepted: 0,
-            win32_exit_code: 0,
-            service_specific_exit_code: 0,
-            check_point: 0,
-            wait_hint: 0,
-        };
-        if unsafe { QueryServiceStatus(svc, &mut st) } != 0 && st.current_state == SERVICE_RUNNING {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(120));
-    }
-    Err("NTFS 服务启动超时".into())
+    readiness::wait_ready(Duration::from_secs(8)).then_some(())
+        .ok_or_else(|| "NTFS 服务启动超时".to_owned())
 }
 
 /// Stop and remove `FilesMateNtfsService` and its protected binary. Requires Administrator rights.
@@ -2006,9 +1985,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         *guard = Some(stop.clone());
     }
 
-    report_scm_state(SERVICE_RUNNING, 0, 0);
     let provider = Arc::new(RealNtfsProvider::default());
-    let exit_code = if run_pipe_server_for_owner(PIPE_NAME, provider, stop, &owner, "SY").is_ok() {
+    let exit_code = if run_pipe_server_for_owner(PIPE_NAME, provider, stop, &owner, "SY",
+        || report_scm_state(SERVICE_RUNNING, 0, 0)).is_ok() {
         0
     } else {
         1
@@ -2178,6 +2157,12 @@ mod tests {
 
         let (ver, pid) = client.ping().unwrap();
         assert_eq!(ver, PROTOCOL_VERSION);
+        {
+            let mut verified = readiness::handshake(&pipe_name, std::process::id()).unwrap();
+            readiness::response(&mut verified, OP_GENERATION, 5).unwrap();
+            assert_eq!(read_u32(&mut verified.reader).unwrap(), readiness::GENERATION);
+            assert!(readiness::handshake(&pipe_name, std::process::id()+1).is_err());
+        }
         assert_eq!(pid, std::process::id());
 
         let q = client.query_volume(r"C:\").unwrap();

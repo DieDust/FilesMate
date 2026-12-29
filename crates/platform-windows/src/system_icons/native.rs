@@ -438,6 +438,19 @@ fn extract_frame(key: &IconKey) -> io::Result<(Pixels, u16)> {
         return Err(io::Error::other("System association icon unavailable"));
     }
     let fallback = Icon(info.icon);
+    if crate::thumbnail_preview::cad_kind(&key.extension).is_some() {
+        // Without an association SHGetFileInfo still succeeds, returning the
+        // generic document. Compare system indices in this same helper process.
+        let unknown: Vec<u16> = "fm-file.filesmate-unassociated-4c296a".encode_utf16().chain([0]).collect();
+        let mut generic: FileInfo = unsafe { std::mem::zeroed() };
+        let found = unsafe {
+            SHGetFileInfoW(unknown.as_ptr(), 0x80, &mut generic, size_of::<FileInfo>() as u32,
+                flags & !0x100)
+        };
+        if found != 0 && info.index == generic.index {
+            return Err(io::Error::other("No distinct CAD file icon"));
+        }
+    }
     if key.pixels > 32 && let Some((icon, native_edge)) = system_list_icon(info.index, key.pixels) {
         let pixels = icon_pixels(icon, key.pixels)?;
         if !pixels.has_jumbo_padding() { return Ok((pixels, native_edge)); }

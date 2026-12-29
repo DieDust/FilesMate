@@ -151,6 +151,24 @@ fn live(s: &Browser) -> bool {
         && !tab.sleeping && !tab.unavailable && tab.navigation_frame.is_none()
 }
 
+fn photo_edge(width: f32, height: f32, scale: f32) -> u32 {
+    if [width, height, scale].iter().any(|n| !n.is_finite() || *n <= 0.) {
+        return 1400;
+    }
+    // Round up to leave room for aspect-ratio rounding and minor resizes.
+    (((width.max(height) * scale + 2.) / 64.).ceil() as u32).saturating_mul(64).clamp(512, 1400)
+}
+
+#[cfg(test)]
+#[test]
+fn inspector_photo_edge_uses_physical_size_with_headroom() {
+    assert_eq!(photo_edge(348., 570., 1.), 576);
+    assert_eq!(photo_edge(570., 348., 2.), 1152);
+    assert_eq!(photo_edge(100., 200., 1.), 512);
+    assert_eq!(photo_edge(100., f32::NAN, 1.), 1400);
+    assert_eq!(photo_edge(2160., 100., 2.), 1400);
+}
+
 /// One request for the accepted entry/version. Explicit page/rotation actions
 /// call this immediately; resize detail upgrades use the stable 120 ms debounce.
 pub(crate) fn request(s: &mut Browser, entry: Entry, cx: &mut Context<Browser>) {
@@ -248,7 +266,18 @@ pub(crate) fn request(s: &mut Browser, entry: Entry, cx: &mut Context<Browser>) 
     state.loading = true;
     state.pending = state.painting.map(|painting| (ticket, state.pdf.render_key(&painting)));
     let options = fm_application::PdfPreviewOptions {
-        edge: state.painting.map_or(1400, |painting| painting.render_edge),
+        edge: state.painting.map_or_else(|| {
+            // The measured body is shared across selections. Only size still
+            // images with native zoom support this way. Other readers keep
+            // their normal first-page budget, including on the first layout.
+            if entry.file.path.extension().is_some_and(|ext|
+                ["jpg","jpeg","png","bmp","tiff","tif"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
+            {
+                state.viewport.map_or(1400, |v| photo_edge(v.width, v.height, v.scale))
+            } else {
+                1400
+            }
+        }, |painting| painting.render_edge),
         rotation: state.pdf.rotation().degrees(),
         tile: None,
     };

@@ -1,6 +1,9 @@
 use super::*;
 use crate::preferences::Preferences;
 
+#[path = "recycle_batch_tests.rs"]
+mod recycle_batch_tests;
+
 struct Fixture { root: PathBuf, peer: Option<PathBuf>, coordinator: Option<Coordinator> }
 impl Fixture {
     fn new() -> Self {

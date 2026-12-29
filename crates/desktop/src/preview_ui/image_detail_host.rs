@@ -56,11 +56,9 @@ impl PreviewWindow{
  }
  pub(super)fn request_image_detail(&mut self,view:service::View,cx:&mut Context<Self>){
   if self.mode!=PaneMode::Preview||!self.available||self.image_detail.source.as_ref()!=Some(&view.source)||self.file!=view.source.file{return;}
-  let whole_image = view.region.x == 0 && view.region.y == 0
-   && view.region.width == view.source.width && view.region.height == view.source.height;
-  let base_covers_view = whole_image && self.image.as_ref().is_some_and(|image| {
+  let base_covers_view = self.image.as_ref().is_some_and(|image| {
    let raster = image.size(0);
-   raster.width.0 as u32 >= view.width && raster.height.0 as u32 >= view.height
+   view.covered_by_fit(raster.width.0 as u32, raster.height.0 as u32)
   });
   self.image_detail.layer.borrow_mut().base_covers_view = base_covers_view;
   if base_covers_view {

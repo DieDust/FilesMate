@@ -46,6 +46,7 @@ impl Coordinator {
         tx: &Transaction,
         file: &LocatedFile,
         cancel: &Cancel,
+        report: &FileReport,
     ) -> io::Result<Option<Recycled>> {
         #[cfg(test)]
         if !self.direct_recycle_test_enabled {
@@ -68,7 +69,7 @@ impl Coordinator {
             .saturating_mul(12)
             .saturating_add(4096);
         self.metadata_budget(tx, bound)?;
-        self.recycle_lifecycle_budget(request, tx, bound)?;
+        self.recycle_item_budget(request, tx, bound, Some(report))?;
         Ok(self
             .place_direct(candidate, cancel)?
             .map(|record| Recycled { record, parent }))

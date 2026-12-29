@@ -7,6 +7,23 @@ pub(crate) fn supported(ext: &str) -> bool {
     matches!(ext, "svg" | "ico" | "heic" | "heif" | "raw" | "nef" | "cr2" | "arw" | "dng" | "psd" | "psb")
 }
 
+/// A small list cell should never require a full Photoshop canvas or a
+/// complete camera file. The interactive viewer keeps its larger budget.
+pub(crate) fn thumbnail(file: &LocatedFile, edge: u32) -> io::Result<Pixels> {
+    let ext = file.path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "svg" { return read(file, edge); }
+    let mut source = fm_platform_windows::source_lease(&file.path, false)?;
+    if fm_platform_windows::identity(&source)? != file.id { return Err(invalid("Image identity changed")); }
+    let image = if matches!(ext.as_str(), "psd" | "psb") {
+        photoshop_preview(&mut source, true)?
+    } else {
+        let mut bytes = Vec::new();
+        source.take(4 * 1024 * 1024).read_to_end(&mut bytes)?;
+        camera_preview(&bytes)?
+    };
+    Ok(scaled(image, edge))
+}
+
 pub(crate) fn read(file: &LocatedFile, edge: u32) -> io::Result<Pixels> {
     let ext = file.path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
     if matches!(ext.as_str(), "heic" | "heif") {
@@ -55,7 +72,11 @@ fn svg(bytes: &[u8], edge: u32) -> io::Result<Pixels> {
     use resvg::{tiny_skia, usvg};
     let mut options = usvg::Options::default();
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    options.fontdb_mut().load_system_fonts();
+    // Most file icons are paths only. Font discovery can cost more than
+    // rendering the entire vector. Keep normal font resolution for text.
+    if bytes.windows(4).any(|w| w == b"text") || bytes.windows(5).any(|w| w == b"tspan") {
+        options.fontdb_mut().load_system_fonts();
+    }
     let tree = usvg::Tree::from_data(bytes, &options).map_err(io::Error::other)?;
     let size = tree.size();
     let (width, height) = image_decode::scaled_size(size.width().ceil() as u32, size.height().ceil() as u32, edge)?;
@@ -159,6 +180,10 @@ fn be_u32(source: &mut impl Read) -> io::Result<u32> {
 }
 
 fn photoshop(source: &mut (impl Read + Seek)) -> io::Result<image::DynamicImage> {
+    photoshop_preview(source, false)
+}
+
+fn photoshop_preview(source: &mut (impl Read + Seek), thumbnail_only: bool) -> io::Result<image::DynamicImage> {
     let mut header = [0; 26];
     source.read_exact(&mut header)?;
     let large = &header[..6] == b"8BPS\0\x02";
@@ -171,29 +196,36 @@ fn photoshop(source: &mut (impl Read + Seek)) -> io::Result<image::DynamicImage>
     if resources as u64 > IMAGE_FILE_BYTES {
         return Err(invalid("Photoshop preview resources exceed the read limit"));
     }
-    let mut data = vec![0; resources];
-    source.read_exact(&mut data)?;
-    let mut cursor = Cursor::new(&data);
-    while cursor.position() < resources as u64 {
-        let mut id = [0; 6];
-        cursor.read_exact(&mut id)?;
+    let end = source.stream_position()?.checked_add(resources as u64)
+        .ok_or_else(|| invalid("Invalid Photoshop resources"))?;
+    // Resource blocks include EXIF, XMP and ICC data. Skip them by offset
+    // and only allocate the thumbnail block, never the entire section.
+    for _ in 0..4096 {
+        if source.stream_position()? >= end { break; }
+        let mut id = [0; 7];
+        source.read_exact(&mut id)?;
         if &id[..4] != b"8BIM" { break; }
-        let mut name = [0; 1];
-        cursor.read_exact(&mut name)?;
-        let padded = (u64::from(name[0]) + 2) & !1;
-        cursor.seek(SeekFrom::Current(padded as i64 - 1))?;
-        let length = u64::from(be_u32(&mut cursor)?);
-        let offset = cursor.position();
-        let end = offset + length;
-        if end > resources as u64 { return Err(invalid("Invalid Photoshop resource length")); }
-        if matches!(&id[4..], [4, 12] | [4, 9]) && length > 28 {
-            let block = &data[offset as usize..end as usize];
-            if block[..4] == [0, 0, 0, 1] {
-                if let Ok(image) = jpeg_reader(&block[28..]).decode() { return Ok(image); }
+        let padded = (u64::from(id[6]) + 2) & !1;
+        source.seek(SeekFrom::Current(padded as i64 - 1))?;
+        let length = u64::from(be_u32(source)?);
+        let offset = source.stream_position()?;
+        if offset > end || length > end - offset { return Err(invalid("Invalid Photoshop resource length")); }
+        if matches!(&id[4..6], [4, 12] | [4, 9]) && (29..=2*1024*1024).contains(&length) {
+            let mut block = vec![0; length as usize];
+            source.read_exact(&mut block)?;
+            if block[..4] == [0, 0, 0, 1] && let Ok(mut image) = jpeg_reader(&block[28..]).decode() {
+                if id[5] == 9 {
+                    let mut rgb = image.into_rgb8();
+                    for px in rgb.pixels_mut() { px.0.swap(0, 2); }
+                    image = image::DynamicImage::ImageRgb8(rgb);
+                }
+                return Ok(image);
             }
         }
-        cursor.set_position(end + length % 2);
+        source.seek(SeekFrom::Start(offset + length + length % 2))?;
     }
+    if thumbnail_only { return Err(invalid("No saved Photoshop thumbnail")); }
+    source.seek(SeekFrom::Start(end))?;
     let height = u32::from_be_bytes(header[14..18].try_into().unwrap());
     let width = u32::from_be_bytes(header[18..22].try_into().unwrap());
     let area = u64::from(width) * u64::from(height);

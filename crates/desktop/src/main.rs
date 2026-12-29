@@ -26,6 +26,7 @@ mod recursive_defaults;
 mod tree_disclosure;
 mod directory_click_intent;
 mod directory_focus;
+mod shell_reveal;
 mod tab_admission;
 mod columns;
 mod file_compression;

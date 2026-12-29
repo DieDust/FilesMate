@@ -333,6 +333,7 @@ DirectoryCommand::FolderSizeValidatePending{root,target,..}=>{self.contains(&roo
             DirectoryCommand::RestoreSelectionMemory{..}=>return Err("Navigation selection belongs to a live directory, not search".into()),
             DirectoryCommand::FocusFile { focus, .. } => {
                 self.contains(&focus.file.path)?;
+                for sibling in focus.siblings() { self.contains(&sibling.path)?; }
                 if let Some(viewport) = &focus.viewport {
                     self.contains(&viewport.root.path)?;
                     if let Some(anchor) = &viewport.anchor { self.contains(&anchor.path)?; }

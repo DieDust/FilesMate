@@ -394,10 +394,7 @@ impl Browser {
         if !view.started {
             return None;
         }
-        if !matches!(
-            view.ntfs_service.mode,
-            runtime::NtfsServiceMode::NotInstalled | runtime::NtfsServiceMode::Stopped
-        ) {
+        if !view.ntfs_service.should_prompt() {
             return None;
         }
         // Only offer NTFS MFT/USN acceleration when at least one whole local drive is indexed
@@ -550,6 +547,20 @@ impl Browser {
         let radii = ui_style::CornerRadii::new(&theme);
         let svc = &view.ntfs_service;
         let (badge_text, badge_color, dot_color, btn_label, enable_action) = match svc.mode {
+            runtime::NtfsServiceMode::Checking => (
+                tr("settings.index.checking"),
+                0x4175b0_u32,
+                0x4175b0_u32,
+                None,
+                false,
+            ),
+            runtime::NtfsServiceMode::Unavailable => (
+                tr("settings.index.unavailable"),
+                0xc88a1e_u32,
+                0xc88a1e_u32,
+                Some(tr("settings.index.repair")),
+                true,
+            ),
             runtime::NtfsServiceMode::DirectAdmin => (
                 tr("settings.index.direct"),
                 0x16a34a_u32,
@@ -597,7 +608,18 @@ impl Browser {
         let card_inner = (width - 26.).max(0.);
         let layout = d.content_row(card_inner, action_width);
 
-        let desc = tr("settings.index.explain");
+        let desc = match svc.mode {
+            runtime::NtfsServiceMode::NotInstalled | runtime::NtfsServiceMode::Stopped
+            | runtime::NtfsServiceMode::Unavailable if !svc.busy && svc.error.is_none() => {
+                match svc.setup {
+                    runtime::SetupOutcome::Cancelled => tr("settings.index.declined"),
+                    runtime::SetupOutcome::Failed => tr("settings.index.failed"),
+                    _ if svc.mode == runtime::NtfsServiceMode::Unavailable => tr("settings.index.retry"),
+                    _ => tr("settings.index.explain"),
+                }
+            }
+            _ => tr("settings.index.explain"),
+        };
         let header_row = div()
             .w_full()
             .min_w_0()

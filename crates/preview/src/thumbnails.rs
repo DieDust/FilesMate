@@ -11,7 +11,7 @@ use crate::Pixels;
 use fm_contracts::{Cancel, Entry, LocatedFile};
 use std::{
     io::{self, BufReader},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -20,27 +20,11 @@ pub const DISCOVERY_SLICE_ENTRIES: usize = 256;
 pub const DISCOVERY_SLICE_TIME: Duration = Duration::from_millis(8);
 pub const PIXEL_BYTES: usize = 1_000_000;
 
-pub fn is_image(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
-        "png" | "apng" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif"
-    )
-}
-/// Native poster extraction only; audio and playback are outside this thumbnail route.
-pub fn is_video(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|s| s.to_str()).unwrap_or("")
-            .to_ascii_lowercase().as_str(),
-        "mp4" | "m4v" | "mov" | "wmv" | "avi" | "mkv" | "webm"
-    )
-}
-pub fn supports_file(path: &Path) -> bool {
-    is_image(path) || is_video(path)
-}
+#[path = "cad_preview.rs"]
+mod cad_preview;
+#[path = "thumbnail_sources.rs"]
+mod sources;
+pub use sources::{Source, can_read, is_cad, is_image, is_video, source, supports_file};
 pub fn same_entry(a: &Entry, b: &Entry) -> bool {
     a.file == b.file
         && a.size == b.size
@@ -203,7 +187,7 @@ impl DiscoveryCursor {
                 continue;
             };
             if candidate.is_dir
-                || candidate.is_link
+                || !can_read(&candidate)
                 || self
                     .candidates
                     .iter()
@@ -435,23 +419,44 @@ pub(crate) fn worker_pixels(file: &LocatedFile, edge: u32) -> io::Result<Pixels>
     if !(1..=crate::DISPLAY_EDGE).contains(&edge) || !supports_file(&file.path) {
         return Err(io::Error::other("unsupported thumbnail request"));
     }
-    let native_poster = || {
+    let entry = fm_platform_windows::inspect(&file.path)?;
+    if entry.file.id != file.id || entry.is_dir || !can_read(&entry) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let source = source(&file.path).ok_or(io::ErrorKind::Unsupported)?;
+    let shell = || {
         fm_platform_windows::verify(file)?;
+        // The local system thumbnail cache returns content, not a type icon.
+        // WinRT covers remote files and handlers that return an encoded stream.
+        if let Ok(pixels) = crate::video_thumbnail::read(file, edge) { return Ok(pixels); }
         let bytes = fm_platform_windows::thumbnail_preview::render_at(file, edge)?;
         crate::decode_poster_scaled(&bytes, edge, false)
     };
-    let pixels = if is_video(&file.path) {
-        crate::video_thumbnail::read(file, edge).or_else(|_| native_poster())?
-    } else {
-        image_poster(file, edge).or_else(|_| native_poster())?
+    let pixels = match source {
+        Source::Cad => cad_preview::embedded(file, edge).or_else(|_| shell())?,
+        Source::Pdf => fm_platform_windows::pdf_preview::render_sized(file, 0, edge)
+            .and_then(|frame| crate::decode_poster_scaled(&frame.png, edge, false))
+            .or_else(|_| shell())?,
+        Source::Epub => crate::epub::package_thumbnail(file, edge, true)?,
+        Source::Office => crate::epub::package_thumbnail(file, edge, false).or_else(|_| shell())?,
+        Source::Audio | Source::Video | Source::Registered => shell()?,
+        Source::Design => crate::additional_images::thumbnail(file, edge).or_else(|_| shell())?,
+        Source::Raster => image_poster(file, edge).or_else(|_| shell())?,
     };
+    fm_platform_windows::verify(file)?;
     validate_pixels(&pixels, edge)?;
     Ok(pixels)
 }
 
+#[path = "jpeg_thumbnail.rs"]
+pub(crate) mod jpeg;
+
 fn image_poster(file: &LocatedFile, edge: u32) -> io::Result<Pixels> {
     let ext = file.path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
-    if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") {
+    if matches!(ext.as_str(), "jpg" | "jpeg" | "jfif") {
+        return jpeg::thumbnail(file, edge);
+    }
+    if matches!(ext.as_str(), "png" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif") {
         if let Ok(fit) = crate::image_region::native_fit(file, edge) { return Ok(fit.pixels); }
     }
     let source = fm_platform_windows::source_lease(&file.path, false)?;

@@ -241,14 +241,24 @@ impl Setup<'_> {
                 crate::legacy_cache::retire(&verified.install.profile, self.env.fixture.as_deref());
             }
             crate::legacy_cache::retire_obsolete_native_indexes(&verified.install.profile);
-            // Automatically install & start the read-only NTFS indexing service on first install
-            // or upgrade (prompts UAC once if not installed; silent no-op on all future upgrades).
             if self.env.fixture.is_none() {
-                let ntfs_service = target.join("filesmate-ntfs-service.exe");
-                if ntfs_service.is_file() {
-                    let _ = Command::new(&ntfs_service)
+                // Indexing is optional. Keep the committed app even if the user
+                // declines UAC, but make the outcome available on first launch.
+                let install = &verified.install;
+                let result = install.read_owner(self.package.channel).and_then(|(owner, _)| {
+                    let service = owner.files.iter()
+                        .find(|f| f.path.eq_ignore_ascii_case("filesmate-ntfs-service.exe"))
+                        .context("NTFS helper missing from installed package")?;
+                    let status = Command::new(install.owned_path(service)?)
                         .arg("--install-if-needed")
-                        .status();
+                        .status()?;
+                    status.code().context("NTFS helper exited without a status")
+                });
+                if let Err(error) = &result {
+                    eprintln!("NTFS service setup failed: {error:#}");
+                }
+                if let Err(error) = ntfs_receipt(install, &self.package.manifest.version, result.ok()) {
+                    eprintln!("Cannot record NTFS setup result: {error:#}");
                 }
             }
         }
@@ -648,6 +658,15 @@ fn optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+fn ntfs_receipt(install: &Install, version: &str, exit_code: Option<i32>) -> Result<()> {
+    let directory = install.profile.join("data").join("updates-v1");
+    let path = directory.join("ntfs-service.json");
+    no_reparse(&path)?;
+    fs::create_dir_all(&directory)?;
+    let receipt = serde_json::json!({"version": version, "exit_code": exit_code});
+    persist_bytes(&path, &serde_json::to_vec(&receipt)?)
 }
 
 #[derive(Serialize)]

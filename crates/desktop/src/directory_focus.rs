@@ -100,6 +100,12 @@ impl Browser {
         cx: &mut Context<Self>) -> bool
     {
         let focus = FileFocus::new(file, selection, None).for_projection(self.tabs[self.active].query_generation);
+        self.queue_directory_focus(ticket, focus, cx)
+    }
+
+    pub(super) fn queue_directory_focus(&mut self, ticket: Ticket, focus: FileFocus,
+        cx: &mut Context<Self>) -> bool
+    {
         if self.send_directory_command(DirectoryCommand::FocusFile { ticket, focus: focus.clone() }, cx).is_err() {
             return false;
         }

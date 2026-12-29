@@ -1,4 +1,4 @@
-//! Local video thumbnails, inside the existing time- and memory-limited video worker.
+//! Windows thumbnail cache, inside the time- and memory-limited preview worker.
 //! Never start playback or open a URL. A miss here uses the normal Windows poster.
 use crate::{Pixels, image_decode};
 use fm_contracts::LocatedFile;
@@ -26,7 +26,7 @@ pub(super) fn read(file: &LocatedFile, edge: u32) -> io::Result<Pixels> {
     }
     let lease = platform::source_lease(&file.path, false)?;
     if platform::identity(&lease)? != file.id {
-        return Err(io::Error::other("Video identity changed"));
+        return Err(io::Error::other("Thumbnail identity changed"));
     }
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(io::Error::other)?;
     let _apartment = Apartment;
@@ -78,7 +78,7 @@ fn poster(path: PCWSTR, edge: u32) -> Option<Pixels> {
             .CreateBitmapFromHBITMAP(
                 bitmap.GetSharedBitmap().ok()?,
                 HPALETTE::default(),
-                WICBitmapIgnoreAlpha,
+                if bitmap.GetFormat().ok() == Some(WTSAT_ARGB) { WICBitmapUseAlpha } else { WICBitmapIgnoreAlpha },
             )
             .ok()?;
         image_decode::scale_wic(&wic, &source, edge).ok()

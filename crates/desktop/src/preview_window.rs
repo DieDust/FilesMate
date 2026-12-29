@@ -2317,7 +2317,10 @@ impl PreviewWindow {
         }
         if self.steady_navigation && !fm_application::image_preview::fit_is_prefetched(&file, options.edge) {
             let wait = cx.background_executor().timer(Duration::from_millis(
-                if self.held_image.is_some() { 30 } else { 55 },
+                // Coalesce bursts without imposing a 30–55 ms delay on every
+                // ordinary image change. Leave document navigation throttled.
+                if is_preview_image(&file.path) { 8 }
+                else if self.held_image.is_some() { 30 } else { 55 },
             ));
             self.navigation_load = Some(cx.spawn(async move |preview, cx| {
                 wait.await;

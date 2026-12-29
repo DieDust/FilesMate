@@ -18,7 +18,8 @@ impl Browser {
         for (id, kind, label) in [
             (53980, ThumbnailKind::Folder, tr("文件夹")),
             (53981, ThumbnailKind::Image, tr("图片")),
-            (53982, ThumbnailKind::Video, tr("视频")),
+            (53982, ThumbnailKind::Video, tr("thumbnail.media")),
+            (53979, ThumbnailKind::Document, tr("thumbnail.documents")),
         ] {
             let checked = preferences.enabled(kind);
             let control = self.settings_toggle(id, label, checked, move |host, cx| {

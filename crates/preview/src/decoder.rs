@@ -810,6 +810,16 @@ fn write_worker_frame(frame: io::Result<Vec<u8>>) -> i32 {
 
 /// Persistent length-framed preview worker loop (`--preview-worker-session`).
 pub fn worker_session() -> i32 {
+    // Keep one MTA reference across frames. Releasing the last COM reference
+    // after every photo makes Windows unload and reload the imaging codecs.
+    // Per-file decoders and leases still die at the end of each request.
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) { unsafe { CoUninitialize(); } }
+    }
+    let _apartment = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        .is_ok().then(|| Apartment);
     let (requests, input) = std::sync::mpsc::sync_channel(0);
     // A parked reader owns stdin so an idle child can exit without polling Windows.
     thread::spawn(move || {
