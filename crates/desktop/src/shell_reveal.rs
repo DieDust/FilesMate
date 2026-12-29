@@ -14,6 +14,34 @@ fn target_ticket(tab: &Tab) -> Option<Ticket> {
     tab.directory_ticket
 }
 
+/// Start receiving the Shell's follow-up while the folder is being opened.
+/// Only the owner of the accepted launch may consume it. Nothing from the
+/// Shell is opened or resolved until the UI has accepted the same directory.
+pub(crate) struct PendingSelection {
+    folder: LocatedFile,
+    listener: fm_platform_windows::shell_reveal::Listener,
+    paths: async_channel::Receiver<Vec<std::path::PathBuf>>,
+}
+
+impl PendingSelection {
+    pub(crate) fn begin(target: &fm_application::input_path::Target) -> Option<Self> {
+        if target.selected.is_some() {
+            return None;
+        }
+        let folder = target.directory.clone();
+        let (tx, paths) = async_channel::bounded(1);
+        let listener =
+            fm_platform_windows::shell_reveal::listen(folder.path.clone(), move |items| {
+                let _ = tx.try_send(items);
+            })?;
+        Some(Self {
+            folder,
+            listener,
+            paths,
+        })
+    }
+}
+
 impl Browser {
     pub(crate) fn focus_external_file(
         &mut self,
@@ -48,9 +76,11 @@ impl Browser {
     pub(crate) fn listen_for_shell_selection(
         &mut self,
         folder: LocatedFile,
+        pending: Option<PendingSelection>,
         cx: &mut Context<Self>,
     ) {
-        if !self.operations.read(cx).user_operations {
+        let Some(pending) = pending else { return };
+        if pending.folder != folder || !self.operations.read(cx).user_operations {
             return;
         }
         let Some(tab) = self.tabs.get(self.active) else {
@@ -62,26 +92,21 @@ impl Browser {
         let session = tab.session.id;
         let ticket = target_ticket(tab);
         let selection = tab.source_intent.clone();
-        let (tx, rx) = async_channel::bounded(1);
         let expected = folder.clone();
-        let Some(listener) =
-            fm_platform_windows::shell_reveal::listen(folder.path.clone(), move |items| {
-                // Re-resolve the actual files off the UI thread. A stale name,
-                // a different root identity or a missing member invalidates the set.
-                if tx.is_closed() {
-                    return;
-                }
-                if let Some(files) = fm_application::input_path::shell_selection(&expected, &items)
-                {
-                    let _ = tx.try_send(files);
-                }
-            })
-        else {
-            return;
-        };
+        let executor = cx.background_executor().clone();
         self.workspace_policy.shell_reveal = Some(cx.spawn(async move |owner, cx| {
-            let _listener = listener;
-            let Ok(files) = rx.recv().await else {
+            let _listener = pending.listener;
+            let Ok(items) = pending.paths.recv().await else {
+                return;
+            };
+            // A selection may have arrived before the first window. Recheck
+            // the directory identity and every child after accepting the tab.
+            let Some(files) = executor
+                .spawn(
+                    async move { fm_application::input_path::shell_selection(&expected, &items) },
+                )
+                .await
+            else {
                 return;
             };
             let mut files = files.into_iter();

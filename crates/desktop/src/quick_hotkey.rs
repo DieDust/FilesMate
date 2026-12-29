@@ -64,7 +64,7 @@ pub(super) fn open_file_manager(cx: &mut App) -> Option<WindowHandle<Browser>> {
             return None;
         }
     };
-    workspace_policy::install_initial_launch(fm_settings::single_instance::Target::Activate, cx);
+    workspace_policy::install_initial_launch(fm_settings::single_instance::Target::Activate, None, cx);
     open_browser(path, launch.root, launch.target, launch.theme, launch.operations,
         false, None, launch.display, Some(directories), cx);
     cx.try_global::<PrimaryWindow>().map(|p| p.0)

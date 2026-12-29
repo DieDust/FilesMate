@@ -46,12 +46,18 @@ impl State {
 }
 use fm_settings::single_instance::{Target as LaunchTarget, activation_reply::Reply};
 
-struct InitialLaunch(Option<LaunchTarget>);
+use crate::shell_reveal::PendingSelection;
+
+struct InitialLaunch(Option<(LaunchTarget, Option<PendingSelection>)>);
 impl Global for InitialLaunch {}
 /// Install once immediately before main's first open_browser call; auxiliary windows cannot consume it.
-pub(crate) fn install_initial_launch(explicit: LaunchTarget, cx: &mut App) {
+pub(crate) fn install_initial_launch(
+    explicit: LaunchTarget,
+    selection: Option<PendingSelection>,
+    cx: &mut App,
+) {
     install_home_route(home::route, cx);
-    cx.set_global(InitialLaunch(Some(explicit)));
+    cx.set_global(InitialLaunch(Some((explicit, selection))));
 }
 
 /// Home owner supplies the existing page/session mount, not a second settings store or registry.
@@ -65,6 +71,7 @@ pub(crate) fn install_home_route(route: HomeRoute, cx: &mut App) {
 
 struct Bootstrap<'a, 'b, 'cx> {
     explicit_path: bool,
+    selection: Option<PendingSelection>,
     browser: &'a mut Browser,
     default_path: PathBuf,
     cx: &'b mut Context<'cx, Browser>,
@@ -103,7 +110,7 @@ impl StartupConsumer for Bootstrap<'_, '_, '_> {
         if target.selected.is_some() {
             self.browser.navigate_input_target(index, target, self.cx);
         } else if self.explicit_path {
-            self.browser.listen_for_shell_selection(target.directory, self.cx);
+            self.browser.listen_for_shell_selection(target.directory, self.selection.take(), self.cx);
         }
         Ok(())
     }
@@ -111,7 +118,7 @@ impl StartupConsumer for Bootstrap<'_, '_, '_> {
         self.browser.initialize_navigation(true, self.cx);
         let file=fm_application::input_path::resolve_normalized(path)?;
         let reply = if self.explicit_path {
-            self.browser.open_external_target(ExternalTarget::File(file), self.cx)
+            self.browser.open_external_target(ExternalTarget::File(file, self.selection.take()), self.cx)
         } else {
             self.browser.open_external_input_target(file, self.cx)
         };
@@ -131,7 +138,7 @@ impl StartupConsumer for Bootstrap<'_, '_, '_> {
 }
 
 pub(crate) enum ExternalTarget {
-    File(fm_application::input_path::Target),
+    File(fm_application::input_path::Target, Option<PendingSelection>),
     ThisPc,
     RecycleBin,
 }
@@ -140,11 +147,11 @@ impl Browser {
     pub(crate) fn open_external_target(&mut self, target: ExternalTarget, cx: &mut Context<Self>) -> Reply {
         self.workspace_policy.shell_reveal = None;
         match target {
-            ExternalTarget::File(file) => {
+            ExternalTarget::File(file, selection) => {
                 let folder = file.selected.is_none().then(|| file.directory.clone());
                 let result = self.open_external_input_target(file, cx);
                 if result == Reply::Accepted && let Some(folder) = folder {
-                    self.listen_for_shell_selection(folder, cx);
+                    self.listen_for_shell_selection(folder, selection, cx);
                 }
                 result
             },
@@ -219,6 +226,7 @@ impl Browser {
         } else {
             None
         };
+        let (initial, selection) = initial.map_or((None, None), |(target, selection)| (Some(target), selection));
         let explicit_path = matches!(&initial, Some(LaunchTarget::Path(_)));
         let recycle = initial == Some(LaunchTarget::RecycleBin);
         let plan = if let Some(explicit) = initial {
@@ -249,6 +257,7 @@ impl Browser {
         self.active = 0;
         let result = plan.consume(&mut Bootstrap {
             explicit_path,
+            selection,
             browser: self,
             default_path: path.clone(),
             cx,

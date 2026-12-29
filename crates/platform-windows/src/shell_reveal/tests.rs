@@ -142,8 +142,13 @@ fn shell_roundtrip() {
         let src = dir.clone();
         let targets = names[..if full { 1 } else { 2 }].to_vec();
         let sender = std::thread::spawn(move || send(&src, &targets, std::process::id(), full));
-        let result = collect(&dir, &stop_event().unwrap(), LISTEN).unwrap();
+        // Exercise the real access check and the early-launch buffer. The
+        // caller must be able to finish before a UI is ready to consume it.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let listener = listen(dir.clone(), move |items| tx.send(items).unwrap()).unwrap();
         sender.join().unwrap();
+        let result = rx.recv_timeout(LISTEN).expect("no Shell selection");
+        drop(listener);
         actual.push(result);
         // A normal folder open must not leave a registered Shell view behind.
         let _apartment = Apartment::init().unwrap();

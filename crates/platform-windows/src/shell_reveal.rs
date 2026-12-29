@@ -2,6 +2,7 @@
 //! launch a folder with just its directory and look up a view afterwards.
 //! The view is temporary, lives entirely on an STA and can only report
 //! immediate children of the directory that the application just opened.
+mod access;
 mod view;
 
 use std::{
@@ -85,7 +86,6 @@ pub fn listen(
     deliver: impl FnOnce(Vec<PathBuf>) + Send + 'static,
 ) -> Option<Listener> {
     if !folder.is_absolute()
-        || crate::elevation::is_elevated()
         || ACTIVE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 (v < 6).then_some(v + 1)
@@ -101,6 +101,9 @@ pub fn listen(
         .name("shell-reveal".into())
         .spawn(move || {
             let _slot = slot;
+            if !access::available() {
+                return;
+            }
             if let Ok(paths) = collect(&folder, &stop, LISTEN) {
                 if !paths.is_empty() {
                     deliver(paths);

@@ -460,7 +460,7 @@ fn restore_exact(handle:AnyWindowHandle,cx:&mut App)->bool {
 pub(super) fn open_captured_location(target: fm_application::input_path::Target, cx: &mut App) -> bool {
     use fm_settings::single_instance::activation_reply::Reply;
     if exiting() || cx.try_global::<Coordinator>().is_none() { return false; }
-    let (received, window) = route_external_target(workspace_policy::ExternalTarget::File(target), cx);
+    let (received, window) = route_external_target(workspace_policy::ExternalTarget::File(target, None), cx);
     received == Reply::Accepted && match window {
         Some(handle) => restore_exact(handle, cx),
         None => restore_or_reopen(cx),
@@ -472,7 +472,14 @@ fn open_folder(path:&std::path::Path,cx:&mut App)->(fm_settings::single_instance
     let file=match fm_application::input_path::resolve_normalized(path){Ok(file)=>file,Err(error)=>{
         record(serde_json::json!({"event":"folder_open_refused","error":error}));return (Reply::DirectoryRejected,None);
     }};
-    route_external_target(workspace_policy::ExternalTarget::File(file), cx)
+    // A resident instance can answer the Shell while restoring a minimized
+    // window or building a new one. Rejected activations drop the listener.
+    let selection = if cx.global::<Coordinator>().operations.read(cx).user_operations {
+        crate::shell_reveal::PendingSelection::begin(&file)
+    } else {
+        None
+    };
+    route_external_target(workspace_policy::ExternalTarget::File(file, selection), cx)
 }
 
 fn route_external_target(target: workspace_policy::ExternalTarget, cx: &mut App) -> (fm_settings::single_instance::activation_reply::Reply, Option<AnyWindowHandle>) {
