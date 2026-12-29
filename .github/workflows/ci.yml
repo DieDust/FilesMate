@@ -29,7 +29,6 @@ jobs:
           $peer = [System.IO.DriveInfo]::GetDrives() | Where-Object {
             $_.DriveType -eq 'Fixed' -and $_.IsReady -and $_.DriveFormat -eq 'NTFS' -and $_.Name -ne $local.Name
           } | Select-Object -First 1
-          $env:FM_PRIVATE_READ_TEST_ROOT = $testTemp
           $env:FM_CROSS_TEST_BASE = $null
           if ($peer) {
             $env:FM_CROSS_TEST_BASE = Join-Path $peer.RootDirectory.FullName ('fm-cross-ci-' + [Guid]::NewGuid().ToString('N'))
@@ -101,6 +100,7 @@ jobs:
           $testTemp = Join-Path $env:RUNNER_TEMP 'filesmate-tests'
           $env:TEMP = $testTemp
           $env:TMP = $testTemp
+          $env:FM_PRIVATE_READ_TEST_ROOT = $testTemp
           $devcmd = $env:FM_VSDEVCMD
           $batch = Join-Path $env:RUNNER_TEMP 'filesmate-tests.cmd'
           $finished = Join-Path $env:RUNNER_TEMP ('filesmate-tests-' + [Guid]::NewGuid().ToString('N') + '.ok')
