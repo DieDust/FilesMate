@@ -56,15 +56,15 @@ pub fn executable_key(name: &str) -> Option<String> {
     (name.len() > 4 && name.ends_with(".exe")).then_some(name)
 }
 
-/// Includes the visible factory entry. A stored Inherit is an explicit override
-/// for that entry. Removing a user entry restores the ordinary global behavior.
+/// Includes the visible factory entry. Its initial rule inherits the same global behavior as
+/// unlisted apps. An explicit exception takes precedence until reset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct AppRules(BTreeMap<String, Rule>);
 
 impl Default for AppRules {
     fn default() -> Self {
-        Self(BTreeMap::from([(SOLIDWORKS.to_owned(), Rule::NATIVE)]))
+        Self(BTreeMap::from([(SOLIDWORKS.to_owned(), Rule::default())]))
     }
 }
 
@@ -84,7 +84,7 @@ impl<'de> Deserialize<'de> for AppRules {
 
 impl AppRules {
     pub fn is_default(&self) -> bool {
-        self.0.len() == 1 && self.0.get(SOLIDWORKS) == Some(&Rule::NATIVE)
+        self.0.len() == 1 && self.0.get(SOLIDWORKS) == Some(&Rule::default())
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = (&str, Rule)> {
@@ -112,7 +112,7 @@ impl AppRules {
 
     pub fn reset(&mut self, key: &str) {
         if key == SOLIDWORKS {
-            self.set(key, Rule::NATIVE);
+            self.set(key, Rule::default());
         } else {
             self.0.remove(key);
         }
@@ -153,9 +153,9 @@ mod tests {
         );
         let mut r = AppRules::default();
         assert!(r.is_default());
-        assert!(r.set("SLDWORKS.EXE", Rule::default()));
+        assert!(r.set("SLDWORKS.EXE", Rule::NATIVE));
         assert!(!r.is_default());
-        assert_eq!(r.get(SOLIDWORKS), Some(Rule::default()));
+        assert_eq!(r.get(SOLIDWORKS), Some(Rule::NATIVE));
         assert_eq!(r.get("other-sldworks.exe"), None);
         r.reset(SOLIDWORKS);
         assert!(r.is_default());
@@ -178,7 +178,7 @@ mod tests {
                 pause_launcher: true
             })
         );
-        assert_eq!(r.get(SOLIDWORKS), Some(Rule::NATIVE));
+        assert_eq!(r.get(SOLIDWORKS), Some(Rule::default()));
         let mut restored: AppRules =
             serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
         assert_eq!(r, restored);

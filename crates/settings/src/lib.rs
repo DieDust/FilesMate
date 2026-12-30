@@ -997,17 +997,17 @@ fn migrate(name: &str, v: &serde_json::Value, p: &mut Preferences) -> Result<(),
 mod tests {
     use super::*;
     #[test]
-    fn old_profiles_get_the_native_preset_and_only_store_overrides() {
+    fn old_profiles_follow_the_global_mode_and_only_store_overrides() {
         use fm_contracts::app_compatibility::{Rule, SOLIDWORKS};
         let old = serde_json::to_value(Preferences::default()).unwrap();
         assert!(old.get("app_compatibility").is_none());
         let mut prefs: Preferences = serde_json::from_value(old).unwrap();
-        assert_eq!(prefs.app_compatibility.get(SOLIDWORKS), Some(Rule::NATIVE));
-        assert!(prefs.app_compatibility.set(SOLIDWORKS, Rule::default()));
+        assert_eq!(prefs.app_compatibility.get(SOLIDWORKS), Some(Rule::default()));
+        assert!(prefs.app_compatibility.set(SOLIDWORKS, Rule::NATIVE));
         let edited = serde_json::to_value(prefs).unwrap();
-        assert_eq!(edited["app_compatibility"][SOLIDWORKS]["dialogs"], "inherit");
+        assert_eq!(edited["app_compatibility"][SOLIDWORKS]["dialogs"], "system");
         let mut restored: Preferences = serde_json::from_value(edited).unwrap();
-        assert_eq!(restored.app_compatibility.get(SOLIDWORKS), Some(Rule::default()));
+        assert_eq!(restored.app_compatibility.get(SOLIDWORKS), Some(Rule::NATIVE));
         restored.app_compatibility.reset(SOLIDWORKS);
         assert!(serde_json::to_value(restored).unwrap().get("app_compatibility").is_none());
     }

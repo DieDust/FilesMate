@@ -88,7 +88,7 @@ impl Browser {
                     host.preferences.update(cx, |state, cx| {
                         state.change(
                             |p| {
-                                p.app_compatibility.set(&key, Rule::NATIVE);
+                                p.app_compatibility.set(&key, Rule::default());
                             },
                             cx,
                         )
@@ -157,7 +157,7 @@ impl Browser {
             .filter(|s| rules.get(s).is_some())
             .unwrap_or(SOLIDWORKS)
             .to_owned();
-        let rule = rules.get(&name).unwrap_or(Rule::NATIVE);
+        let rule = rules.get(&name).unwrap_or(Rule::default());
         let picking = ui.compat_picker.is_some();
         let notice = ui.compat_notice;
         let apps = rules
@@ -247,7 +247,7 @@ impl Browser {
             } else {
                 "compat.remove"
             }),
-            writable && !picking && (!preset || rule != Rule::NATIVE),
+            writable && !picking && (!preset || rule != Rule::default()),
             move |host, cx| {
                 host.preferences.update(cx, |state, cx| {
                     if state.sidebar_writable() {

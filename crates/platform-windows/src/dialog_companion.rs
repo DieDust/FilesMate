@@ -4,6 +4,7 @@
 //! are detected reliably, and uses standard Win32 control messages (WM_SETTEXT + IDOK) to jump or hand off paths.
 #[path = "dialog_companion/browse_tree.rs"]
 mod browse_tree;
+pub mod app_options;
 
 use std::{
     collections::{HashMap, HashSet},

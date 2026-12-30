@@ -67,7 +67,7 @@ fn portable_backup_restores_settings_views_tags_assets_and_history() {
     prefs.workspace.advanced_tabs = true;
     use fm_contracts::app_compatibility::{DialogMode, Rule, SOLIDWORKS};
     assert!(prefs.app_compatibility.set("Drawing.EXE", Rule { dialogs: DialogMode::Shortcuts, pause_launcher: true }));
-    assert!(prefs.app_compatibility.set(SOLIDWORKS, Rule::default()));
+    assert!(prefs.app_compatibility.set(SOLIDWORKS, Rule::NATIVE));
     prefs.workspace.home.show_quick_access = true;
     prefs.workspace.home.show_frequent_folders = false;
     prefs.navigation.tabs = vec![tab];
@@ -183,7 +183,7 @@ fn portable_backup_restores_settings_views_tags_assets_and_history() {
     assert_eq!(prefs.language, Some(Language::Ja));
     assert!(prefs.reduce_motion && prefs.workspace.advanced_tabs);
     assert_eq!(prefs.app_compatibility.get("drawing.exe"), Some(Rule { dialogs: DialogMode::Shortcuts, pause_launcher: true }));
-    assert_eq!(prefs.app_compatibility.get(SOLIDWORKS), Some(Rule::default()));
+    assert_eq!(prefs.app_compatibility.get(SOLIDWORKS), Some(Rule::NATIVE));
     assert!(prefs.workspace.home.show_quick_access);
     assert!(!prefs.workspace.home.show_frequent_folders);
     assert_eq!(prefs.transfer.pin, "112233");

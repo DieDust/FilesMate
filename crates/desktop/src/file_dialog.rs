@@ -283,7 +283,10 @@ pub(crate) struct PickerInit {
     pub reply: ReplySlot,
 }
 
+mod app_options;
+
 pub(crate) struct PickerSession {
+    options: app_options::Panel,
     pub title: String,
     pub mode: DialogMode,
     pub handoff: Option<ExternalHandoff>,
@@ -344,6 +347,7 @@ impl PickerSession {
         };
         Self {
             title: init.title,
+            options: app_options::Panel::start(init.handoff, cx),
             mode: init.mode,
             handoff: init.handoff,
             filters: init.filters,
@@ -796,6 +800,7 @@ impl Browser {
     /// Intercept double-click or Enter (`SystemCommand::Open`) inside Picker mode:
     /// folders navigate normally inside FilesMate; files confirm Open or prefill Save name.
     pub(crate) fn picker_handle_open(&mut self, files: Vec<LocatedFile>, cx: &mut Context<Self>) {
+        if self.picker_options_unconfirmed() { return; }
         if files.is_empty() {
             return;
         }
@@ -866,6 +871,7 @@ impl Browser {
 
     /// Receive captured multi-selection (including marquee box-selection!) after clicking the Confirm CTA.
     pub(crate) fn picker_confirm_captured(&mut self, files: Vec<LocatedFile>, cx: &mut Context<Self>) {
+        if self.picker_options_unconfirmed() { return; }
         let Some(mode) = self.picker_session.as_ref().map(|s| s.mode.clone()) else {
             return;
         };
@@ -931,6 +937,7 @@ impl Browser {
     }
 
     fn picker_submit_save(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.picker_options_unconfirmed() { return; }
         let Some(dir) = self.picker_current_dir().filter(|p| p.is_dir()).map(Path::to_owned) else {
             self.picker_notice("请选择一个可用的文件夹", cx);
             return;
@@ -953,6 +960,7 @@ impl Browser {
     }
 
     pub(crate) fn picker_trigger_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_options_unconfirmed() { return; }
         let Some(mode) = self.picker_session.as_ref().map(|s| s.mode.clone()) else {
             return;
         };
@@ -1432,7 +1440,13 @@ impl Browser {
         )
     }
 
-    pub(crate) fn render_picker_footer(
+    pub(crate) fn render_picker_footer(&mut self, t: &ThemeSnapshot, frame: &semantic::Frame, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let footer = self.render_picker_controls(t, frame, w, cx);
+        let Some(panel) = self.render_app_options(t, frame, cx) else { return footer; };
+        div().w_full().flex_none().flex().flex_col().child(panel).child(footer).into_any_element()
+    }
+
+    fn render_picker_controls(
         &mut self,
         t: &ThemeSnapshot,
         frame: &semantic::Frame,
@@ -1475,7 +1489,9 @@ impl Browser {
         let filter_control =
             self.render_picker_filter_control(t, &filters, active_filter, filter_menu_open, is_save, cx);
 
+        let ready = !self.picker_options_unconfirmed();
         let action_buttons = |confirm_label: String, confirm_enabled: bool, cx: &mut Context<Self>| {
+            let confirm_enabled = ready && confirm_enabled;
             div()
                 .flex_none()
                 .flex()
