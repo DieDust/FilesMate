@@ -53,14 +53,14 @@ impl Browser {
         let open = [(53406, OpenTarget::CurrentTab, fm_settings::localization::tr("当前标签")), (53460, OpenTarget::NewTab, fm_settings::localization::tr("新标签")), (53461, OpenTarget::NewWindow, fm_settings::localization::tr("新窗口"))];
         let group = ui_style::ChoiceGroup::new("settings-folder-destination", open.iter().find(|(_, value, _)| *value == policy.open_target).map(|(id, _, _)| *id), &t);
         let choices = div().w_full().min_w_0().flex().flex_wrap().gap(px(8.)).children(open.into_iter().map(|(id, value, label)| {
-            group.item(id, self.settings_selection_tile(id, label, policy.open_target == value, true, choice_width, div(),
+            group.item(id, self.settings_group_selection_tile(id, label, policy.open_target == value, true, choice_width, div(),
                 move |host, cx| host.settings_workspace_command(WorkspaceCommand::SetOpenTarget(value), cx), cx))
         }));
         let open = self.settings_keyboard_choices(vec![53406, 53460, 53461], group.finish(choices), cx).into_any_element();
         let close = [(53407, AfterClose::Right, fm_settings::localization::tr("右侧标签")), (53462, AfterClose::Left, fm_settings::localization::tr("左侧标签")), (53463, AfterClose::LastActive, fm_settings::localization::tr("最近使用"))];
         let group = ui_style::ChoiceGroup::new("settings-tab-after-close", close.iter().find(|(_, value, _)| *value == policy.after_close).map(|(id, _, _)| *id), &t);
         let choices = div().w_full().min_w_0().flex().flex_wrap().gap(px(8.)).children(close.into_iter().map(|(id, value, label)| {
-            group.item(id, self.settings_selection_tile(id, label, policy.after_close == value, true, choice_width, div(),
+            group.item(id, self.settings_group_selection_tile(id, label, policy.after_close == value, true, choice_width, div(),
                 move |host, cx| host.settings_workspace_command(WorkspaceCommand::SetAfterClose(value), cx), cx))
         }));
         let close = self.settings_keyboard_choices(vec![53407, 53462, 53463], group.finish(choices), cx).into_any_element();

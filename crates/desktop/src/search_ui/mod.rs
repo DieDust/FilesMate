@@ -604,8 +604,12 @@ impl SearchPanel {
             let body_only = s.content_projection.mode == fm_settings::search_preferences::GlobalSearchMode::Text;
             let pending_files = show_results && !accepted && error.is_none()
                 && status.is_some_and(|v| matches!(v.index_progress, QuickIndexProgress::Ready | QuickIndexProgress::Updating));
-            let apps = if show_results && (!pending_files || closing) && !body_only {
-                s.fresh_app_section(cx)
+            // Display an already accepted app query independently of a slow
+            // file index, unless files can outrank it in the user's order.
+            let apps = if show_results && !body_only && (!pending_files || closing
+                || quick_scope::apps_first(&draft, s.app_order.as_ref()))
+            {
+                s.display_app_section(&draft, cx)
             } else { None };
             let mut app_rows = Vec::new();
             if let Some(apps) = apps.as_ref() {
@@ -1264,8 +1268,10 @@ impl SearchPanel {
         changed
     }
     pub(crate) fn set_app_privacy(&mut self, include: bool, hidden: &[fm_contracts::FileId]) {
-        self.app_privacy.0 = include;
-        if self.app_privacy.1.as_slice() != hidden { self.app_privacy.1 = hidden.to_vec(); }
+        if self.app_privacy.0 != include || self.app_privacy.1.as_slice() != hidden {
+            self.app_worker.clear_display();
+            self.app_privacy = (include, hidden.to_vec());
+        }
     }
     /// Rebind only an already accepted, still-current app query; do not
     /// submit the file query, kick discovery, or make stale tokens valid.
@@ -1283,6 +1289,7 @@ impl SearchPanel {
         cx.notify();
     }
     pub(crate) fn retire_app_query(&mut self) {
+        self.app_worker.clear_display();
         self.app_epoch = self.app_epoch.wrapping_add(1);
         self.app_saved = None;
         self.app_launch = None;
@@ -1298,11 +1305,19 @@ impl SearchPanel {
         self.app_worker.refresh_if_due(std::time::Instant::now(), saved, include);
         self.watch_app_jobs(cx);
     }
+    pub(crate) fn warm_launcher_apps(&mut self, cx: &mut Context<Self>) {
+        if !self.active || self.surface != Surface::Quick || self.composing(cx) { return; }
+        self.app_worker.warm_if_due(std::time::Instant::now());
+        self.watch_app_jobs(cx);
+    }
     fn watch_app_jobs(&mut self, cx: &mut Context<Self>) {
         if !self.app_worker.pending() || self.app_poll.is_some() { cx.notify(); return; }
         self.app_poll = Some(cx.spawn(async move |panel,cx| {
+            let mut polls = 0;
             loop {
-                cx.background_executor().timer(Duration::from_millis(48)).await;
+                let delay = if polls < 3 { 16 } else { 48 };
+                polls += 1;
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
                 let pending = panel.update(cx, |panel,cx| {
                     if panel.app_worker.poll() && panel.active { cx.notify(); }
                     panel.app_worker.pending()
@@ -1312,6 +1327,16 @@ impl SearchPanel {
             let _ = panel.update(cx, |panel,_| { let _completion = panel.app_poll.take(); });
         }));
         cx.notify();
+    }
+    fn display_app_section(&mut self, draft: &SavedSearch, cx: &App)
+        -> Option<std::rc::Rc<launcher_apps::AppSection>>
+    {
+        // The caller has excluded IME composition, path input and text-only mode.
+        if !self.active || self.surface != Surface::Quick || self.popup.is_some()
+            || !self.app_privacy.0 || self.app_saved.as_ref() != Some(draft) { return None; }
+        let shared = crate::shared_preferences::entity(cx);
+        let usage = shared.read(cx).prefs.search.usage_scores(&draft.query);
+        self.app_worker.display_section(self.app_epoch, draft, usage, &self.app_privacy.1)
     }
     fn fresh_app_section(&self, cx: &App) -> Option<launcher_apps::AppSection> {
         if !self.active || self.surface != Surface::Quick || self.popup.is_some() || self.composing(cx) {
@@ -1323,10 +1348,7 @@ impl SearchPanel {
         let shared = crate::shared_preferences::entity(cx);
         let usage = shared.read(cx).prefs.search.usage_scores(&saved.query);
         let mut apps = self.app_worker.section(self.app_epoch, saved, *include, false, &usage)?;
-        // Do not surface any identity excluded from this user's search, including
-        // when a separate Start display name resolves to an excluded executable.
-        apps.rows.retain(|r| r.target.file().is_none_or(|c| !hidden.contains(&c.entry.file.id)
-            && c.launch.as_ref().is_none_or(|l| !hidden.contains(&l.target))));
+        apps.exclude_hidden(hidden);
         Some(apps)
     }
 
@@ -1954,7 +1976,7 @@ impl SearchPanel {
         self.debounce = None;
         if !self.active || !self.automatic() { return; }
         let delay = if self.surface == Surface::Quick && !self.filter_only && self.popup.is_none() {
-            48
+            16
         } else if self.folder_preview_session().is_some() {
             if self.draft.scope_id == "directory" { 48 } else { 80 }
         } else if self.surface == Surface::Page && self.popup.is_none() {

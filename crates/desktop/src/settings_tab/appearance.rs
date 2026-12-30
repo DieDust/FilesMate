@@ -462,7 +462,6 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme.read(cx).clone();
-        let m = ui_style::Metrics::new(&t);
         let d = self.settings_design(cx);
         self.settings_visual_action(
             id,
@@ -479,11 +478,11 @@ impl Browser {
                 .gap(px(d.card_gap))
                 .px(px(d.card_gap))
                 .py(px(d.card_gap / 3.))
-                .rounded(px(m.card_radius))
+                .rounded(px(ui_style::control_corner_radius(&t)))
                 .border_1()
-                .border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
-                .bg(ui_style::surface(&t, t.panel))
-                .shadow(vec![ui_style::elevation::control(&t)])
+                .border_color(rgb(ui_style::blend(t.border, t.panel, 0.72)))
+                .bg(ui_style::surface(&t, t.raised))
+                .text_size(px(d.field))
                 .child(
                     div()
                         .flex_1()

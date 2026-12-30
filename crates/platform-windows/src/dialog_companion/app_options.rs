@@ -25,11 +25,11 @@ pub struct Choice {
 }
 
 impl Choice {
-    /// Checkboxes can share a row. Keep independent native radio groups apart
-    /// even when the application puts them next to one another.
+    /// This only packs adjacent controls for display. Legacy Win32 radio
+    /// buttons can share space without assuming that they are exclusive.
     pub fn shares_row_with(&self, other: &Self) -> bool {
         (!self.radio && !other.radio)
-            || (self.radio && other.radio && self.radio_list && other.radio_list
+            || (self.radio && other.radio && self.radio_list == other.radio_list
                 && self.parent == other.parent)
     }
 }
@@ -381,6 +381,26 @@ mod tests {
         assert!(!data.single_radio_list());
         data.choices.pop();
         assert!(!data.single_radio_list());
+    }
+
+    #[test]
+    fn legacy_save_options_pack_without_changing_radio_semantics() {
+        let radio = Choice {
+            control: 1, parent: 10, radio_list: false, style: 9, label: "Save".into(),
+            radio: true, checked: false, mixed: false, enabled: true,
+        };
+        let mut options = Options { choices: vec![radio.clone(), radio.clone()], more: false };
+        assert!(!options.single_radio_list());
+        options.choices.extend([
+            radio.clone(),
+            Choice { radio: false, ..radio.clone() },
+            Choice { enabled: false, ..radio.clone() },
+            Choice { enabled: false, ..radio.clone() },
+            Choice { parent: 11, ..radio },
+        ]);
+        let rows: Vec<_> = options.choices.chunk_by(Choice::shares_row_with).map(|r| r.len()).collect();
+        assert_eq!(rows, [3, 1, 2, 1]);
+        assert!(!options.single_radio_list());
     }
 
     #[test]

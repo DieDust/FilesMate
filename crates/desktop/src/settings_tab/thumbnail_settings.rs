@@ -104,7 +104,6 @@ impl Browser {
         }
         let mut body = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(gap))
             .child(sources)
-            .child(self.settings_divider(cx))
             .child(self.settings_content_row(fit_label, "", width, 172., fit, cx))
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(persist_label, "", width, d.toggle_width, persist, cx));

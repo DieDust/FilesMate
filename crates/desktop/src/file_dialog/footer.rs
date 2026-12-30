@@ -544,9 +544,10 @@ impl Browser {
                         .flex()
                         .px(px(22.))
                         .py(px(if short { 6. } else { 10. }))
-                        .when(short || stacked, |d| {
-                            d.max_h(px(form_limit)).overflow_y_scroll()
-                        })
+                        // Use the whole form as the only scroll surface. Wrapping
+                        // normal groups must not clip the first or last control.
+                        .max_h(px(form_limit))
+                        .overflow_y_scroll()
                         .when(stacked, |d| d.flex_col().gap(px(9.)))
                         .when(!stacked, |d| {
                             d.gap(px(if viewport.width < px(920.) { 13. } else { 25. }))

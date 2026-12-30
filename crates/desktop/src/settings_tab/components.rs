@@ -35,6 +35,10 @@ impl Browser {
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
         self.settings_available_radio_choice(id, label, selected, true, action, cx)
     }
+    pub(crate) fn settings_group_radio_choice(&self, id: u64, label: &str, selected: bool,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
+        self.settings_choice_role(id, label, selected, true, Role::RadioButton, true, action, cx)
+    }
     pub(crate) fn settings_segment_radio_choice(&self, id: u64, label: &str, selected: bool, enabled: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.read(cx).clone();
@@ -48,17 +52,19 @@ impl Browser {
     }
     pub(crate) fn settings_available_radio_choice(&self, id: u64, label: &str, selected: bool, enabled: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
-        self.settings_choice_role(id, label, selected, enabled, Role::RadioButton, action, cx)
+        self.settings_choice_role(id, label, selected, enabled, Role::RadioButton, false, action, cx)
     }
     pub(crate) fn settings_available_choice(&self, id: u64, label: &str, selected: bool, enabled: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
-        self.settings_choice_role(id, label, selected, enabled, Role::CheckBox, action, cx)
+        self.settings_choice_role(id, label, selected, enabled, Role::CheckBox, false, action, cx)
     }
-    fn settings_choice_role(&self, id: u64, label: &str, selected: bool, enabled: bool, role: Role,
+    fn settings_choice_role(&self, id: u64, label: &str, selected: bool, enabled: bool, role: Role, grouped: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let d = self.settings_design(cx);
-        let body = ui_style::choice_card(&t, ui_style::ChoiceCardState { selected, enabled })
+        // A ChoiceGroup paints its own animated selection behind this face.
+        let face = if grouped { ui_style::choice_group_card } else { ui_style::choice_card };
+        let body = face(&t, ui_style::ChoiceCardState { selected, enabled })
             .min_h(px(d.control_height)).min_w_0().max_w_full().px(px(d.card_padding)).py(px(3.))
             .flex().items_center().justify_center()
             .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
@@ -97,10 +103,9 @@ impl Browser {
         let face = ui_style::button::Face::new(&t, ui_style::button::Tone::Neutral, enabled);
         self.settings_visual_action(id, label, Role::Button, SettingsActionState::Checked(false), enabled,
             div().min_w_0().max_w_full().min_h(px(d.control_height)).px(px(d.card_padding)).py(px(3.))
-                .flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(&t).control.min(8.5))).border_1()
+                .flex().items_center().justify_center().rounded(px(ui_style::control_corner_radius(&t))).border_1()
                 .border_color(rgb(ui_style::blend(face.border, t.panel, 0.72)))
                 .bg(ui_style::surface(&t, if enabled { t.raised } else { face.fill }))
-                .when(enabled, |d| d.shadow(vec![ui_style::elevation::control(&t)]))
                 .text_size(px(d.field)).line_height(relative(1.3)).font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(face.ink)).child(label.to_owned()), action, cx)
     }
@@ -112,7 +117,7 @@ impl Browser {
         let face = ui_style::button::Face::new(&t, ui_style::button::Tone::Primary, enabled);
         self.settings_visual_action(id, label, Role::Button, SettingsActionState::Primary, enabled,
             div().min_w_0().max_w_full().min_h(px(d.control_height)).px(px(d.card_padding)).py(px(3.))
-                .flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(&t).control.min(8.5)))
+                .flex().items_center().justify_center().rounded(px(ui_style::control_corner_radius(&t)))
                 .bg(ui_style::surface(&t, face.fill))
                 .when(enabled, |d| d.shadow(vec![ui_style::elevation::control(&t)]))
                 .text_color(rgb(face.ink))
@@ -282,28 +287,37 @@ impl Browser {
         self.settings_selection_tile_with_role(id, label, selected, enabled, width, body, action, Role::RadioButton, cx)
     }
 
+    pub(crate) fn settings_group_selection_tile(
+        &self, id: u64, label: &str, selected: bool, enabled: bool, width: f32,
+        body: impl IntoElement, action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.settings_selection_tile_sized_with_role(id, label, selected, enabled, width, None, body, action, Role::RadioButton, true, cx)
+    }
+
     pub(crate) fn settings_selection_tile_with_role(
         &self, id: u64, label: &str, selected: bool, enabled: bool, width: f32,
         body: impl IntoElement, action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         role: Role, cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.settings_selection_tile_sized_with_role(id, label, selected, enabled, width, None, body, action, role, cx)
+        self.settings_selection_tile_sized_with_role(id, label, selected, enabled, width, None, body, action, role, false, cx)
     }
     pub(crate) fn settings_selection_tile_sized(
         &self, id: u64, label: &str, selected: bool, enabled: bool, width: f32, height: f32,
         body: impl IntoElement, action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.settings_selection_tile_sized_with_role(id, label, selected, enabled, width, Some(height), body, action, Role::RadioButton, cx)
+        self.settings_selection_tile_sized_with_role(id, label, selected, enabled, width, Some(height), body, action, Role::RadioButton, false, cx)
     }
     fn settings_selection_tile_sized_with_role(
         &self, id: u64, label: &str, selected: bool, enabled: bool, width: f32, height: Option<f32>,
         body: impl IntoElement, action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        role: Role, cx: &mut Context<Self>,
+        role: Role, grouped: bool, cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let design = self.settings_design(cx);
-        let surface = ui_style::choice_card(&t, ui_style::ChoiceCardState { selected, enabled })
+        let face = if grouped { ui_style::choice_group_card } else { ui_style::choice_card };
+        let surface = face(&t, ui_style::ChoiceCardState { selected, enabled })
             .w(px(width.max(0.))).max_w_full().min_w_0().flex_none().p(px(12.))
             .when_some(height, |d, height| d.min_h(px(height)))
             .flex().flex_col().gap(px(10.))

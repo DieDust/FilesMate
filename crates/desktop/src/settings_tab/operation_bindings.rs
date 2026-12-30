@@ -262,11 +262,16 @@ impl Browser {
             }, width, d.toggle_width, enabled, cx))
             .child(self.files_line(cx))
             .child(self.files_row(tr("自动备份配置"), "", width, d.toggle_width, config, cx))
-            .child(self.files_line(cx))
-            .children(self.configuration_backup_controls(false, cx).map(|controls| {
-                div().child(controls).child(self.files_line(cx))
-            }))
-            .child(manage);
+            .child(div().w_full().min_w_0().flex().items_start()
+                .pt(px(d.card_gap / 2.)).gap(px(d.card_gap))
+                .when(width < 460., |row| row.flex_col())
+                .children(self.configuration_backup_controls(false, cx).map(|controls| {
+                    controls.when(width >= 460., |c| c.flex_1())
+                }))
+                .child(div().min_w_0()
+                    .when(width < 460., |c| c.w_full())
+                    .when(width >= 460., |c| c.flex_1())
+                    .child(manage)));
         if !open {
             return body;
         }

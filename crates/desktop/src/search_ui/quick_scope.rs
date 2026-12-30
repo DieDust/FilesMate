@@ -22,6 +22,13 @@ pub(crate) fn idle(independent: bool, saved: &SavedSearch) -> bool {
         && !saved.query.has_conditions() && saved.category_id == "All"
 }
 
+pub(super) fn apps_first(saved: &SavedSearch, order: Option<&crate::search_order_bridge::Effective>) -> bool {
+    use crate::search_order_bridge::Availability;
+    saved.category_id == "Apps" || order.is_some_and(|rank| matches!(
+        rank.availability(), Availability::Neutral | Availability::ExplicitAppsFirst
+    ))
+}
+
 /// Called only for an admitted, current app section. The file sort column and
 /// direction order files within a type, never the position of the app section.
 pub(super) fn app_position<'a>(
@@ -52,6 +59,7 @@ mod tests {
     fn ordinary_launcher_puts_apps_before_files_even_after_resetting_custom_order() {
         let mut prefs = fm_settings::Preferences::default();
         let saved = normalize(true, SavedSearch::default());
+        assert!(apps_first(&saved, Some(&crate::search_order_bridge::read_effective(&prefs))));
         let files = [("Edge", true), ("Microsoft Edge.lnk", false), ("Edge.pdf", false)];
         assert_eq!(app_position(&prefs, &saved, files.into_iter()), 0);
         prefs.extensions.insert(crate::compat_order::KEY.into(), serde_json::json!({
@@ -69,9 +77,13 @@ mod tests {
         prefs.extensions.insert(crate::compat_order::KEY.into(), serde_json::json!({
             "version": 1, "order": ["shortcut", "registered_apps"]
         }));
+        let order = crate::search_order_bridge::read_effective(&prefs);
+        assert!(!apps_first(&saved, Some(&order)));
+        assert!(!apps_first(&saved, None));
         assert_eq!(app_position(&prefs, &saved, files.into_iter()), 1);
         assert_eq!(app_position(&prefs, &saved, files[..1].iter().copied()), 1);
         saved.category_id = "Apps".into();
+        assert!(apps_first(&saved, Some(&order)));
         assert_eq!(app_position(&prefs, &saved, files.into_iter()), 0);
         saved.category_id = "All".into();
         prefs.search.ranking.type_priority.clear();

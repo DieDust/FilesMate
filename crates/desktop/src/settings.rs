@@ -362,11 +362,19 @@ impl Browser {
         let header_content = div().w(px(layout.content_width)).max_w_full().min_w_0()
             .flex().flex_col().gap(px(design.card_gap / 2.))
             .when(category == Category::FilterSort, |body| {
-                let back = self.settings_button(74780, Category::Files.title(), true,
-                    |host, cx| host.set_settings_category(Category::Files.index(), cx), cx);
-                body.child(div().flex().items_center().gap(px(design.card_gap / 2.))
-                    .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Back, design.field, t.muted))
-                    .child(back))
+                let label = Category::Files.navigation_title();
+                let back = self.settings_visual_action(
+                    74780, label, fm_platform_windows::accessibility::Role::Button,
+                    crate::settings_tab::appearance::SettingsActionState::Checked(false), true,
+                    div().min_h(px(design.control_height)).max_w_full()
+                        .flex().items_center().gap(px(6.)).px(px(6.))
+                        .rounded(px(crate::ui_style::control_corner_radius(&t)))
+                        .text_size(px(design.field)).text_color(rgb(t.muted))
+                        .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Back, design.field, t.muted))
+                        .child(label),
+                    |host, cx| host.set_settings_category(Category::Files.index(), cx), cx,
+                );
+                body.child(div().flex().items_center().child(back))
             })
             .child(div().w_full().min_w_0().flex().gap(px(design.column_gap))
                 .when(inline_header, |header| header.items_center().justify_between())

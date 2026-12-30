@@ -274,13 +274,10 @@ impl Browser {
         }
         if choices.iter().any(|choice| !grouped || !choice.radio) {
             let mut rows = div()
-                .id("picker-host-choices")
                 .flex_none()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
-                .max_h(px(if grouped { 55. } else { 90. }))
-                .overflow_y_scroll()
+                .gap(px(4.))
                 .when(grouped, |d| d.ml(px(label_width)).w(px(control_width)))
                 .when(!grouped, |d| d.w_full());
             let mut offset = 0;
@@ -293,7 +290,7 @@ impl Browser {
                         .flex_wrap()
                         .items_center()
                         .gap_x(px(14.))
-                        .gap_y(px(1.));
+                        .gap_y(px(4.));
                     for (i, choice) in group.iter().enumerate() {
                         row =
                             row.child(option_row(offset + i, choice, t, waiting, false, frame, cx));

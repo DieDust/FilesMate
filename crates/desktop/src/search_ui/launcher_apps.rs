@@ -215,6 +215,11 @@ pub(super) struct AppSection {
     pub partial: bool,
 }
 impl AppSection {
+    pub(super) fn exclude_hidden(&mut self, hidden: &[fm_contracts::FileId]) {
+        self.rows.retain(|r| r.target.file().is_none_or(|c| !hidden.contains(&c.entry.file.id)
+            && c.launch.as_ref().is_none_or(|l| !hidden.contains(&l.target))));
+    }
+
     /// No file actor row or token; pair only the currently offered app context and identity.
     pub fn direct_token(&self, row: usize) -> Option<AppToken> {
         let candidate = self.rows.get(row)?.target.file()?;
@@ -278,6 +283,14 @@ pub(super) struct Worker {
     start_watcher: Option<RecommendedWatcher>,
     start_changed: Arc<AtomicBool>,
     epoch: u64,
+    display: Option<DisplaySection>,
+}
+
+// Only the current launcher projection survives redraws. Actions still
+// validate their token against the current query, catalog and privacy rules.
+struct DisplaySection {
+    section: std::rc::Rc<AppSection>,
+    usage: Vec<fm_contracts::SearchUsageScore>,
 }
 
 fn watch_start_menu(changed: Arc<AtomicBool>) -> Option<RecommendedWatcher> {
@@ -322,7 +335,11 @@ impl Worker {
     /// Call for a launcher activation/accepted eligible request, never from render.
     /// At most one outstanding scan per source.
     pub fn refresh_if_due(&mut self, now: Instant, saved: &SavedSearch, include_executables: bool) {
-        if self.job.is_some() || search_text(saved, include_executables).is_none()
+        if search_text(saved, include_executables).is_some() { self.warm_if_due(now); }
+    }
+
+    pub(super) fn warm_if_due(&mut self, now: Instant) {
+        if self.job.is_some()
             || self.attempted.is_some_and(|at| now.saturating_duration_since(at) < REFRESH_AFTER)
                 && !self.start_changed.load(Ordering::Acquire)
         {
@@ -390,6 +407,28 @@ impl Worker {
         let mut report = Report::default();
         report.scan_issue("Launcher application discovery did not complete");
         self.snapshot = Some(PreparedCatalog { report, pronunciations: Vec::new() });
+    }
+
+    pub(super) fn clear_display(&mut self) {
+        self.display = None;
+    }
+
+    pub(super) fn display_section(&mut self, query_epoch: u64, saved: &SavedSearch,
+        usage: Vec<fm_contracts::SearchUsageScore>, hidden: &[fm_contracts::FileId],
+    ) -> Option<std::rc::Rc<AppSection>> {
+        // The panel advances query_epoch on every accepted query or order
+        // change and clears this single slot on privacy edits and dismissal.
+        let binding = AppBinding { query_epoch, catalog_epoch: self.epoch };
+        if let Some(display) = &self.display
+            && display.section.binding == binding && display.usage == usage
+        {
+            return Some(display.section.clone());
+        }
+        let mut apps = self.section(query_epoch, saved, true, false, &usage)?;
+        apps.exclude_hidden(hidden);
+        let section = std::rc::Rc::new(apps);
+        self.display = Some(DisplaySection { section: section.clone(), usage });
+        Some(section)
     }
 
     /// Project current accepted request onto the snapshot; stale file panel
@@ -567,6 +606,56 @@ mod tests {
                 arguments:String::new(), working_directory:WorkingDirectory::Inherited, show_command:1, hotkey:0 }),
             aliases:vec![format!("target-{object}.exe")], hidden_parent:false,
         }
+    }
+
+    #[test]
+    fn repeated_frames_reuse_only_the_current_launcher_projection() {
+        let mut worker = Worker::default();
+        let report = Report { entries: vec![sample("Designer.lnk", 3, Source::UserPrograms)], ..Default::default() };
+        worker.snapshot = PreparedCatalog::new(report, &Cancel::default());
+        let saved = request("design");
+        let first = worker.display_section(1, &saved, vec![], &[]).unwrap();
+        assert_eq!(first.rows.len(), 1);
+        let same = worker.display_section(1, &saved, vec![], &[]).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&first, &same));
+        let scores = vec![fm_contracts::SearchUsageScore { file: FileId { volume: 1, object: 3 }, opens: 2 }];
+        let ranked = worker.display_section(1, &saved, scores, &[]).unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&first, &ranked));
+        worker.clear_display();
+        let hidden = [FileId { volume: 3, object: 3 }];
+        assert!(worker.display_section(1, &saved, vec![], &hidden).unwrap().rows.is_empty());
+        worker.clear_display();
+        assert!(worker.display_section(2, &request("paper"), vec![], &[]).unwrap().rows.is_empty());
+        let next = worker.display_section(3, &saved, vec![], &[]).unwrap();
+        assert_ne!(next.binding, first.binding);
+        worker.publish_incomplete();
+        let missing = worker.display_section(3, &saved, vec![], &[]).unwrap();
+        assert!(missing.rows.is_empty());
+        assert_ne!(missing.binding, next.binding);
+    }
+
+    #[test]
+    #[ignore = "Local timing probe for repeated launcher redraws"]
+    fn launcher_projection_timing() {
+        let mut worker = Worker::default();
+        let entries = (1..=1000).map(|i|
+            sample(&format!("设计工具 Design {i}.lnk"), i, Source::UserPrograms)
+        ).collect();
+        worker.snapshot = PreparedCatalog::new(Report { entries, ..Default::default() }, &Cancel::default());
+        let query = request("design");
+        let first = worker.display_section(1, &query, vec![], &[]).unwrap();
+        assert!(!first.rows.is_empty());
+        let start = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(worker.section(1, &query, true, false, &[]).unwrap());
+        }
+        let rebuild = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..100 {
+            let display = worker.display_section(1, &query, vec![], &[]).unwrap();
+            assert!(std::rc::Rc::ptr_eq(&display, &first));
+        }
+        eprintln!("100 redraws of 1000 entries, rebuild={rebuild:?}, reuse={:?}", start.elapsed());
     }
 
     #[test]

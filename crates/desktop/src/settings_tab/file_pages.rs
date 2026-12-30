@@ -38,7 +38,7 @@ impl Browser {
             .children(
                 ItemOpeningMode::ALL.into_iter().zip(labels).enumerate().map(|(index, (mode, label))| {
                     let id = base + index as u64;
-                    group.item(id, self.settings_radio_choice(
+                    group.item(id, self.settings_group_radio_choice(
                         id, label, selected == mode,
                         move |host, cx| {
                             host.item_interaction.cancel_context();

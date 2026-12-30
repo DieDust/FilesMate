@@ -61,7 +61,7 @@ impl Browser {
             let id = 780001 + i as u64;
             choices = choices.child(group.item(
                 id,
-                self.settings_radio_choice(
+                self.settings_group_radio_choice(
                     id,
                     label,
                     section == value,

@@ -347,9 +347,13 @@ impl Browser {
             ui_style::motion_duration(theme, ui_style::MotionRole::Popup).min(Duration::from_millis(150))
         };
         if self.quick_presentation.show(Instant::now(), duration).is_none() { return; }
+        let warm_apps = needs_resume && !self.is_primary
+            && self.preferences.read(cx).prefs.search.include_executables
+            && self.quick_folder.content.mode != fm_settings::search_preferences::GlobalSearchMode::Text;
         self.search_panel.update(cx, |panel, cx| {
             if interrupted_dismissal { panel.clear_app_launch(cx); }
             if needs_resume { panel.resume_quick(cx); } else { panel.set_active(true, cx); }
+            if warm_apps { panel.warm_launcher_apps(cx); }
         });
         cx.notify();
     }

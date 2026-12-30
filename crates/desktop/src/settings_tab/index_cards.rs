@@ -88,7 +88,7 @@ impl Browser {
                 );
             list = list.child(group.item(
                 id,
-                self.settings_selection_tile(
+                self.settings_group_selection_tile(
                     id,
                     &path,
                     self.index_management.selected.as_ref() == Some(&file),

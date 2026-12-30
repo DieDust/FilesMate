@@ -628,9 +628,11 @@ pub fn motion_duration(t:&ThemeSnapshot, role:MotionRole)->std::time::Duration {
         MotionRole::Segment=>choice_motion::segment_duration(t.animation_ms,t.reduce_motion),
     }
 }
+pub(crate) fn control_corner_radius(t: &ThemeSnapshot) -> f32 {
+    CornerRadii::new(t).control.min(8.5)
+}
 fn choice_base(t: &ThemeSnapshot, state: ChoiceCardState, grouped: bool) -> Div {
-    let radii = CornerRadii::new(t);
-    let radius = radii.control;
+    let radius = control_corner_radius(t);
     let idle_border = blend(t.border, t.panel, 0.72);
     div().min_w_0().border_1().rounded(px(radius))
         .border_color(if grouped && state.selected { transparent_black() } else { rgb(if state.selected && state.enabled { t.accent } else { idle_border }).into() })
