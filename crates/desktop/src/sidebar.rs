@@ -44,7 +44,16 @@ impl Browser {
         if !density.sidebar_labels() { return chrome::sidebar_width(width, density); }
         let sidebar=&self.preferences.read(cx).prefs.sidebar;
         let normal=sidebar.width.map(f32::from).unwrap_or_else(|| {
-            let base = chrome::sidebar_width(width, density);
+            let base = if self.is_picker() {
+                use fm_settings::localization::{Language, current};
+                // Keep group labels clear of the disclosure and add buttons.
+                let minimum = match current() {
+                    Language::En => 218.,
+                    Language::Ja => 236.,
+                    Language::ZhCn | Language::ZhTw => 176.,
+                };
+                (width * 0.16).clamp(minimum, 236.)
+            } else { chrome::sidebar_width(width, density) };
             // Only grow the automatic rail. A dragged width remains the user's choice.
             let extra = (self.theme.read(cx).details_font_size - 14.).max(0.) * 15.;
             base.max((f32::from(fm_settings::sidebar::MIN_WIDTH) + extra).min(260.))

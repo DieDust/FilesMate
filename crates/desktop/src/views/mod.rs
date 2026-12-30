@@ -190,6 +190,7 @@ impl Browser {
         let mut geometry = geometry_for_view(&view, &display, width)
             .with_list_width(view.width(fm_settings::Column::Name), view.list_zoom);
         crate::workspace_host::fit_content_geometry(self,&mut geometry,width);
+        if self.is_picker() { geometry = geometry.with_picker_grid(); }
         if self.uses_main_details(cx) {
             geometry.icon_size=presentation::DetailsMetrics::main(&display).icon_size;
             geometry.band_height=geometry::physical_row_height(display.row_height,self.last_scale.unwrap_or(1.));

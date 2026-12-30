@@ -15,6 +15,7 @@ const DISCOVERY_BUDGET: Duration = Duration::from_millis(100);
 pub struct Choice {
     control: isize,
     parent: isize,
+    radio_list: bool,
     style: u32,
     pub label: String,
     pub radio: bool,
@@ -23,10 +24,32 @@ pub struct Choice {
     pub enabled: bool,
 }
 
+impl Choice {
+    /// Checkboxes can share a row. Keep independent native radio groups apart
+    /// even when the application puts them next to one another.
+    pub fn shares_row_with(&self, other: &Self) -> bool {
+        (!self.radio && !other.radio)
+            || (self.radio && other.radio && self.radio_list && other.radio_list
+                && self.parent == other.parent)
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Options {
     pub choices: Vec<Choice>,
     pub more: bool,
+}
+
+impl Options {
+    /// Only collapse one verified Windows RadioButtonList. Adjacency, labels
+    /// and the checked state alone cannot prove that two choices are exclusive.
+    pub fn single_radio_list(&self) -> bool {
+        let mut radios = self.choices.iter().filter(|c| c.radio);
+        let Some(first) = radios.next() else { return false };
+        first.radio_list && radios.clone().next().is_some()
+            && radios.all(|c| c.radio_list && c.parent == first.parent)
+            && self.choices.iter().filter(|c| c.radio && c.checked).count() <= 1
+    }
 }
 
 struct Scan {
@@ -188,6 +211,7 @@ fn inspect(hwnd: HWND, scan: &mut Scan) {
     scan.options.choices.push(Choice {
         control: hwnd.0 as isize,
         parent: parent.0 as isize,
+        radio_list: radio_host,
         style,
         label: text,
         radio,
@@ -335,10 +359,36 @@ mod tests {
         assert!(label("&").is_none() && label(&"x".repeat(161)).is_none());
     }
     #[test]
+    fn picker_groups_only_one_confirmed_native_radio_list() {
+        let radio = |parent, checked| Choice {
+            control: 41, parent, radio_list: true, style: 9, label: "Mode".into(),
+            radio: true, checked, mixed: false, enabled: true,
+        };
+        let mut data = Options { choices: vec![radio(12, true), radio(12, false)], more: false };
+        let check = Choice { radio: false, radio_list: false, ..radio(12, false) };
+        assert!(check.shares_row_with(&check));
+        assert!(!check.shares_row_with(&data.choices[0]));
+        assert!(data.choices[0].shares_row_with(&data.choices[1]));
+        assert!(data.single_radio_list());
+        data.choices[1].checked = true;
+        assert!(!data.single_radio_list());
+        data.choices[1] = radio(13, false);
+        assert!(!data.choices[0].shares_row_with(&data.choices[1]));
+        assert!(!data.single_radio_list());
+        data.choices[1] = radio(12, false);
+        data.choices[0].radio_list = false;
+        assert!(!data.choices[0].shares_row_with(&data.choices[1]));
+        assert!(!data.single_radio_list());
+        data.choices.pop();
+        assert!(!data.single_radio_list());
+    }
+
+    #[test]
     fn a_click_needs_confirmation_from_the_same_control() {
         let a = Choice {
             control: 45,
             parent: 11,
+            radio_list: false,
             style: 3,
             label: "Include".into(),
             radio: false,

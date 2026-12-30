@@ -284,6 +284,8 @@ pub(crate) struct PickerInit {
 }
 
 mod app_options;
+mod footer;
+pub(crate) use footer::picker_theme;
 
 pub(crate) struct PickerSession {
     options: app_options::Panel,
@@ -293,6 +295,8 @@ pub(crate) struct PickerSession {
     pub filters: Vec<DialogFileFilter>,
     pub active_filter: usize,
     pub filter_menu_open: bool,
+    pub radio_menu_open: bool,
+    pub view: Entity<fm_settings::view_preferences::ViewPreferences>,
     pub filter_user_changed: bool,
     pub user_navigated: bool,
     late_directory: Option<PathBuf>,
@@ -324,7 +328,7 @@ impl PickerSession {
             inp.chrome = false;
             inp.role = input::InputRole::ChromeField;
             if !suggested.is_empty() {
-                let len = suggested.len();
+                let len = footer::selection_end(&suggested);
                 inp.buffer.text = suggested;
                 inp.buffer.selection = 0..len;
                 inp.buffer.anchor = 0;
@@ -353,6 +357,8 @@ impl PickerSession {
             filters: init.filters,
             active_filter,
             filter_menu_open: false,
+            radio_menu_open: false,
+            view: footer::initial_view(cx),
             filter_user_changed: false,
             user_navigated: false,
             late_directory: None,
@@ -619,8 +625,9 @@ impl Browser {
 
     pub(crate) fn picker_dismiss_filter_menu(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(session) = self.picker_session.as_mut() {
-            if session.filter_menu_open {
+            if session.filter_menu_open || session.radio_menu_open {
                 session.filter_menu_open = false;
+                session.radio_menu_open = false;
                 cx.notify();
                 return true;
             }
@@ -857,7 +864,7 @@ impl Browser {
                     if let Some(session) = self.picker_session.as_ref() {
                         let inp = session.save_input.clone();
                         inp.update(cx, |i, cx| {
-                            let len = name.len();
+                            let len = footer::selection_end(&name);
                             i.buffer.text = name;
                             i.buffer.selection = 0..len;
                             i.buffer.anchor = 0;
@@ -1080,18 +1087,18 @@ impl Browser {
         let title = session.title.clone();
         let has_handoff = session.handoff.is_some();
         let radii = ui_style::CornerRadii::new(t);
-        let switch_bg = ui_style::blend(t.border, t.panel, 0.35);
+        let switch_bg = ui_style::blend(t.text, t.raised, 0.04);
         let switch_hover = ui_style::blend(t.accent, t.panel, 0.16);
         let controls = self.render_window_controls(frame, cx);
 
         div()
             .id("filesmate-picker-header")
-            .h(px(40.))
+            .h(px(38.))
             .w_full()
             .flex_none()
             .pl(px(12.))
             .pr(px(4.))
-            .bg(ui_style::browser_frame(t))
+            .bg(rgb(t.canvas))
             .border_b_1()
             .border_color(rgb(t.border))
             .flex()
@@ -1101,18 +1108,14 @@ impl Browser {
             .window_control_area(WindowControlArea::Drag)
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(ui_icons::brand(18.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.5))
-                            .text_color(rgb(t.text))
-                            .child(title),
-                    ),
+                    .gap(px(9.))
+                    .child(ui_icons::brand(20.))
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(15.)).text_color(rgb(t.text))
+                        .child(if title.starts_with("FilesMate") { title } else { format!("FilesMate  ·  {title}") })),
             )
             .child(
                 div()
@@ -1126,9 +1129,9 @@ impl Browser {
                             div()
                                 .id("picker-switch-system")
                                 .occlude()
-                                .h(px(26.))
-                                .px(px(10.))
-                                .rounded(px(radii.control.max(6.)))
+                                .h(px(28.))
+                                .px(px(12.))
+                                .rounded(px(radii.control.clamp(4., 7.)))
                                 .border_1()
                                 .border_color(rgba((t.border << 8) | 0x99))
                                 .bg(rgb(switch_bg))
@@ -1151,9 +1154,9 @@ impl Browser {
                                 .on_click(cx.listener(|browser, _, window, cx| {
                                     browser.picker_switch_to_system(window, cx);
                                 }))
-                                .child(ui_style::glyph(Glyph::Refresh, 11.5, t.muted))
-                                .child(tr("切回系统框")),
-                            9_410_003, 1, Role::Button, tr("切回系统框"),
+                                .child(ui_style::glyph(Glyph::Open, 14., t.text))
+                                .child(tr("picker.system")),
+                            9_410_003, 1, Role::Button, tr("picker.system"),
                             Some(semantic::Route::PickerUseWindows), None, frame,
                         ))
                     })
@@ -1289,497 +1292,6 @@ impl Browser {
             .into_any_element()
     }
 
-    fn render_picker_filter_control(
-        &self,
-        t: &ThemeSnapshot,
-        filters: &[DialogFileFilter],
-        active_filter: usize,
-        menu_open: bool,
-        is_save: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if filters.is_empty() {
-            return None;
-        }
-        let radii = ui_style::CornerRadii::new(t);
-        let hover_bg = ui_style::blend(t.accent, t.panel, 0.14);
-        let border = rgb(t.border);
-        let active_label = filters
-            .get(active_filter)
-            .map(|f| f.label.clone())
-            .unwrap_or_else(|| tr("所有文件 (*.*)").to_owned());
-        let tip_label = active_label.clone();
-        let tip_theme = t.clone();
-        let control_label = tr(if is_save { "保存类型" } else { "文件筛选" });
-
-        let trigger = div()
-            .id("picker-filter-trigger")
-            .h(px(32.))
-            .min_w(px(148.))
-            .max_w(px(236.))
-            .px(px(10.))
-            .rounded(px(radii.control.max(6.)))
-            .border_1()
-            .border_color(if menu_open { rgb(t.accent) } else { border })
-            .bg(rgb(t.panel))
-            .cursor_pointer()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .text_size(px(12.))
-            .text_color(rgb(t.text))
-            .hover(move |s| s.bg(rgb(hover_bg)))
-            .tooltip(move |_, cx| {
-                cx.new(|_| ui_style::Hint {
-                    text: format!("{control_label} · {tip_label}"),
-                    theme: tip_theme.clone(),
-                })
-                .into()
-            })
-            .on_click(cx.listener(|browser, _, _, cx| {
-                if let Some(session) = browser.picker_session.as_mut() {
-                    session.filter_menu_open = !session.filter_menu_open;
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(div().flex_none().text_color(rgb(t.muted)).child(control_label))
-                    .child(div().min_w_0().truncate().child(active_label)),
-            )
-            .child(ui_style::glyph(
-                if menu_open {
-                    Glyph::Up
-                } else {
-                    Glyph::ChevronDown
-                },
-                11.,
-                t.muted,
-            ));
-
-        let popup = menu_open.then(|| {
-            let mut list = div()
-                .id("picker-filter-menu")
-                .occlude()
-                .on_mouse_down_out(cx.listener(|browser, _, _, cx| {
-                    browser.picker_dismiss_filter_menu(cx);
-                }))
-                .absolute()
-                .bottom(px(38.))
-                .right_0()
-                .min_w(px(220.))
-                .max_w(px(340.))
-                .max_h(px(260.))
-                .overflow_y_scroll()
-                .p(px(4.))
-                .rounded(px(radii.surface.max(8.)))
-                .border_1()
-                .border_color(border)
-                .bg(ui_style::role_surface(t, ui_style::SurfaceRole::Floating))
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(2.));
-
-            for (idx, item) in filters.iter().enumerate() {
-                let selected = idx == active_filter;
-                let row_hover = ui_style::blend(t.accent, t.panel, 0.14);
-                list = list.child(
-                    div()
-                        .id(("picker-filter-option", idx))
-                        .w_full()
-                        .min_h(px(30.))
-                        .px(px(9.))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .bg(if selected {
-                            rgba((t.accent << 8) | 0x1a)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .text_size(px(12.))
-                        .font_weight(if selected {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(rgb(if selected { t.accent } else { t.text }))
-                        .hover(move |s| s.bg(rgb(row_hover)))
-                        .on_click(cx.listener(move |browser, _, _, cx| {
-                            browser.picker_select_filter(idx, cx);
-                            cx.stop_propagation();
-                        }))
-                        .child(div().min_w_0().truncate().child(item.label.clone()))
-                        .when(selected, |d| {
-                            d.child(ui_style::glyph(Glyph::Check, 12., t.accent))
-                        }),
-                );
-            }
-            deferred(list).with_priority(130)
-        });
-
-        Some(
-            div()
-                .relative()
-                .flex_none()
-                .child(trigger)
-                .when_some(popup, |d, menu| d.child(menu))
-                .into_any_element(),
-        )
-    }
-
-    pub(crate) fn render_picker_footer(&mut self, t: &ThemeSnapshot, frame: &semantic::Frame, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let footer = self.render_picker_controls(t, frame, w, cx);
-        let Some(panel) = self.render_app_options(t, frame, cx) else { return footer; };
-        div().w_full().flex_none().flex().flex_col().child(panel).child(footer).into_any_element()
-    }
-
-    fn render_picker_controls(
-        &mut self,
-        t: &ThemeSnapshot,
-        frame: &semantic::Frame,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(session) = self.picker_session.as_mut() else {
-            return div().into_any_element();
-        };
-        if std::mem::take(&mut session.pending_save_focus) {
-            let focus = session.save_input.read(cx).focus.clone();
-            w.focus(&focus);
-        }
-        let mode = session.mode.clone();
-        let save_input = session.save_input.clone();
-        let notice = session.notice.clone();
-        let filters = session.filters.clone();
-        let active_filter = session.active_filter;
-        let is_save = matches!(mode, DialogMode::SaveFile { .. });
-        let filter_menu_open = session.filter_menu_open;
-        let tabs_scroll = session.tabs_scroll.clone();
-        let open_tabs = open_tab_directories(cx);
-        let current = self.picker_current_dir().map(Path::to_owned);
-        let current_dir = current.as_deref().unwrap_or_else(|| Path::new(""));
-        let can_use_current = current.is_some() && !self.selection_intent_pending();
-        let current_key = current_dir.to_string_lossy().to_ascii_lowercase();
-        let view = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref());
-        let view_revision = view.map_or(0, |view| view.revision);
-        let selected_count = if matches!(self.tags.mode, crate::host_tags::Mode::Results(_)) {
-            self.tags.selected_result_count()
-        } else {
-            view.map_or(0, |view| view.selected)
-        };
-        let primary_name = view.and_then(|view| view.primary.as_ref())
-            .map(|(_, entry)| entry.name.clone());
-
-        let radii = ui_style::CornerRadii::new(t);
-        let hover_bg = ui_style::blend(t.accent, t.panel, 0.12);
-        let border = rgb(t.border);
-        let filter_control =
-            self.render_picker_filter_control(t, &filters, active_filter, filter_menu_open, is_save, cx);
-
-        let ready = !self.picker_options_unconfirmed();
-        let action_buttons = |confirm_label: String, confirm_enabled: bool, cx: &mut Context<Self>| {
-            let confirm_enabled = ready && confirm_enabled;
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(semantic::element(
-                    div()
-                        .id("picker-cancel-btn")
-                        .h(px(32.))
-                        .px(px(16.))
-                        .rounded(px(radii.control.max(6.)))
-                        .border_1()
-                        .border_color(border)
-                        .bg(rgb(t.panel))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.5))
-                        .text_color(rgb(t.text))
-                        .hover(move |s| s.bg(rgb(hover_bg)))
-                        .on_click(cx.listener(|browser, _, window, cx| {
-                            browser.picker_cancel(Some(window), cx);
-                        }))
-                        .child(tr("取消")),
-                    9_410_001, 1, Role::Button, tr("取消"),
-                    Some(semantic::Route::PickerCancel), None, frame,
-                ))
-                .child(semantic::element(
-                    div()
-                        .id("picker-confirm-btn")
-                        .h(px(32.))
-                        .px(px(20.))
-                        .rounded(px(radii.control))
-                        .bg(if confirm_enabled {
-                            rgb(t.accent)
-                        } else {
-                            rgb(ui_style::blend(t.accent, t.panel, 0.35))
-                        })
-                        .text_color(rgb(t.on_accent))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(12.5))
-                        .when(confirm_enabled, |d| {
-                            d.cursor_pointer().hover(|s| s.opacity(0.92))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(confirm_enabled, |d| d.on_click(cx.listener(|browser, _, window, cx| {
-                            browser.picker_trigger_confirm(window, cx);
-                        })))
-                        .child(confirm_label.clone()),
-                    9_410_002, 1, Role::Button, confirm_label,
-                    Some(semantic::Route::PickerConfirm), None, frame,
-                ).disabled(!confirm_enabled))
-        };
-
-        match mode {
-            DialogMode::SaveFile { .. } => {
-                let clean = save_filename(&save_input.read(cx).buffer.text);
-                let preview_name = if !clean.contains('.') {
-                    filters.get(active_filter).and_then(DialogFileFilter::preferred_extension)
-                        .map(|extension| format!("{clean}.{extension}"))
-                } else {
-                    None
-                };
-                let moving = win_companion::picker_move_size_active(self.native_handle);
-                let exists = !clean.is_empty() && self.picker_session.as_mut().is_some_and(|session| {
-                    let target = current_dir.join(preview_name.as_deref().unwrap_or(&clean));
-                    session.overwrite_exists(target, view_revision, moving, cx)
-                });
-                let has_tabs = !open_tabs.is_empty();
-                let tab_strip = has_tabs.then(|| {
-                    self.render_picker_tab_strip(t, tabs_scroll, open_tabs, &current_key, cx)
-                });
-                let buttons = action_buttons(tr("保存").to_owned(), current.is_some() && !clean.is_empty(), cx);
-
-                div()
-                    .id("filesmate-picker-footer")
-                    .w_full()
-                    .flex_none()
-                    .px(px(14.))
-                    .py(px(9.))
-                    .bg(ui_style::surface(t, t.raised))
-                    .border_t_1()
-                    .border_color(border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(t.text))
-                                            .child(tr("文件名")),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(160.))
-                                            .h(px(32.))
-                                            .pr(px(10.))
-                                            .rounded(px(radii.control.max(6.)))
-                                            .border_1()
-                                            .border_color(if save_input.read(cx).focus.is_focused(w) {
-                                                rgb(t.accent)
-                                            } else {
-                                                border
-                                            })
-                                            .bg(rgb(t.panel))
-                                            .flex()
-                                            .items_center()
-                                            .child(save_input),
-                                    )
-                                    .when(exists, |d| {
-                                        d.child(
-                                            div()
-                                                .flex_none()
-                                                .px(px(8.))
-                                                .py(px(3.))
-                                                .rounded(px(6.))
-                                                .bg(rgba((0xd97706 << 8) | 0x1a))
-                                                .text_size(px(11.5))
-                                                .text_color(rgb(0xb45309))
-                                                .child(tr("将覆盖同名文件")),
-                                        )
-                                    })
-                                    .when_some(notice, |d, msg| {
-                                        d.child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(px(11.5))
-                                                .text_color(rgb(t.danger))
-                                                .child(msg),
-                                        )
-                                    }),
-                            )
-                            .when_some(filter_control, |d, ctrl| d.child(ctrl))
-                            .child(buttons),
-                    )
-                    .when_some(tab_strip, |d, strip| {
-                        d.child(div().w_full().flex().items_center().child(strip))
-                    })
-                    .into_any_element()
-            }
-            DialogMode::PickFolder => {
-                let has_tabs = !open_tabs.is_empty();
-                let left = if has_tabs {
-                    self.render_picker_tab_strip(t, tabs_scroll, open_tabs, &current_key, cx)
-                } else {
-                    let summary = if selected_count == 1 {
-                        primary_name
-                            .as_ref()
-                            .map(|n| localize("已选目录：{name}", &[("name", n.clone())]))
-                            .unwrap_or_else(|| localize("当前目录：{path}", &[("path", current_dir.display().to_string())]))
-                    } else {
-                        localize("当前目录：{path}", &[("path", current_dir.display().to_string())])
-                    };
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(ui_style::glyph(Glyph::Folder, 14., t.accent))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .text_color(rgb(t.text))
-                                .child(summary),
-                        )
-                        .into_any_element()
-                };
-                let enabled = match selected_count {
-                    0 => can_use_current,
-                    1 if matches!(self.tags.mode, crate::host_tags::Mode::Results(_)) => true,
-                    1 => view.is_some_and(|v| v.primary.as_ref().is_none_or(|(_, entry)| entry.is_dir))
-                        && self.directory_projection_current(),
-                    _ => false,
-                };
-                let notice = notice.or_else(|| (selected_count > 1).then(|| tr("请选择一个文件夹").to_owned()));
-                let buttons = action_buttons(tr("选择此文件夹").to_owned(), enabled, cx);
-
-                div()
-                    .id("filesmate-picker-footer")
-                    .h(px(52.))
-                    .w_full()
-                    .flex_none()
-                    .px(px(14.))
-                    .bg(ui_style::surface(t, t.raised))
-                    .border_t_1()
-                    .border_color(border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(left)
-                            .when_some(notice, |d, msg| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(t.danger))
-                                        .child(msg),
-                                )
-                            }),
-                    )
-                    .child(buttons)
-                    .into_any_element()
-            }
-            DialogMode::OpenFiles { multiple, .. } => {
-                let open = tr("打开");
-                let label = if selected_count > 1 && multiple {
-                    format!("{open} ({selected_count})")
-                } else {
-                    open.to_owned()
-                };
-                let tab_strip =
-                    self.render_picker_tab_strip(t, tabs_scroll, open_tabs, &current_key, cx);
-                let buttons = action_buttons(label, selected_count > 0, cx);
-
-                div()
-                    .id("filesmate-picker-footer")
-                    .h(px(52.))
-                    .w_full()
-                    .flex_none()
-                    .px(px(14.))
-                    .bg(ui_style::surface(t, t.raised))
-                    .border_t_1()
-                    .border_color(border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(tab_strip)
-                            .when_some(notice, |d, msg| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(t.danger))
-                                        .child(msg),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .when_some(filter_control, |d, ctrl| d.child(ctrl))
-                            .child(buttons),
-                    )
-                    .into_any_element()
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -3123,6 +3123,7 @@ impl Browser {
             }
             session.user_navigated = true;
             session.filter_menu_open = false;
+            session.radio_menu_open = false;
         }
         self.tabs[index].pending_navigation = self.saved_tab(index).map(|point| {
             let mut point = point.navigation_only();
@@ -4169,8 +4170,9 @@ impl Browser {
                         (v.ticket, v.revision, v.query_generation), live_top, saved.is_some(), user_controlled);
                     if preserve_unsent_anchor { t.anchor_retry = Some(v.ticket); }
                     if let Some(ratio)=saved {
-                        if folder_view_memory::view(&self.preferences.read(cx).prefs,
-                            t.folder_view_path(self.is_primary)).mode == fm_settings::view_preferences::ViewMode::List {
+                        if self.picker_session.as_ref().map(|picker| picker.view.read(cx).mode)
+                            .unwrap_or_else(|| folder_view_memory::view(&self.preferences.read(cx).prefs,
+                                t.folder_view_path(self.is_primary)).mode) == fm_settings::view_preferences::ViewMode::List {
                             t.restored_viewport=session_memory::RestoredViewport::new(&v,ratio,t.cache.get(&v.anchor_index).map(|row|row.id),t.options.clone(),t.search_scope);
                         }
                     }
@@ -6044,7 +6046,7 @@ impl Browser {
                 chrome_ui::sidebar_heading_action(id,ui_catalog::Glyph::Add,label,t)
             } else {
                 chrome_ui::toolbar_action_face(id, label.to_owned(), icon,
-                    toolbar_item.icon_visible(), show_label, enabled, active, pending_new, t)
+                    toolbar_item.icon_visible(), show_label, enabled, active, pending_new, !self.is_picker(), t)
 
             }
         } else {
@@ -6117,7 +6119,7 @@ impl Browser {
             frame,
         )
         .disabled(!enabled)
-        .focus_on_accent(self.is_primary && id=="toolbar-new-folder" && enabled)
+        .focus_on_accent(self.is_primary && !self.is_picker() && id=="toolbar-new-folder" && enabled)
         .when(toggled || radio, |element| element.checked(checked))
         .when_some(expansion, |element, expanded| element.expanded(expanded))
         .into_any_element()
@@ -8533,8 +8535,13 @@ pub(crate) fn open_picker_browser(
     };
     let handoff = init.handoff;
     let is_save = matches!(init.mode, file_dialog::DialogMode::SaveFile { .. });
-    let picker_w = 1060.0_f32;
-    let picker_h = 680.0_f32;
+    // Native window bounds are in OS DIPs. Account for the separate FilesMate
+    // zoom before the handoff is clamped to its owner's monitor work area.
+    let zoom = if handoff.is_some() {
+        f32::from(settings::entity(cx).read(cx).prefs.ui_scale_percent) / 100.
+    } else { 1. };
+    let picker_w = 1120.0_f32 * zoom;
+    let picker_h = 720.0_f32 * zoom;
     let bounds = if let Some(h) = handoff {
         let scale = h.target_rect.scale();
         // Preserve negative coordinates on left/top secondary monitors instead of clamping to primary!
@@ -8571,12 +8578,13 @@ pub(crate) fn open_picker_browser(
         move |window, cx| {
             crate::ui_scale::observe(window, cx);
             let picker_init = init_for_window.borrow_mut().take();
+            let theme = file_dialog::picker_theme(&services.theme, cx);
             let entity = cx.new(|cx| {
                 Browser::new_with_picker(
                     start_dir,
                     services.root,
                     services.target,
-                    services.theme,
+                    theme,
                     services.operations,
                     services.display,
                     true,

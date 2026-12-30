@@ -557,6 +557,9 @@ impl Browser {
     }
     pub(crate) fn active_folder_view<'a>(&self, cx: &'a App)
         -> std::borrow::Cow<'a, fm_settings::view_preferences::ViewPreferences> {
+        if let Some(picker) = &self.picker_session {
+            return std::borrow::Cow::Borrowed(picker.view.read(cx));
+        }
         crate::folder_view_memory::view(&self.preferences.read(cx).prefs,
             self.tabs[self.active].folder_view_path(self.is_primary))
     }
@@ -565,6 +568,11 @@ impl Browser {
         &mut self, edit: impl FnOnce(&mut fm_settings::view_preferences::ViewPreferences),
         cx: &mut Context<Self>,
     ) {
+        if let Some(picker) = &self.picker_session {
+            picker.view.update(cx, |view, _| edit(view));
+            cx.notify();
+            return;
+        }
         let path = self.tabs[self.active].folder_view_path(self.is_primary).map(std::path::Path::to_owned);
         self.preferences.update(cx, |state, cx| {
             let mut proposed = state.prefs.clone();

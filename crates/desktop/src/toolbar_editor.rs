@@ -409,7 +409,7 @@ fn toolbar_preview_face(key: &'static str, item: &Item, theme: &ThemeSnapshot, p
     let label = chrome_ui::toolbar_plan::toolbar_label(key, chrome_ui::toolbar_plan::operation_label(key, spec.label, permanent), theme, true);
     chrome_ui::toolbar_action_face(key, item.accessible_text(label).to_owned(),
         spec.icon.unwrap_or(ui_catalog::Glyph::More), item.icon_visible(), item.text_visible(),
-        true, false, false, theme).into_any_element()
+        true, false, false, true, theme).into_any_element()
 }
 
 impl Browser {

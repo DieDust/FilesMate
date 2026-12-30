@@ -336,7 +336,7 @@ mod tooltip_registration_tests {
 }
 
 pub(crate) fn toolbar_action_face(id: &'static str, label: String, glyph: Glyph, show_icon: bool,
-    show_label: bool, enabled: bool, checked: bool, pending: bool, t: &ThemeSnapshot) -> Stateful<Div> {
+    show_label: bool, enabled: bool, checked: bool, pending: bool, primary_new: bool, t: &ThemeSnapshot) -> Stateful<Div> {
     let icon = show_icon.then(|| match id {
         "collection" => Icon::Collection,
         "preview-pane" => Icon::RightPane,
@@ -345,7 +345,7 @@ pub(crate) fn toolbar_action_face(id: &'static str, label: String, glyph: Glyph,
         "folder-size-menu" => Icon::FolderSize,
         _ => glyph.into(),
     });
-    action_face(id, label, icon, show_label, enabled, checked, id == "toolbar-new-folder", pending,
+    action_face(id, label, icon, show_label, enabled, checked, primary_new && id == "toolbar-new-folder", pending,
         !matches!(id, "new-file-window" | "split-workspace" | "folder-size-menu"), t)
         .when(id == "toolbar-new-folder", |d| d.gap(px(super::metrics(t).gap)).mr(px(4.)))
         .when(t.explorer && id == "toolbar-new-folder", |d| d.relative().child(
@@ -354,5 +354,5 @@ pub(crate) fn toolbar_action_face(id: &'static str, label: String, glyph: Glyph,
         .when(matches!(id, "back" | "forward" | "up" | "refresh" | "search" | "new-tab"), |d| d.min_w(px(super::metrics(t).control_height)))
         .when(id == "split-workspace" || (show_label && matches!(id, "toolbar-new-folder" | "sort-menu" | "view-menu" | "filter-menu")), |d|
             d.child(ui_style::glyph(Glyph::ChevronDown, super::ChromeRoles::CHEVRON,
-                if id == "toolbar-new-folder" && !t.explorer && (enabled || pending) { t.on_accent } else { t.muted })))
+                if primary_new && id == "toolbar-new-folder" && !t.explorer && (enabled || pending) { t.on_accent } else { t.muted })))
 }

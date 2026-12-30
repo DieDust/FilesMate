@@ -56,6 +56,13 @@ fn fixture(mode: &str) -> windows::core::Result<()> {
             controls.AddCheckButton(102, w!("Include references"), false)?;
             controls.AddCheckButton(103, w!("Disabled"), false)?;
             controls.SetControlState(103, CDCS_VISIBLE)?;
+            if mode == "affix" {
+                controls.AddRadioButtonList(105)?;
+                controls.AddControlItem(105, 4, w!("Add prefix"))?;
+                controls.AddControlItem(105, 5, w!("Add suffix"))?;
+                controls.SetSelectedControlItem(105, 4)?;
+                controls.AddEditBox(106, w!(""))?;
+            }
             controls.AddPushButton(104, w!("Advanced"))?;
         }
         assert_eq!(d.Show(None).unwrap_err().code().0 as u32, 0x800704C7);
@@ -63,6 +70,9 @@ fn fixture(mode: &str) -> windows::core::Result<()> {
             assert_eq!(controls.GetSelectedControlItem(101)?, 2);
             assert!(controls.GetCheckButtonState(102)?.as_bool());
             assert!(!controls.GetCheckButtonState(103)?.as_bool());
+            if mode == "affix" {
+                assert_eq!(controls.GetSelectedControlItem(105)?, 5);
+            }
         }
     }
     Ok(())
@@ -101,9 +111,10 @@ fn exercise(mode: &str) {
     assert!(app_options::read(raw, pid).is_none());
     assert!(dialog::cloak_dialog(raw));
     assert!(app_options::read(raw, 0).is_none());
+    let expected = if mode == "affix" { 6 } else { 4 };
     let data = loop {
         let data = app_options::read(raw, pid).unwrap();
-        if (mode.ends_with("plain") && !data.more) || data.choices.len() >= 4 {
+        if (mode.ends_with("plain") && !data.more) || data.choices.len() >= expected {
             break data;
         }
         assert!(Instant::now() < deadline);
@@ -112,11 +123,21 @@ fn exercise(mode: &str) {
     if mode.ends_with("plain") {
         assert!(data.choices.is_empty() && !data.more);
     } else {
-        assert!(data.more && data.choices.len() == 4);
+        assert!(data.more && data.choices.len() == expected);
+        assert_eq!(data.single_radio_list(), mode != "affix");
         let find = |label: &str| data.choices.iter().find(|c| c.label == label).unwrap();
         let disabled = find("Disabled");
         assert!(!disabled.enabled && app_options::activate(raw, pid, disabled).is_none());
-        for label in ["Save a copy", "Include references"] {
+        let mut changes = vec!["Save a copy", "Include references"];
+        if mode == "affix" {
+            let prefix = find("Add prefix");
+            let suffix = find("Add suffix");
+            assert!(prefix.checked && !suffix.checked);
+            assert!(prefix.shares_row_with(suffix));
+            assert!(!prefix.shares_row_with(find("Save a copy")));
+            changes.push("Add suffix");
+        }
+        for label in changes {
             let choice = find(label);
             assert!(!choice.checked);
             let updated = app_options::activate(raw, pid, choice).unwrap_or_else(|| {
@@ -147,7 +168,7 @@ fn exercise(mode: &str) {
 }
 
 #[test]
-#[ignore = "interactive desktop, opens and cancels four native test dialogs"]
+#[ignore = "interactive desktop, opens and cancels five native test dialogs"]
 fn native_options_round_trip() {
     if let Ok(mode) = std::env::var(CHILD) {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
@@ -158,6 +179,7 @@ fn native_options_round_trip() {
     }
     exercise("plain");
     exercise("custom");
+    exercise("affix");
     exercise("open-plain");
     exercise("open");
 }

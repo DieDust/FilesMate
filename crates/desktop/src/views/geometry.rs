@@ -46,6 +46,19 @@ pub fn physical_row_height(height: f32, scale: f32) -> f32 {
             }
         }
     }
+    #[test]
+    fn picker_grid_fits_four_large_items_and_preserves_navigation() {
+        let original = Geometry::new(LayoutKind::Icons, 909., 32., 13., 6., 128., 100);
+        let grid = original.with_picker_grid();
+        assert_eq!(grid.columns, 4);
+        assert_eq!(grid.band(7), 1);
+        assert_eq!(grid.source_at_offset(grid.band_height, 8), 4);
+        assert_eq!(grid.icon_size, original.icon_size);
+        assert!(grid.item_width * 4. + grid.gap * 3. <= grid.viewport_width);
+        assert!(grid.band_height > grid.highlight_height);
+        let detail = Geometry::default();
+        assert_eq!(detail.with_picker_grid(), detail);
+    }
     #[test] fn small_icon_deep_page_uses_the_rendered_band_height() {
         let old=Geometry::new(LayoutKind::Icons,640.,28.,13.,8.,48.,100);
         let measured=physical_row_height(old.band_height,1.75);
@@ -254,6 +267,19 @@ impl Geometry {
         if recursive { self.with_tree_extent(scope, depth, previous) }
         else { self.with_tree_extent(scope, 0, Self::default()) }
     }
+    /// Distribute spare space in the picker without requesting larger bitmaps.
+    /// Drawing, hit testing and keyboard navigation all consume this same grid.
+    pub(super) fn with_picker_grid(mut self) -> Self {
+        if self.kind != LayoutKind::Icons { return self; }
+        let width = self.viewport_width + self.gap;
+        let minimum = self.item_width.max(self.icon_size * 1.55) + self.gap;
+        self.columns = self.columns.min((width / minimum).floor() as usize).max(1);
+        let stride = (width / self.columns as f32).floor();
+        self.item_width = (stride - self.gap).max(self.item_width);
+        self.band_height = self.band_height.min(self.highlight_height + self.gap + 3.);
+        self
+    }
+
     /// UniformList repeats one physically rounded measurement for every band.
     /// Match that measurement after host fitting and before deriving List rows.
     /// Keep icon/text/highlight sizes: this changes virtual geometry, not density.
