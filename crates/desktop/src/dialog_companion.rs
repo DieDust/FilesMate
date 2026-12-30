@@ -161,6 +161,9 @@ pub(crate) fn shutdown(cx: &mut App) {
     }
     if let Some(w) = watcher.as_mut() {
         w.stop();
+        // A per-app automatic handoff may have been in flight while the UI
+        // drained the first list. Nothing can hide a new window after join.
+        win_companion::uncloak_all();
     }
 }
 
@@ -241,7 +244,7 @@ fn handle_event(event: CompanionEvent, cx: &mut App) {
             if busy_handoff {
                 return;
             }
-            if auto_handoff && !already_handled && !in_system_mode {
+            if dialog.mode.auto_pick(auto_handoff) && !already_handled && !in_system_mode {
                 launch_filesmate_handoff(dialog, cx);
             } else {
                 win_companion::uncloak_dialog(dialog.hwnd);

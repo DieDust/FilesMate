@@ -22,18 +22,20 @@ pub struct Snapshot {
     pub binding:String, pub thread:u32, pub registered:bool,
     #[serde(default)]
     pub paused:bool,
+    #[serde(default)]
+    pub paused_by_app:bool,
     pub stopped:bool, pub events:u32, pub unregisters:u32,
     pub error_code:Option<i32>, pub error:Option<String>,
 }
 pub struct Status {
     binding:Binding, thread:AtomicU32, registered:AtomicBool,
-    paused:AtomicBool, game_mode:AtomicBool, detect:fn()->bool,
+    paused:AtomicBool, paused_by_app:AtomicBool, game_mode:AtomicBool, detect:fn()->bool,
     stopped:AtomicBool, pending:Mutex<Option<Invocation>>, events:AtomicU32,
     unregisters:AtomicU32, error:Mutex<Option<(Option<i32>,String)>>, stop:AtomicBool,
 }
 impl Status {
- fn new(binding:Binding,mode:bool,detect:fn()->bool)->Self {Self {binding,paused:false.into(),game_mode:mode.into(),detect,thread:0.into(),registered:false.into(),stopped:false.into(),pending:Mutex::new(None),events:0.into(),unregisters:0.into(),error:Mutex::new(None),stop:false.into()}}
- pub fn snapshot(&self)->Snapshot {let error=self.error.lock().unwrap_or_else(|e|e.into_inner()).clone();Snapshot {binding:self.binding.label(),thread:self.thread.load(Ordering::Acquire),paused:self.paused.load(Ordering::Acquire),registered:self.registered.load(Ordering::Acquire),stopped:self.stopped.load(Ordering::Acquire),events:self.events.load(Ordering::Acquire),unregisters:self.unregisters.load(Ordering::Acquire),error_code:error.as_ref().and_then(|e|e.0),error:error.map(|e|e.1)}}
+ fn new(binding:Binding,mode:bool,detect:fn()->bool)->Self {Self {binding,paused:false.into(),paused_by_app:false.into(),game_mode:mode.into(),detect,thread:0.into(),registered:false.into(),stopped:false.into(),pending:Mutex::new(None),events:0.into(),unregisters:0.into(),error:Mutex::new(None),stop:false.into()}}
+ pub fn snapshot(&self)->Snapshot {let error=self.error.lock().unwrap_or_else(|e|e.into_inner()).clone();Snapshot {binding:self.binding.label(),thread:self.thread.load(Ordering::Acquire),paused:self.paused.load(Ordering::Acquire),paused_by_app:self.paused_by_app.load(Ordering::Acquire),registered:self.registered.load(Ordering::Acquire),stopped:self.stopped.load(Ordering::Acquire),events:self.events.load(Ordering::Acquire),unregisters:self.unregisters.load(Ordering::Acquire),error_code:error.as_ref().and_then(|e|e.0),error:error.map(|e|e.1)}}
  fn error(&self,error:std::io::Error){*self.error.lock().unwrap_or_else(|e|e.into_inner())=Some((error.raw_os_error(),error.to_string()));}
 }
 pub struct Hotkey {status:Arc<Status>,thread:Option<JoinHandle<()>>}
@@ -46,6 +48,11 @@ impl Hotkey {
  }
  pub fn start_with_game_mode(binding:Binding,mode:bool)->std::io::Result<Self> {
   Self::start_guarded(binding,mode,game_mode::fullscreen)
+ }
+ pub fn refresh_app_rules(&self) {
+  if !self.status.stopped.load(Ordering::Acquire) {
+   game_mode::wake(self.status.thread.load(Ordering::Acquire));
+  }
  }
  pub fn set_game_mode(&self,enabled:bool) {
   if !self.status.stopped.load(Ordering::Acquire) && self.status.game_mode.load(Ordering::Acquire)!=enabled {

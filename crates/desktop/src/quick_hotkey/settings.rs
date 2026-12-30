@@ -7,6 +7,7 @@ pub(crate) fn binding_label(cx:&App)->String {
 fn native_status_text(cx:&App)->String {
     use fm_settings::localization::{format,tr};
     match snapshot() {
+        Some(s) if s.paused_by_app && s.paused && !s.registered => format("compat.hotkey_paused",&[("binding",s.binding)]),
         Some(s) if s.paused && !s.registered => format("settings.search.hotkey.paused",&[("binding",s.binding)]),
         Some(s) if s.registered && s.paused => format("settings.search.hotkey.release_failed",&[("binding",s.binding)]),
         Some(s) if s.registered => format("settings.search.hotkey.registered",&[("binding",s.binding)]),

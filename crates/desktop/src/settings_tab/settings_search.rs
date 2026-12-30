@@ -129,7 +129,12 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("磁盘索引", "索引位置 索引范围 索引目录 索引文件夹 NTFS 索引服务 修复服务 授权 索引服務 修復服務 授權 service permission repair インデックスサービス 修復 権限 内容索引 排除目录 白名单 追踪白名单 自动降噪 自动排除 高频降噪 重建 索引刷新 NAS SMB UNC 网络盘 网络共享 映射盘 离线索引 disk index locations indexing folders exclusions whitelist allowlist auto mute churn auto pause tracking network share mapped drive 排除資料夾 追蹤白名單 暫停追蹤 フォルダー 除外 許可リスト 一時停止 ネットワーク共有", Category::SearchIndex, "settings-index-locations", None),
     ("构建状态与位置管理", "索引状态 索引进度 故障恢复 重启索引服务 rebuild index status index service recovery", Category::SearchIndex, "settings-index-status", None),
     ("右键菜单", "菜单编辑 Windows扩展 更多操作 第三方 集成 显示完整 Windows 菜单 context menu edit context commands extensions", Category::Toolbar, "toolbar-context-menu", None),
+    ("compat.title", "应用兼容性 兼容模式 应用规则 暂停启动器快捷键 插件 另存为 系统对话框 应用例外 應用程式相容性 應用程式規則 暫停啟動器快速鍵 外掛 另存新檔 系統對話方塊 app compatibility per-app override plugins native file dialogs pause launcher shortcut save as exceptions SOLIDWORKS sldworks.exe CAD アプリの互換性 プラグイン 例外 ファイルダイアログ ランチャーのショートカット 名前を付けて保存", Category::General, "settings-app-compat", Some(5_870_000)),
 ];
+
+fn normalized_query(text: &str) -> String {
+    text.trim().to_lowercase()
+}
 
 fn results(query: &str) -> Vec<Item> {
     if query.is_empty() || query.chars().count() > 256 { return Vec::new(); }
@@ -324,7 +329,7 @@ impl Browser {
         let theme = self.theme.read(cx).clone();
         let layout = self.settings_design(cx);
         let input = self.settings_query.read(cx);
-        let query = input.buffer.text.trim().to_lowercase();
+        let query = normalized_query(&input.buffer.text);
         let composing = input.buffer.marked.is_some();
         let focus = input.focus.clone();
         let focused = focus.is_focused(window);
@@ -570,6 +575,15 @@ mod tests {
         for query in ["立即更新", "重试下载", "檢查更新", "新版詳情", "update now",
                       "retry download", "今すぐ更新", "更新の詳細"] {
             assert!(results(query).iter().any(|item| item.destination.card == Some("settings-software-update")), "{query}");
+        }
+    }
+
+    #[test]
+    fn app_rules_are_searchable_by_name_and_localized_aliases() {
+        for query in ["应用兼容性", "另存新檔", "app compatibility", "アプリの互換性", "sldworks.exe", " SOLIDWORKS "] {
+            assert!(results(&normalized_query(query)).iter().any(|item| item.destination == Destination {
+                category: Category::General, card: Some("settings-app-compat"), control: Some(5_870_000),
+            }), "{query}");
         }
     }
 

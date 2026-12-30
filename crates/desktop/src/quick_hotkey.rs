@@ -46,7 +46,20 @@ fn publish_native(native: Option<&Hotkey>) {
 }
 
 pub(crate) fn install(root:PathBuf,target:PathBuf,folder_default:PathBuf,theme:Entity<ThemeSnapshot>,operations:Entity<OperationHub>,display:Option<DisplayId>,cx:&mut App){
-    let preferences = &crate::settings::entity(cx).read(cx).prefs;
+    // Install before registering the first hotkey or starting the dialog watcher.
+    // A single observer also covers undo, imports and background windows.
+    let owner = crate::settings::entity(cx);
+    fm_platform_windows::app_compatibility::configure(&owner.read(cx).prefs.app_compatibility);
+    cx.observe(&owner, |owner, cx| {
+        if fm_platform_windows::app_compatibility::configure(&owner.read(cx).prefs.app_compatibility)
+            && let Some(service) = cx.try_global::<Service>()
+        {
+            for hotkey in service.native.iter().chain(service.pending.iter().map(|change| &change.native)) {
+                hotkey.refresh_app_rules();
+            }
+        }
+    }).detach();
+    let preferences = &owner.read(cx).prefs;
     let enabled = enabled(preferences);
     let (native, error) = start_preferred(preferences);
     publish_native(native.as_ref());

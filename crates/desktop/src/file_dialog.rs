@@ -474,6 +474,22 @@ pub(crate) fn prompt_for_paths_with_dir(
     rx
 }
 
+pub(crate) fn prompt_for_executable(cx: &mut App) -> DialogReply<Vec<PathBuf>> {
+    let (tx, rx) = reply_pair::<Vec<PathBuf>>();
+    open_dialog_window(
+        tr("compat.browse").to_owned(),
+        DialogMode::OpenFiles { multiple: false, allow_directories: false },
+        None,
+        vec![DialogFileFilter {
+            label: tr("compat.exe").to_owned(),
+            patterns: vec!["*.exe".into()],
+            native_index: None,
+        }],
+        0, ReplySlot::Paths(Some(tx)), None, cx,
+    );
+    rx
+}
+
 pub(crate) fn prompt_for_new_path(
     directory: &Path,
     suggested_name: Option<&str>,

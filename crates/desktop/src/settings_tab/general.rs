@@ -1,5 +1,6 @@
 //! General page: presentation only; settings commands retain their existing owner.
 mod controls;
+mod app_compatibility;
 mod scene;
 mod runtime;
 pub(super) use runtime::{KEEP_BACKGROUND_HELP, KEEP_BACKGROUND_LABEL};
@@ -231,7 +232,7 @@ impl Browser {
             .child(self.general_row(fm_settings::localization::tr("快速设置"), "", inner, d.control_height * 2.2, setup, cx));
         let reset_page = page.clone();
         let reset = self.settings_button(53412, fm_settings::localization::tr("恢复本页默认设置"), true, move |host, cx| {
-            reset_page.update(cx, |ui, _| { ui.startup_picker = None; ui.dismiss_picker(false); });
+            reset_page.update(cx, |ui, _| { ui.startup_picker = None; ui.compat_picker = None; ui.compat_notice = None; ui.compat_selected = None; ui.dismiss_picker(false); });
             host.settings_workspace_command(WorkspaceCommand::Reset, cx);
             host.preferences.update(cx, |state, cx| state.change(|p| {
                 p.operations.notify = fm_contracts::operation_preferences::OperationPreferences::default().notify;
@@ -354,6 +355,7 @@ impl Browser {
                 .child(self.general_card("settings-tray", fm_settings::localization::tr("托盘与后台"), Glyph::Tray, width, tray, cx)))
             .child(self.render_update_settings(width, cx))
             .child(self.general_card("settings-system-toggles",tr("系统"), Glyph::Settings, width,system,cx))
+            .child(self.compatibility_card(width, inner, page.clone(), companion_enabled, cx))
             .child(self.general_card("settings-language", fm_settings::localization::tr("提醒与语言"), Glyph::Bell, width, hints, cx))
             .child(div().when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
                     |bounds, _, _| general_layout_trace("footer", bounds)))

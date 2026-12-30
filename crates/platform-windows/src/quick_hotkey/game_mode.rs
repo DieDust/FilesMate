@@ -1,6 +1,7 @@
 //! Release the OS registration while another foreground window owns a full display.
 //! Everything that changes the registration runs on its original message thread.
 use super::*;
+use crate::app_compatibility;
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{
@@ -138,7 +139,16 @@ impl Drop for Watch {
 
 impl Status {
     pub(super) fn blocked(&self) -> bool {
-        self.game_mode.load(Ordering::Acquire) && (self.detect)()
+        app_compatibility::foreground_paused()
+            || (self.game_mode.load(Ordering::Acquire) && (self.detect)())
+    }
+    fn monitor_foreground(&self) -> bool {
+        self.game_mode.load(Ordering::Acquire) || app_compatibility::watch_apps()
+    }
+    fn update_pause_reason(&self) -> bool {
+        let app = app_compatibility::foreground_paused();
+        self.paused_by_app.store(app, Ordering::Release);
+        app || (self.game_mode.load(Ordering::Acquire) && (self.detect)())
     }
     fn forget_pending(&self) {
         self.pending
@@ -187,8 +197,8 @@ pub(super) fn run(worker: &Status, ready: mpsc::SyncSender<()>) {
         .thread
         .store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     let mut watch = Watch::default();
-    watch.update(worker.game_mode.load(Ordering::Acquire), false);
-    let paused = worker.blocked();
+    watch.update(worker.monitor_foreground(), false);
+    let paused = worker.update_pause_reason();
     worker.paused.store(paused, Ordering::Release);
     if worker.stop.load(Ordering::Acquire) || (!paused && !worker.acquire()) {
         worker.stopped.store(true, Ordering::Release);
@@ -211,8 +221,8 @@ pub(super) fn run(worker: &Status, ready: mpsc::SyncSender<()>) {
         {
             continue;
         }
-        let mode = worker.game_mode.load(Ordering::Acquire);
-        let pause = mode && (worker.detect)();
+        let mode = worker.monitor_foreground();
+        let pause = worker.update_pause_reason();
         let was_paused = worker.paused.swap(pause, Ordering::AcqRel);
         if pause {
             worker.forget_pending();
@@ -238,6 +248,7 @@ pub(super) fn run(worker: &Status, ready: mpsc::SyncSender<()>) {
     worker.forget_pending();
     worker.registered.store(false, Ordering::Release);
     worker.paused.store(false, Ordering::Release);
+    worker.paused_by_app.store(false, Ordering::Release);
     worker.stopped.store(true, Ordering::Release);
 }
 

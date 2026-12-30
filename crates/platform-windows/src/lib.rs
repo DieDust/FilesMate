@@ -12,6 +12,7 @@ pub mod program_catalog;
 pub mod system_integration;
 #[cfg(windows)]
 pub mod shell_reveal;
+pub mod app_compatibility;
 pub mod quick_hotkey;
 pub mod shell_menu;
 #[cfg(windows)]

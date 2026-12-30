@@ -282,6 +282,7 @@ pub fn save_dialog_type(filters: &[DialogFileFilter], active: usize, name: &str)
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalDialog {
+    pub mode: fm_contracts::app_compatibility::DialogMode,
     pub hwnd: isize,
     pub pid: u32,
     pub title: String,
@@ -498,20 +499,18 @@ fn own_integrity_rid() -> u32 {
 
 /// UIPI safety guard: skip elevated (higher integrity level) host processes so a medium-IL
 /// FilesMate never attempts to cloak or send Win32 messages that UIPI silently rejects.
-fn can_control_process(pid: u32) -> bool {
+fn dialog_access(pid: u32) -> Option<fm_contracts::app_compatibility::DialogMode> {
     if pid == 0 || pid == std::process::id() {
-        return false;
+        return None;
     }
-    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if proc_handle.is_null() {
-        return false;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
     }
-    let target_il = token_integrity_rid(proc_handle);
-    unsafe { CloseHandle(proc_handle) };
-    match target_il {
-        Some(il) => il <= own_integrity_rid(),
-        None => false,
-    }
+    let mode = token_integrity_rid(handle).filter(|il| *il <= own_integrity_rid())
+        .and_then(|_| crate::app_compatibility::dialog_mode(windows::Win32::Foundation::HANDLE(handle)));
+    unsafe { CloseHandle(handle) };
+    mode
 }
 
 fn known_folder_path(guid: windows::core::GUID) -> Option<PathBuf> {
@@ -780,12 +779,11 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if !can_control_process(pid) {
-        return None;
-    }
     if window_class(hwnd) != "#32770" {
         return None;
     }
+    // An excluded app is never probed for filenames, filters or child controls.
+    let mode = dialog_access(pid)?;
     let mut probe = ChildProbe::default();
     if let Ok(ok_btn) = unsafe { GetDlgItem(Some(hwnd), IDOK) } {
         if !ok_btn.0.is_null() {
@@ -837,6 +835,7 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
         read_dialog_filters(hwnd, kind)
     };
     Some(ExternalDialog {
+        mode,
         hwnd: raw_hwnd,
         pid,
         title,
@@ -1332,8 +1331,17 @@ pub fn cloak_dialog(raw_hwnd: isize) -> bool {
     }
     let ok = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) }.is_ok();
     if ok {
-        if let Ok(mut map) = cloaked_map().lock() {
-            map.entry(raw_hwnd).or_insert(had_layered);
+        cloaked_map().lock().unwrap_or_else(|e| e.into_inner())
+            .entry(raw_hwnd).or_insert(had_layered);
+    } else {
+        // Do not leave our added style on a host that rejected the alpha change.
+        let transitions: u32 = 0;
+        unsafe {
+            if !had_layered {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+            }
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&transitions as *const u32).cast(), std::mem::size_of::<u32>() as u32);
         }
     }
     ok
@@ -1344,10 +1352,9 @@ pub fn uncloak_dialog(raw_hwnd: isize) {
     if raw_hwnd == 0 {
         return;
     }
-    let had_layered = cloaked_map()
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&raw_hwnd));
+    // A shortcut-only dialog was never ours to restyle.
+    let Some(had_layered) = cloaked_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&raw_hwnd)
+    else { return; };
     let hwnd = HWND(raw_hwnd as *mut _);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return;
@@ -1362,7 +1369,7 @@ pub fn uncloak_dialog(raw_hwnd: isize) {
         );
     }
     let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
-    if had_layered == Some(false) {
+    if !had_layered {
         let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         let stripped = ex & !(WS_EX_LAYERED.0 as isize);
         if stripped != ex {
@@ -2159,7 +2166,7 @@ fn root_hwnd(hwnd: HWND) -> HWND {
 
 fn should_pre_cloak(root: HWND) -> bool {
     let raw = root.0 as isize;
-    if raw == 0 || !AUTO_HANDOFF_ENABLED.load(Ordering::Acquire) || is_system_mode(raw) {
+    if raw == 0 || is_system_mode(raw) || window_class(root) != "#32770" {
         return false;
     }
     if ACTIVE_PICKER_HWND.load(Ordering::Acquire) != 0 {
@@ -2167,10 +2174,7 @@ fn should_pre_cloak(root: HWND) -> bool {
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
-    if !can_control_process(pid) {
-        return false;
-    }
-    window_class(root) == "#32770"
+    dialog_access(pid).is_some_and(|mode| mode.auto_pick(AUTO_HANDOFF_ENABLED.load(Ordering::Acquire)))
 }
 
 fn maybe_pre_cloak_dialog(state: &HookState, root: HWND) {
@@ -2341,7 +2345,7 @@ fn emit_attached_or_updated(state: &HookState, dialog: ExternalDialog) {
     let prev = state.tracked_hwnd.swap(dialog.hwnd, Ordering::AcqRel);
     state.tracked_pid.store(dialog.pid, Ordering::Release);
     if prev != dialog.hwnd
-        && AUTO_HANDOFF_ENABLED.load(Ordering::Acquire)
+        && dialog.mode.auto_pick(AUTO_HANDOFF_ENABLED.load(Ordering::Acquire))
         && !is_system_mode(dialog.hwnd)
         && ACTIVE_PICKER_HWND.load(Ordering::Acquire) == 0
     {

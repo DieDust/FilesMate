@@ -203,6 +203,8 @@ pub struct Preferences {
     pub context_menu: context_menu::ContextMenuPreferences,
     pub workspace: workspace_policy::WorkspacePreferences,
     pub runtime: runtime_preferences::RuntimePreferences,
+    #[serde(default, skip_serializing_if = "fm_contracts::app_compatibility::AppRules::is_default")]
+    pub app_compatibility: fm_contracts::app_compatibility::AppRules,
     pub bookmark_bar_visible: bool,
     pub bookmark_next_id: u64,
     pub collection: collection::Collection,
@@ -220,6 +222,7 @@ impl Default for Preferences {
             custom_skin: None,
             skin_library: Default::default(),
             extensions: Default::default(),
+            app_compatibility: Default::default(),
             font: "Segoe UI".into(),
             name_size: 13.,
             details_size: 12.,
@@ -993,6 +996,22 @@ fn migrate(name: &str, v: &serde_json::Value, p: &mut Preferences) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_profiles_get_the_native_preset_and_only_store_overrides() {
+        use fm_contracts::app_compatibility::{Rule, SOLIDWORKS};
+        let old = serde_json::to_value(Preferences::default()).unwrap();
+        assert!(old.get("app_compatibility").is_none());
+        let mut prefs: Preferences = serde_json::from_value(old).unwrap();
+        assert_eq!(prefs.app_compatibility.get(SOLIDWORKS), Some(Rule::NATIVE));
+        assert!(prefs.app_compatibility.set(SOLIDWORKS, Rule::default()));
+        let edited = serde_json::to_value(prefs).unwrap();
+        assert_eq!(edited["app_compatibility"][SOLIDWORKS]["dialogs"], "inherit");
+        let mut restored: Preferences = serde_json::from_value(edited).unwrap();
+        assert_eq!(restored.app_compatibility.get(SOLIDWORKS), Some(Rule::default()));
+        restored.app_compatibility.reset(SOLIDWORKS);
+        assert!(serde_json::to_value(restored).unwrap().get("app_compatibility").is_none());
+    }
+
     #[test]
     fn preflight_counts_escaped_utf8_exactly_and_respects_the_inclusive_limit() {
         let value = serde_json::json!({"folder": "日本語 资料 🌱", "path": "C:\\新建\\a\t\"b\n", "n": [1, 2]});

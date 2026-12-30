@@ -12,6 +12,7 @@ pub fn diagnostic_env(_name: &str) -> Option<std::ffi::OsString> {
 pub mod directory_timing;
 pub mod pipeline_timing;
 pub mod item_interaction;
+pub mod app_compatibility;
 pub mod skin;
 mod search_snapshot;
 pub use search_snapshot::*;
