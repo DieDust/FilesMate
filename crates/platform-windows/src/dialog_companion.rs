@@ -1202,6 +1202,19 @@ unsafe extern "system" fn find_edit_child(child: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+unsafe extern "system" fn find_combo_edit(child: HWND, lparam: LPARAM) -> BOOL {
+    if window_class(child) == "Edit"
+        && unsafe { GetDlgCtrlID(child) } == 1001
+        && unsafe { GetParent(child) }.is_ok_and(|combo| {
+            window_class(combo) == "ComboBox"
+                && unsafe { GetParent(combo) }.is_ok_and(|sink| window_class(sink) == "FloatNotifySink")
+        })
+    {
+        return unsafe { find_edit_child(child, lparam) };
+    }
+    BOOL(1)
+}
+
 fn find_filename_edit(dialog: HWND) -> Option<HWND> {
     if let Ok(combo) = unsafe { GetDlgItem(Some(dialog), IDC_COMBO_FILENAME) } {
         if !combo.0.is_null() {
@@ -1223,7 +1236,19 @@ fn find_filename_edit(dialog: HWND) -> Option<HWND> {
             return Some(edit);
         }
     }
-    // Windows 11 IFileSaveDialog hosts the filename Edit (id=1001) inside FloatNotifySink -> ComboBox -> Edit.
+    // A custom Edit can precede the filename in tab order (especially on
+    // Open). Prefer the shell's filename combo before the legacy fallback.
+    let mut preferred = EditFinder { found: None };
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(dialog),
+            Some(find_combo_edit),
+            LPARAM((&mut preferred as *mut EditFinder) as isize),
+        )
+    };
+    if preferred.found.is_some() {
+        return preferred.found;
+    }
     let mut finder = EditFinder { found: None };
     let _ = unsafe {
         EnumChildWindows(

@@ -56,7 +56,7 @@ pub(crate) fn picker_theme(theme: &Entity<ThemeSnapshot>, cx: &mut App) -> Entit
     cx.new(|_| local)
 }
 
-fn field_border(t: &ThemeSnapshot) -> u32 {
+pub(super) fn field_border(t: &ThemeSnapshot) -> u32 {
     ui_style::blend(t.muted, t.raised, 0.52)
 }
 
@@ -507,7 +507,7 @@ impl Browser {
         // Keep the destination and both actions outside this scroll region.
         // Tall third-party panels must leave part of the file list reachable.
         let form_limit = (f32::from(viewport.height) - 300.).clamp(88., 328.);
-        let options = self.render_app_options(t, frame, options_width, cx);
+        let options = self.render_app_options(t, frame, options_width, w, cx);
         let buttons = action_buttons(
             t,
             frame,
@@ -634,6 +634,9 @@ mod tests {
                 "picker.open_mode",
                 "picker.more",
                 "picker.choose",
+                "picker.extra_text",
+                "picker.enter_text",
+                "picker.text_limit",
                 "compat.options",
                 "compat.busy",
                 "compat.uncertain",

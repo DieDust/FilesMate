@@ -1,7 +1,9 @@
-//! Only mirror native, labelled choices in the application's control area.
+//! Only mirror native choices and a verified custom single-line text field.
 //! Opaque widgets and commands stay in the original dialog. No code enters
 //! the client process and no arbitrary button, path, or dialog ID is invoked.
 use super::*;
+mod text;
+pub use text::{TextField, set_text};
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::IsWindowEnabled,
     WindowsAndMessaging::{BM_CLICK, BM_GETCHECK, GWL_STYLE},
@@ -37,6 +39,7 @@ impl Choice {
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Options {
     pub choices: Vec<Choice>,
+    pub field: Option<TextField>,
     pub more: bool,
 }
 
@@ -55,6 +58,8 @@ impl Options {
 struct Scan {
     owner: HWND,
     pid: u32,
+    filename: HWND,
+    fields: text::Candidates,
     below: i32,
     deadline: Instant,
     seen: usize,
@@ -154,7 +159,7 @@ fn inspect(hwnd: HWND, scan: &mut Scan) {
     if !hosted && !direct {
         return;
     }
-    if rect.top < scan.below {
+    if rect.top < scan.below || (hosted && class == "Edit") {
         // IFileOpenDialog places its customization strip BETWEEN the shell
         // view and the filename, unlike Save As. Require the dialog's own
         // DirectUI > FloatNotifySink host here, never the shell item view,
@@ -175,6 +180,12 @@ fn inspect(hwnd: HWND, scan: &mut Scan) {
         {
             return;
         }
+    }
+    if class == "Edit" {
+        if hwnd != scan.filename && !radio_host {
+            scan.fields.add(hwnd, parent, hosted, rect);
+        }
+        return;
     }
     if class != "Button" {
         // The ordinary filename and type selectors are handled by the picker.
@@ -225,6 +236,7 @@ unsafe extern "system" fn inspect_child(hwnd: HWND, data: LPARAM) -> BOOL {
     let scan = unsafe { &mut *(data.0 as *mut Scan) };
     scan.seen += 1;
     if scan.seen > MAX_CHILDREN || Instant::now() >= scan.deadline {
+        scan.fields.reject();
         scan.options.more = true;
         return BOOL(0);
     }
@@ -256,6 +268,8 @@ pub fn read(raw: isize, pid: u32) -> Option<Options> {
     let mut scan = Scan {
         owner,
         pid,
+        filename: edit,
+        fields: text::Candidates::default(),
         below: bounds.bottom,
         deadline: Instant::now() + DISCOVERY_BUDGET,
         seen: 0,
@@ -268,6 +282,7 @@ pub fn read(raw: isize, pid: u32) -> Option<Options> {
             LPARAM((&mut scan as *mut Scan) as isize),
         );
     }
+    scan.fields.finish(&mut scan.options, pid, owner);
     Some(scan.options)
 }
 
@@ -364,7 +379,7 @@ mod tests {
             control: 41, parent, radio_list: true, style: 9, label: "Mode".into(),
             radio: true, checked, mixed: false, enabled: true,
         };
-        let mut data = Options { choices: vec![radio(12, true), radio(12, false)], more: false };
+        let mut data = Options { choices: vec![radio(12, true), radio(12, false)], ..Options::default() };
         let check = Choice { radio: false, radio_list: false, ..radio(12, false) };
         assert!(check.shares_row_with(&check));
         assert!(!check.shares_row_with(&data.choices[0]));
@@ -389,7 +404,7 @@ mod tests {
             control: 1, parent: 10, radio_list: false, style: 9, label: "Save".into(),
             radio: true, checked: false, mixed: false, enabled: true,
         };
-        let mut options = Options { choices: vec![radio.clone(), radio.clone()], more: false };
+        let mut options = Options { choices: vec![radio.clone(), radio.clone()], ..Options::default() };
         assert!(!options.single_radio_list());
         options.choices.extend([
             radio.clone(),

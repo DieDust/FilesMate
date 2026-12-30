@@ -2,12 +2,19 @@
 //! GPUI and dialog-watcher threads, including when the owner stops responding.
 use super::*;
 use win_companion::app_options::{self as native, Choice, Options};
+mod editor;
+use editor::{Change, Editor};
 
 #[derive(Default)]
 pub(super) struct Panel {
     data: Options,
     _scan: Option<Task<()>>,
     pending: Option<Task<()>>,
+    editor: Option<Editor>,
+    writing: bool,
+    queued_choice: Option<Choice>,
+    return_requested: bool,
+    draft_incomplete: bool,
     revision: u64,
     uncertain: bool,
 }
@@ -55,14 +62,17 @@ impl Panel {
                             return false;
                         };
                         let panel = &mut session.options;
-                        if panel.pending.is_some() || panel.revision != revision {
+                        if panel.pending.is_some()
+                            || panel.draft_incomplete
+                            || panel.revision != revision
+                        {
                             return true;
                         }
                         if panel.data != data {
-                            panel.data = data;
+                            panel.apply(data, &session.save_input, false, cx);
                             cx.notify();
                         }
-                        pass < 4 || !panel.data.choices.is_empty()
+                        pass < 4 || !panel.data.choices.is_empty() || panel.data.field.is_some()
                     })
                     .unwrap_or(false);
                 if !keep {
@@ -79,9 +89,9 @@ impl Panel {
 
 impl Browser {
     pub(super) fn picker_options_unconfirmed(&self) -> bool {
-        self.picker_session
-            .as_ref()
-            .is_some_and(|s| s.options.pending.is_some() || s.options.uncertain)
+        self.picker_session.as_ref().is_some_and(|s| {
+            s.options.pending.is_some() || s.options.uncertain || s.options.draft_incomplete
+        })
     }
 
     fn change_app_option(&mut self, choice: Choice, cx: &mut Context<Self>) {
@@ -89,23 +99,34 @@ impl Browser {
             session.radio_menu_open = false;
             cx.notify();
         }
-        if self.picker_options_unconfirmed() || !choice.enabled || (choice.radio && choice.checked)
-        {
+        if !choice.enabled || (choice.radio && choice.checked) {
             return;
         }
         let Some(session) = self.picker_session.as_mut() else {
             return;
         };
-        let Some(hand) = session.handoff else { return };
         if !session.options.data.choices.contains(&choice) {
             return;
         }
+        if session.options.writing {
+            session.options.queued_choice = Some(choice);
+        } else if !self.picker_options_unconfirmed() {
+            self.start_option_change(Change::Click(choice), cx);
+        }
+    }
+
+    fn start_option_change(&mut self, change: Change, cx: &mut Context<Self>) {
+        let Some(session) = self.picker_session.as_mut() else {
+            return;
+        };
+        let Some(hand) = session.handoff else { return };
+        session.options.writing = matches!(change, Change::Text(..));
         session.options.revision = session.options.revision.wrapping_add(1);
         let revision = session.options.revision;
         let bg = cx.background_executor().clone();
         session.options.pending = Some(cx.spawn(async move |host, cx| {
             let observed = bg
-                .spawn(async move { native::activate(hand.target_hwnd, hand.target_pid, &choice) })
+                .spawn(async move { change.perform(hand.target_hwnd, hand.target_pid) })
                 .await;
             let _ = host.update(cx, |host, cx| {
                 let Some(session) = host.picker_session.as_mut() else {
@@ -117,11 +138,13 @@ impl Browser {
                 }
                 panel.revision = panel.revision.wrapping_add(1);
                 panel.pending = None;
+                let writing = std::mem::take(&mut panel.writing);
                 if let Some(next) = observed {
-                    panel.data = next;
+                    panel.apply(next, &session.save_input, writing, cx);
                 } else {
                     panel.uncertain = true;
                 }
+                host.flush_option_changes(cx);
                 cx.notify();
             });
         }));
@@ -133,17 +156,21 @@ impl Browser {
         t: &ThemeSnapshot,
         frame: &semantic::Frame,
         width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let session = self.picker_session.as_ref()?;
         let panel = &session.options;
         let choices = &panel.data.choices;
-        if choices.is_empty() && !panel.data.more && !panel.uncertain {
+        if choices.is_empty() && panel.data.field.is_none() && !panel.data.more && !panel.uncertain
+        {
             return None;
         }
-        let busy = panel.pending.is_some();
-        let waiting = busy || panel.uncertain;
-        let grouped = panel.data.single_radio_list();
+        let busy = panel.pending.is_some() && !panel.writing;
+        let waiting = busy || panel.uncertain || panel.draft_incomplete;
+        let mut edit = panel.render_editor(t, frame, window, cx);
+        let inline = panel.data.field.as_ref().and_then(|f| f.after_choice);
+        let grouped = panel.data.single_radio_list() && inline.is_none();
         let label_width = 94.;
         let control_width = width - label_width;
         let heading = div()
@@ -295,6 +322,11 @@ impl Browser {
                         row =
                             row.child(option_row(offset + i, choice, t, waiting, false, frame, cx));
                     }
+                    if inline == Some(offset + group.len() - 1)
+                        && let Some(field) = edit.take()
+                    {
+                        row = row.child(field);
+                    }
                     rows = rows.child(row);
                 }
                 // Routes and accessibility IDs use the native choice order,
@@ -303,7 +335,29 @@ impl Browser {
             }
             body = body.child(rows);
         }
-        if waiting {
+        if let Some(field) = edit {
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_size(px(13.)).child(tr("picker.extra_text")))
+                    .child(field),
+            );
+        }
+        if let Some(limit) = panel.exceeded_limit(cx) {
+            body = body.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(rgb(t.danger))
+                    .child(localize(
+                        "picker.text_limit",
+                        &[("limit", limit.to_string())],
+                    )),
+            );
+        } else if busy || panel.uncertain {
             body = body.child(
                 div()
                     .text_size(px(12.5))

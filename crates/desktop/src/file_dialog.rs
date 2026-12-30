@@ -793,6 +793,11 @@ impl Browser {
     }
 
     pub(crate) fn picker_switch_to_system(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_wait_for_options() { return; }
+        self.picker_return_to_system(Some(window), cx);
+    }
+
+    fn picker_return_to_system(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Some(session) = self.picker_session.as_mut() {
             let filename = matches!(session.mode, DialogMode::SaveFile { .. })
                 .then(|| save_filename(&session.save_input.read(cx).buffer.text));
@@ -801,7 +806,7 @@ impl Browser {
                 .or_else(|| session.changed_native_filter());
             session.reply.switch_to_system(native_index, filename);
         }
-        self.picker_close_self(Some(window), cx);
+        self.picker_close_self(window, cx);
     }
 
     /// Intercept double-click or Enter (`SystemCommand::Open`) inside Picker mode:
