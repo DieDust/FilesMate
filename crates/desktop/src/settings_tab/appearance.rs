@@ -14,6 +14,7 @@ pub(crate) struct RevealRequest {
 
 pub(crate) enum SettingsActionState {
     Checked(bool),
+    MenuChoice(bool),
     Expanded(bool),
     Primary,
 }
@@ -349,7 +350,7 @@ impl Browser {
             if ui.input != SettingsInput::Keyboard { ui.input = SettingsInput::Keyboard; cx.notify(); }
         }))
     }
-    fn settings_keyboard_focus(&self, cx: &App) -> bool {
+    pub(super) fn settings_keyboard_focus(&self, cx: &App) -> bool {
         self.active_settings_presentation().is_none_or(|page| page.read(cx).input.focus_visible())
     }
     pub(crate) fn settings_visual_action(
@@ -391,11 +392,13 @@ impl Browser {
         });
         // Radio cards merge keyboard focus into their existing edge. Selection
         // keeps the shared one-point border; focus strengthens that same border.
+        // Menu rows have their own keyboard marker inside the leading inset.
         let merged_focus = matches!(role, Role::RadioButton);
+        let menu_choice = matches!(state, SettingsActionState::MenuChoice(_));
         let keyboard_focus = self.settings_keyboard_focus(cx);
         let route_key = match state {
             SettingsActionState::Expanded(_) => "settings-disclosure",
-            SettingsActionState::Checked(_) | SettingsActionState::Primary => "settings-control",
+            SettingsActionState::Checked(_) | SettingsActionState::MenuChoice(_) | SettingsActionState::Primary => "settings-control",
         };
         let primary = matches!(state, SettingsActionState::Primary);
         let tone = if primary { ui_style::button::Tone::Primary } else { ui_style::button::Tone::Quiet };
@@ -404,7 +407,7 @@ impl Browser {
             .id(("settings-action", id))
             .track_focus(&focus)
             .tab_stop(enabled)
-            .when(enabled && merged_focus && keyboard_focus, |d| {
+            .when(enabled && merged_focus && keyboard_focus && !menu_choice, |d| {
                 d.focus(|style| style.border_color(rgb(t.focus)))
             })
             .when(enabled, |d| d.cursor_pointer())
@@ -445,7 +448,7 @@ impl Browser {
             self.accessibility_frame.as_ref().expect("settings frame"),
         ).disabled(!enabled).focus_outline(keyboard_focus && !merged_focus);
         match state {
-            SettingsActionState::Checked(value) => element.checked(value),
+            SettingsActionState::Checked(value) | SettingsActionState::MenuChoice(value) => element.checked(value),
             SettingsActionState::Expanded(value) => element.expanded(value),
             SettingsActionState::Primary => element,
         }

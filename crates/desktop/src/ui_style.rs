@@ -549,7 +549,7 @@ pub fn choice_tint(t: &ThemeSnapshot, selected: bool) -> Hsla {
     color
 }
 /// Group children add only the residual needed to reach the same final tint as a single card.
-fn choice_hover_tint(t: &ThemeSnapshot, selected: bool, grouped: bool) -> Hsla {
+pub(crate) fn choice_hover_tint(t: &ThemeSnapshot, selected: bool, grouped: bool) -> Hsla {
     if t.custom_colors { return surface(t, if selected { control_state::selected_hover_rgb(t.text, t.selected) } else { t.hover }); }
     if !selected { return choice_tint(t, false); }
     let mut tint = choice_tint(t, true);
@@ -629,16 +629,45 @@ pub fn motion_duration(t:&ThemeSnapshot, role:MotionRole)->std::time::Duration {
     }
 }
 pub(crate) fn control_corner_radius(t: &ThemeSnapshot) -> f32 {
-    CornerRadii::new(t).control.min(8.5)
+    CornerRadii::new(t).control
 }
+
+/// Selection shares a single edge with the control. Reserve the full focus
+/// color for keyboard navigation, including on custom palettes.
+pub(crate) fn choice_outline(t: &ThemeSnapshot, selected: bool) -> u32 {
+    if selected {
+        blend(t.accent, t.panel, if t.skin == Skin::Light { 0.62 } else { 0.72 })
+    } else {
+        blend(t.border, t.panel, 0.84)
+    }
+}
+#[cfg(test)]
+mod choice_edge_tests {
+    use super::{CornerRadii, Metrics, Skin, ThemeSnapshot, choice_outline, control_corner_radius, inset_radius};
+
+    #[test]
+    fn control_and_selection_share_the_theme_radius_and_allow_square_themes() {
+        for skin in [Skin::Light, Skin::Dark, Skin::Forest] {
+            let mut theme = ThemeSnapshot::new(skin, 0);
+            for radius in [0., 6., 8., 10., 16.] {
+                theme.radius = radius;
+                let corners = CornerRadii::new(&theme);
+                assert_eq!(control_corner_radius(&theme), Metrics::new(&theme).control_radius);
+                assert_eq!(inset_radius(corners.surface, 6.), corners.row);
+            }
+            assert_ne!(choice_outline(&theme, true), theme.accent);
+            assert_ne!(choice_outline(&theme, true), choice_outline(&theme, false));
+        }
+    }
+}
+
 fn choice_base(t: &ThemeSnapshot, state: ChoiceCardState, grouped: bool) -> Div {
     let radius = control_corner_radius(t);
-    let idle_border = blend(t.border, t.panel, 0.72);
+    let border = choice_outline(t, state.selected && state.enabled);
     div().min_w_0().border_1().rounded(px(radius))
-        .border_color(if grouped && state.selected { transparent_black() } else { rgb(if state.selected && state.enabled { t.accent } else { idle_border }).into() })
+        .border_color(if grouped && state.selected { transparent_black() } else { rgb(border).into() })
         .bg(if state.selected && !grouped { choice_tint(t,true) } else { transparent_black() })
         .text_color(rgb(if state.enabled { t.text } else { t.disabled }))
-        .when(state.selected && state.enabled && !grouped, |d| d.shadow(vec![choice_shadow(t)]))
         .when(state.enabled, |d| d.cursor_pointer()
             .hover(|d| d.bg(choice_hover_tint(t, state.selected, grouped))))
 }

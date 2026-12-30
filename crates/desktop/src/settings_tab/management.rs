@@ -104,7 +104,7 @@ impl Browser {
 
     pub(super) fn settings_collection_card(&self, id: &'static str, heading: Div, cx: &App) -> Stateful<Div> {
         let panel = self.settings_management_card(cx).id(id).flex_1().min_h_0().overflow_hidden()
-            .child(heading.flex_none());
+            .gap(px(self.settings_design(cx).card_gap)).child(heading.flex_none());
         self.settings_focus_events(panel, cx)
     }
 

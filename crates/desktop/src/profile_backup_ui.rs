@@ -411,7 +411,7 @@ impl Browser {
         let state = cx.try_global::<State>()?;
         let visible = state.activity_visible;
         let page = state.activity_page;
-        let gap = px(self.settings_design(cx).card_gap / 2.);
+        let gap = px(self.settings_design(cx).choice_gap());
         let mut panel =
             div()
                 .w_full()

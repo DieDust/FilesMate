@@ -165,8 +165,9 @@ impl Element for ChoiceBackground {
                 } else if self.group.menu_radius.is_some() {
                     w.paint_quad(fill(b,super::role_surface(t,super::SurfaceRole::FileSelected)).corner_radii(radius));
                 } else {
-                    if !self.group.navigation { w.paint_shadows(b,radius.into(),&[choice_shadow(t)]); }
-                    w.paint_quad(fill(b,choice_tint(t,true)).corner_radii(radius).border_widths(px(if self.group.navigation||self.group.card_surfaces {0.} else {1.})).border_color(rgb(t.accent)));
+                    if self.group.card_surfaces && !self.group.navigation { w.paint_shadows(b,radius.into(),&[choice_shadow(t)]); }
+                    w.paint_quad(fill(b,choice_tint(t,true)).corner_radii(radius).border_widths(px(if self.group.navigation||self.group.card_surfaces {0.} else {1.}))
+                        .border_color(rgb(super::choice_outline(t, true))));
                     if self.group.navigation {
                         let bar_h = (b.size.height * 0.46).clamp(px(10.), px(20.));
                         let bar_y = b.top() + (b.size.height - bar_h) * 0.5;

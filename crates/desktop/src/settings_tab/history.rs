@@ -214,15 +214,15 @@ impl Browser {
             (self.settings_management_button_width(delete_label, Action::Destructive, window, cx), delete),
         ];
         let mut rows = div().w_full().min_w_0().flex_none().flex().flex_col()
-            .children(self.imported_activity_controls(cx));
+            .children(self.imported_activity_controls(cx).map(|panel| panel.flex_none().mb(px(design.card_gap))));
         let mut last = None;
         for (index, (record, day, _)) in visits.into_iter().enumerate() {
             if last != Some(day) {
                 let first = last.is_none();
                 last = Some(day);
-                rows = rows.child(div().w_full().when(!first, |d| d.mt(px(6.))).mb(px(2.))
-                    .px(px(10.)).py(px(5.)).rounded(px(ui_style::CornerRadii::new(&theme).row))
-                    .border_1().border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.45)))
+                rows = rows.child(div().w_full().flex_none()
+                    .when(!first, |d| d.mt(px(design.card_gap))).mb(px(design.card_gap / 2.))
+                    .px(px(10.)).py(px(5.)).rounded(px(ui_style::control_corner_radius(&theme)))
                     .bg(ui_style::surface(&theme, theme.canvas)).text_color(rgb(theme.muted))
                     .text_size(px(design.description)).font_weight(FontWeight::SEMIBOLD)
                     .child(format_date(record.opened_at_ms)));

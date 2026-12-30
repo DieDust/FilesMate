@@ -41,7 +41,7 @@ impl Browser {
         let dark = p.theme_for_mode(Skin::Dark, t.revision);
         let li = d.panel(width).content;
         let gap = d.card_gap;
-        let option_gap = gap / 2.;
+        let option_gap = d.choice_gap();
         let options = [
             (52360, Some(Skin::Light), fm_settings::localization::tr("浅色")),
             (52361, Some(Skin::Dark), fm_settings::localization::tr("深色")),
@@ -63,7 +63,7 @@ impl Browser {
             self.settings_text_width(label, d.field, FontWeight::SEMIBOLD, window, cx))
             .fold(0., f32::max);
         // Keep the three choices visually aligned when space is tight.
-        let swatch_width = mode_swatch_width.min(theme_width - longest - d.card_gap * 1.5 - 2.);
+        let swatch_width = mode_swatch_width.min(theme_width - longest - d.sample_padding());
         for (id, skin, label) in options {
             let target = skin.map_or(ThemePolicy::System, ThemePolicy::Fixed);
             let swatch = (swatch_width >= 28.).then(|| {
@@ -210,7 +210,6 @@ impl Browser {
         scene: Option<Div>, cx: &App) -> Div {
         let t = self.theme.read(cx);
         let d = self.settings_design(cx);
-        let m = ui_style::Metrics::new(t);
         let hint = label.to_owned();
         let hint_theme = t.clone();
         let title = div().id("appearance-option-label")
@@ -223,8 +222,8 @@ impl Browser {
             .text_size(px(d.field)).child(label.to_owned());
         ui_style::choice_group_card(t, ui_style::ChoiceCardState { selected, enabled })
             .w(px(width.max(0.))).max_w_full().min_w_0().min_h(px(d.control_height + d.card_gap)).flex_none()
-            .px(px(d.card_gap * 0.65)).rounded(px(m.control_radius)).flex().flex_row().items_center()
-            .gap(px(d.card_gap / 2.)).children(scene).child(title)
+            .px(px(d.choice_gap())).flex().flex_row().items_center()
+            .gap(px(d.choice_gap())).children(scene).child(title)
     }
 
     fn appearance_skin_choices(&self, width: f32, page: Entity<SettingsUi>, cx: &mut Context<Self>) -> AnyElement {
@@ -280,7 +279,7 @@ impl Browser {
                 })) });
         }
         let t = self.theme.read(cx).clone();
-        let tile_gap = d.card_gap * 0.6;
+        let tile_gap = d.choice_gap();
         let columns = if width >= 256. { 3. } else if width >= 170. { 2. } else { 1. };
         let tile_w = ((width - tile_gap * (columns - 1.)) / columns).floor().max(72.);
         let label_w = (tile_w - 14.).max(24.);
@@ -297,7 +296,6 @@ impl Browser {
                 .min_w_0()
                 .flex_none()
                 .p(px(6.))
-                .rounded(px(8.))
                 .flex()
                 .flex_col()
                 .gap(px(5.))
@@ -368,18 +366,19 @@ impl Browser {
         let sample_gap = d.card_gap / 2.;
         let side = 18.;
         let preview_width = side * 3. + sample_gap * 2.;
-        let mut actions_width = sample_gap;
+        let mut actions_width = d.choice_gap();
         let active = if use_system { 799811 } else { 799810 };
         let group = ui_style::ChoiceGroup::new("appearance-file-icons", Some(active), self.theme.read(cx));
         let mut choices = div().w_full().min_w_0().flex().flex_row().flex_wrap()
-            .justify_end().gap(px(sample_gap));
+            .justify_end().gap(px(d.choice_gap()));
         for (id, label, system) in [(799811, tr("系统图标"), true), (799810, tr("FilesMate 图标"), false)] {
             let selected = system == use_system;
             let enabled = !system || available;
             let label_width = self.settings_text_width(label, d.field, FontWeight::SEMIBOLD, window, cx);
-            let option_width = (label_width + preview_width + sample_gap * 4. + 2.).min(width);
+            let full_width = label_width + preview_width + d.sample_padding();
+            let option_width = full_width.min(width);
             actions_width += option_width;
-            let show_icons = option_width >= label_width + preview_width + sample_gap * 3. + 2.;
+            let show_icons = full_width <= width;
             let sample = show_icons.then(|| div().w(px(preview_width)).flex_none()
                 .flex().flex_row().items_center().gap(px(sample_gap))
                 .children([( "", true), ("sample.docx", false), ("sample.png", false)]

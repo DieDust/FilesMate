@@ -56,8 +56,13 @@ impl Design {
         PanelGeometry { padding, content: inner - padding * 2. }
     }
 
+    pub fn choice_gap(&self) -> f32 { self.card_gap * 0.8 }
+
+    /// Two side insets, the sample-to-label gap and both 1px borders.
+    pub fn sample_padding(&self) -> f32 { 3. * self.choice_gap() + 2. }
+
     pub fn theme_tile(&self, width: f32) -> f32 {
-        let gap = self.card_gap / 2.;
+        let gap = self.choice_gap();
         if width >= 330. { ((width - 2. * gap) / 3.).min(176.) }
         else if width >= 230. { (width - gap) / 2. }
         else { width }
@@ -124,6 +129,18 @@ pub(crate) struct RowGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn appearance_samples_allow_both_borders_and_the_full_inter_tile_gap() {
+        let d = Design::standard();
+        assert!(d.choice_gap() > d.card_gap / 2.);
+        assert_eq!(d.sample_padding(), 2. * (1. + d.choice_gap()) + d.choice_gap());
+        for width in [230., 300., 330., 390., 528., 780.] {
+            let columns = if width < 330. { 2. } else { 3. };
+            let used = d.theme_tile(width) * columns + d.choice_gap() * (columns - 1.);
+            assert!(used <= width + 0.001);
+        }
+    }
+
     #[test]
     fn resizing_never_changes_logical_type_or_control_metrics() {
         let expected = Design::standard();
