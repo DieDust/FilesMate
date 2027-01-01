@@ -457,10 +457,9 @@ pub(crate) fn render_visual_scene(scene: VisualScene, t: &ThemeSnapshot) -> Div 
                                         .bg(card_bg)
                                         .border_1()
                                         .border_color(rgba((t.border << 8) | 0x60))
-                                        .font_family("Consolas")
                                         .text_size(px(10.))
                                         .text_color(rgb(t.muted))
-                                        .child("Polish396"),
+                                        .child(tr("当前版本")),
                                 )
                                 .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("→"))
                                 .child(
@@ -471,11 +470,10 @@ pub(crate) fn render_visual_scene(scene: VisualScene, t: &ThemeSnapshot) -> Div 
                                         .bg(rgba((green << 8) | 0x1c))
                                         .border_1()
                                         .border_color(rgba((green << 8) | 0x52))
-                                        .font_family("Consolas")
                                         .text_size(px(10.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(green))
-                                        .child("Polish397"),
+                                        .child(tr("最新版本")),
                                 ),
                         )
                         .child(

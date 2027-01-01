@@ -48,6 +48,9 @@ impl VisualScene {
             Self::SpaceMap
         } else if lower.contains("mcp") || lower.contains("ai ") || lower.contains("ai与") || lower.contains("ai與") || lower.contains("aiと") {
             Self::AiMcp
+        } else if lower.contains("收件") || lower.contains("受信") || lower.contains("incoming file") || lower.contains("received file") {
+            // 收件自動更新 and 受信時の自動更新 refer to a folder refresh.
+            Self::Transfer
         } else if lower.contains("更新") || lower.contains("update") || lower.contains("アップデート") {
             Self::Updates
         } else if lower.contains("分栏") || lower.contains("分割") || lower.contains("split") || lower.contains("标签页") || lower.contains("分頁") || lower.contains("タブ") {
@@ -478,6 +481,19 @@ pub(crate) fn parse_showcase(section: &str) -> ReleaseShowcase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incoming_files_refresh_links_to_transfers_in_every_language() {
+        for title in ["收件自动刷新", "收件自動更新", "Incoming files", "受信時の自動更新"] {
+            let notes = parse_showcase(&format!("### {title}\n\n- Report.zip"));
+            let feature = &notes.highlights[0];
+            assert_eq!(feature.visual, VisualScene::Transfer, "{title}");
+            assert_eq!(feature.try_action, Some(TryAction::SettingsDevices), "{title}");
+        }
+        for title in ["软件更新", "軟體更新", "Software updates", "ソフトウェアの更新"] {
+            assert_eq!(VisualScene::infer(title), VisualScene::Updates, "{title}");
+        }
+    }
 
     #[test]
     fn windows_skin_opens_appearance_in_each_language() {
