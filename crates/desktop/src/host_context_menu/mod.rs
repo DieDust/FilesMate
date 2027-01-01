@@ -314,6 +314,8 @@ pub struct State {
     model:Option<MenuModel>,
     pending_command:Option<(Binding,MenuCommand)>,
     pending_target:Option<PendingTarget>,
+    custom_tools:Vec<fm_settings::external_tools::Tool>,
+    pending_tool:Option<(Binding, fm_settings::external_tools::Tool, Vec<LocatedFile>)>,
     pending_compression:Option<Binding>,
     handoff_deadline: Option<Instant>,
     presentation_stamp: Option<PresentationStamp>,
@@ -1095,7 +1097,7 @@ impl Browser {
         let state = &self.file_context;
         if self.is_primary || !self.quick_projection_current() || state.menu.is_none()
             || state.authorization_capture.is_some() || state.authorization_verified.is_some()
-            || state.pending_command.is_some() || state.pending_target.is_some()
+            || state.pending_command.is_some() || state.pending_target.is_some() || state.pending_tool.is_some()
             || state.pending_compression.is_some()
             || state.full_menu.is_some()
             || previous.ticket != current.ticket || previous.query_generation != current.query_generation
@@ -1229,7 +1231,7 @@ impl Browser {
             || state.authorization_capture.is_some()
             || state.authorization_verified.is_some()
             || state.pending_command.is_some()
-            || state.pending_target.is_some()
+            || state.pending_target.is_some() || state.pending_tool.is_some()
             || state.pending_compression.is_some()
             || state.menu.as_ref().is_none_or(|m| !m.read(cx).open)
         {
@@ -1504,6 +1506,17 @@ impl Browser {
             // helper. Dropping this context also revokes the delayed action.
             self.close_file_context(cx);
             self.operation_error(fm_settings::localization::tr(MENU_CLOSING).into(), cx);
+            return;
+        }
+        if self.file_context.pending_tool.is_some() {
+            if self.operations.read(cx).shell.controller.is_stopped() {
+                let (binding,tool,files)=self.file_context.pending_tool.take().unwrap();
+                let valid=lifecycle::same_selection(binding,current.binding) && self.file_context_selection_matches(cx)
+                    && !current.selection_pending && !current.selected_unavailable
+                    && current.selected==files.len() && files==self.file_context.files;
+                self.close_file_context(cx);
+                if valid {self.run_tool(tool,files,cx);}
+            }
             return;
         }
         if self.file_context.pending_target.is_some() {
@@ -2077,6 +2090,27 @@ impl Browser {
         icons.extend(MENU_COMMANDS.iter().enumerate().map(|(i, spec)|
             (ID_BASE + i as u64, Glyph::file_action(spec.command).into())));
         icons.extend(send_extra_icons);
+        self.file_context.custom_tools=if !self.is_picker() && current.selected_directories==0
+            && !current.selection_pending && !current.selected_unavailable
+            && current.selected==self.file_context.files.len() && self.file_context_selection_matches(cx)
+        {crate::external_tools::actions(&self.file_context.files,cx)}else{Vec::new()};
+        if !self.file_context.custom_tools.is_empty(){
+            let mut extra=Vec::new();
+            for (i,tool) in self.file_context.custom_tools.iter().enumerate(){
+                let id=crate::external_tools::FIRST+i as u64;
+                let mut item=Item::command(id,tool.label());
+                item.shortcut=crate::external_tools::shortcut(tool);
+                icons.insert(id,crate::external_tools::glyph(tool).into());
+                extra.push(item);
+            }
+            if extra.len()>4{
+                let remaining=extra.split_off(1);
+                icons.insert(crate::external_tools::GROUP,Glyph::Extensions.into());
+                extra.push(Item::submenu(crate::external_tools::GROUP,fm_settings::localization::tr("tool.more"),remaining));
+            }
+            let position=view_model.items.iter().position(|it|it.id==PREVIEW_ID).map_or(1,|i|i+1).min(view_model.items.len());
+            view_model.items.splice(position..position,extra);
+        }
         for id in 56710..=56715 {
             icons.insert(id, Glyph::Tree.into());
         }
@@ -2216,6 +2250,15 @@ impl Browser {
             self.begin_local_handoff(current.binding.owner, cx);
             return;
         }
+        if (crate::external_tools::FIRST..crate::external_tools::END).contains(&id){
+            let Some(tool)=self.file_context.custom_tools.get((id-crate::external_tools::FIRST) as usize).cloned() else{return};
+            let Some(current)=self.file_context(cx) else{return};
+            if !self.file_context_selection_matches(cx)||current.selection_pending||current.selected_unavailable
+                ||current.selected!=self.file_context.files.len(){ self.close_file_context(cx);return; }
+            self.file_context.pending_tool=Some((current.binding,tool,self.file_context.files.clone()));
+            self.begin_local_handoff(current.binding.owner,cx);
+            return;
+        }
         if matches!(id,REVEAL_ID|PREVIEW_ID) {
             let Some((row,file))=self.context_single_target(cx)else{self.close_file_context(cx);return;};
             let Some(current)=self.file_context(cx)else{return;};
@@ -2350,6 +2393,7 @@ impl Browser {
                 let command = a.id;
                 let built_in = (ID_BASE..ID_BASE + MENU_COMMANDS.len() as u64).contains(&command)
                     || matches!(command, CANCEL_WINDOWS_MENU_ID | RETRY_EXTENSIONS_ID | REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID | SPACE_MAP_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
+                    || (crate::external_tools::FIRST..crate::external_tools::END).contains(&command)
                     || (SEND_PEER_BASE_ID..SEND_MENU_ID_END).contains(&command);
                 let (node, route) = if built_in {
                     // Directory publications can advance the accessibility epoch while the popup

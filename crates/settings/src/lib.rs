@@ -21,6 +21,7 @@ mod toolbar;
 pub mod toolbar_layout;
 pub mod view_preferences;
 pub mod markdown_preview_preferences;
+pub mod external_tools;
 pub mod directory_sort_memory;
 pub use toolbar::{Toolbar, ToolbarAction};
 mod navigation;
@@ -187,6 +188,8 @@ pub struct Preferences {
     pub recursive_click: recursive_preferences::RecursiveClick,
     /// Start audio and video when they open in the standalone Quick Preview.
     pub preview_media_autoplay: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_tools: Vec<external_tools::Tool>,
     pub markdown_preview: markdown_preview_preferences::MarkdownPreviewPreferences,
     pub columns: Vec<Column>,
     pub view: view_preferences::ViewPreferences,
@@ -238,6 +241,7 @@ impl Default for Preferences {
             recursive_depth: 1,
             recursive_click: Default::default(),
             preview_media_autoplay: true,
+            external_tools: Vec::new(),
             markdown_preview: Default::default(),
             columns: vec![
                 Column::Name,
@@ -281,6 +285,7 @@ impl Preferences {
         self.operations.validate()?;
         self.file_backup.validate()?;
         self.view.validate()?;
+        external_tools::validate(&self.external_tools).map_err(|key| localization::tr(key).to_owned())?;
         self.search.validate()?;
         self.workspace.validate()?;
         self.navigation.validate()?;
@@ -1298,6 +1303,9 @@ fn preserved_json_fields(original:&serde_json::Value,normalized:&serde_json::Val
 fn preserved_json_fields_at(path:&str,original:&serde_json::Value,normalized:&serde_json::Value)->Result<(),String>{
  match (original,normalized) {
   (serde_json::Value::Object(a),serde_json::Value::Object(b))=>for (key,value) in a {
+   // An empty command list is omitted when saving, including after removing the last action.
+   if matches!(path,""|"preferences") && key=="external_tools" && !b.contains_key(key)
+       && value.as_array().is_some_and(Vec::is_empty) { continue; }
    let target=b.get(key).ok_or_else(||format!("Unrecognized settings field {key}; original retained read-only"))?;
    // Only this migration needs an exact path. Do not allocate every prefix
    // of every field in a tab's navigation history.

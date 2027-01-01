@@ -369,6 +369,8 @@ pub mod file_clipboard;
 pub mod mutations;
 #[cfg(windows)]
 pub mod direct_recycle;
+#[cfg(windows)]
+pub mod preview_pipe;
 
 pub mod pdf_preview;
 pub mod pdfium;

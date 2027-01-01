@@ -42,6 +42,7 @@ mod command_palette;
 mod directory_read_status;
 mod directory_scan_progress;
 mod external_drag;
+mod external_tools;
 mod navigation_drop;
 mod file_tab_hover;
 mod reference_surfaces;
@@ -1438,6 +1439,7 @@ struct Browser {
     accessibility_ids: std::cell::RefCell<std::collections::HashMap<(u64, RowId), u64>>,
     accessibility_focus: std::cell::RefCell<std::collections::BTreeMap<u64, FocusHandle>>,
     scroll_drag: Option<ScrollDrag>,
+    external_session: external_tools::Session,
     preview_selection: Entity<preview_window::Selection>,
     requested_preview: Option<WindowHandle<preview_window::PreviewWindow>>,
     quick_preview: std::rc::Rc<std::cell::RefCell<Option<WindowHandle<preview_window::PreviewWindow>>>>,
@@ -2142,6 +2144,7 @@ impl Browser {
             scroll_drag: None,
             preview_selection: cx.new(|_| preview_window::Selection::default()),
             requested_preview: None,
+            external_session: Default::default(),
             quick_preview: Default::default(),
             selected_file: Default::default(),
             item_interaction: Default::default(),
@@ -3709,6 +3712,9 @@ impl Browser {
                 .values()
                 .find(|row| row.available && Some(&row.entry.file) == file.as_ref())
                 .map(|row| row.entry.clone());
+            if self.tabs[self.active].view.as_ref().is_some_and(|v| v.primary.as_ref().is_some_and(|(_,e)|!e.is_dir)) && count==1 {
+                self.follow_tool(file.as_ref(),cx);
+            } else { self.follow_tool(None,cx); }
             self.preview_selection.update(cx, |s, cx| {
                 let changed = s.replace(file, count, sample.into_iter());
                 let information_changed = s.set_information(information.as_ref());
@@ -4549,6 +4555,15 @@ impl Browser {
         let Some((_, file)) = &self.tabs[self.active].primary else {
             return;
         };
+        if !fullscreen && !self.is_picker() && self.quick_preview.borrow().is_none()
+            && self.tabs[self.active].view.as_ref().is_some_and(|v|v.selected==1 && v.primary.as_ref().is_some_and(|(_,e)|!e.is_dir && &e.file==file))
+            && let Some(tool)=fm_settings::external_tools::preferred(&self.preferences.read(cx).prefs.external_tools,&file.path,fm_settings::external_tools::Kind::Preview).cloned()
+            && external_tools::available(&tool,std::slice::from_ref(file))
+        {
+            self.external_preview(tool,file.clone(),cx);
+            return;
+        }
+        self.external_session=Default::default();
         self.show_preview_card(file.clone(), fullscreen, true, cx);
     }
     pub(crate) fn preview_popup_for_file(&mut self, file: LocatedFile, fullscreen: bool, cx: &mut Context<Self>) {
@@ -8265,6 +8280,20 @@ impl Render for Browser {
                         || s.accessibility_focus.borrow().iter().any(|(id, focus)| {
                             *id >= semantic::ROW_NODE_BASE && focus.is_focused(w)
                         });
+                    if list_focused && !s.is_picker() && !s.file_context_requested() && !s.view_menu.open
+                        && !s.approved_chrome.has_popup() && s.properties.is_none() && s.naming.is_none() && s.batch_rename.is_none()
+                        && matches!(s.tabs[s.active].kind, TabKind::Directory|TabKind::Search)
+                        && e.keystroke.modifiers.control && e.keystroke.modifiers.shift
+                        && !e.keystroke.modifiers.alt && !e.keystroke.modifiers.platform
+                        && let Ok(slot @ 1..=9)=e.keystroke.key.parse::<u8>()
+                        && !shortcuts::Command::all().any(|c|shortcuts::matching(c,&e.keystroke,cx))
+                        && let Some(file)=s.single_tool_file()
+                        && let Some(tool)=s.preferences.read(cx).prefs.external_tools.iter().find(|t|t.shortcut==slot && t.matches(&file.path)).cloned()
+                    {
+                        if !e.is_held {s.run_tool(tool,vec![file],cx)}
+                        cx.stop_propagation();
+                        return;
+                    }
                     if list_focused && s.view_tree_key(&e.keystroke.key, e.keystroke.modifiers, cx) {
                         cx.stop_propagation();
                         return;

@@ -35,6 +35,10 @@ pub(super) fn expand(text:&str)->Result<String,Failure>{
  let payload=output.get(..written as usize).and_then(|v|v.strip_suffix(&[0])).ok_or_else(||failure("registry.expand","invalid_native_output",None))?;
  String::from_utf16(payload).map_err(|_|failure("registry.expand","invalid_utf16",None))
 }
+#[path = "tool_paths.rs"]
+mod tools;
+pub use tools::tool_paths;
+
 fn target(key:&Key)->Result<(Target,i32),Failure>{
  let mut data=vec![0u16;target_policy::MAX_UNITS];let mut kind=0;let mut bytes=(data.len()*2)as u32;
  let status=unsafe{RegQueryValueExW(key.0,ptr::null(),ptr::null_mut(),&mut kind,data.as_mut_ptr().cast(),&mut bytes)};

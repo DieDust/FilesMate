@@ -148,6 +148,69 @@ fn completed_creates_copies_moves_and_removals_refresh_without_watcher_events() 
 }
 
 #[test]
+fn received_files_refresh_open_views_without_watcher_events() {
+    let f = Fixture::new();
+    let root = f.base.join("root");
+    let child = root.join("nested");
+    let _silent = SilentWatch::new(root.clone());
+    let open = |session, path| {
+        let ticket = Ticket { session, ..f.ticket };
+        let (reply, rx) = mpsc::sync_channel(RESPONSE_QUEUE);
+        f.client.send(Command::Open {
+            ticket, path, expected: None, cancel: Cancel::default(), reply,
+        }).unwrap();
+        view(&rx, terminal);
+        rx
+    };
+    let left = open(2, child.clone());
+    let right = open(3, child.clone());
+    let sibling = f.base.join("elsewhere");
+    std::fs::create_dir(&sibling).unwrap();
+    let _quiet = SilentWatch::new(sibling.clone());
+    let _other = open(4, sibling.clone());
+    let (scanned, gate) = crate::io_pool::block_test_scan(sibling);
+    let _release = Release(gate);
+
+    for i in 0..24 {
+        let staging = child.join(".filesmate-rx.part");
+        let file = child.join(format!("接收 ({i}).txt"));
+        std::fs::write(&staging, i.to_string()).unwrap();
+        std::fs::rename(&staging, &file).unwrap();
+        f.client.received_file(&root, &file);
+    }
+    for rx in [&left, &right, &f.rx] {
+        let v = view(rx, |v| v.state == LoadState::Complete && v.cached_rows.iter()
+            .filter(|(_, row)| row.entry.name.starts_with("接收 (")).count() == 24);
+        assert!(v.cached_rows.iter().all(|(_, row)| !row.entry.name.ends_with(".part")));
+    }
+    assert!(scanned.try_recv().is_err(), "an unrelated folder must not reload");
+    for session in 2..=4 {
+        f.client.send(Command::Close(session)).unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn received_file_matches_differently_spelled_open_empty_folder() {
+    let f = Fixture::new();
+    let root = f.base.join("Empty");
+    let _silent = SilentWatch::new(f.base.clone());
+    std::fs::create_dir(&root).unwrap();
+    let ticket = Ticket { session: 2, ..f.ticket };
+    let (reply, rx) = mpsc::sync_channel(RESPONSE_QUEUE);
+    f.client.send(Command::Open {
+        ticket, path: root.clone(), expected: None, cancel: Cancel::default(), reply,
+    }).unwrap();
+    view(&rx, |v| v.rows == 0 && terminal(v));
+    let received = root.canonicalize().unwrap().with_file_name("EMPTY");
+    let file = received.join("new.txt");
+    std::fs::write(&file, b"data").unwrap();
+    f.client.received_file(&received, &file);
+    view(&rx, |v| v.rows == 1 && v.cached_rows.iter().any(|(_, row)| row.entry.name == "new.txt"));
+    f.client.send(Command::Close(2)).unwrap();
+}
+
+#[test]
 fn folded_unwatched_mutations_require_real_scan_before_complete(){
     let f=Fixture::new();f.collapse();let(started,gate)=crate::io_pool::block_test_scan(f.base.join("root/nested"));let release=Release(gate);
     std::fs::write(f.base.join("root/nested/new.txt"),b"owned added file").unwrap();

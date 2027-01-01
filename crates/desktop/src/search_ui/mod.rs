@@ -781,7 +781,7 @@ impl SearchPanel {
                 extent.fit_manual(style, viewport_height.min(limit), extras);
             }
             if side_open && !sizing {
-                let minimum = style.chrome_height() + extras + s.quick_side_min_height(&t);
+                let minimum = style.chrome_height() + extras + s.quick_side_min_height(&t,cx);
                 extent.fit_manual(style, extent.window_height.max(minimum.min(limit)), extras);
             }
             let overlay_height = s.quick_mode_menu_height(&t).max(s.query.read(cx).edit_menu_height(cx));

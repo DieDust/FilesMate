@@ -696,7 +696,7 @@ pub fn remove_info(file: &File) -> io::Result<()> {
     .map_err(io::Error::other)
 }
 
-fn user_sid() -> Option<&'static str> {
+pub(crate) fn user_sid() -> Option<&'static str> {
     USER_SID
         .get_or_init(|| {
             let mut token = HANDLE::default();

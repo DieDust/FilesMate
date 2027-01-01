@@ -6,6 +6,7 @@ use crate::{catalog::branch_projection::{BranchProjection, BranchStamp}, watch::
 #[path="presentation.rs"] mod presentation;
 use crate::read_failure;
 #[path="watch_refresh.rs"] mod watch_refresh;
+#[path = "received_files.rs"] mod received_files;
 #[path="coverage_baseline.rs"] mod coverage_baseline;
 #[path="discovery_scope.rs"] mod discovery_scope;
 #[cfg(test)] #[path="coverage_baseline_tests.rs"] mod coverage_baseline_tests;
@@ -485,6 +486,7 @@ pub fn check_scoped_command(c:&Command)->Result<(),String>{
 }
 #[derive(Clone)]
 pub struct Client {
+    received: Arc<received_files::Pending>,
     size_epoch: crate::catalog::projection_reuse::SizeClock,
     tx: SyncSender<QueueItem>,
     queued_opens: Arc<std::sync::Mutex<QueuedOpens>>,
@@ -551,6 +553,8 @@ impl Client {
             return Err("Tag catalog root must be absolute".into());
         }
         let (tx, rx) = mpsc::sync_channel(DIRECTORY_COMMAND_QUEUE);
+        let received = Arc::new(received_files::Pending::default());
+        let received_worker = received.clone();
         let queued_opens:Arc<std::sync::Mutex<QueuedOpens>>=Arc::new(std::sync::Mutex::new(QueuedOpens{scoped,..Default::default()}));
         #[cfg(feature="experimental-compact-index")] let actor_queued=queued_opens.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -610,7 +614,7 @@ impl Client {
                 match result {
                     Ok((lease, catalog)) => {
                         let _ = ready_tx.send(Ok((thread::current(), catalog.folder_size_clock())));
-                        run(catalog, rx, cache.clone(), closed_worker, lease,foreground_worker,presentations_worker,page_worker,browse_ready,shutdown_worker,
+                        run(catalog, rx, cache.clone(), closed_worker, lease,foreground_worker,presentations_worker,page_worker,browse_ready,shutdown_worker,received_worker,
                         #[cfg(feature="experimental-compact-index")] actor_queued);
                         stopped_worker.store(true, Ordering::Release);
                     }
@@ -622,7 +626,13 @@ impl Client {
             })
             .map_err(|e| e.to_string())?;
         let (wake,size_epoch)=ready_rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { tx, closed, wake,foreground,presentations,page_priority,size_epoch,queued_opens,shutdown,stopped })
+        Ok(Self { tx, closed, wake,foreground,presentations,page_priority,size_epoch,queued_opens,shutdown,stopped,received })
+    }
+    /// Only call once the receiver has published the final name on disk.
+    pub fn received_file(&self, root: &std::path::Path, file: &std::path::Path) {
+        if self.received.push(root, file) {
+            self.wake.unpark();
+        }
     }
     /// Cleanly stop the background directory actor so `Catalog` and `CacheLease`
     /// drop before process exit and delete `directories-v2/process-<pid>`.
@@ -1117,8 +1127,11 @@ fn publish_watch_interests(c:&Catalog,panels:&HashMap<u64,Panel>,watcher:&Option
 
 fn size_event_for(root:&std::path::Path,path:&std::path::Path)->bool {
     let root=fm_contracts::path_key(root);let path=fm_contracts::path_key(path);
-    root==path || path.strip_prefix(&root).is_some_and(|r|r.starts_with("005c"))
-        || root.strip_prefix(&path).is_some_and(|r|r.starts_with("005c"))
+    root == path || key_below(&root, &path) || key_below(&path, &root)
+}
+fn key_below(root: &str, path: &str) -> bool {
+    // path_key encodes the separator as a hexadecimal UTF-16 unit.
+    path.strip_prefix(root).is_some_and(|tail| tail.starts_with("005c"))
 }
 fn publication_head(catalog: &Catalog, p: &Panel) -> Result<Option<RowId>, String> {
     let session = p.ticket.session;
@@ -1623,6 +1636,7 @@ fn run(
     page_priority:Arc<crate::page_priority235::Manager>,
     browse_ready: Option<BrowseReady>,
     shutdown: Arc<AtomicBool>,
+    received: Arc<received_files::Pending>,
     #[cfg(feature="experimental-compact-index")] retire_queue:Arc<std::sync::Mutex<QueuedOpens>>,
 ) {
     #[cfg(feature="experimental-compact-index")] let _retire_lifetime=RetireActorLifetime(retire_queue.clone());
@@ -2201,6 +2215,7 @@ fn run(
         }
         publish_watch_interests(&catalog,&panels,&watcher);
         let mut changed = std::collections::HashSet::new();
+        let receive_overflow = received.merge(&catalog, &mut panels, &mut changed);
         for _ in 0..32 {
             let Ok(event) = watch_rx.try_recv() else {
                 break;
@@ -2250,6 +2265,10 @@ fn run(
         let discovery_scopes=if panels.values().any(|p|p.coverage.bounded_scope()) {discovery_scope::eligible(&catalog,&panels,&reads)}else{Default::default()};
         for p in panels.values_mut() {
             let refresh=watch_refresh.entry(p.ticket.session).or_default();
+            if receive_overflow {
+                p.lease_coverage.distrust();
+                refresh.request(None, now);
+            }
             if p.coverage.take_repair(){refresh.request_from(None,now,watch_refresh::Cause::CoverageInvalidated);}
             let owner=coverage_baseline::Owner{ticket:p.ticket,memory_revision:p.memory_revision};
             let single=watched.get(&p.path)==Some(&1) && (!p.coverage.bounded_scope() || discovery_scopes.contains(&p.ticket.session));
@@ -5115,7 +5134,7 @@ fn waiting_root_uses_recycled_slot_before_fifth_tree_scan() {
                 let received=if close {observed.lock().unwrap().contains(&7)}else{matches!(rx.try_recv().map(|item:QueueItem|item.command),Ok(Command::Anchor {..}))};
                 done_tx.send(received).unwrap();
             });
-            let client=Client {queued_opens:Default::default(),size_epoch:Default::default(),tx,closed,wake:actor.thread().clone(),foreground:Arc::new(AtomicU64::new(0)),page_priority:crate::page_priority235::Manager::new(),presentations:Default::default(),shutdown:Default::default(),stopped:Default::default()};
+            let client=Client {received:Default::default(),queued_opens:Default::default(),size_epoch:Default::default(),tx,closed,wake:actor.thread().clone(),foreground:Arc::new(AtomicU64::new(0)),page_priority:crate::page_priority235::Manager::new(),presentations:Default::default(),shutdown:Default::default(),stopped:Default::default()};
             armed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             client.send(if close {Command::Close(7)}else{Command::Anchor {ticket:Ticket {session:7,lane:Lane::Directory,generation:1},row:None,index:0}}).unwrap();
             assert!(done_rx.recv_timeout(Duration::from_secs(2)).expect("idle actor was not notified"));
@@ -5126,6 +5145,7 @@ fn waiting_root_uses_recycled_slot_before_fifth_tree_scan() {
     fn command_and_close_channels_have_independent_bounds() {
         let (tx, _rx) = mpsc::sync_channel(RESPONSE_QUEUE);
         let client = Client {
+            received: Default::default(),
             queued_opens:Default::default(),
             size_epoch:Default::default(),
             foreground:Arc::new(AtomicU64::new(0)),

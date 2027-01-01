@@ -32,6 +32,7 @@ pub(crate) mod settings_search;
 mod shortcuts;
 mod search_ranking;
 mod view_page;
+mod external_tools;
 mod folder_view_scope;
 mod depth_controls;
 mod thumbnail_settings;

@@ -140,6 +140,7 @@ pub enum PairingDecision {
 }
 
 pub trait FmLinkCallbacks: Send + Sync + 'static {
+    fn on_file_received(&self, _root: &Path, _file: &Path) {}
     fn peer_permission(&self, fingerprint: &str) -> Option<RemotePermission>;
     fn on_pairing_request(
         &self,
@@ -699,6 +700,7 @@ async fn handle_authorized_rpc(
                             tokio::fs::rename(&part_path, &final_path)
                                 .await
                                 .map_err(|e| e.to_string())?;
+                            ctx.callbacks.on_file_received(&dest_dir, &final_path);
                             let final_name = final_path
                                 .file_name()
                                 .map(|s| s.to_string_lossy().to_string())

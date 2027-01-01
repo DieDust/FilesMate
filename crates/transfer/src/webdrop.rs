@@ -60,6 +60,7 @@ pub(crate) struct SharedFileItem {
 }
 
 pub trait WebDropCallbacks: Send + Sync + 'static {
+    fn on_file_received(&self, _root: &Path, _file: &Path) {}
     fn on_upload_started(&self, _id: &str, _file_name: &str, _bytes: u64, _dest_dir: &Path) {}
     fn on_upload_progress(&self, _id: &str, _file_name: &str, _bytes: u64) {}
     fn on_upload_finished(&self, _id: &str, _saved: Result<(&str, u64), &str>) {}
@@ -981,6 +982,7 @@ async fn save_web_upload<S: AsyncRead + Unpin>(
     let final_path = unique_destination_path(destination, Path::new(name)).map_err(storage_error)?;
     tokio::fs::rename(part_path, &final_path).await
         .map_err(|error| storage_error(format!("保存失败: {error}")))?;
+    state.callbacks.on_file_received(destination, &final_path);
     let final_name = final_path.file_name().map(|leaf| leaf.to_string_lossy().into_owned())
         .unwrap_or_else(|| name.to_owned());
     Ok((final_name, bytes))
@@ -2490,6 +2492,10 @@ mod tests {
     struct DownloadEvents(Mutex<Vec<(&'static str, String, u64)>>);
 
     impl WebDropCallbacks for DownloadEvents {
+        fn on_file_received(&self, root: &Path, file: &Path) {
+            assert_eq!(file.parent(), Some(root));
+            self.0.lock().unwrap().push(("received", file.display().to_string(), file.metadata().unwrap().len()));
+        }
         fn on_download_served(&self, _: String, _: u64, _: usize) {}
         fn on_download_started(&self, id: &str, _: &str, bytes: u64, _: usize) {
             self.0.lock().unwrap().push(("start", id.into(), bytes));
@@ -2837,6 +2843,9 @@ mod tests {
         socket.read_to_end(&mut response).await.unwrap();
         assert!(response.starts_with(b"HTTP/1.1 400"));
         assert!(!snap.upload_target_dir.join("document.zip").exists());
+        let received: Vec<_> = downloaded.0.lock().unwrap().iter()
+            .filter(|event| event.0 == "received").cloned().collect();
+        assert_eq!(received, vec![("received", snap.upload_target_dir.join("phone.txt").display().to_string(), 5)]);
         let (_, _, reply) = http_get(port, &state_path, "").await;
         let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(reply["failedUploads"][0]["request"], serde_json::json!(failed));

@@ -4,6 +4,8 @@ use crate::ui_style;
 use fm_contracts::ThemeSnapshot;
 use fm_settings::Column;
 use gpui::{prelude::*, *};
+#[cfg(test)]
+use ::core::prelude::v1::test;
 
 pub fn cell(column: Column, width: f32, t: &ThemeSnapshot) -> Div {
     div().w(px(width)).flex_shrink_0().min_w_0()
@@ -50,6 +52,35 @@ pub(crate) fn folder_badge_width(label: &str, details: &DetailsMetrics) -> f32 {
         details.badge_width.max((label.chars().count() as f32 * details.badge_font_size).ceil() + 6.)
     }
 }
+pub(crate) fn default_type_label_width(
+    folder: &str, file: &str, theme: &ThemeSnapshot, details: &DetailsMetrics,
+) -> f32 {
+    let badge = folder_badge_width(folder, details);
+    if !theme.explorer {
+        return badge;
+    }
+    // Explorer draws the extension plus the localized file label at full size.
+    // Allow three em for a typical extension and space without measuring each row.
+    let em: f32 = file.chars().map(|c| if c.is_ascii() { 0.5 } else { 1. }).sum();
+    badge.max(((3. + em) * theme.details_font_size).ceil())
+}
+
+#[cfg(test)]
+#[test]
+fn default_explorer_type_column_fits_full_width_suffixes() {
+    let mut theme = ThemeSnapshot::new(fm_contracts::Skin::Forest, 1);
+    theme.details_font_size = 12.;
+    let metrics = DetailsMetrics::main(&theme);
+    theme.explorer = true;
+    assert!(default_type_label_width("フォルダー", "ファイル", &theme, &metrics) >= 84.);
+    for (folder, file) in [("文件夹", "文件"), ("資料夾", "檔案"), ("Folder", "File")] {
+        assert_eq!(default_type_label_width(folder, file, &theme, &metrics), metrics.badge_width);
+    }
+    theme.explorer = false;
+    assert_eq!(default_type_label_width("フォルダー", "ファイル", &theme, &metrics),
+        folder_badge_width("フォルダー", &metrics));
+}
+
 pub fn type_badge(label: String, name: &str, directory: bool, selected: bool, ink_opacity: f32,
     t: &ThemeSnapshot, details: &DetailsMetrics) -> Div {
     if t.explorer {

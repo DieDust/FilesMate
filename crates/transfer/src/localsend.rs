@@ -134,6 +134,7 @@ pub enum IncomingDecision {
 }
 
 pub trait LocalSendCallbacks: Send + Sync + 'static {
+    fn on_file_received(&self, _root: &Path, _file: &Path) {}
     fn on_peer_discovered(&self, dto: AnnouncementDto, ip: IpAddr);
     fn on_incoming_request(
         &self,
@@ -616,6 +617,7 @@ async fn handle_upload<S: AsyncRead + AsyncWrite + Unpin>(
         .await;
     }
 
+    ctx.callbacks.on_file_received(&target_dir, &final_path);
     let (all_done, completed_files) = {
         let mut sessions = ctx.sessions.write().await;
         if let Some(s) = sessions.get_mut(&session_id) {

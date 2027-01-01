@@ -39,6 +39,22 @@ use std::{
 
 static SHARED_SERVICE: OnceLock<Mutex<Option<TransferHandle>>> = OnceLock::new();
 
+#[cfg(all(test, windows, feature = "experimental-compact-index"))]
+mod receive_gpui_tests;
+
+fn start_service(
+    cfg: TransferConfig,
+    id_dir: PathBuf,
+    persist: Option<Arc<dyn Fn(TransferConfig) + Send + Sync>>,
+) -> Result<TransferHandle, String> {
+    TransferHandle::start_with_receiver(
+        cfg,
+        id_dir,
+        persist,
+        Some(Arc::new(fm_application::received_file)),
+    )
+}
+
 pub(crate) fn l10n(zh: &'static str, tw: &'static str, en: &'static str, ja: &'static str) -> &'static str {
     match current() {
         Language::ZhCn => zh,
@@ -673,7 +689,7 @@ impl Browser {
                             q.push(updated);
                         }
                     });
-                match TransferHandle::start(cfg, id_dir, Some(on_persist)) {
+                match start_service(cfg, id_dir, Some(on_persist)) {
                     Ok(h) => {
                         *guard = Some(h.clone());
                         // Flush trust updates back into settings.json on the UI thread

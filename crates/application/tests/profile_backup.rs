@@ -62,6 +62,7 @@ fn portable_backup_restores_settings_views_tags_assets_and_history() {
     let prefs = &mut loaded.snapshot.preferences;
     prefs.language = Some(Language::Ja);
     prefs.reduce_motion = true;
+    prefs.external_tools = fm_settings::external_tools::preset(r"C:\Apps\CitePix.exe");
     prefs.use_system_file_icons = true;
     prefs.explorer_system_file_icons = Some(false);
     prefs.workspace.advanced_tabs = true;
@@ -182,6 +183,9 @@ fn portable_backup_restores_settings_views_tags_assets_and_history() {
     let prefs = &old.snapshot.preferences;
     assert_eq!(prefs.language, Some(Language::Ja));
     assert!(prefs.reduce_motion && prefs.workspace.advanced_tabs);
+    assert_eq!(prefs.external_tools.len(),4);
+    assert!(prefs.external_tools.iter().all(|tool| !tool.enabled));
+    assert_eq!(prefs.external_tools[0].command, r#""C:\Apps\CitePix.exe" --action edit-image --file {file}"#);
     assert_eq!(prefs.app_compatibility.get("drawing.exe"), Some(Rule { dialogs: DialogMode::Shortcuts, pause_launcher: true }));
     assert_eq!(prefs.app_compatibility.get(SOLIDWORKS), Some(Rule::NATIVE));
     assert!(prefs.workspace.home.show_quick_access);

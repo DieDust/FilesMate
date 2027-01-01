@@ -26,6 +26,16 @@ enum RevealPhase {
     Active,
 }
 
+impl State {
+    // Use the same post-layout scroll and focus pass when a card changes height.
+    pub(super) fn reveal_card(&mut self, category: Category, card: &'static str, control: Option<u64>, focus: FocusHandle) {
+        self.reveal = Some(Reveal {
+            destination: Destination { category, card: Some(card), control },
+            focus, phase: RevealPhase::Position,
+        });
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     selection: Option<(String, usize)>,
@@ -81,6 +91,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("递归默认层数", "深度 层数 展开 recursive depth", Category::ViewPreview, RECURSIVE_DEPTH, Some(533)),
     ("字母定位", "A-Z 字母索引 字母表 拼音 首字母 悬停展开 始终展开 自动隐藏 關閉字母定位 懸停展開 一直展開 マウスを乗せて展開 常に展開 alphabet letter index expand on hover always expanded", Category::ViewPreview, ALPHABET, Some(717_119)),
     ("alphabet.hide_in_split", "字母定位 字母索引 字母表 分窗 分栏 alphabet split panes", Category::ViewPreview, super::view_page::ALPHABET_SPLIT, Some(717_124)),
+    ("tool.title", "自定义命令 第三方应用集成 快捷编辑 右键菜单 外部预览 自訂命令 外部預覽 快速編輯 カスタムコマンド 外部アプリ プレビュー custom command app integration external preview editor actions context menu shortcut CitePix OCR QuickLook PotPlayer", Category::ViewPreview, "settings-external-tools", Some(5_910_001)),
     ("快速预览", "空格 space preview quicklook", Category::ViewPreview, "settings-quick-preview", Some(53989)),
     ("详情与搜索结果列", "列 详情 结果 位置 创建 扩展 属性 路径 columns", Category::ViewPreview, "settings-column-order", None),
     ("高级标签页", "固定标签页 锁定标签页 非活动标签页 二级标签页 分栏标签页 advanced tabs pin inactive panes", Category::General, "settings-advanced-tabs", Some(53414)),

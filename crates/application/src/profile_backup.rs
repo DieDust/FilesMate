@@ -310,6 +310,10 @@ fn strip_local_settings(prefs: &mut Preferences) {
 
 fn restore_local_settings(imported: &mut Preferences, local: &Preferences) {
     strip_local_settings(imported);
+    // A backup cannot grant permission to run an executable on this machine.
+    for tool in &mut imported.external_tools {
+        tool.enabled = false;
+    }
     let old = &local.transfer;
     let transfer = &mut imported.transfer;
     transfer.pin.clone_from(&old.pin);

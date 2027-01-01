@@ -131,7 +131,15 @@ mod integration_tests {
         };
 
         let peer_a = TransferHandle::start(cfg_a, a_id, None).expect("start A");
-        let peer_b = TransferHandle::start(cfg_b, b_id, None).expect("start B");
+        let (tx, arrivals) = std::sync::mpsc::channel();
+        let peer_b = TransferHandle::start_with_receiver(
+            cfg_b,
+            b_id,
+            None,
+            Some(std::sync::Arc::new(move |root, file| {
+                tx.send((root.to_owned(), file.to_owned(), file.is_file())).unwrap();
+            })),
+        ).expect("start B");
         let (b_ls_port, _b_fm_port) = peer_b.actual_ports();
 
         // 1. Peer A manually discovers Peer B via LocalSend v2.1 HTTPS register
@@ -214,6 +222,14 @@ mod integration_tests {
             128 * 1024
         );
 
+        let mut delivered: Vec<_> = arrivals.try_iter().collect();
+        delivered.sort();
+        let mut expected = ["hello.txt", "Nested/track.bin"].map(|name| {
+            (b_inbox.clone(), b_inbox.join(name), true)
+        });
+        expected.sort();
+        assert_eq!(delivered, expected, "only published files, never the cancelled transfer");
+
         // 3. Peer A requests FM-Link pairing (Peer B already trusted A on step 2 -> instant pair!)
         let (_code, granted) = peer_a
             .request_pairing(discovered.id.clone(), RemotePermission::ReadWrite)
@@ -280,6 +296,18 @@ mod integration_tests {
             assert_eq!(fs::read(b_inbox.join("RenamedRemote").join(name)).unwrap(), fs::read(source).unwrap());
             assert!(!b_inbox.join(name).exists());
         }
+
+        let target = b_inbox.join("RenamedRemote");
+        let mut delivered: Vec<_> = arrivals.try_iter().collect();
+        delivered.sort();
+        let mut expected = batch.map(|name| (target.clone(), target.join(name), true));
+        expected.sort();
+        assert_eq!(delivered, expected);
+
+        peer_a.remote_upload_files(src_b.clone(), "inbox".into(), "RenamedRemote".into(), vec![paths[0].clone()])
+            .blocking_recv().unwrap().expect("upload a duplicate");
+        assert_eq!(arrivals.try_recv().unwrap(), (target.clone(), target.join("report (1).txt"), true));
+        assert!(arrivals.try_recv().is_err());
 
         let preview_bytes = peer_a
             .remote_read_preview(src_b.clone(), "inbox".into(), "hello.txt".into(), 1024)

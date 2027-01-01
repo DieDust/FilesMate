@@ -189,6 +189,14 @@ pub fn shutdown_preview_workers() {
 }
 pub use fm_query::format_modified;
 
+/// Wake the shared directory actor once per commit, even if no transfer panel
+/// is visible. A later first open will already see the file on disk.
+pub fn received_file(root: &std::path::Path, file: &std::path::Path) {
+    if let Some(Ok(client)) = SHARED_DIRECTORY.get() {
+        client.directory.received_file(root, file);
+    }
+}
+
 pub fn reconcile_directory_file_report(report: &FileReport, verified: bool) {
     let rename = match report.items.as_slice() {
         [item] if verified && matches!(item.state, ItemState::Complete) && item.source_removed

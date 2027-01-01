@@ -1144,6 +1144,7 @@ impl Browser {
         #[derive(Clone)]
         enum RowAction {
             Command(CommandId),
+            Tool(fm_settings::external_tools::Tool, fm_contracts::LocatedFile),
             Jump(PathBuf),
             Tag(i64),
         }
@@ -1195,6 +1196,17 @@ impl Browser {
         } else {
         match mode {
             PaletteMode::Commands => {
+                if let Some(file)=self.single_tool_file(){
+                    for tool in crate::external_tools::actions(std::slice::from_ref(&file),cx) {
+                        let label=tool.label();
+                        if has_query && fuzzy_score(trimmed_query,&format!("{label} {} {}",tool.kind.label(),tool.extensions)).is_none(){continue}
+                        rows.push(DisplayRow{
+                            group:if has_query {""} else {tr("tool.title")},glyph:crate::external_tools::glyph(&tool),title:label.into(),
+                            subtitle:tool.kind.label().into(),badge:crate::external_tools::shortcut(&tool).unwrap_or_default().into(),
+                            state_pill:None, action:RowAction::Tool(tool,file.clone()),
+                        });
+                    }
+                }
                 let all = self.palette_commands(cx);
                 if !has_query {
                     for cmd in all.into_iter().filter(|c| !c.search_only) {
@@ -1294,7 +1306,7 @@ impl Browser {
                 let is_jump = matches!(row.action, RowAction::Jump(_));
                 let new_tab_path = match &row.action {
                     RowAction::Jump(p) => Some(p.clone()),
-                    RowAction::Command(_) | RowAction::Tag(_) => None,
+                    RowAction::Command(_) | RowAction::Tag(_) | RowAction::Tool(..) => None,
                 };
                 let icon_color = if selected { t.accent } else { t.muted };
                 let row_hover_bg = hover_bg;
@@ -1376,6 +1388,10 @@ impl Browser {
                     .when(!selected, |d| d.hover(move |s| s.bg(rgb(row_hover_bg))))
                     .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| match &row.action {
                         RowAction::Command(id) => host.execute_palette_command(*id, window, cx),
+                        RowAction::Tool(tool,file) => {
+                            host.close_command_palette(window,cx);
+                            if host.single_tool_file().as_ref()==Some(file){host.run_tool(tool.clone(),vec![file.clone()],cx);}
+                        }
                         RowAction::Jump(dir) => {
                             let new_tab = event.modifiers().control;
                             host.navigate_jump_dir(dir.clone(), new_tab, window, cx);
@@ -1525,6 +1541,10 @@ impl Browser {
                 if !event.is_held {
                     match actions.get(host.command_palette.selected) {
                         Some(RowAction::Command(id)) => host.execute_palette_command(*id, window, cx),
+                        Some(RowAction::Tool(tool,file)) => {
+                            host.close_command_palette(window,cx);
+                            if host.single_tool_file().as_ref()==Some(file){host.run_tool(tool.clone(),vec![file.clone()],cx);}
+                        }
                         Some(RowAction::Jump(path)) => host.navigate_jump_dir(
                             path.clone(), event.keystroke.modifiers.control, window, cx),
                         Some(RowAction::Tag(tag_id)) => {

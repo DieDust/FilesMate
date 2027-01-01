@@ -1597,7 +1597,7 @@ impl PreviewWindow {
                         workbook_tabs68::BASE..=workbook_tabs68::LAST if node>workbook_tabs68::BASE => {
                             dirty|=self.switch_sheet((node-workbook_tabs68::BASE) as u32,cx);
                         }
-                        320000..=320100 => self.pdf_menu_requests.push(node),
+                        id if preview_menu_node(id) => self.pdf_menu_requests.push(node),
                         400000..=499999 if self.pdf_thumb_focus.contains_key(&((node - 400000) as u32)) => self.pdf_page_requests.push((node - 400000) as u32),
                         2600000..=2602047 => {if let Some(document)=self.pdf_text.outline().map(|o|o.document){self.pdf_text_action(pdf_text_host::Action::Outline{document,id:(node-2600000)as u32},cx);dirty=true;}}
                         141..=147 | 151..=156 => {let action=match node{153=>pdf_text_host::Action::ToggleNavigation,154=>pdf_text_host::Action::ShowThumbnails,155=>pdf_text_host::Action::ShowOutline,151=>pdf_text_host::Action::ShowPage,152|156=>pdf_text_host::Action::ToggleSearch,141=>pdf_text_host::Action::ToggleText,142=>pdf_text_host::Action::Find,143=>pdf_text_host::Action::PreviousHit,144=>pdf_text_host::Action::NextHit,145=>pdf_text_host::Action::ToggleOutline,146=>pdf_text_host::Action::SelectAll,_=>pdf_text_host::Action::CopySelection};self.pdf_text_action(action,cx);dirty=true;}
@@ -1645,7 +1645,7 @@ impl PreviewWindow {
                     let expand=request.request.action==Action::Expand;
                     if node==111 {
                         if expand!=self.pdf_menu.is_some() && !self.commands.contains(&25) {self.commands.push(25);}
-                    } else if (320000..=320100).contains(&node) {
+                    } else if preview_menu_node(node) {
                         if expand {
                             if !self.pdf_menu_requests.contains(&node) {self.pdf_menu_requests.push(node);}
                         } else if let Some(menu)=self.pdf_menu.clone() {
@@ -2831,6 +2831,16 @@ impl PreviewWindow {
             }
         }
         model.items.push(Item::separator());
+        let tools=if !self.aggregate && self.available
+            && !self.information.as_ref().is_some_and(|info| info.file == self.file && info.is_dir) {
+            crate::external_tools::actions(std::slice::from_ref(&self.file),cx)
+        }else{Vec::new()};
+        for (i,t) in tools.iter().enumerate(){
+            let id=crate::external_tools::FIRST+i as u64;
+            model.items.push(Item::command(id,t.label()));
+            icons.insert(id,Icon::Shared(crate::external_tools::glyph(t)));
+        }
+        if !tools.is_empty(){model.items.push(Item::separator());}
         icons.insert(320050, Icon::Shared(Glyph::Refresh));
         model.items.push(Item::command(320050, tr("刷新")).shortcut("F5"));
         let bounds = if custom_anchor.is_some() { None } else { self.pdf_menu_bounds.get() };
@@ -2852,6 +2862,21 @@ impl PreviewWindow {
             if from_context { w.focus(&s.focus); } else { w.focus(&s.button_focus[25]); }
             if live {
                 match invoke {
+                    Some(id) if (crate::external_tools::FIRST..crate::external_tools::END).contains(&id)=>{
+                        if let Some(tool)=tools.get((id-crate::external_tools::FIRST) as usize)
+                            && crate::external_tools::still_allowed(tool,cx){
+                            let tool=tool.clone();let file=file.clone();
+                            let task=cx.background_executor().spawn(async move{crate::external_tools::launch(&tool,&[file],false)});
+                            let host=w.window_handle();
+                            cx.spawn(async move|_,cx|{
+                                if let Err(key)=task.await {
+                                    let _=host.update(cx,|_,win,cx|{
+                                        let _=win.prompt(PromptLevel::Warning,tr("tool.title"),Some(tr(key)),&[PromptButton::new(tr("确定"))],cx);
+                                    });
+                                }
+                            }).detach();
+                        }
+                    }
                     Some(320030) => s.pdf_text_action(pdf_text_host::Action::ToggleText, cx),
                     Some(320031) => s.pdf_text_action(pdf_text_host::Action::ToggleOutline, cx),
                     Some(320032) => {
@@ -4112,7 +4137,7 @@ impl Render for PreviewWindow {
                 109..=110 if self.pdf_page_size.is_some() => Some(self.button_focus[(node - 83) as usize].clone()),
                 111 => Some(self.button_focus[25].clone()),
                 158 => Some(self.button_focus[32].clone()),
-                320000..=320100 => self.pdf_menu_focus.borrow().get(&node).cloned(),
+                id if preview_menu_node(id) => self.pdf_menu_focus.borrow().get(&node).cloned(),
                 400000..=499999 => self.pdf_thumb_focus.get(&((node - 400000) as u32)).cloned(),
                 80..=86 if self.mode == PaneMode::Preview => self.media.as_ref().and_then(|m| {
                     let media = m.read(cx);
@@ -5567,4 +5592,16 @@ pub fn open_on_display(
         })
         .ok()?;
     Some(result)
+}
+
+fn preview_menu_node(node:u64) -> bool {
+    (320000..=320100).contains(&node) ||
+        (crate::external_tools::FIRST..crate::external_tools::END).contains(&node)
+}
+#[std::prelude::v1::test]
+fn external_tools_accessibility_routes_the_whole_dynamic_menu_only() {
+    assert!(preview_menu_node(320033));
+    assert!(preview_menu_node(crate::external_tools::FIRST));
+    assert!(preview_menu_node(crate::external_tools::END - 1));
+    assert!(!preview_menu_node(crate::external_tools::END));
 }

@@ -8,6 +8,8 @@ mod native;
 pub mod packaged;
 #[cfg(windows)]
 mod registry;
+#[cfg(windows)]
+pub use registry::tool_paths;
 mod target_policy;
 #[cfg(windows)]
 mod shortcut;

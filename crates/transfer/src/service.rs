@@ -50,7 +50,12 @@ struct TaskControl {
     bytes_since_tick: u64,
 }
 
+/// Called on the receiver after each successful publish, independent of the
+/// lossy progress stream. The observer must not block the transfer runtime.
+pub type ReceiveObserver = Arc<dyn Fn(&Path, &Path) + Send + Sync>;
+
 struct SharedState {
+    on_received: Option<ReceiveObserver>,
     snapshot: TransferSnapshot,
     pending_incoming: BTreeMap<String, oneshot::Sender<IncomingDecision>>,
     pending_pairings: BTreeMap<String, (IncomingPairingPrompt, oneshot::Sender<PairingDecision>)>,
@@ -177,6 +182,15 @@ impl TransferHandle {
         identity_dir: PathBuf,
         on_config_persist: Option<Arc<dyn Fn(TransferConfig) + Send + Sync>>,
     ) -> Result<Self, String> {
+        Self::start_with_receiver(config, identity_dir, on_config_persist, None)
+    }
+
+    pub fn start_with_receiver(
+        config: TransferConfig,
+        identity_dir: PathBuf,
+        on_config_persist: Option<Arc<dyn Fn(TransferConfig) + Send + Sync>>,
+        on_received: Option<ReceiveObserver>,
+    ) -> Result<Self, String> {
         let identity = DeviceIdentity::load_or_create(&identity_dir, &config.device_alias)?;
         let (events_tx, events_rx) = async_channel::bounded::<TransferEvent>(256);
         let event_listeners = Arc::new(Mutex::new(Vec::<async_channel::Sender<TransferEvent>>::new()));
@@ -240,6 +254,7 @@ impl TransferHandle {
             web_drop_epoch: 0,
             web_drop_stopping: None,
             config_dirty_callback: on_config_persist,
+            on_received,
         }));
 
         let thread_identity = identity.clone();
@@ -2165,6 +2180,13 @@ fn finish_task(
     let _ = events_tx.try_send(TransferEvent::SnapshotChanged);
 }
 
+fn file_received(state: &StdRwLock<SharedState>, root: &Path, file: &Path) {
+    let observer = state.read().ok().and_then(|s| s.on_received.clone());
+    if let Some(notify) = observer {
+        notify(root, file);
+    }
+}
+
 struct ServiceCallbacks {
     config: Arc<RwLock<TransferConfig>>,
     state: Arc<StdRwLock<SharedState>>,
@@ -2172,6 +2194,10 @@ struct ServiceCallbacks {
 }
 
 impl LocalSendCallbacks for ServiceCallbacks {
+    fn on_file_received(&self, root: &Path, file: &Path) {
+        file_received(&self.state, root, file);
+    }
+
     fn on_peer_discovered(&self, dto: AnnouncementDto, ip: IpAddr) {
         let cfg = self
             .config
@@ -2282,6 +2308,10 @@ impl LocalSendCallbacks for ServiceCallbacks {
 }
 
 impl FmLinkCallbacks for ServiceCallbacks {
+    fn on_file_received(&self, root: &Path, file: &Path) {
+        file_received(&self.state, root, file);
+    }
+
     fn peer_permission(&self, fingerprint: &str) -> Option<RemotePermission> {
         if let Ok(cfg) = self.config.try_read() {
             return cfg
@@ -2437,6 +2467,10 @@ impl WebDropCb {
 }
 
 impl WebDropCallbacks for WebDropCb {
+    fn on_file_received(&self, root: &Path, file: &Path) {
+        file_received(&self.state, root, file);
+    }
+
     fn on_upload_started(&self, id: &str, file_name: &str, bytes: u64, dest_dir: &Path) {
         self.record(self.task(id.to_owned(), TransferDirection::Receive, file_name, bytes, 1, Some(dest_dir)));
     }

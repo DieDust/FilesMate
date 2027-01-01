@@ -305,10 +305,13 @@ impl Browser {
             }
             if !tab_search && self.uses_main_details(cx) && !self.recursive_view() {
                 if crate::workspace_host::pane_layout(self,cx) == crate::workspace_host::pane_geometry::Layout::Single {
-                    let badge = presentation::table_parts::folder_badge_width(
-                        fm_settings::localization::tr("文件夹"), &details);
+                    let type_label = presentation::table_parts::default_type_label_width(
+                        fm_settings::localization::tr("文件夹"),
+                        fm_settings::localization::tr("文件"),
+                        t, &details,
+                    );
                     layout.fit_directory_text(&p.columns, &view, viewport, minimum, t.details_font_size,
-                        badge + 2. * details.cell_padding + 1.);
+                        type_label + 2. * details.cell_padding + 1.);
                 } else if self.tabs[self.active].options.query.is_none() {
                     layout.fit_default_pane(&p.columns, &view, geometry.item_width, minimum, t.details_font_size);
                 }

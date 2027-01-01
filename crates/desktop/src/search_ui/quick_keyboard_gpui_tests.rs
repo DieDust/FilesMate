@@ -116,6 +116,10 @@ fn launcher_first_down_and_editor_space_in_real_quick_card() {
     loaded.snapshot.preferences.navigation.restore = false;
     loaded.snapshot.preferences.use_system_file_icons = false;
     loaded.snapshot.preferences.language = Some(language);
+    // Test menu exposure only. The fixture must not launch any real program.
+    let mut tools = fm_settings::external_tools::preset(r"C:\Fixture\CitePix.exe");
+    tools[3].enabled = false;
+    loaded.snapshot.preferences.external_tools = tools;
     fm_settings::localization::set_current(language);
     let observed = Rc::new(Cell::new(false));
     let done = observed.clone();
@@ -191,6 +195,8 @@ fn launcher_first_down_and_editor_space_in_real_quick_card() {
                         for (key, row, active, preview) in [
                             ("space", 0, false, false),
                             ("down", 1, true, false),
+                            ("right", 1, true, true),
+                            ("left", 1, true, false),
                             ("space", 1, true, true),
                             ("space", 1, true, false),
                             ("down", 2, true, false),
@@ -209,7 +215,20 @@ fn launcher_first_down_and_editor_space_in_real_quick_card() {
                                 cx,
                             );
                             w.draw(cx).clear();
-                            check(row, active, preview, w, cx);
+                            if key == "right" {
+                                let p = panel.read(cx);
+                                assert!(p.quick_actions_open(cx));
+                                let frame = p.frame.as_ref().unwrap().borrow();
+                                let labels = frame.nodes.values()
+                                    .filter_map(|(node,_)| node.label())
+                                    .filter(|s| s.starts_with("CitePix"))
+                                    .collect::<Vec<_>>();
+                                // Text files hide image-only commands and the fourth is disabled.
+                                let expected = format!("CitePix · {}", fm_settings::localization::tr("tool.cite_translate"));
+                                assert_eq!(labels, [expected.as_str()]);
+                            } else {
+                                check(row, active, preview, w, cx);
+                            }
                             eprintln!(
                                 "{lang} key={key} row={} explicit={active} preview={preview}",
                                 row + 1

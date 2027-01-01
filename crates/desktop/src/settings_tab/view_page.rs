@@ -114,6 +114,7 @@ impl Browser {
             .child(self.settings_divider(cx))
             .child(self.settings_inline_row_sized(tree_guide_label, "", inner, d.toggle_width, tree_guides, cx));
         let thumbnails = self.render_thumbnail_preferences(inner, page.clone(), window, cx);
+        let external = self.external_tools_card(width,page.clone(),cx);
         let file_list = self.render_view_preferences_inner(width, Some(page), cx);
         let autoplay_label = tr("preview.media.autoplay");
         let autoplay = self.settings_toggle(53989, autoplay_label, p.preview_media_autoplay, |host, cx| {
@@ -218,6 +219,7 @@ impl Browser {
                 .mt(px(d.section_gap)))
             .child(self.settings_card_with_icon("settings-quick-preview", tr("快速预览"), Some(crate::ui_catalog::Glyph::Preview), width, quick_preview, cx)
                 .mt(px(d.section_gap)))
+            .child(external.mt(px(d.section_gap)))
             .child(div().w(px(width)).min_w_0().mt(px(d.section_gap)).child(file_list))
             // The footer must retain its natural control height in the
             // stacked layout; otherwise its shrinking flex box can disappear

@@ -200,8 +200,9 @@ impl Interaction {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ItemAction {
+    Tool(fm_settings::external_tools::Tool),
     Open,
     Preview,
     Reveal,
@@ -214,8 +215,9 @@ enum ItemAction {
 }
 
 impl ItemAction {
-    fn label(self, item: &Item) -> &'static str {
+    fn label(&self, item: &Item) -> String {
         fm_settings::localization::tr(match self {
+            Self::Tool(tool) => return tool.label(),
             Self::Open => "打开",
             Self::Preview => "预览",
             Self::Reveal => "打开所在位置",
@@ -226,11 +228,12 @@ impl ItemAction {
             Self::Properties => "属性",
             Self::SearchParent => "launcher.search_parent",
             Self::FileMenu => "更多文件操作",
-        })
+        }).to_owned()
     }
 
-    fn glyph(self) -> ui_catalog::Glyph {
+    fn glyph(&self) -> ui_catalog::Glyph {
         match self {
+            Self::Tool(tool) => crate::external_tools::glyph(tool),
             Self::Open => ui_catalog::Glyph::Open,
             Self::Preview => ui_catalog::Glyph::Preview,
             Self::Reveal => ui_catalog::Glyph::Folder,
@@ -248,7 +251,7 @@ fn action_height(t: &ThemeSnapshot) -> f32 {
     (t.details_font_size * 1.6 + 6.).max(26.)
 }
 
-fn actions(row: &ResultRow) -> Vec<ItemAction> {
+fn actions(row: &ResultRow,cx:&App) -> Vec<ItemAction> {
     let mut actions = vec![ItemAction::Open, ItemAction::Preview];
     if row.reveal.is_some() { actions.push(ItemAction::Reveal); }
     if row.copy.is_some() { actions.push(ItemAction::CopyPath); }
@@ -256,6 +259,9 @@ fn actions(row: &ResultRow) -> Vec<ItemAction> {
     if row.open_with.is_some() { actions.push(ItemAction::OpenWith); }
     if row.properties.is_some() { actions.push(ItemAction::Properties); }
     if row.narrow.is_some() { actions.push(ItemAction::SearchParent); }
+    if let Some(entry)=row.item.file().filter(|e|!e.is_dir) {
+        actions.extend(crate::external_tools::actions(std::slice::from_ref(&entry.file),cx).into_iter().map(ItemAction::Tool));
+    }
     if row.context.is_some() { actions.push(ItemAction::FileMenu); }
     actions
 }
@@ -488,6 +494,11 @@ impl SearchPanel {
         if !self.can_route_quick(cx) { return; }
         let Some(row) = self.quick_interaction.rows.iter().find(|row| row.key == key).cloned() else { return; };
         let command = match item {
+            ItemAction::Tool(tool)=>{
+                let Some(entry)=row.item.file().filter(|e|!e.is_dir)else{return};
+                let file=entry.file.clone();
+                Some(Rc::new(move|host:&mut crate::Browser,cx:&mut Context<crate::Browser>|host.run_tool(tool.clone(),vec![file.clone()],cx)) as semantic::Command)
+            }
             ItemAction::Open => row.open,
             ItemAction::Reveal => row.reveal,
             ItemAction::CopyPath => row.copy,
@@ -541,7 +552,7 @@ impl SearchPanel {
             if let Some((side, row)) = self.quick_interaction.side_row().filter(|(side, _)| side.mode == SideMode::Actions) {
                 if !e.is_held {
                     let key = side.key.clone();
-                    if let Some(item) = actions(row).get(rank).copied() {
+                    if let Some(item) = actions(row,cx).get(rank).cloned() {
                         self.run_quick_item(&key, item, w, cx);
                     }
                 }
@@ -560,11 +571,11 @@ impl SearchPanel {
 
         if let Some((side, row)) = self.quick_interaction.side_row()
             && side.mode == SideMode::Actions && !editor && focused.is_none()
-            && actions(row).iter().enumerate().any(|(i, _)| self.controls.get(&format!("quick-action-{i}"))
+            && actions(row,cx).iter().enumerate().any(|(i, _)| self.controls.get(&format!("quick-action-{i}"))
                 .is_some_and(|focus| focus.is_focused(w)))
         {
             let key_row = row.key.clone();
-            let entries = actions(row);
+            let entries = actions(row,cx);
             let active = (0..entries.len()).find(|i| self.controls.get(&format!("quick-action-{i}"))
                 .is_some_and(|focus| focus.is_focused(w))).unwrap_or(0);
             match key {
@@ -581,7 +592,7 @@ impl SearchPanel {
                 }
                 "enter" | "space" => {
                     if !e.is_held {
-                        if let Some(action) = entries.get(active).copied() {
+                        if let Some(action) = entries.get(active).cloned() {
                             self.run_quick_item(&key_row, action, w, cx);
                         }
                     }
@@ -647,11 +658,11 @@ impl SearchPanel {
         self.can_route_quick(cx) && self.quick_interaction.side_row().is_some()
     }
 
-    pub(super) fn quick_side_min_height(&self, t: &ThemeSnapshot) -> f32 {
+    pub(super) fn quick_side_min_height(&self, t: &ThemeSnapshot,cx:&App) -> f32 {
         let Some((side, row)) = self.quick_interaction.side_row() else { return 0.; };
         match side.mode {
             SideMode::Preview => (t.details_font_size * 18.).max(268.),
-            SideMode::Actions => ((action_height(t) + 2.) * actions(row).len() as f32 + t.gap * 1.3).max(215.),
+            SideMode::Actions => ((action_height(t) + 2.) * actions(row,cx).len() as f32 + t.gap * 1.3).max(215.),
         }
     }
 
@@ -706,7 +717,7 @@ impl SearchPanel {
             .overflow_y_scroll().flex().flex_col().gap(px(2.)).p(px(t.gap * 0.65))
             .rounded(px(ui_style::CornerRadii::new(&t).surface)).border_1().border_color(quick_hairline(&t))
             .bg(ui_style::role_surface(&t, ui_style::SurfaceRole::Floating));
-        for (i, action) in actions(&row).into_iter().enumerate() {
+        for (i, action) in actions(&row,cx).into_iter().enumerate() {
             let focus = self.focus_handle(&format!("quick-action-{i}"), false, w, cx);
             if self.pending_focus.as_deref() == Some(format!("quick-action-{i}").as_str()) {
                 self.pending_focus = None;
@@ -716,6 +727,7 @@ impl SearchPanel {
             let native_key = key.clone();
             let weak = cx.weak_entity();
             let window = w.window_handle();
+            let click_action=action.clone();
             let item = div().id(("quick-side-action", i)).track_focus(&focus).tab_stop(true).cursor_pointer()
                 .flex_none().h(px(action_height(&t)))
                 .px(px(t.gap * 0.7)).flex().items_center().gap(px(t.gap * 0.7)).min_w_0()
@@ -727,7 +739,7 @@ impl SearchPanel {
                 .children(rank_hint(i).filter(|_| width >= 118.).map(|hint|
                     quick_keycap(hint, &t).text_size(px(t.details_font_size * 0.82))))
                 .on_click(cx.listener(move |panel, e: &ClickEvent, w, cx| {
-                    if !e.is_keyboard() { panel.run_quick_item(&key, action, w, cx); }
+                    if !e.is_keyboard() { panel.run_quick_item(&key, click_action.clone(), w, cx); }
                     cx.stop_propagation();
                 }));
             let item = if let Some(frame) = self.frame.as_ref() {
@@ -736,9 +748,10 @@ impl SearchPanel {
                     Some(semantic::Route::Button { key: "launcher-item-action", run: Rc::new(move |_, cx| {
                         let weak = weak.clone();
                         let native_key = native_key.clone();
+                        let action=action.clone();
                         cx.defer(move |cx| {
                             let _ = window.update(cx, |_, w, cx| {
-                                let _ = weak.update(cx, |panel, cx| panel.run_quick_item(&native_key, action, w, cx));
+                                let _ = weak.update(cx, |panel, cx| panel.run_quick_item(&native_key, action.clone(), w, cx));
                             });
                         });
                     }) }), Some(focus), frame).focus_outline(false).into_any_element()

@@ -457,6 +457,7 @@ impl Browser {
             scroll_drag: None,
             preview_selection: cx.new(|_| preview_window::Selection::default()),
             requested_preview: None,
+            external_session: Default::default(),
             quick_preview: Default::default(),
             selected_file: Default::default(),
             item_interaction: Default::default(),
